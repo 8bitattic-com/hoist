@@ -21,7 +21,7 @@ pub fn record(rom: &[u8], recording: &Recording) -> Result<Trace, String> {
     // A game that stops (a recording of a crash) keeps what ran until then.
     let mut stopped = None;
     for f in 0..frames {
-        gb.set_buttons(replay(f));
+        gb.set_buttons(replay(f) as u8);
         if let Err(e) = gb.run_frame() {
             stopped = Some(format!("frame {f}: {e}"));
             break;

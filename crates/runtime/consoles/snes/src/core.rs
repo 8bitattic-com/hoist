@@ -1,0 +1,167 @@
+//! [`GameCore`] for the Super NES.
+
+use crate::apu::SAMPLE_RATE;
+use crate::machine::{BUTTONS, Snes};
+use crate::ppu::{HEIGHT, WIDTH};
+use crate::rec::{Compiled, RunFn};
+use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::{CpuState, GameCore, Loc, RAM_SPACE, Runtime};
+use std::collections::HashSet;
+
+pub struct SnesCore {
+    rom: &'static [u8],
+    title: String,
+    snes: Snes,
+    audio: Vec<f32>,
+    /// Compiled code; without it the interpreter runs everything.
+    compiled: Option<Compiled>,
+}
+
+impl SnesCore {
+    pub fn new(rom: &'static [u8], title: String) -> Result<Self, String> {
+        let snes = Snes::new(rom).map_err(|e| e.to_string())?;
+        Ok(SnesCore {
+            rom,
+            title,
+            snes,
+            audio: Vec::new(),
+            compiled: None,
+        })
+    }
+
+    /// Run compiled code instead of the interpreter. Code that was not
+    /// compiled still runs, through the interpreter, which records where.
+    pub fn with_program(mut self, run: RunFn) -> Self {
+        self.compiled = Some(Compiled::new(run, &self.snes));
+        self.snes.trace = Some(HashSet::new());
+        self
+    }
+}
+
+impl GameCore for SnesCore {
+    fn info(&self) -> GameInfo {
+        let pad = || PortInfo {
+            device: "snes-pad",
+            buttons: BUTTONS.to_vec(),
+            axes: vec![],
+        };
+        let cart = &self.snes.machine.cart;
+        let saves = if cart.header.battery() {
+            vec![SaveInfo {
+                slot: 0,
+                kind: "cart_ram",
+                size: cart.sram.len() as u32,
+                battery: true,
+            }]
+        } else {
+            vec![]
+        };
+        GameInfo {
+            console: "snes",
+            model: match cart.header.region {
+                crate::cart::Region::Ntsc => "ntsc",
+                crate::cart::Region::Pal => "pal",
+            },
+            title: self.title.clone(),
+            video: VideoInfo {
+                width: WIDTH,
+                height: HEIGHT,
+                fps: self.snes.machine.fps(),
+            },
+            audio: AudioInfo {
+                sample_rate: SAMPLE_RATE,
+                channels: 2,
+            },
+            ports: vec![pad(), pad()],
+            saves,
+        }
+    }
+
+    fn reset(&mut self) {
+        // Battery RAM survives a reset; the rest of the console starts over.
+        let ram = std::mem::take(&mut self.snes.machine.cart.sram);
+        let misses = self.snes.trace.take();
+        self.snes = Snes::new(self.rom).expect("ROM parsed before");
+        self.snes.machine.cart.sram = ram;
+        self.snes.trace = misses;
+        self.compiled = self.compiled.take().map(|c| c.restart(&self.snes));
+    }
+
+    fn run_frame(&mut self) -> Result<(), String> {
+        match &mut self.compiled {
+            Some(c) => c.run_frame(&mut self.snes).map_err(|e| e.to_string())?,
+            None => self.snes.run_frame().map_err(|e| e.to_string())?,
+        }
+        self.audio = self.snes.machine.apu.take_samples();
+        Ok(())
+    }
+
+    fn video(&self) -> (&[u8], u32, u32) {
+        (self.snes.framebuffer(), WIDTH, HEIGHT)
+    }
+
+    fn audio(&self) -> &[f32] {
+        &self.audio
+    }
+
+    fn set_buttons(&mut self, port: u32, mask: u32) {
+        self.snes.machine.set_buttons(port as usize, mask as u16);
+    }
+
+    fn set_axis(&mut self, _port: u32, _axis: u32, _value: i32) {}
+
+    fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
+        let cart = &mut self.snes.machine.cart;
+        (slot == 0 && cart.header.battery()).then_some(cart.sram.as_mut_slice())
+    }
+
+    fn take_save_dirty(&mut self, slot: u32) -> bool {
+        let cart = &mut self.snes.machine.cart;
+        slot == 0 && cart.header.battery() && std::mem::take(&mut cart.sram_dirty)
+    }
+
+    fn set_time(&mut self, _unix_seconds: f64) {}
+
+    fn misses(&self) -> Vec<Loc> {
+        // Code that ran from RAM is not compiled, so a build has no use for it.
+        let mut v = hoist_core::loc::sorted(self.snes.trace.as_ref());
+        v.retain(|l| l.space != RAM_SPACE);
+        v
+    }
+
+    fn cpu_state(&self) -> CpuState {
+        let (pc, waiting, regs) = match &self.compiled {
+            Some(c) => (c.pc, c.waiting, c.regs.to_vec()),
+            None => (
+                self.snes.pc,
+                self.snes.waiting,
+                self.snes.regs.values().to_vec(),
+            ),
+        };
+        CpuState {
+            pc,
+            halted: waiting,
+            cycles: self.snes.machine.clock,
+            regs,
+        }
+    }
+}
+
+/// The Super NES runtime, as a game module starts it.
+pub struct SnesRuntime;
+
+impl Runtime for SnesRuntime {
+    type Program = RunFn;
+
+    fn create(
+        rom: &'static [u8],
+        title: Option<String>,
+        program: Option<RunFn>,
+    ) -> Result<Box<dyn GameCore>, String> {
+        let core = SnesCore::new(rom, title.unwrap_or_default())?;
+        Ok(Box::new(match program {
+            Some(run) => core.with_program(run),
+            None => core,
+        }))
+    }
+}

@@ -58,3 +58,10 @@ get $nes/mmc3/3-A12_clocking.nes "$roms/mmc3_test_2/rom_singles/3-A12_clocking.n
 get $nes/mmc3/4-scanline_timing.nes "$roms/mmc3_test_2/rom_singles/4-scanline_timing.nes"
 get $nes/mmc3/5-MMC3.nes "$roms/mmc3_test_2/rom_singles/5-MMC3.nes"
 echo "NES test ROMs in $nes"
+
+# Super NES: gilyon's 65816 and SPC700 instruction tests, from their release archive.
+snes=test-roms/snes
+get $snes/snes-tests.zip "https://github.com/gilyon/snes-tests/releases/download/v1.4/snes-tests.zip"
+unzip -q -o -j $snes/snes-tests.zip cputest/cputest-full.sfc spctest/spctest.sfc -d $snes
+rm $snes/snes-tests.zip
+echo "Super NES test ROMs in $snes"

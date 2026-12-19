@@ -83,7 +83,7 @@ impl Platform for NesPlatform<'_> {
         Some(lift_prg(self.cart, loc))
     }
 
-    fn fall(&self, loc: Loc, addr: u32) -> Option<Loc> {
+    fn fall(&self, loc: Loc, addr: u32, _state: &NesState) -> Option<Loc> {
         self.bank_at(loc, addr).map(|space| Loc { space, addr })
     }
 

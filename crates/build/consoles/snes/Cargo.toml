@@ -1,0 +1,17 @@
+[package]
+name = "hoist-snes-build"
+description = "Super NES / Super Famicom: the console's part of the build (discovery, replaying recordings, code generation)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hoist-core.workspace = true
+hoist-snes.workspace = true
+hoist-ir.workspace = true
+hoist-interp.workspace = true
+hoist-isa-65816.workspace = true
+hoist-discovery.workspace = true
+hoist-codegen.workspace = true
+hoist-toolchain.workspace = true

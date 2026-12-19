@@ -26,12 +26,12 @@ pub fn format_of(doc: &Value) -> &str {
         .unwrap_or_default()
 }
 
-/// A recording from the test host: the buttons from power-on, as
-/// `(frame, buttons)` changes, the save memory at the start, and how many
+/// A recording from the test host: port 0's buttons from power-on, as
+/// `(frame, button mask)` changes, the save memory at the start, and how many
 /// frames it lasts.
 #[derive(Debug)]
 pub struct Recording {
-    pub inputs: Vec<(u32, u8)>,
+    pub inputs: Vec<(u32, u32)>,
     pub save: Option<Vec<u8>>,
     pub frames: u32,
 }
@@ -56,7 +56,7 @@ impl Recording {
             .map(|pair| match pair.as_array() {
                 Some([frame, mask]) => Some((
                     u32::try_from(frame.as_u64()?).ok()?,
-                    u8::try_from(mask.as_u64()?).ok()?,
+                    u32::try_from(mask.as_u64()?).ok()?,
                 )),
                 _ => None,
             })
@@ -79,9 +79,9 @@ impl Recording {
     }
 
     /// The buttons held on each frame, asked for in order.
-    pub fn replay(&self) -> impl FnMut(u32) -> u8 + '_ {
+    pub fn replay(&self) -> impl FnMut(u32) -> u32 + '_ {
         let inputs = &self.inputs;
-        let (mut held, mut next) = (0u8, 0usize);
+        let (mut held, mut next) = (0u32, 0usize);
         move |f| {
             while next < inputs.len() && inputs[next].0 <= f {
                 held = inputs[next].1;
@@ -157,7 +157,7 @@ mod tests {
             frames: 6,
         };
         let mut at = r.replay();
-        let held: Vec<u8> = (0..6).map(&mut at).collect();
+        let held: Vec<u32> = (0..6).map(&mut at).collect();
         assert_eq!(held, vec![0, 0, 16, 16, 0, 0]);
     }
 

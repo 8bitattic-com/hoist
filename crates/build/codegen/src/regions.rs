@@ -55,6 +55,11 @@ pub trait Space {
     fn cycles(&self) -> &'static str;
     /// Whether an instruction's cycles are counted before its ops (true) or after.
     fn cycles_first(&self) -> bool;
+    /// The bits of `pc` that are the address: 16, unless the CPU's
+    /// addresses are wider.
+    fn pc_mask(&self) -> u32 {
+        0xFFFF
+    }
     /// Code before the instruction's ops.
     fn before(&self, _inst: &Inst, _out: &mut String) {}
     /// Code after the instruction's ops.
@@ -158,7 +163,8 @@ impl<S: Space> Emitter<'_, S> {
         if !space.cycles_first() {
             let _ = writeln!(out, "                {cyc} += {};", inst.cycles);
         }
-        let next = inst.next_addr() & 0xFFFF;
+        let mask = space.pc_mask();
+        let next = inst.next_addr() & mask;
         if tail == Tail::Fall {
             let _ = writeln!(
                 out,
@@ -171,7 +177,7 @@ impl<S: Space> Emitter<'_, S> {
                 let _ = writeln!(out, "                pc = {next:#x};");
             }
             Exit::Jump { target: t, .. } => {
-                let _ = writeln!(out, "                pc = {} & 0xFFFF;", e.val(*t));
+                let _ = writeln!(out, "                pc = {} & {mask:#x};", e.val(*t));
             }
             Exit::Branch {
                 cond,
@@ -181,7 +187,7 @@ impl<S: Space> Emitter<'_, S> {
             } => {
                 let _ = writeln!(
                     out,
-                    "                if {} != 0 {{ {cyc} += {taken_cycles}; pc = {} & 0xFFFF; }} else {{ pc = {next:#x}; }}",
+                    "                if {} != 0 {{ {cyc} += {taken_cycles}; pc = {} & {mask:#x}; }} else {{ pc = {next:#x}; }}",
                     e.val(*cond),
                     e.val(*t)
                 );
@@ -293,7 +299,7 @@ impl<S: Space> Emitter<'_, S> {
             let mut j = i + 1;
             while j < items.len()
                 && self.can_fall(&items[j - 1])
-                && items[j].addr == items[j - 1].next_addr() & 0xFFFF
+                && items[j].addr == items[j - 1].next_addr() & self.space.pc_mask()
                 && (self.ram.is_some() || self.space.same_region(items[j - 1].addr, items[j].addr))
             {
                 j += 1;
@@ -339,8 +345,10 @@ fn emit_space<S: Space>(space: &S, items: &[Inst]) -> (String, usize) {
         e.region(&name, chunk, &shadows);
         ranges.push((chunk[0].addr, chunk.last().expect("chunk").addr, name));
     }
-    out.push_str(
-        "pub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {\n    match pc & 0xFFFF {\n",
+    let _ = writeln!(
+        out,
+        "pub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {{\n    match pc & {:#x} {{",
+        space.pc_mask()
     );
     for (lo, hi, name) in &ranges {
         let _ = writeln!(out, "        {lo:#x}..={hi:#x} => {name}(cx, r, pc),");
@@ -371,7 +379,8 @@ fn emit_ram<S: Space>(space: &S, routines: &[(RamRoutine, Vec<Inst>)]) -> (Strin
     }
     let _ = write!(
         text,
-        "pub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {{\n    match pc & 0xFFFF {{\n{arms}        _ => pc,\n    }}\n}}\n"
+        "pub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {{\n    match pc & {:#x} {{\n{arms}        _ => pc,\n    }}\n}}\n",
+        space.pc_mask()
     );
     (text, routines.len())
 }

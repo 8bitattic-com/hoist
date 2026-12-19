@@ -1,0 +1,13 @@
+[package]
+name = "hoist-snes"
+description = "Super NES / Super Famicom: the runtime every SNES module embeds."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hoist-core.workspace = true
+hoist-ir.workspace = true
+hoist-interp.workspace = true
+hoist-isa-65816.workspace = true

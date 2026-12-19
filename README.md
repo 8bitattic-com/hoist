@@ -18,6 +18,12 @@ contain or derive from the game). `.gitignore` excludes them.
 - **NES**: NROM, UxROM, MMC1 and MMC3 boards. The 6502 passes nestest's
   official opcodes cycle for cycle. Compiled code matches the interpreter
   frame for frame on most games tested.
+- **Super NES**: LoROM and HiROM cartridges without coprocessors, NTSC and
+  PAL. The 65816 and the SPC700 pass gilyon's instruction tests in full.
+  Compiled code matches the interpreter frame for frame on the games
+  tested. Code a game runs from RAM is not compiled (the interpreter runs
+  it), the sound chip's interpolation table is an approximation, and
+  modes 5 and 6 are drawn at half their width.
 - **Next**: optimising the compiled code, then playing games through to the
   end, so that the interpreter is never needed.
 
@@ -61,8 +67,8 @@ library, and `hoist info` identifies a ROM; `hoist` with no arguments lists
 the commands.
 
 To play, open `web/index.html` straight from disk and open a module. Arrows,
-X, Z, Enter and Backspace are the D-pad, A, B, Start and Select; a gamepad
-works too. Saves stay in the browser. Play is recorded from power-on, and
+X, Z, Enter and Backspace are the D-pad, A, B, Start and Select, and S, A, Q
+and W are X, Y, L and R on a Super NES; a gamepad works too. Saves stay in the browser. Play is recorded from power-on, and
 when code that was not compiled runs, or the game stops with an error, the
 page lists the misses and the recording. *Download* saves them: put them in
 `recordings/<library id>/` and build again.
@@ -71,9 +77,9 @@ page lists the misses and the recording. *Download* saves them: put them in
 
 Each game is one file, `library/<console>/<id>/code.labels`, in one format
 for every console: which ROM it is, its title, notes from its header, and
-every location known to hold code. The SHA-1 names the exact ROM; for NES it
-leaves out the 16-byte dump header, so a dump matches whichever header it
-carries. Labels hold only where code is, never names.
+every location known to hold code. The SHA-1 names the exact ROM; it leaves
+out a NES dump's 16-byte header and a Super NES copier's 512-byte header, so
+a dump matches whichever header it carries. Labels hold only where code is, never names.
 
 ```text
 # hoist-labels 1
@@ -85,8 +91,11 @@ code 01:4bbf
 code 1f:44ce from=play
 ```
 
-A location is `<space>:<address>` in hex, where the space is the ROM bank on
-Game Boy and NES. `from=play` marks what builds learned from play; the rest
+A location is `<space>:<address>` in hex. On Game Boy and NES the space is
+the ROM bank. On Super NES it is the CPU mode the code runs in (bit 0 for an
+8-bit accumulator, bit 1 for 8-bit index registers, bit 2 for emulation
+mode), since the same bytes decode differently by mode, and the address
+includes the bank: `03:808000`. `from=play` marks what builds learned from play; the rest
 come from a disassembly, converted into this format once.
 
 ## Layout
@@ -101,13 +110,13 @@ may use runtime crates, never the other way round.
 | `crates/common/core` | What modules, runtimes and builds share: `GameCore` and `Runtime` (what every console's runtime implements), code locations, and the recording and misses files |
 | `crates/common/ir` | The shared IR: ops, exits, register descriptions |
 | `crates/common/interp` | Generic IR interpreter: the fallback in every module, and the reference compiled code is tested against |
-| `crates/common/isa/{sm83,6502}` | CPUs described in IR |
-| `crates/runtime/consoles/{gb,nes}` | Each console's hardware runtime |
+| `crates/common/isa/{sm83,6502,65816}` | CPUs described in IR |
+| `crates/runtime/consoles/{gb,nes,snes}` | Each console's hardware runtime |
 | `crates/runtime/module` | The game module: one game and its runtime behind the `hoist_*` exports |
 | `crates/build/discovery` | Generic code discovery and play traces |
 | `crates/build/codegen` | Generic code generator: IR to Rust, laid out as region functions |
 | `crates/build/toolchain` | The build pipeline: the `Console` trait each console implements, and build planning |
-| `crates/build/consoles/{gb,nes}` | Each console's part of the build: discovery, replaying recordings, code generation and its `Console` |
+| `crates/build/consoles/{gb,nes,snes}` | Each console's part of the build: discovery, replaying recordings, code generation and its `Console` |
 | `crates/build/cli` | The `hoist` command, the game library and its labels format, and the list of supported consoles |
 | `library/` | The game library. No ROM data |
 | `web/` | Test host page, opened from disk (development only) |

@@ -17,6 +17,8 @@ use std::cell::RefCell;
 use hoist_gb as _;
 #[cfg(feature = "nes")]
 use hoist_nes as _;
+#[cfg(feature = "snes")]
+use hoist_snes as _;
 
 /// The game: its console's runtime and its code compiled ahead of time
 /// (from `hoist build`).

@@ -7,7 +7,9 @@ use std::fmt;
 pub const RAM_SPACE: u16 = 0xFFFF;
 
 /// A code location: an address within a memory space (a ROM bank, or
-/// [`RAM_SPACE`]). Written `space:address` in hex, as in labels and misses.
+/// [`RAM_SPACE`]; a console whose addresses include the bank uses the space
+/// for what else tells code apart). Written `space:address` in hex, as in
+/// labels and misses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Loc {
     pub space: u16,
@@ -27,7 +29,9 @@ impl Loc {
 
 impl fmt::Display for Loc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:02x}:{:04x}", self.space, self.addr)
+        // Four digits, or six for an address with a bank.
+        let width = if self.addr > 0xFFFF { 6 } else { 4 };
+        write!(f, "{:02x}:{:0width$x}", self.space, self.addr)
     }
 }
 
@@ -73,6 +77,12 @@ mod tests {
         assert_eq!(at.to_string(), "1f:44ce");
         assert_eq!(Loc::parse("1f:44ce"), Some(at));
         assert_eq!(Loc::parse("zz:1"), None);
+        let banked = Loc {
+            space: 3,
+            addr: 0x01_98d0,
+        };
+        assert_eq!(banked.to_string(), "03:0198d0");
+        assert_eq!(Loc::parse("03:0198d0"), Some(banked));
     }
 
     #[test]

@@ -60,12 +60,25 @@ pub trait Platform {
     fn after_call(&self, call_site: Loc, callee: Option<Loc>, before: &Self::State) -> Self::State;
 
     /// Where execution continues after the instruction at `loc` falls
-    /// through to CPU address `addr`. By default, the same space; platforms
-    /// whose banks are smaller than the code that crosses them override it.
-    fn fall(&self, loc: Loc, addr: u32) -> Option<Loc> {
+    /// through to CPU address `addr`, in the state it leaves. By default,
+    /// the same space; platforms whose banks are smaller than the code that
+    /// crosses them, or whose instructions decode by the state, override it.
+    fn fall(&self, loc: Loc, addr: u32, _state: &Self::State) -> Option<Loc> {
         Some(Loc {
             space: loc.space,
             addr,
+        })
+    }
+
+    /// Where straight-line code carries on after `inst` at `loc`, when a
+    /// seed is checked for being code ([`Discovery::plausible`]); `None`
+    /// when that cannot be told. By default the next address in the same
+    /// space; platforms whose instructions change how the next ones decode
+    /// override it.
+    fn straight_on(&self, loc: Loc, inst: &Inst) -> Option<Loc> {
+        Some(Loc {
+            space: loc.space,
+            addr: inst.next_addr(),
         })
     }
 
@@ -168,10 +181,10 @@ impl<'p, P: Platform> Discovery<'p, P> {
                 // table that follows the call as their argument.
                 Exit::Jump { .. } => return true,
             }
-            loc = Loc {
-                space: loc.space,
-                addr: inst.next_addr(),
-            };
+            match self.platform.straight_on(loc, &inst) {
+                Some(next) => loc = next,
+                None => return true,
+            }
         }
         true
     }
@@ -200,7 +213,7 @@ impl<'p, P: Platform> Discovery<'p, P> {
             self.map.insts.insert(loc, inst.len);
             let mut state = self.states[&loc].clone();
             let target = self.platform.transfer(loc, &inst, &mut state);
-            let fall = self.platform.fall(loc, inst.next_addr());
+            let fall = self.platform.fall(loc, inst.next_addr(), &state);
 
             match &inst.exit {
                 Exit::Illegal => {}

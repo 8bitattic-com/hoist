@@ -5,10 +5,16 @@
 /// game comes with different ones.
 const NES_HEADER: usize = 16;
 
-/// The game's own bytes: the file without a NES dump header.
+/// The header some copiers put in front of a Super NES dump. Dumps are whole
+/// kibibytes, so one with a header is 512 bytes over.
+const COPIER_HEADER: usize = 512;
+
+/// The game's own bytes: the file without a NES dump header or a Super NES
+/// copier header.
 fn game_data(bytes: &[u8]) -> &[u8] {
     match bytes {
         [b'N', b'E', b'S', 0x1A, ..] if bytes.len() >= NES_HEADER => &bytes[NES_HEADER..],
+        _ if bytes.len() % 1024 == COPIER_HEADER => &bytes[COPIER_HEADER..],
         _ => bytes,
     }
 }
@@ -32,13 +38,13 @@ impl Rom {
     }
 
     /// The SHA-1 that identifies the game, lowercase hex: of the game's own
-    /// bytes, so a NES dump matches whatever header it carries (as
-    /// No-Intro's NES hashes do).
+    /// bytes, so a dump matches whatever header it carries (as No-Intro's
+    /// hashes do).
     pub fn sha1(&self) -> &str {
         &self.sha1
     }
 
-    /// Size of the game's own bytes (without a NES dump header).
+    /// Size of the game's own bytes (without a dump's header).
     pub fn data_len(&self) -> usize {
         game_data(&self.bytes).len()
     }
@@ -62,5 +68,13 @@ mod tests {
         assert_eq!(ines.data_len(), 4);
         assert!(nes2.is(&ines.sha1().to_uppercase(), Some(4)));
         assert!(!nes2.is(ines.sha1(), Some(20)));
+    }
+
+    #[test]
+    fn copier_header_is_not_the_game() {
+        let game = vec![7u8; 2048];
+        let copied = Rom::new([vec![0u8; 512], game.clone()].concat());
+        assert_eq!(copied.sha1(), Rom::new(game).sha1());
+        assert_eq!(copied.data_len(), 2048);
     }
 }

@@ -37,8 +37,8 @@ fn main() -> ExitCode {
     let play = || -> Box<dyn FnMut(u32) -> u32 + '_> {
         match &recording {
             Some(r) => {
-                let mut replay = r.replay();
-                Box::new(move |f| replay(f) as u32)
+                let replay = r.replay();
+                Box::new(replay)
             }
             None => Box::new(|_| 0),
         }

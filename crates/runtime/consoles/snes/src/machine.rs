@@ -1,0 +1,1065 @@
+//! The Super NES around the CPU: the memory map, the CPU's own registers
+//! (interrupt timers, multiplier and divider, controllers), DMA and HDMA,
+//! and the run loop that drives the 65816 through the IR interpreter.
+//!
+//! Time is counted in master clocks. A CPU cycle takes 6, 8 or 12 of them,
+//! depending on the address it accesses: the bus charges each read and
+//! write, and an instruction's fetches and internal cycles are charged
+//! before its accesses run. Compiled code counts the same way, so the two
+//! agree clock for clock.
+//!
+//! The rest of the hardware is caught up lazily ([`Machine::sync`]): when
+//! code touches a register, and at each instruction boundary where an
+//! interrupt, an HDMA transfer or the end of the frame may be due. The
+//! picture is drawn a line at a time, at the start of each line's
+//! horizontal blank.
+
+use crate::apu::Apu;
+use crate::cart::{CartError, Cartridge, Region};
+use crate::cpu;
+use crate::ppu::{self, Ppu};
+use hoist_core::{Loc, RAM_SPACE};
+use hoist_interp::{Bus, Event, Registers, Scratch, execute};
+use hoist_ir::Inst;
+use hoist_isa_65816::{self as isa, Mode};
+use std::collections::{HashMap, HashSet};
+
+/// The controller's buttons in the bit order of [`Machine::set_buttons`]
+/// masks, which is the order the pad shifts them out.
+pub const BUTTONS: [&str; 12] = [
+    "b", "y", "select", "start", "up", "down", "left", "right", "a", "x", "l", "r",
+];
+
+/// Master clocks per scanline.
+const LINE: u64 = 1364;
+/// Where in a line the horizontal blank starts (dot 274): the line is drawn
+/// and HDMA runs.
+const HBLANK: u64 = 1096;
+/// Master clocks an automatic controller read takes.
+const JOYPAD_READ: u64 = 4224;
+/// The sound unit's clock: 24.576 MHz / 24.
+const APU_HZ: u64 = 1_024_000;
+
+/// What one 4 KiB page of the bus reaches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Nothing: reads give the last value on the bus.
+    Open,
+    Wram,
+    Rom,
+    Sram,
+    /// The registers at `$2000-$5FFF` of the system banks.
+    Io,
+}
+
+/// Page speeds that are not a plain clock count.
+const SPEED_ROM: u8 = 0;
+const SPEED_JOYPAD: u8 = 1;
+
+#[derive(Clone, Copy)]
+struct Page {
+    kind: Kind,
+    /// Master clocks per access; [`SPEED_ROM`] for ROM the game can switch
+    /// to fast access, [`SPEED_JOYPAD`] for the page whose first 512 bytes
+    /// are slow.
+    speed: u8,
+    /// Where the page starts in its memory.
+    base: u32,
+}
+
+/// One of the eight DMA channels (`$43x0-$43xA`).
+#[derive(Clone, Copy, Default)]
+struct Channel {
+    control: u8,
+    /// The register on the B bus (`$21xx`).
+    dest: u8,
+    a_addr: u16,
+    a_bank: u8,
+    /// DMA's byte count; HDMA's indirect address.
+    count: u16,
+    indirect_bank: u8,
+    /// HDMA: where in its table the channel is.
+    table: u16,
+    /// HDMA: lines left for this entry, and its repeat flag.
+    line: u8,
+    unused: u8,
+    /// HDMA: transfer on the next line.
+    transfer: bool,
+    /// HDMA: the table has ended for this frame.
+    done: bool,
+}
+
+/// The B-bus register offsets a channel's transfer mode cycles through.
+const PATTERNS: [&[u8]; 8] = [
+    &[0],
+    &[0, 1],
+    &[0, 0],
+    &[0, 0, 1, 1],
+    &[0, 1, 2, 3],
+    &[0, 1, 0, 1],
+    &[0, 0],
+    &[0, 0, 1, 1],
+];
+
+/// An interrupt the CPU is about to take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interrupt {
+    Nmi,
+    Irq,
+}
+
+pub struct Machine {
+    pub cart: Cartridge,
+    pub ppu: Ppu,
+    pub apu: Apu,
+    wram: Box<[u8]>,
+    pages: Box<[Page]>,
+    /// Master clocks since power-on, including the instruction being run.
+    pub clock: u64,
+    /// Master clocks a ROM access in banks `$80-$FF` takes (`MEMSEL`).
+    pub rom_speed: u64,
+    /// The last value on the data bus, which unmapped reads return.
+    mdr: u8,
+    /// The frame's vertical blank has started. [`Snes::run_frame`] clears it.
+    pub frame_done: bool,
+    /// A register write may have changed when [`Machine::due`] is: compiled
+    /// code takes the flag and asks again.
+    pub replan: bool,
+
+    // Where the line sequencer is: the line being drawn, when it and its
+    // frame started, and the next of its two events per line.
+    lines: u16,
+    master_hz: u64,
+    v: u16,
+    line_time: u64,
+    frame_time: u64,
+    seq_time: u64,
+    seq_hblank: bool,
+    in_sync: bool,
+
+    // Interrupts.
+    nmitimen: u8,
+    nmi_flag: bool,
+    nmi_pending: bool,
+    irq_flag: bool,
+    irq_time: Option<u64>,
+    htime: u16,
+    vtime: u16,
+
+    // Multiplier, divider and I/O port.
+    wrio: u8,
+    wrmpya: u8,
+    wrdiv: u16,
+    rddiv: u16,
+    rdmpy: u16,
+
+    // Controllers.
+    pads: [u16; 2],
+    shift: [u32; 2],
+    strobe: bool,
+    joy: [u16; 4],
+    joy_busy_until: u64,
+
+    channels: [Channel; 8],
+    hdmaen: u8,
+    /// `$2181-$2183`: where `$2180` reads and writes RAM.
+    wmadd: u32,
+
+    apu_synced: u64,
+    apu_fraction: u64,
+    apu_cycles: u64,
+}
+
+impl Machine {
+    pub fn new(cart: Cartridge) -> Self {
+        let pal = cart.header.region == Region::Pal;
+        let mut ppu = Ppu::new();
+        ppu.pal = pal;
+        let pages = (0..0x1000u32).map(|p| page(&cart, p << 12)).collect();
+        Machine {
+            cart,
+            ppu,
+            apu: Apu::new(),
+            wram: vec![0x55; 0x2_0000].into(),
+            pages,
+            clock: 0,
+            rom_speed: 8,
+            mdr: 0,
+            frame_done: false,
+            replan: false,
+            lines: if pal { 312 } else { 262 },
+            master_hz: if pal { 21_281_370 } else { 21_477_272 },
+            v: 0,
+            line_time: 0,
+            frame_time: 0,
+            seq_time: HBLANK,
+            seq_hblank: true,
+            in_sync: false,
+            nmitimen: 0,
+            nmi_flag: false,
+            nmi_pending: false,
+            irq_flag: false,
+            irq_time: None,
+            htime: 0x1FF,
+            vtime: 0x1FF,
+            wrio: 0xFF,
+            wrmpya: 0xFF,
+            wrdiv: 0xFFFF,
+            rddiv: 0,
+            rdmpy: 0,
+            pads: [0; 2],
+            shift: [!0; 2],
+            strobe: false,
+            joy: [0; 4],
+            joy_busy_until: 0,
+            channels: [Channel {
+                control: 0xFF,
+                dest: 0xFF,
+                a_addr: 0xFFFF,
+                a_bank: 0xFF,
+                count: 0xFFFF,
+                indirect_bank: 0xFF,
+                table: 0xFFFF,
+                line: 0xFF,
+                unused: 0xFF,
+                transfer: false,
+                done: false,
+            }; 8],
+            hdmaen: 0,
+            wmadd: 0,
+            apu_synced: 0,
+            apu_fraction: 0,
+            apu_cycles: 0,
+        }
+    }
+
+    /// Frames per second: the master clock over a frame's clocks.
+    pub fn fps(&self) -> f64 {
+        self.master_hz as f64 / (LINE * self.lines as u64) as f64
+    }
+
+    pub fn set_buttons(&mut self, port: usize, mask: u16) {
+        if port < 2 {
+            self.pads[port] = mask & 0xFFF;
+        }
+    }
+
+    /// Whether `addr` is in the cartridge's ROM.
+    pub fn is_rom(&self, addr: u32) -> bool {
+        self.pages[(addr >> 12) as usize & 0xFFF].kind == Kind::Rom
+    }
+
+    /// Master clocks an access to `addr` takes: also an instruction fetch's.
+    #[inline]
+    pub fn speed(&self, addr: u32) -> u64 {
+        self.cost(self.pages[(addr >> 12) as usize & 0xFFF], addr)
+    }
+
+    #[inline]
+    fn cost(&self, page: Page, addr: u32) -> u64 {
+        match page.speed {
+            SPEED_ROM => self.rom_speed,
+            SPEED_JOYPAD => {
+                if addr & 0xFFF < 0x200 {
+                    12
+                } else {
+                    6
+                }
+            }
+            s => s as u64,
+        }
+    }
+
+    /// Read memory without side effects (instruction fetch, tools).
+    /// Registers read as zero.
+    pub fn peek(&self, addr: u32) -> u8 {
+        let page = self.pages[(addr >> 12) as usize & 0xFFF];
+        let at = (page.base + (addr & 0xFFF)) as usize;
+        match page.kind {
+            Kind::Wram => self.wram[at],
+            Kind::Rom => self.cart.rom().get(at).copied().unwrap_or(0),
+            Kind::Sram => self.cart.sram[at & (self.cart.sram.len() - 1)],
+            Kind::Io | Kind::Open => 0,
+        }
+    }
+
+    /// A bus read, without its time.
+    #[inline]
+    fn read_raw(&mut self, page: Page, addr: u32) -> u8 {
+        let at = (page.base + (addr & 0xFFF)) as usize;
+        match page.kind {
+            Kind::Wram => self.wram[at],
+            Kind::Rom => self.cart.rom().get(at).copied().unwrap_or(0),
+            Kind::Sram => self.cart.sram[at & (self.cart.sram.len() - 1)],
+            Kind::Io => self.read_io(addr as u16),
+            Kind::Open => self.mdr,
+        }
+    }
+
+    /// A bus write, without its time.
+    #[inline]
+    fn write_raw(&mut self, page: Page, addr: u32, v: u8) {
+        let at = (page.base + (addr & 0xFFF)) as usize;
+        match page.kind {
+            Kind::Wram => self.wram[at] = v,
+            Kind::Sram => {
+                let mask = self.cart.sram.len() - 1;
+                self.cart.sram[at & mask] = v;
+                self.cart.sram_dirty = true;
+            }
+            Kind::Io => self.write_io(addr as u16, v),
+            Kind::Rom | Kind::Open => {}
+        }
+    }
+
+    /// A DMA or HDMA read from the A bus.
+    fn read_a(&mut self, bank: u8, addr: u16) -> u8 {
+        let addr = (bank as u32) << 16 | addr as u32;
+        self.read_raw(self.pages[(addr >> 12) as usize], addr)
+    }
+
+    // ---- registers ----
+
+    fn read_io(&mut self, a: u16) -> u8 {
+        let v = match a {
+            0x2100..=0x21FF => {
+                self.sync();
+                self.read_b(a as u8)
+            }
+            0x4016 => self.read_pad(0) | (self.mdr & 0xFC),
+            0x4017 => self.read_pad(1) | 0x1C | (self.mdr & 0xE0),
+            0x4200..=0x421F => {
+                self.sync();
+                self.read_cpu(a)
+            }
+            0x4300..=0x437F => self.read_channel(a),
+            _ => self.mdr,
+        };
+        self.mdr = v;
+        v
+    }
+
+    fn write_io(&mut self, a: u16, v: u8) {
+        self.mdr = v;
+        match a {
+            0x2100..=0x21FF => {
+                self.sync();
+                self.write_b(a as u8, v);
+            }
+            0x4016 => {
+                if self.strobe && v & 1 == 0 {
+                    // Twelve buttons, four zeros (a standard pad's
+                    // signature), then ones.
+                    self.shift = self.pads.map(|p| p as u32 | 0xFFFF_0000);
+                }
+                self.strobe = v & 1 != 0;
+            }
+            0x4200..=0x420D => {
+                self.sync();
+                self.write_cpu(a, v);
+                self.replan = true;
+            }
+            0x4300..=0x437F => self.write_channel(a, v),
+            _ => {}
+        }
+    }
+
+    fn read_pad(&mut self, port: usize) -> u8 {
+        if self.strobe {
+            return self.pads[port] as u8 & 1;
+        }
+        let bit = self.shift[port] & 1;
+        self.shift[port] = self.shift[port] >> 1 | 0x8000_0000;
+        bit as u8
+    }
+
+    /// Where the beam is: master clocks into the current line.
+    fn h(&self) -> u64 {
+        self.clock.saturating_sub(self.line_time)
+    }
+
+    fn vblank_line(&self) -> u16 {
+        if self.ppu.overscan() { 240 } else { 225 }
+    }
+
+    fn latch_counters(&mut self) {
+        let dot = (self.h() / 4).min(339) as u16;
+        self.ppu.latch(dot, self.v);
+    }
+
+    /// Read a B-bus register (`$21xx`).
+    fn read_b(&mut self, reg: u8) -> u8 {
+        match reg {
+            0x37 => {
+                self.latch_counters();
+                self.mdr
+            }
+            0x34..=0x3F => self.ppu.read(reg).unwrap_or(self.mdr),
+            0x40..=0x7F => {
+                self.sync_apu();
+                self.apu.read_port(reg as usize & 3)
+            }
+            0x80 => {
+                let v = self.wram[self.wmadd as usize];
+                self.wmadd = (self.wmadd + 1) & 0x1_FFFF;
+                v
+            }
+            _ => self.mdr,
+        }
+    }
+
+    /// Write a B-bus register (`$21xx`).
+    fn write_b(&mut self, reg: u8, v: u8) {
+        match reg {
+            0x00..=0x33 => {
+                // SETINI can move the start of vertical blank.
+                self.replan |= reg == 0x33;
+                self.ppu.write(reg, v);
+            }
+            0x40..=0x7F => {
+                self.sync_apu();
+                self.apu.write_port(reg as usize & 3, v);
+            }
+            0x80 => {
+                self.wram[self.wmadd as usize] = v;
+                self.wmadd = (self.wmadd + 1) & 0x1_FFFF;
+            }
+            0x81 => self.wmadd = (self.wmadd & 0x1_FF00) | v as u32,
+            0x82 => self.wmadd = (self.wmadd & 0x1_00FF) | (v as u32) << 8,
+            0x83 => self.wmadd = (self.wmadd & 0x0_FFFF) | (v as u32 & 1) << 16,
+            _ => {}
+        }
+    }
+
+    /// Read one of the CPU's registers (`$4210-$421F`).
+    fn read_cpu(&mut self, a: u16) -> u8 {
+        match a {
+            0x4210 => {
+                let v = (self.nmi_flag as u8) << 7 | 0x02 | (self.mdr & 0x70);
+                self.nmi_flag = false;
+                v
+            }
+            0x4211 => {
+                let v = (self.irq_flag as u8) << 7 | (self.mdr & 0x7F);
+                self.irq_flag = false;
+                v
+            }
+            0x4212 => {
+                let h = self.h();
+                let vblank = self.v >= self.vblank_line();
+                let hblank = !(4..HBLANK).contains(&h);
+                let busy = self.clock < self.joy_busy_until;
+                (vblank as u8) << 7 | (hblank as u8) << 6 | busy as u8 | (self.mdr & 0x3E)
+            }
+            0x4213 => self.wrio,
+            0x4214 => self.rddiv as u8,
+            0x4215 => (self.rddiv >> 8) as u8,
+            0x4216 => self.rdmpy as u8,
+            0x4217 => (self.rdmpy >> 8) as u8,
+            0x4218..=0x421F => {
+                let word = self.joy[(a as usize - 0x4218) / 2];
+                if a & 1 == 0 {
+                    word as u8
+                } else {
+                    (word >> 8) as u8
+                }
+            }
+            _ => self.mdr,
+        }
+    }
+
+    /// Write one of the CPU's registers (`$4200-$420D`).
+    fn write_cpu(&mut self, a: u16, v: u8) {
+        match a {
+            0x4200 => {
+                // Turning NMIs on while the vertical blank flag is still
+                // set raises one at once.
+                if v & 0x80 != 0 && self.nmitimen & 0x80 == 0 && self.nmi_flag {
+                    self.nmi_pending = true;
+                }
+                self.nmitimen = v;
+                if v & 0x30 == 0 {
+                    self.irq_flag = false;
+                }
+                self.irq_time = self.next_irq(self.clock);
+            }
+            0x4201 => {
+                if self.wrio & 0x80 != 0 && v & 0x80 == 0 {
+                    self.latch_counters();
+                }
+                self.wrio = v;
+            }
+            0x4202 => self.wrmpya = v,
+            0x4203 => {
+                self.rdmpy = self.wrmpya as u16 * v as u16;
+                self.rddiv = (v as u16) << 8 | self.wrmpya as u16;
+            }
+            0x4204 => self.wrdiv = (self.wrdiv & 0xFF00) | v as u16,
+            0x4205 => self.wrdiv = (self.wrdiv & 0x00FF) | (v as u16) << 8,
+            0x4206 => {
+                (self.rddiv, self.rdmpy) = match v as u16 {
+                    0 => (0xFFFF, self.wrdiv),
+                    d => (self.wrdiv / d, self.wrdiv % d),
+                };
+            }
+            0x4207 => self.htime = (self.htime & 0x100) | v as u16,
+            0x4208 => self.htime = (self.htime & 0x0FF) | (v as u16 & 1) << 8,
+            0x4209 => self.vtime = (self.vtime & 0x100) | v as u16,
+            0x420A => self.vtime = (self.vtime & 0x0FF) | (v as u16 & 1) << 8,
+            0x420B => self.dma(v),
+            0x420C => self.hdmaen = v,
+            0x420D => self.rom_speed = if v & 1 != 0 { 6 } else { 8 },
+            _ => {}
+        }
+        if (0x4207..=0x420A).contains(&a) {
+            self.irq_time = self.next_irq(self.clock);
+        }
+    }
+
+    fn read_channel(&mut self, a: u16) -> u8 {
+        let c = &self.channels[(a as usize >> 4) & 7];
+        match a & 0xF {
+            0x0 => c.control,
+            0x1 => c.dest,
+            0x2 => c.a_addr as u8,
+            0x3 => (c.a_addr >> 8) as u8,
+            0x4 => c.a_bank,
+            0x5 => c.count as u8,
+            0x6 => (c.count >> 8) as u8,
+            0x7 => c.indirect_bank,
+            0x8 => c.table as u8,
+            0x9 => (c.table >> 8) as u8,
+            0xA => c.line,
+            0xB | 0xF => c.unused,
+            _ => self.mdr,
+        }
+    }
+
+    fn write_channel(&mut self, a: u16, v: u8) {
+        let c = &mut self.channels[(a as usize >> 4) & 7];
+        let (lo, hi) = (v as u16, (v as u16) << 8);
+        match a & 0xF {
+            0x0 => c.control = v,
+            0x1 => c.dest = v,
+            0x2 => c.a_addr = (c.a_addr & 0xFF00) | lo,
+            0x3 => c.a_addr = (c.a_addr & 0x00FF) | hi,
+            0x4 => c.a_bank = v,
+            0x5 => c.count = (c.count & 0xFF00) | lo,
+            0x6 => c.count = (c.count & 0x00FF) | hi,
+            0x7 => c.indirect_bank = v,
+            0x8 => c.table = (c.table & 0xFF00) | lo,
+            0x9 => c.table = (c.table & 0x00FF) | hi,
+            0xA => c.line = v,
+            0xB | 0xF => c.unused = v,
+            _ => {}
+        }
+    }
+
+    // ---- DMA and HDMA ----
+
+    /// Run the channels in `mask` to completion: the CPU stops meanwhile,
+    /// for 8 clocks a byte.
+    fn dma(&mut self, mask: u8) {
+        if mask == 0 {
+            return;
+        }
+        self.clock += 16;
+        for ch in 0..8 {
+            if mask & 1 << ch == 0 {
+                continue;
+            }
+            self.clock += 8;
+            let c = self.channels[ch];
+            let pattern = PATTERNS[c.control as usize & 7];
+            let step = match c.control >> 3 & 3 {
+                0 => 1,
+                2 => 0xFFFF,
+                _ => 0,
+            };
+            let (mut addr, mut count, mut i) = (c.a_addr, c.count, 0);
+            loop {
+                self.clock += 8;
+                self.sync();
+                let reg = c.dest.wrapping_add(pattern[i % pattern.len()]);
+                if c.control & 0x80 == 0 {
+                    let v = self.read_a(c.a_bank, addr);
+                    self.write_b(reg, v);
+                } else {
+                    let v = self.read_b(reg);
+                    let a = (c.a_bank as u32) << 16 | addr as u32;
+                    self.write_raw(self.pages[(a >> 12) as usize], a, v);
+                }
+                addr = addr.wrapping_add(step);
+                count = count.wrapping_sub(1);
+                i += 1;
+                if count == 0 {
+                    break;
+                }
+            }
+            self.channels[ch].a_addr = addr;
+            self.channels[ch].count = 0;
+        }
+    }
+
+    /// Read a channel's next HDMA table entry: its line count, and for
+    /// indirect channels the address of its data.
+    fn hdma_load(&mut self, ch: usize) {
+        let c = self.channels[ch];
+        let line = self.read_a(c.a_bank, c.table);
+        let mut table = c.table.wrapping_add(1);
+        if c.control & 0x40 != 0 {
+            let lo = self.read_a(c.a_bank, table);
+            let hi = self.read_a(c.a_bank, table.wrapping_add(1));
+            table = table.wrapping_add(2);
+            self.channels[ch].count = u16::from_le_bytes([lo, hi]);
+            self.clock += 16;
+        }
+        let c = &mut self.channels[ch];
+        c.table = table;
+        c.line = line;
+        c.done = line == 0;
+        c.transfer = true;
+    }
+
+    /// The start of a frame: every enabled channel goes back to the top of
+    /// its table.
+    fn hdma_init(&mut self) {
+        for c in &mut self.channels {
+            c.done = false;
+            c.transfer = false;
+        }
+        if self.hdmaen == 0 {
+            return;
+        }
+        self.clock += 18;
+        for ch in 0..8 {
+            if self.hdmaen & 1 << ch != 0 {
+                self.channels[ch].table = self.channels[ch].a_addr;
+                self.clock += 8;
+                self.hdma_load(ch);
+            }
+        }
+    }
+
+    /// A visible line's horizontal blank: each live channel writes its
+    /// registers and counts the line.
+    fn hdma_run(&mut self) {
+        if self.hdmaen == 0 {
+            return;
+        }
+        self.clock += 18;
+        for ch in 0..8 {
+            let c = self.channels[ch];
+            if self.hdmaen & 1 << ch == 0 || c.done {
+                continue;
+            }
+            self.clock += 8;
+            if c.transfer {
+                let indirect = c.control & 0x40 != 0;
+                let (mut table, mut data) = (c.table, c.count);
+                for &offset in PATTERNS[c.control as usize & 7] {
+                    let v = if indirect {
+                        data = data.wrapping_add(1);
+                        self.read_a(c.indirect_bank, data.wrapping_sub(1))
+                    } else {
+                        table = table.wrapping_add(1);
+                        self.read_a(c.a_bank, table.wrapping_sub(1))
+                    };
+                    self.write_b(c.dest.wrapping_add(offset), v);
+                    self.clock += 8;
+                }
+                self.channels[ch].table = table;
+                self.channels[ch].count = data;
+            }
+            let line = c.line.wrapping_sub(1);
+            self.channels[ch].line = line;
+            self.channels[ch].transfer = line & 0x80 != 0;
+            if line & 0x7F == 0 {
+                self.hdma_load(ch);
+            }
+        }
+    }
+
+    // ---- time ----
+
+    /// Bring the sound unit up to the current clock.
+    pub fn sync_apu(&mut self) {
+        let n = (self.clock - self.apu_synced) * APU_HZ + self.apu_fraction;
+        self.apu_synced = self.clock;
+        self.apu_cycles += n / self.master_hz;
+        self.apu_fraction = n % self.master_hz;
+        self.apu.run_to(self.apu_cycles);
+    }
+
+    /// When the H/V timer next matches after `after`, if it is on.
+    fn next_irq(&self, after: u64) -> Option<u64> {
+        let (use_h, use_v) = (self.nmitimen & 0x10 != 0, self.nmitimen & 0x20 != 0);
+        if !use_h && !use_v {
+            return None;
+        }
+        // The interrupt is raised a few dots after the position matches.
+        let h = if use_h {
+            self.htime as u64 * 4 + 14
+        } else {
+            10
+        };
+        if h >= LINE {
+            return None;
+        }
+        if use_v {
+            if self.vtime >= self.lines {
+                return None;
+            }
+            let t = self.frame_time + self.vtime as u64 * LINE + h;
+            let frame = self.lines as u64 * LINE;
+            Some(if t > after { t } else { t + frame })
+        } else {
+            let t = self.line_time + h;
+            Some(if t > after { t } else { t + LINE })
+        }
+    }
+
+    /// The next of the two things that happen on every line: the start of
+    /// its horizontal blank, and the start of the line after it.
+    fn sequence(&mut self) {
+        if self.seq_hblank {
+            if self.v < self.vblank_line() {
+                if self.v >= 1 && self.v as usize <= ppu::HEIGHT as usize {
+                    self.ppu.render_line(self.v as usize - 1);
+                }
+                self.hdma_run();
+            }
+            self.seq_hblank = false;
+            self.seq_time = self.line_time + LINE;
+            return;
+        }
+        self.v += 1;
+        self.line_time += LINE;
+        if self.v == self.lines {
+            self.v = 0;
+            self.frame_time = self.line_time;
+            self.ppu.frame_start();
+            self.nmi_flag = false;
+            self.hdma_init();
+        }
+        if self.v == self.vblank_line() {
+            self.ppu.vblank_start();
+            self.frame_done = true;
+            self.nmi_flag = true;
+            if self.nmitimen & 0x80 != 0 {
+                self.nmi_pending = true;
+            }
+            if self.nmitimen & 1 != 0 {
+                // The automatic controller read: the buttons arrive
+                // first-out in the top bit.
+                self.joy = [
+                    self.pads[0].reverse_bits(),
+                    self.pads[1].reverse_bits(),
+                    0,
+                    0,
+                ];
+                self.joy_busy_until = self.line_time + JOYPAD_READ;
+            }
+        }
+        self.seq_hblank = true;
+        self.seq_time = self.line_time + HBLANK;
+    }
+
+    /// Bring the hardware up to the current clock.
+    #[inline]
+    pub fn sync(&mut self) {
+        if self.clock >= self.seq_time || self.irq_time.is_some_and(|t| self.clock >= t) {
+            self.catch_up();
+        }
+    }
+
+    #[inline(never)]
+    fn catch_up(&mut self) {
+        // HDMA reading its table from a register must not start over.
+        if std::mem::replace(&mut self.in_sync, true) {
+            return;
+        }
+        loop {
+            match self.irq_time {
+                Some(t) if t <= self.clock && t < self.seq_time => {
+                    self.irq_flag = true;
+                    self.irq_time = self.next_irq(t);
+                }
+                _ if self.seq_time <= self.clock => self.sequence(),
+                _ => break,
+            }
+        }
+        self.in_sync = false;
+    }
+
+    /// The interrupt to take at this instruction boundary, if any.
+    /// `irq_mask` is the I flag.
+    pub fn poll(&mut self, irq_mask: bool) -> Option<Interrupt> {
+        self.sync();
+        if std::mem::take(&mut self.nmi_pending) {
+            return Some(Interrupt::Nmi);
+        }
+        (self.irq_flag && !irq_mask).then_some(Interrupt::Irq)
+    }
+
+    /// The earliest clock at which [`Machine::poll`], an HDMA transfer or
+    /// the end of the frame could be due, so compiled code can run until
+    /// then without looking. Call it after a poll that found nothing.
+    pub fn due(&self, irq_mask: bool) -> u64 {
+        // `v` reaches the line only once its start has been handled.
+        let vblank_line = self.vblank_line();
+        let frame = if self.v < vblank_line {
+            self.frame_time
+        } else {
+            self.frame_time + self.lines as u64 * LINE
+        };
+        let mut due = frame + vblank_line as u64 * LINE;
+        if self.hdmaen != 0 {
+            // HDMA reads memory the game may be writing: it runs on time.
+            due = due.min(self.seq_time);
+        }
+        if !irq_mask && let Some(t) = self.irq_time {
+            due = due.min(t);
+        }
+        due
+    }
+
+    /// The CPU is waiting for an interrupt (`WAI`). Returns false once one
+    /// is asserted (masked or not); otherwise skips to when one could be,
+    /// or the frame could end.
+    pub fn wait(&mut self) -> bool {
+        self.sync();
+        if self.nmi_pending || self.irq_flag {
+            return false;
+        }
+        self.clock = self.due(false).max(self.clock + 1);
+        true
+    }
+
+    /// Take an interrupt: push the return address (`pc`, with its bank in
+    /// native mode) and `p`, and read the vector. Returns the new PC; the
+    /// caller sets I and clears D.
+    pub fn interrupt(
+        &mut self,
+        s: &mut u32,
+        emulation: bool,
+        pc: u32,
+        p: u8,
+        kind: Interrupt,
+    ) -> u32 {
+        self.clock += self.speed(pc) + cpu::INTERNAL;
+        let mut push = |m: &mut Machine, v: u8| {
+            m.write8(*s, v);
+            *s = if emulation {
+                0x100 | (s.wrapping_sub(1) & 0xFF)
+            } else {
+                s.wrapping_sub(1) & 0xFFFF
+            };
+        };
+        if !emulation {
+            push(self, (pc >> 16) as u8);
+        }
+        push(self, (pc >> 8) as u8);
+        push(self, pc as u8);
+        push(self, p);
+        let vector = match (kind, emulation) {
+            (Interrupt::Nmi, false) => isa::NATIVE_NMI_VECTOR,
+            (Interrupt::Nmi, true) => isa::EMULATION_NMI_VECTOR,
+            (Interrupt::Irq, false) => isa::NATIVE_IRQ_VECTOR,
+            (Interrupt::Irq, true) => isa::EMULATION_IRQ_VECTOR,
+        } as u32;
+        let lo = self.read8(vector) as u32;
+        let hi = self.read8(vector + 1) as u32;
+        lo | hi << 8
+    }
+}
+
+/// What the cartridge and console put at the 4 KiB page starting at `addr`.
+fn page(cart: &Cartridge, addr: u32) -> Page {
+    let (bank, a) = (addr >> 16, addr & 0xFFFF);
+    let system = bank & 0x40 == 0;
+    let (kind, speed, base) = if bank == 0x7E || bank == 0x7F {
+        (Kind::Wram, 8, addr & 0x1_FFFF)
+    } else if system && a < 0x2000 {
+        (Kind::Wram, 8, a)
+    } else if system && a < 0x6000 {
+        let speed = if a == 0x4000 { SPEED_JOYPAD } else { 6 };
+        (Kind::Io, speed, 0)
+    } else if let Some(at) = cart.sram_offset(addr) {
+        (Kind::Sram, 8, at as u32)
+    } else {
+        // The upper half of the system banks and all of the others run at
+        // the ROM's speed, which the game can raise in banks $80 and up.
+        let speed = if (!system || a >= 0x8000) && bank >= 0x80 {
+            SPEED_ROM
+        } else {
+            8
+        };
+        match cart.rom_offset(addr) {
+            Some(at) => (Kind::Rom, speed, at as u32),
+            None => (Kind::Open, speed, 0),
+        }
+    };
+    Page { kind, speed, base }
+}
+
+impl Bus for Machine {
+    #[inline]
+    fn read8(&mut self, addr: u32) -> u8 {
+        let addr = addr & 0xFF_FFFF;
+        let page = self.pages[(addr >> 12) as usize];
+        self.clock += self.cost(page, addr);
+        self.read_raw(page, addr)
+    }
+
+    #[inline]
+    fn write8(&mut self, addr: u32, v: u8) {
+        let addr = addr & 0xFF_FFFF;
+        let page = self.pages[(addr >> 12) as usize];
+        self.clock += self.cost(page, addr);
+        self.write_raw(page, addr, v);
+    }
+}
+
+/// Why [`Snes::step`] could not continue.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CpuError {
+    /// The game ran `STP`, which stops the CPU until reset.
+    Stopped { pc: u32 },
+}
+
+impl std::fmt::Display for CpuError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CpuError::Stopped { pc } => write!(f, "the CPU was stopped (stp) at {pc:06x}"),
+        }
+    }
+}
+
+pub struct Snes {
+    pub machine: Machine,
+    pub regs: Registers,
+    /// `K:PC`.
+    pub pc: u32,
+    /// Waiting for an interrupt (`WAI`).
+    pub waiting: bool,
+    scratch: Scratch,
+    /// Lifted ROM instructions, by mode and address.
+    cache: HashMap<(u16, u32), Inst>,
+    /// When set, every executed instruction: ROM code as its mode and
+    /// `K:PC` ([`cpu::loc`]), RAM code in space [`RAM_SPACE`].
+    pub trace: Option<HashSet<Loc>>,
+}
+
+impl Snes {
+    /// Power on with `rom`: the CPU starts in emulation mode at the reset
+    /// vector.
+    pub fn new(rom: &[u8]) -> Result<Self, CartError> {
+        let mut machine = Machine::new(Cartridge::new(rom)?);
+        let lo = machine.read8(isa::RESET_VECTOR as u32) as u32;
+        let hi = machine.read8(isa::RESET_VECTOR as u32 + 1) as u32;
+        machine.clock += 5 * cpu::INTERNAL;
+        let mut regs = Registers::new(isa::REGISTERS);
+        for (reg, v) in [
+            (isa::S, 0x1FF),
+            (isa::FI, 1),
+            (isa::FM, 1),
+            (isa::FX, 1),
+            (isa::FE, 1),
+        ] {
+            regs.set(reg, v);
+        }
+        Ok(Snes {
+            machine,
+            regs,
+            pc: lo | hi << 8,
+            waiting: false,
+            scratch: Scratch::default(),
+            cache: HashMap::new(),
+            trace: None,
+        })
+    }
+
+    /// Take an interrupt if one is due at this instruction boundary.
+    pub fn poll(&mut self) -> bool {
+        let Some(kind) = self.machine.poll(self.regs.get(isa::FI) != 0) else {
+            return false;
+        };
+        let mut s = self.regs.get(isa::S);
+        let p = isa::pack_p(&|r| self.regs.get(r));
+        let emulation = self.regs.get(isa::FE) != 0;
+        self.pc = self.machine.interrupt(&mut s, emulation, self.pc, p, kind);
+        self.regs.set(isa::S, s);
+        self.regs.set(isa::FI, 1);
+        self.regs.set(isa::FD, 0);
+        true
+    }
+
+    /// Run one instruction (or take one interrupt, or wait for one).
+    pub fn step(&mut self) -> Result<(), CpuError> {
+        if self.waiting {
+            if self.machine.wait() {
+                return Ok(());
+            }
+            self.waiting = false;
+        }
+        if self.poll() {
+            return Ok(());
+        }
+        let mode = Mode::of(&|r| self.regs.get(r));
+        let pc = self.pc;
+        let rom = self.machine.is_rom(pc);
+        if let Some(trace) = &mut self.trace {
+            trace.insert(if rom {
+                cpu::loc(mode, pc)
+            } else {
+                Loc {
+                    space: RAM_SPACE,
+                    addr: pc,
+                }
+            });
+        }
+        let lifted;
+        let inst = if rom {
+            let m = &self.machine;
+            self.cache
+                .entry((mode.bits(), pc))
+                .or_insert_with(|| cpu::lift(mode, pc, &mut |a| m.peek(a)))
+        } else {
+            lifted = cpu::lift(mode, pc, &mut |a| self.machine.peek(a));
+            &lifted
+        };
+        self.machine.clock += inst.cycles as u64 + inst.len as u64 * self.machine.speed(pc);
+        let out = execute(inst, &mut self.regs, &mut self.machine, &mut self.scratch);
+        let extra = self.regs.get(isa::EXTRA);
+        self.regs.set(isa::EXTRA, 0);
+        self.machine.clock += (out.cycles - inst.cycles) as u64 + extra as u64 * cpu::INTERNAL;
+        match out.event {
+            Event::Stop => return Err(CpuError::Stopped { pc }),
+            Event::Halt => self.waiting = true,
+            Event::None | Event::Illegal => {}
+        }
+        self.pc = out.next_pc & 0xFF_FFFF;
+        Ok(())
+    }
+
+    /// Run until the frame's vertical blank starts.
+    pub fn run_frame(&mut self) -> Result<(), CpuError> {
+        self.machine.frame_done = false;
+        loop {
+            // The frame ends at the first instruction boundary after
+            // vertical blank starts.
+            self.machine.sync();
+            if self.machine.frame_done {
+                break;
+            }
+            self.step()?;
+        }
+        self.machine.sync_apu();
+        Ok(())
+    }
+
+    pub fn framebuffer(&self) -> &[u8] {
+        &self.machine.ppu.frame
+    }
+}

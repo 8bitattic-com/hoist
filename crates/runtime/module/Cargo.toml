@@ -14,8 +14,10 @@ crate-type = ["cdylib", "rlib"]
 [features]
 gb = ["dep:hoist-gb"]
 nes = ["dep:hoist-nes"]
+snes = ["dep:hoist-snes"]
 
 [dependencies]
 hoist-core.workspace = true
 hoist-gb = { workspace = true, optional = true }
 hoist-nes = { workspace = true, optional = true }
+hoist-snes = { workspace = true, optional = true }
