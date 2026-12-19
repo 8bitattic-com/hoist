@@ -1,0 +1,500 @@
+//! The Game Boy / Game Boy Color hardware around the CPU: memory map, timer,
+//! joypad, serial port, DMA, and the PPU and APU.
+
+use crate::apu::Apu;
+use crate::cpu::{Cpu, CpuError, GbBus};
+use crate::header::{CgbSupport, Header, HeaderError};
+use crate::mbc::Cartridge;
+use crate::ppu::{FRAME_CYCLES, Ppu};
+use hoist_core::Loc;
+use hoist_core::loc::RomReads;
+use hoist_interp::Bus;
+use hoist_isa_sm83 as sm83;
+
+/// Which console the game runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Model {
+    Dmg,
+    Cgb,
+}
+
+impl Model {
+    /// Game Boy Color for games that support it, original Game Boy otherwise.
+    fn for_header(h: &Header) -> Model {
+        if h.cgb == CgbSupport::None {
+            Model::Dmg
+        } else {
+            Model::Cgb
+        }
+    }
+}
+
+/// The joypad's buttons in the bit order of [`GameBoy::set_buttons`] masks.
+pub const BUTTONS: [&str; 8] = ["right", "left", "up", "down", "a", "b", "select", "start"];
+
+const INT_TIMER: u8 = 0x04;
+const INT_SERIAL: u8 = 0x08;
+const INT_JOYPAD: u8 = 0x10;
+
+pub struct Machine {
+    pub cart: Cartridge,
+    pub ppu: Ppu,
+    pub apu: Apu,
+    cgb: bool,
+    wram: Box<[u8; 0x8000]>,
+    wram_bank: u8,
+    hram: [u8; 0x7F],
+    ie: u8,
+    iflag: u8,
+    // Timer
+    div_counter: u16,
+    tima: u8,
+    tma: u8,
+    tac: u8,
+    // Joypad
+    joyp_select: u8,
+    buttons: u8,
+    // Serial
+    sb: u8,
+    sc: u8,
+    serial_cycles: u32,
+    // CGB
+    double_speed: bool,
+    key1_prepare: bool,
+    hdma_src: u16,
+    hdma_dst: u16,
+    hdma_remaining: u8,
+    hdma_active: bool,
+    /// When set, 16-bit values the game reads from ROM as data. A build's
+    /// replay of a recording uses them to find jump tables.
+    pub rom_reads: Option<RomReads>,
+}
+
+impl Machine {
+    pub fn new(cart: Cartridge, model: Model) -> Self {
+        let cgb = model == Model::Cgb;
+        Machine {
+            cart,
+            ppu: Ppu::new(cgb),
+            apu: Apu::new(),
+            cgb,
+            wram: Box::new([0; 0x8000]),
+            wram_bank: 1,
+            hram: [0; 0x7F],
+            ie: 0,
+            iflag: 0xE1,
+            div_counter: 0xABCC,
+            tima: 0,
+            tma: 0,
+            tac: 0xF8,
+            joyp_select: 0x30,
+            buttons: 0,
+            sb: 0,
+            sc: 0x7E,
+            serial_cycles: 0,
+            double_speed: false,
+            key1_prepare: false,
+            hdma_src: 0,
+            hdma_dst: 0,
+            hdma_remaining: 0,
+            hdma_active: false,
+            rom_reads: None,
+        }
+    }
+
+    fn note_rom_read(&mut self, addr: u16, v: u8) {
+        let space = self.code_bank(addr).unwrap_or(0);
+        if let Some(r) = &mut self.rom_reads {
+            r.note(
+                Loc {
+                    space,
+                    addr: addr as u32,
+                },
+                v,
+            );
+        }
+    }
+
+    pub fn set_buttons(&mut self, mask: u8) {
+        if mask & !self.buttons != 0 {
+            self.iflag |= INT_JOYPAD;
+        }
+        self.buttons = mask;
+    }
+
+    fn read_joyp(&self) -> u8 {
+        let mut low = 0x0F;
+        if self.joyp_select & 0x10 == 0 {
+            low &= !(self.buttons & 0x0F);
+        }
+        if self.joyp_select & 0x20 == 0 {
+            low &= !(self.buttons >> 4);
+        }
+        0xC0 | self.joyp_select | low
+    }
+
+    fn timer_bit(&self) -> u16 {
+        match self.tac & 3 {
+            0 => 9,
+            1 => 3,
+            2 => 5,
+            _ => 7,
+        }
+    }
+
+    fn timer_signal(&self) -> bool {
+        self.tac & 4 != 0 && (self.div_counter >> self.timer_bit()) & 1 != 0
+    }
+
+    fn increment_tima(&mut self) {
+        let (v, overflow) = self.tima.overflowing_add(1);
+        if overflow {
+            self.tima = self.tma;
+            self.iflag |= INT_TIMER;
+        } else {
+            self.tima = v;
+        }
+    }
+
+    /// Set a timer register, ticking TIMA if the change causes a falling edge.
+    fn write_timer(&mut self, f: impl FnOnce(&mut Self)) {
+        let before = self.timer_signal();
+        f(self);
+        if before && !self.timer_signal() {
+            self.increment_tima();
+        }
+    }
+
+    /// Work RAM and high RAM, which reads and writes reach with no side
+    /// effects: compiled code's fast path for its most common accesses.
+    #[inline(always)]
+    pub(crate) fn plain_ram(&mut self, addr: u16) -> Option<&mut u8> {
+        match addr {
+            0xC000..=0xDFFF => {
+                let i = self.wram_index(addr);
+                Some(&mut self.wram[i])
+            }
+            0xFF80..=0xFFFE => Some(&mut self.hram[(addr - 0xFF80) as usize]),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn wram_index(&self, addr: u16) -> usize {
+        let a = addr as usize & 0x1FFF;
+        if a < 0x1000 {
+            a
+        } else {
+            self.wram_bank as usize * 0x1000 + (a - 0x1000)
+        }
+    }
+
+    fn read_io(&self, addr: u16) -> u8 {
+        match addr {
+            0xFF00 => self.read_joyp(),
+            0xFF01 => self.sb,
+            0xFF02 => self.sc | 0x7E,
+            0xFF04 => (self.div_counter >> 8) as u8,
+            0xFF05 => self.tima,
+            0xFF06 => self.tma,
+            0xFF07 => self.tac | 0xF8,
+            0xFF0F => self.iflag | 0xE0,
+            0xFF10..=0xFF3F => self.apu.read(addr),
+            0xFF4D if self.cgb => 0x7E | ((self.double_speed as u8) << 7) | self.key1_prepare as u8,
+            0xFF55 if self.cgb => {
+                if self.hdma_active {
+                    self.hdma_remaining.wrapping_sub(1) & 0x7F
+                } else {
+                    0xFF
+                }
+            }
+            0xFF70 if self.cgb => 0xF8 | self.wram_bank,
+            0xFF40..=0xFF7F => self.ppu.read_reg(addr),
+            _ => 0xFF,
+        }
+    }
+
+    fn write_io(&mut self, addr: u16, v: u8) {
+        match addr {
+            0xFF00 => self.joyp_select = v & 0x30,
+            0xFF01 => self.sb = v,
+            0xFF02 => {
+                self.sc = v;
+                if v & 0x81 == 0x81 {
+                    // No link partner: the transfer shifts in 0xFF after 8 bits at 8192 Hz.
+                    self.serial_cycles = 8 * 512;
+                }
+            }
+            0xFF04 => self.write_timer(|m| m.div_counter = 0),
+            0xFF05 => self.tima = v,
+            0xFF06 => self.tma = v,
+            0xFF07 => self.write_timer(|m| m.tac = v & 7),
+            0xFF0F => self.iflag = v & 0x1F,
+            0xFF10..=0xFF3F => self.apu.write(addr, v),
+            0xFF46 => {
+                let src = (v as u16) << 8;
+                for i in 0..0xA0u16 {
+                    self.ppu.oam[i as usize] = self.peek(src + i);
+                }
+            }
+            0xFF4D if self.cgb => self.key1_prepare = v & 1 != 0,
+            0xFF51 if self.cgb => self.hdma_src = (self.hdma_src & 0x00FF) | ((v as u16) << 8),
+            0xFF52 if self.cgb => self.hdma_src = (self.hdma_src & 0xFF00) | (v & 0xF0) as u16,
+            0xFF53 if self.cgb => {
+                self.hdma_dst = (self.hdma_dst & 0x00FF) | (((v & 0x1F) as u16) << 8)
+            }
+            0xFF54 if self.cgb => self.hdma_dst = (self.hdma_dst & 0xFF00) | (v & 0xF0) as u16,
+            0xFF55 if self.cgb => {
+                if self.hdma_active && v & 0x80 == 0 {
+                    self.hdma_active = false;
+                } else if v & 0x80 == 0 {
+                    for _ in 0..=(v & 0x7F) {
+                        self.hdma_block();
+                    }
+                } else {
+                    self.hdma_remaining = (v & 0x7F) + 1;
+                    self.hdma_active = true;
+                    if self.ppu.mode() == 0 || !self.ppu.lcd_on() {
+                        self.hdma_step();
+                    }
+                }
+            }
+            0xFF70 if self.cgb => self.wram_bank = (v & 7).max(1),
+            0xFF40..=0xFF7F => {
+                self.iflag |= self.ppu.write_reg(addr, v);
+            }
+            _ => {}
+        }
+    }
+
+    fn hdma_block(&mut self) {
+        for _ in 0..16 {
+            let b = self.peek(self.hdma_src);
+            self.ppu.write_vram(0x8000 | (self.hdma_dst & 0x1FFF), b);
+            self.hdma_src = self.hdma_src.wrapping_add(1);
+            self.hdma_dst = (self.hdma_dst + 1) & 0x1FFF;
+        }
+    }
+
+    fn hdma_step(&mut self) {
+        if !self.hdma_active {
+            return;
+        }
+        self.hdma_block();
+        self.hdma_remaining -= 1;
+        if self.hdma_remaining == 0 {
+            self.hdma_active = false;
+        }
+    }
+
+    /// Handle the CPU's STOP instruction: a CGB speed switch if one was requested.
+    /// Start a frame: clear the last one's sound and the frame flag. Returns
+    /// the most cycles it can take (one frame's worth, if the screen is off).
+    pub fn start_frame(&mut self) -> u64 {
+        self.apu.samples.clear();
+        self.ppu.frame_done = false;
+        let speed = if self.double_speed() { 2 } else { 1 };
+        (FRAME_CYCLES * speed) as u64 + 1000
+    }
+
+    /// `STOP`: on the Game Boy Color, switch speed if a switch was prepared.
+    pub fn stop(&mut self) {
+        if self.cgb && self.key1_prepare {
+            self.double_speed = !self.double_speed;
+            self.key1_prepare = false;
+            self.div_counter = 0;
+        }
+    }
+
+    pub fn double_speed(&self) -> bool {
+        self.double_speed
+    }
+
+    /// A lower bound on the CPU cycles until the hardware next changes in a
+    /// way the CPU could notice without touching an I/O register: an
+    /// interrupt request, a PPU mode change (which also covers rendering,
+    /// V-blank and H-blank DMA), the end of a serial transfer, or a timer
+    /// overflow. Between such points compiled code runs without ticking the
+    /// hardware and catches it up afterwards.
+    pub fn next_event(&self) -> u32 {
+        let speed = if self.double_speed { 2 } else { 1 };
+        let mut n = self.ppu.dots_to_event().saturating_mul(speed);
+        if self.serial_cycles > 0 {
+            n = n.min(self.serial_cycles.saturating_mul(speed));
+        }
+        if self.tac & 4 != 0 {
+            let period = 1u32 << (self.timer_bit() + 1);
+            let first = period - (self.div_counter as u32 % period);
+            n = n.min(first + (255 - self.tima as u32) * period);
+        }
+        n.max(4)
+    }
+}
+
+impl Bus for Machine {
+    fn read8(&mut self, addr: u32) -> u8 {
+        let v = self.peek(addr as u16);
+        if self.rom_reads.is_some() && addr < 0x8000 {
+            self.note_rom_read(addr as u16, v);
+        }
+        v
+    }
+
+    fn write8(&mut self, addr: u32, v: u8) {
+        let addr = addr as u16;
+        match addr {
+            0x0000..=0x7FFF => self.cart.write_control(addr, v),
+            0x8000..=0x9FFF => self.ppu.write_vram(addr, v),
+            0xA000..=0xBFFF => self.cart.write_ram(addr, v),
+            0xC000..=0xFDFF => {
+                let i = self.wram_index(addr);
+                self.wram[i] = v;
+            }
+            0xFE00..=0xFE9F => self.ppu.oam[(addr - 0xFE00) as usize] = v,
+            0xFEA0..=0xFEFF => {}
+            0xFF80..=0xFFFE => self.hram[(addr - 0xFF80) as usize] = v,
+            0xFFFF => self.ie = v,
+            _ => self.write_io(addr, v),
+        }
+    }
+}
+
+impl GbBus for Machine {
+    fn peek(&self, addr: u16) -> u8 {
+        match addr {
+            0x0000..=0x7FFF => self.cart.read_rom(addr),
+            0x8000..=0x9FFF => self.ppu.read_vram(addr),
+            0xA000..=0xBFFF => self.cart.read_ram(addr),
+            0xC000..=0xFDFF => self.wram[self.wram_index(addr)],
+            0xFE00..=0xFE9F => self.ppu.oam[(addr - 0xFE00) as usize],
+            0xFEA0..=0xFEFF => 0xFF,
+            0xFF80..=0xFFFE => self.hram[(addr - 0xFF80) as usize],
+            0xFFFF => self.ie,
+            _ => self.read_io(addr),
+        }
+    }
+
+    fn code_bank(&self, addr: u16) -> Option<u16> {
+        match addr {
+            0x0000..=0x3FFF => Some(self.cart.bank0() as u16),
+            0x4000..=0x7FFF => Some(self.cart.high_bank()),
+            _ => None,
+        }
+    }
+
+    fn pending_interrupts(&self) -> u8 {
+        self.ie & self.iflag & 0x1F
+    }
+
+    fn acknowledge_interrupt(&mut self, n: u8) {
+        self.iflag &= !(1 << n);
+    }
+
+    fn stop(&mut self) {
+        Machine::stop(self);
+    }
+
+    fn tick(&mut self, cycles: u32) {
+        // Timer and DIV run at CPU speed.
+        // TIMA counts falling edges of one DIV bit, i.e. crossings of multiples of
+        // the period. The period divides 0x10000, so counting works across the wrap.
+        let start = self.div_counter as u32;
+        let end = start + cycles / 4 * 4;
+        self.div_counter = end as u16;
+        if self.tac & 4 != 0 {
+            let period = 1u32 << (self.timer_bit() + 1);
+            for _ in 0..end / period - start / period {
+                self.increment_tima();
+            }
+        }
+        // PPU, APU and serial run at a fixed rate; in double speed the CPU covers twice the cycles.
+        let dots = if self.double_speed {
+            cycles / 2
+        } else {
+            cycles
+        };
+        self.cart.tick(dots);
+        if self.serial_cycles > 0 {
+            if self.serial_cycles <= dots {
+                self.serial_cycles = 0;
+                self.sb = 0xFF;
+                self.sc &= 0x7F;
+                self.iflag |= INT_SERIAL;
+            } else {
+                self.serial_cycles -= dots;
+            }
+        }
+        self.iflag |= self.ppu.step(dots);
+        if self.ppu.hblank_entered {
+            self.ppu.hblank_entered = false;
+            self.hdma_step();
+        }
+        self.apu.step(dots);
+    }
+}
+
+/// A complete Game Boy: CPU (through the interpreter) plus hardware.
+pub struct GameBoy {
+    pub cpu: Cpu,
+    pub machine: Machine,
+    pub model: Model,
+    pub header: Header,
+}
+
+impl GameBoy {
+    /// Power on with `rom`, as a Game Boy Color for colour games and a Game
+    /// Boy for the rest.
+    pub fn new(rom: &[u8]) -> Result<Self, HeaderError> {
+        let header = Header::parse(rom)?;
+        let model = Model::for_header(&header);
+        let cart = Cartridge::new(rom, &header);
+        let machine = Machine::new(cart, model);
+        let mut cpu = Cpu::post_boot_dmg();
+        if model == Model::Cgb {
+            for (r, v) in [
+                (sm83::A, 0x11),
+                (sm83::B, 0x00),
+                (sm83::C, 0x00),
+                (sm83::D, 0xFF),
+                (sm83::E, 0x56),
+                (sm83::H, 0x00),
+                (sm83::L, 0x0D),
+                (sm83::FZ, 1),
+                (sm83::FN, 0),
+                (sm83::FH, 0),
+                (sm83::FC, 0),
+            ] {
+                cpu.regs.set(r, v);
+            }
+        }
+        Ok(GameBoy {
+            cpu,
+            machine,
+            model,
+            header,
+        })
+    }
+
+    /// Run until the next frame is complete (start of V-blank), or one frame's
+    /// worth of cycles if the screen is off.
+    pub fn run_frame(&mut self) -> Result<(), CpuError> {
+        let budget = self.cpu.cycles + self.machine.start_frame();
+        while !self.machine.ppu.frame_done && self.cpu.cycles < budget {
+            self.cpu.step(&mut self.machine)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_buttons(&mut self, mask: u8) {
+        self.machine.set_buttons(mask);
+    }
+
+    pub fn framebuffer(&self) -> &[u8] {
+        &self.machine.ppu.framebuffer
+    }
+
+    /// Interleaved stereo samples produced by the last frame.
+    pub fn audio(&self) -> &[f32] {
+        &self.machine.apu.samples
+    }
+}

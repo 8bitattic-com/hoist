@@ -1,0 +1,410 @@
+//! Region functions: how every console's compiled code is laid out.
+//!
+//! The generator writes a directory of Rust files that `hoist-module`
+//! compiles in. Each file holds the code of one space (a ROM bank, or code
+//! copied to RAM) as region functions: a run of consecutive instructions
+//! compiled as `loop { match pc { ... } }`, of the shape
+//! `fn(&mut Ctx, &mut [u32; 16], pc) -> pc`. Jumps inside a region stay
+//! inside; anything else returns to the console's dispatcher.
+//!
+//! - Guest registers live in locals while a region runs and are written back
+//!   on the way out, so values nothing reads (most flags) are never stored.
+//! - Straight-line code falls through from one instruction to the next
+//!   instead of going back to the `match`. Each instruction keeps its own
+//!   entry point, because the cycle budget can run out anywhere.
+//! - Code copied to RAM is compiled from the bytes seen at build time and
+//!   checked against them on entry.
+//!
+//! What differs between CPUs (how cycles are counted, which instructions
+//! must return to the dispatcher for interrupts) comes from a [`Space`].
+
+use crate::{Target, emit_ops};
+use hoist_discovery::play::RamRoutine;
+use hoist_ir::{Exit, Inst, Op, RegInfo};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::io;
+use std::path::Path;
+
+/// Instructions per region function. Larger regions keep more loops inside
+/// one function; smaller ones compile faster.
+const REGION_SIZE: usize = 256;
+
+/// Entry key bit for an instruction's second entry, its [`Space::shadows`] case.
+pub const SHADOW_KEY: u32 = 1 << 16;
+
+/// What a generated program holds.
+#[derive(Debug, Default)]
+pub struct Generated {
+    pub instructions: usize,
+    pub regions: usize,
+    pub banks: usize,
+    pub lines: usize,
+}
+
+/// One space's code as the CPU sees it: the console-specific parts of
+/// region code.
+pub trait Space {
+    type Target: Target;
+
+    /// How the instruction's ops reach registers and memory.
+    fn target(&self, inst: &Inst) -> Self::Target;
+    /// The CPU's register file. Regions keep register `n` in the local `rn`.
+    fn registers(&self) -> &'static [RegInfo];
+    /// The cycle counter compiled code adds to, such as `cx.cyc`.
+    fn cycles(&self) -> &'static str;
+    /// Whether an instruction's cycles are counted before its ops (true) or after.
+    fn cycles_first(&self) -> bool;
+    /// Code before the instruction's ops.
+    fn before(&self, _inst: &Inst, _out: &mut String) {}
+    /// Code after the instruction's ops.
+    fn after(&self, _inst: &Inst, _out: &mut String) {}
+    /// Whether code at these two addresses may share a region. Code that
+    /// may be another bank at run time must go through the dispatcher.
+    fn same_region(&self, _a: u32, _b: u32) -> bool {
+        true
+    }
+    /// What a region returns when the instruction stops the CPU (halt, stop,
+    /// an illegal opcode). `next` is the address after it.
+    fn stop(&self, inst: &Inst, next: u32) -> String;
+    /// Code that ends the instruction's arm and returns to the dispatcher
+    /// once `pc` is set, when the dispatcher must look at once (for example
+    /// because interrupts were enabled).
+    fn leave(&self, _inst: &Inst) -> Option<String> {
+        None
+    }
+    /// Whether the next instruction's code may follow directly (it never
+    /// may when [`Space::leave`] or [`Space::after_budget`] add code).
+    fn may_fall(&self, _inst: &Inst) -> bool {
+        true
+    }
+    /// Code after the budget check of an instruction ending its arm.
+    fn after_budget(&self, _inst: &Inst, _next: u32, _shadows: &BTreeSet<u32>) -> Option<String> {
+        None
+    }
+    /// Addresses that need a second entry ([`SHADOW_KEY`]): the instruction
+    /// run in a CPU state the dispatcher passes in, such as right after `EI`.
+    fn shadows(&self, _items: &[Inst]) -> BTreeSet<u32> {
+        BTreeSet::new()
+    }
+    /// Code a shadow entry runs before it returns to the dispatcher.
+    fn shadow_commit(&self) -> String {
+        String::new()
+    }
+    /// Offsets of a RAM routine's bytes checked on entry. By default all of them.
+    fn guarded(&self, routine: &RamRoutine, _items: &[Inst]) -> Vec<usize> {
+        (0..routine.bytes.len()).collect()
+    }
+}
+
+/// How an instruction's code ends.
+#[derive(Clone, Copy, PartialEq)]
+enum Tail {
+    /// Set `pc` and go back to the region's `match`.
+    Dispatch,
+    /// Fall through into the next instruction's code, which follows directly.
+    Fall,
+}
+
+/// Whether the ops write memory.
+fn stores(ops: &[Op]) -> bool {
+    ops.iter().any(|op| match op {
+        Op::Store { .. } => true,
+        Op::If { ops, .. } => stores(ops),
+        _ => false,
+    })
+}
+
+struct Emitter<'a, S: Space> {
+    space: &'a S,
+    /// The routine when compiling code copied to RAM.
+    ram: Option<&'a RamRoutine>,
+    out: &'a mut String,
+}
+
+impl<S: Space> Emitter<'_, S> {
+    fn can_fall(&self, inst: &Inst) -> bool {
+        matches!(inst.exit, Exit::Next)
+            && self.space.may_fall(inst)
+            && !(self.ram.is_some() && stores(&inst.ops))
+    }
+
+    /// The `match` arm for one instruction.
+    fn case(&mut self, inst: &Inst, shadow: bool, shadows: &BTreeSet<u32>) {
+        let key = inst.addr | if shadow { SHADOW_KEY } else { 0 };
+        let _ = writeln!(self.out, "            {key:#x} => {{");
+        self.body(inst, shadow, shadows, Tail::Dispatch);
+        self.out.push_str("            }\n");
+    }
+
+    /// One instruction's code (without the arm around it).
+    fn body(&mut self, inst: &Inst, shadow: bool, shadows: &BTreeSet<u32>, tail: Tail) {
+        let space = self.space;
+        let cyc = space.cycles();
+        let out = &mut *self.out;
+        let _ = writeln!(out, "                // {:04x}: {}", inst.addr, inst.asm);
+        if space.cycles_first() {
+            let _ = writeln!(out, "                {cyc} += {};", inst.cycles);
+        }
+        space.before(inst, out);
+        let e = emit_ops(
+            inst,
+            &space.target(inst),
+            space.registers(),
+            "                ",
+        );
+        out.push_str(&e.code);
+        space.after(inst, out);
+        if !space.cycles_first() {
+            let _ = writeln!(out, "                {cyc} += {};", inst.cycles);
+        }
+        let next = inst.next_addr() & 0xFFFF;
+        if tail == Tail::Fall {
+            let _ = writeln!(
+                out,
+                "                if {cyc} >= cx.budget {{ break 'run {next:#x}; }}"
+            );
+            return;
+        }
+        match &inst.exit {
+            Exit::Next => {
+                let _ = writeln!(out, "                pc = {next:#x};");
+            }
+            Exit::Jump { target: t, .. } => {
+                let _ = writeln!(out, "                pc = {} & 0xFFFF;", e.val(*t));
+            }
+            Exit::Branch {
+                cond,
+                target: t,
+                taken_cycles,
+                ..
+            } => {
+                let _ = writeln!(
+                    out,
+                    "                if {} != 0 {{ {cyc} += {taken_cycles}; pc = {} & 0xFFFF; }} else {{ pc = {next:#x}; }}",
+                    e.val(*cond),
+                    e.val(*t)
+                );
+            }
+            Exit::Halt | Exit::Stop | Exit::Illegal => {
+                if shadow {
+                    out.push_str(&space.shadow_commit());
+                }
+                let _ = writeln!(
+                    out,
+                    "                break 'run {};",
+                    space.stop(inst, next)
+                );
+                return;
+            }
+        }
+        if shadow {
+            // The state the dispatcher passed in ends here: let it look again.
+            out.push_str(&space.shadow_commit());
+            out.push_str("                break 'run pc;\n");
+            return;
+        }
+        if let Some(code) = space.leave(inst) {
+            out.push_str(&code);
+            return;
+        }
+        if self.ram.is_some() && stores(&inst.ops) {
+            // Code in RAM is checked against its bytes on entry only. A store may
+            // have changed them, so go back through the dispatcher to check again.
+            out.push_str("                break 'run pc;\n");
+            return;
+        }
+        let _ = writeln!(
+            out,
+            "                if {cyc} >= cx.budget {{ break 'run pc; }}"
+        );
+        if let Some(code) = space.after_budget(inst, next, shadows) {
+            out.push_str(&code);
+        }
+    }
+
+    /// A straight-line run of instructions as one arm. It can be entered at
+    /// any of them (the budget can run out anywhere, and the dispatcher comes
+    /// back to that exact instruction), then falls through the rest without
+    /// going back to the `match`. Each instruction's code follows the end of
+    /// a labelled block, so entering at instruction `k` is `break 'bk`.
+    fn run(&mut self, run: &[Inst], shadows: &BTreeSet<u32>) {
+        let keys: Vec<String> = run.iter().map(|i| format!("{:#x}", i.addr)).collect();
+        let _ = writeln!(self.out, "            {} => {{", keys.join(" | "));
+        let n = run.len();
+        for k in (0..n).rev() {
+            let _ = writeln!(self.out, "                'b{k}: {{");
+        }
+        self.out.push_str("                match pc {\n");
+        for (k, inst) in run.iter().enumerate().take(n - 1) {
+            let _ = writeln!(
+                self.out,
+                "                    {:#x} => break 'b{k},",
+                inst.addr
+            );
+        }
+        let _ = writeln!(
+            self.out,
+            "                    _ => break 'b{},\n                }}",
+            n - 1
+        );
+        for (k, inst) in run.iter().enumerate() {
+            self.out.push_str("                }\n");
+            let tail = if k + 1 < n {
+                Tail::Fall
+            } else {
+                Tail::Dispatch
+            };
+            self.body(inst, false, shadows, tail);
+        }
+        self.out.push_str("            }\n");
+    }
+
+    /// One region function.
+    fn region(&mut self, name: &str, items: &[Inst], shadows: &BTreeSet<u32>) {
+        let _ = writeln!(
+            self.out,
+            "#[inline(never)]\nfn {name}(cx: &mut Ctx, r: &mut [u32; 16], mut pc: u32) -> u32 {{"
+        );
+        if let Some(g) = self.ram {
+            // RAM code is compiled from the bytes seen at build time; refuse to run anything else.
+            let checks: Vec<String> = self
+                .space
+                .guarded(g, items)
+                .into_iter()
+                .map(|i| format!("cx.peek({:#x}) != {:#x}", g.addr as usize + i, g.bytes[i]))
+                .collect();
+            let _ = writeln!(self.out, "    if {} {{ return pc; }}", checks.join(" || "));
+        }
+        let here: BTreeSet<u32> = items
+            .iter()
+            .map(|i| i.addr)
+            .filter(|a| shadows.contains(a))
+            .collect();
+        let n = self.space.registers().len();
+        for i in 0..n {
+            let _ = writeln!(self.out, "    let mut r{i} = r[{i}];");
+        }
+        self.out
+            .push_str("    let pc = 'run: loop {\n        match pc {\n");
+        // Group straight-line code into runs that fall through.
+        let mut i = 0;
+        while i < items.len() {
+            let mut j = i + 1;
+            while j < items.len()
+                && self.can_fall(&items[j - 1])
+                && items[j].addr == items[j - 1].next_addr() & 0xFFFF
+                && (self.ram.is_some() || self.space.same_region(items[j - 1].addr, items[j].addr))
+            {
+                j += 1;
+            }
+            if j - i == 1 {
+                self.case(&items[i], false, &here);
+            } else {
+                self.run(&items[i..j], &here);
+            }
+            for item in &items[i..j] {
+                if here.contains(&item.addr) {
+                    self.case(item, true, &here);
+                }
+            }
+            i = j;
+        }
+        self.out
+            .push_str("            _ => break 'run pc,\n        }\n    };\n");
+        for i in 0..n {
+            let _ = writeln!(self.out, "    r[{i}] = r{i};");
+        }
+        self.out.push_str("    pc\n}\n\n");
+    }
+}
+
+/// A file of regions for one space, plus its `run` (address to region).
+/// Returns the file and how many regions it holds.
+fn emit_space<S: Space>(space: &S, items: &[Inst]) -> (String, usize) {
+    let shadows = space.shadows(items);
+    let mut out = String::from("use super::*;\n\n");
+    let mut ranges = Vec::new();
+    let mut chunks: Vec<&[Inst]> = Vec::new();
+    for group in items.chunk_by(|a, b| space.same_region(a.addr, b.addr)) {
+        chunks.extend(group.chunks(REGION_SIZE));
+    }
+    let mut e = Emitter {
+        space,
+        ram: None,
+        out: &mut out,
+    };
+    for (i, chunk) in chunks.iter().enumerate() {
+        let name = format!("r{i}");
+        e.region(&name, chunk, &shadows);
+        ranges.push((chunk[0].addr, chunk.last().expect("chunk").addr, name));
+    }
+    out.push_str(
+        "pub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {\n    match pc & 0xFFFF {\n",
+    );
+    for (lo, hi, name) in &ranges {
+        let _ = writeln!(out, "        {lo:#x}..={hi:#x} => {name}(cx, r, pc),");
+    }
+    out.push_str("        _ => pc,\n    }\n}\n");
+    (out, ranges.len())
+}
+
+/// The file of RAM routines: one region each, guarded by its bytes.
+fn emit_ram<S: Space>(space: &S, routines: &[(RamRoutine, Vec<Inst>)]) -> (String, usize) {
+    let mut text = String::from("use super::*;\n\n");
+    let mut arms = String::new();
+    let none = BTreeSet::new();
+    for (i, (r, items)) in routines.iter().enumerate() {
+        let name = format!("ram{i}");
+        Emitter {
+            space,
+            ram: Some(r),
+            out: &mut text,
+        }
+        .region(&name, items, &none);
+        let _ = writeln!(
+            arms,
+            "        {:#x}..={:#x} => {name}(cx, r, pc),",
+            r.addr,
+            r.addr as usize + r.bytes.len() - 1
+        );
+    }
+    let _ = write!(
+        text,
+        "pub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {{\n    match pc & 0xFFFF {{\n{arms}        _ => pc,\n    }}\n}}\n"
+    );
+    (text, routines.len())
+}
+
+/// Write one file per space (named by `file`) and `ram.rs` into `dir`,
+/// with the [`Space`] each is compiled for. Returns the spaces written.
+pub fn write_program<S: Space>(
+    dir: &Path,
+    spaces: BTreeMap<u16, Vec<Inst>>,
+    ram: &[(RamRoutine, Vec<Inst>)],
+    file: impl Fn(u16) -> String,
+    space: impl Fn(u16) -> S,
+    ram_space: S,
+    stats: &mut Generated,
+) -> io::Result<Vec<u16>> {
+    let banks: Vec<u16> = spaces.keys().copied().collect();
+    for (id, items) in spaces {
+        stats.instructions += items.len();
+        let (text, regions) = emit_space(&space(id), &items);
+        stats.regions += regions;
+        stats.lines += text.lines().count();
+        std::fs::write(dir.join(file(id)), text)?;
+    }
+    stats.banks = banks.len();
+    let (text, regions) = emit_ram(&ram_space, ram);
+    stats.instructions += ram.iter().map(|(_, items)| items.len()).sum::<usize>();
+    stats.regions += regions;
+    stats.lines += text.lines().count();
+    std::fs::write(dir.join("ram.rs"), text)?;
+    Ok(banks)
+}
+
+/// `dir/file` as a path Rust's `#[path]` accepts.
+pub fn source_path(dir: &Path, file: &str) -> String {
+    dir.join(file).display().to_string()
+}

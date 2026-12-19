@@ -1,0 +1,55 @@
+// Player input: keyboard and gamepads, as a button mask in the
+// bit order of the module's port 0 buttons.
+
+const KEYS = {
+  ArrowRight: "right", ArrowLeft: "left", ArrowUp: "up", ArrowDown: "down",
+  KeyX: "a", KeyZ: "b", Enter: "start", Backspace: "select", ShiftRight: "select",
+};
+// Standard gamepad mapping (https://w3c.github.io/gamepad/#remapping).
+const PAD = { 0: "a", 1: "b", 8: "select", 9: "start", 12: "up", 13: "down", 14: "left", 15: "right" };
+
+class Controls {
+  constructor(buttons) {
+    this.buttons = buttons;
+    this.keys = 0;
+  }
+
+  bit(name) {
+    const i = this.buttons.indexOf(name);
+    return i < 0 ? 0 : 1 << i;
+  }
+
+  // Updates the held keys; returns false if the key is not a game button.
+  key(code, down) {
+    const name = KEYS[code];
+    if (!name) return false;
+    this.keys = down ? this.keys | this.bit(name) : this.keys & ~this.bit(name);
+    return true;
+  }
+
+  mask() {
+    let m = this.keys;
+    for (const pad of gamepads()) {
+      for (const [i, name] of Object.entries(PAD)) if (pad.buttons[i]?.pressed) m |= this.bit(name);
+      const [x = 0, y = 0] = pad.axes;
+      if (x < -0.5) m |= this.bit("left");
+      if (x > 0.5) m |= this.bit("right");
+      if (y < -0.5) m |= this.bit("up");
+      if (y > 0.5) m |= this.bit("down");
+    }
+    return m;
+  }
+}
+
+function gamepads() {
+  return (navigator.getGamepads?.() ?? []).filter(Boolean);
+}
+
+// Plays port 0's rumble strength on every gamepad that can vibrate.
+function rumble(strength) {
+  for (const pad of gamepads()) {
+    pad.vibrationActuator?.playEffect?.("dual-rumble", {
+      duration: 50, strongMagnitude: strength, weakMagnitude: strength,
+    }).catch(() => {});
+  }
+}

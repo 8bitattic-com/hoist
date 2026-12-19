@@ -1,0 +1,407 @@
+//! The NES around the CPU: memory map, controllers, OAM DMA, and the run loop
+//! that drives the 6502 through the IR interpreter.
+//!
+//! Timing model: an instruction's base cycles are counted before its memory
+//! accesses run, so a register access sees the PPU as of the end of the
+//! instruction (where the 6502 does most of its reads and writes). Page
+//! crossings and taken branches are added after. Compiled code uses the same
+//! model, so the two agree cycle for cycle.
+
+use crate::apu::Apu;
+use crate::cart::{CartError, Cartridge};
+use crate::ppu::Ppu;
+use hoist_core::loc::RomReads;
+use hoist_core::{Loc, RAM_SPACE};
+use hoist_interp::{Bus, Event, Registers, Scratch, execute};
+use hoist_ir::{Inst, Isa};
+use hoist_isa_6502::{self as cpu, Mos6502};
+use std::collections::{HashMap, HashSet};
+
+/// The controller's buttons in the bit order of [`Machine::set_buttons`]
+/// masks, which is the order the pad shifts them out.
+pub const BUTTONS: [&str; 8] = ["a", "b", "select", "start", "up", "down", "left", "right"];
+
+pub struct Machine {
+    pub cart: Cartridge,
+    pub ppu: Ppu,
+    pub apu: Apu,
+    pub ram: [u8; 0x800],
+    pads: [u8; 2],
+    shift: [u8; 2],
+    strobe: bool,
+    /// CPU cycles since power-on, including the instruction being run.
+    pub cycles: u64,
+    /// When set, ROM bytes read as data, for discovery (see the Game Boy's).
+    pub rom_reads: Option<RomReads>,
+}
+
+impl Machine {
+    pub fn new(cart: Cartridge) -> Self {
+        let mut ppu = Ppu::new();
+        ppu.clock_scanlines = cart.counts_scanlines();
+        Machine {
+            cart,
+            ppu,
+            apu: Apu::new(),
+            ram: [0; 0x800],
+            pads: [0; 2],
+            shift: [0; 2],
+            strobe: false,
+            cycles: 0,
+            rom_reads: None,
+        }
+    }
+
+    /// Bring the PPU up to the current cycle.
+    pub fn sync(&mut self) {
+        self.ppu.run_to(self.cycles * 3, &mut self.cart);
+    }
+
+    /// Bring the sound chip up to the current cycle. DMC sample fetches it
+    /// made on the way stall the CPU.
+    pub fn sync_apu(&mut self) {
+        self.apu.run_to(self.cycles, &self.cart);
+        self.cycles += std::mem::take(&mut self.apu.stall);
+    }
+
+    /// Read RAM or cartridge memory without side effects (instruction fetch, tools).
+    pub fn peek(&self, addr: u16) -> u8 {
+        match addr {
+            0..=0x1FFF => self.ram[addr as usize & 0x7FF],
+            _ => self.cart.cpu_read(addr).unwrap_or(0),
+        }
+    }
+
+    pub fn set_buttons(&mut self, port: usize, mask: u8) {
+        if port < 2 {
+            self.pads[port] = mask;
+            if self.strobe {
+                self.shift[port] = mask;
+            }
+        }
+    }
+
+    fn read_pad(&mut self, port: usize) -> u8 {
+        if self.strobe {
+            self.shift[port] = self.pads[port];
+        }
+        let bit = self.shift[port] & 1;
+        // After eight reads an official pad returns 1s.
+        self.shift[port] = (self.shift[port] >> 1) | 0x80;
+        // The upper bits are open bus: on a console, the high byte of the address.
+        bit | 0x40
+    }
+
+    /// The interrupt to take at this instruction boundary, if any: the NMI
+    /// vector or the IRQ vector. The 6502 polls during an instruction's
+    /// second-to-last cycle, so an edge in the last cycle waits for the next
+    /// instruction. `irq_mask` is the I flag as the poll sees it (`CLI`,
+    /// `SEI` and `PLP` change it only after the poll).
+    pub fn poll(&mut self, irq_mask: bool) -> Option<u16> {
+        self.sync();
+        if self.apu.may_irq() || self.cycles >= self.apu.next_fetch() {
+            self.sync_apu();
+        }
+        // Calibrated against blargg's ppu_vbl_nmi tests.
+        let poll = (self.cycles * 3).saturating_sub(2);
+        if let Some(t) = self.ppu.nmi_edge
+            && t <= poll
+        {
+            self.ppu.nmi_edge = None;
+            return Some(cpu::NMI_VECTOR);
+        }
+        if !irq_mask {
+            let apu = self.apu.irq_at().map(|c| c * 3);
+            let irq_at = match (self.cart.irq_at, apu) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if irq_at.is_some_and(|t| t <= poll) {
+                return Some(cpu::IRQ_VECTOR);
+            }
+        }
+        None
+    }
+
+    /// The earliest CPU cycle at which [`Machine::poll`] or the end of the
+    /// frame could find something new, so compiled code can run until then
+    /// without looking. A lower bound: polling early only costs time.
+    pub fn due(&self, irq_mask: bool) -> u64 {
+        // A PPU time `t` (dots) is seen by the poll once `cycles * 3 - 2 >= t`.
+        let seen = |t: u64| (t + 2).div_ceil(3);
+        let vblank = self.ppu.next_vblank_dot();
+        let mut due = vblank.div_ceil(3).min(self.apu.next_fetch());
+        if let Some(t) = self.ppu.nmi_edge {
+            due = due.min(seen(t));
+        }
+        if !irq_mask {
+            if let Some(t) = self.cart.irq_at {
+                due = due.min(seen(t));
+            } else if let Some(n) = self.cart.clocks_to_irq() {
+                due = due.min(seen(self.ppu.scanline_clock_bound(n)));
+            }
+            due = due.min(match self.apu.irq_at() {
+                Some(c) => c + 1,
+                None => self.apu.next_irq_bound() + 1,
+            });
+        }
+        due
+    }
+
+    /// Push PC and P and jump through `vector`: an interrupt's 7 cycles.
+    /// Returns the new PC.
+    pub fn interrupt(&mut self, s: &mut u32, pc: u16, p: u8, vector: u16) -> u16 {
+        self.cycles += cpu::INTERRUPT_CYCLES as u64;
+        for v in [(pc >> 8) as u8, pc as u8, p] {
+            self.write8(0x100 | *s, v);
+            *s = s.wrapping_sub(1) & 0xFF;
+        }
+        let lo = self.read8(vector as u32) as u16;
+        let hi = self.read8(vector as u32 + 1) as u16;
+        lo | hi << 8
+    }
+
+    fn oam_dma(&mut self, page: u8) {
+        // The CPU stalls for 513 cycles, or 514 when the DMA starts on an odd cycle.
+        let stall = 513 + (self.cycles & 1);
+        let base = (page as u16) << 8;
+        for i in 0..256u16 {
+            let v = self.read8((base + i) as u32);
+            self.ppu.write_oam(v);
+        }
+        self.cycles += stall;
+    }
+
+    fn note_rom_read(&mut self, addr: u16, v: u8) {
+        let space = self.cart.code_bank(addr).unwrap_or(0);
+        if let Some(r) = &mut self.rom_reads {
+            r.note(
+                Loc {
+                    space,
+                    addr: addr as u32,
+                },
+                v,
+            );
+        }
+    }
+}
+
+impl Bus for Machine {
+    fn read8(&mut self, addr: u32) -> u8 {
+        let addr = addr as u16;
+        match addr {
+            0..=0x1FFF => self.ram[addr as usize & 0x7FF],
+            0x2000..=0x3FFF => {
+                self.sync();
+                self.ppu.read_register(addr, &mut self.cart)
+            }
+            0x4016 => self.read_pad(0),
+            0x4017 => self.read_pad(1),
+            0x4015 => {
+                self.sync_apu();
+                // Bit 5 is not driven: it keeps the open-bus value.
+                self.apu.read_status()
+            }
+            // Open bus: the high byte of the address is what the bus last held.
+            0x4000..=0x401F => (addr >> 8) as u8,
+            _ => {
+                let v = self.cart.cpu_read(addr).unwrap_or((addr >> 8) as u8);
+                if addr >= 0x8000 && self.rom_reads.is_some() {
+                    self.note_rom_read(addr, v);
+                }
+                v
+            }
+        }
+    }
+
+    fn write8(&mut self, addr: u32, v: u8) {
+        let addr = addr as u16;
+        match addr {
+            0..=0x1FFF => self.ram[addr as usize & 0x7FF] = v,
+            0x2000..=0x3FFF => {
+                self.sync();
+                self.ppu.write_register(addr, v, &mut self.cart);
+            }
+            0x4014 => self.oam_dma(v),
+            0x4016 => {
+                self.strobe = v & 1 != 0;
+                if self.strobe {
+                    self.shift = self.pads;
+                }
+            }
+            0x4000..=0x4013 | 0x4015 | 0x4017 => {
+                self.sync_apu();
+                self.apu.write(addr, v, &self.cart);
+            }
+            0x4018..=0x401F => {}
+            0x8000.. => {
+                // Mapper registers can switch CHR banks or change the scanline
+                // IRQ: the picture chip must be up to date first.
+                self.sync();
+                self.cart.cpu_write(addr, v, self.cycles)
+            }
+            _ => self.cart.cpu_write(addr, v, self.cycles),
+        }
+    }
+}
+
+/// Why [`Nes::step`] could not continue.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CpuError {
+    Illegal { pc: u16, opcode: u8 },
+}
+
+impl std::fmt::Display for CpuError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CpuError::Illegal { pc, opcode } => {
+                write!(f, "illegal opcode {opcode:02x} at {pc:04x}")
+            }
+        }
+    }
+}
+
+pub struct Nes {
+    pub machine: Machine,
+    pub regs: Registers,
+    pub pc: u16,
+    /// The I flag as the next interrupt poll sees it.
+    irq_mask: bool,
+    scratch: Scratch,
+    cache: HashMap<(u16, u16), Inst>,
+    /// When set, every executed instruction's (bank, address); RAM is bank [`RAM_SPACE`].
+    pub trace: Option<HashSet<Loc>>,
+}
+
+impl Nes {
+    /// Power on with `rom`: the reset sequence takes 7 cycles and reads the
+    /// reset vector.
+    pub fn new(rom: &[u8]) -> Result<Self, CartError> {
+        let mut machine = Machine::new(Cartridge::new(rom)?);
+        let lo = machine.read8(cpu::RESET_VECTOR as u32) as u16;
+        let hi = machine.read8(cpu::RESET_VECTOR as u32 + 1) as u16;
+        machine.cycles += 7;
+        let mut regs = Registers::new(Mos6502.registers());
+        regs.set(cpu::S, 0xFD);
+        regs.set(cpu::FI, 1);
+        Ok(Nes {
+            machine,
+            regs,
+            pc: lo | hi << 8,
+            irq_mask: true,
+            scratch: Scratch::default(),
+            cache: HashMap::new(),
+            trace: None,
+        })
+    }
+
+    /// The I flag as the next interrupt poll sees it.
+    pub fn irq_mask(&self) -> bool {
+        self.irq_mask
+    }
+
+    /// Take over the I flag as compiled code's next poll would see it.
+    pub fn set_irq_mask(&mut self, mask: bool) {
+        self.irq_mask = mask;
+    }
+
+    /// Take an interrupt if one is due at this instruction boundary.
+    pub fn poll(&mut self) -> bool {
+        let Some(vector) = self.machine.poll(self.irq_mask) else {
+            return false;
+        };
+        let mut s = self.regs.get(cpu::S);
+        let p = flags_p(&|r| self.regs.get(r));
+        self.pc = self.machine.interrupt(&mut s, self.pc, p, vector);
+        self.regs.set(cpu::S, s);
+        self.regs.set(cpu::FI, 1);
+        self.irq_mask = true;
+        true
+    }
+
+    /// Run one instruction (or take one interrupt).
+    pub fn step(&mut self) -> Result<(), CpuError> {
+        if self.poll() {
+            return Ok(());
+        }
+        let i_before = self.regs.get(cpu::FI) != 0;
+        let key = self.machine.cart.code_bank(self.pc).map(|b| (b, self.pc));
+        if let Some(trace) = &mut self.trace {
+            trace.insert(Loc {
+                space: key.map_or(RAM_SPACE, |k| k.0),
+                addr: self.pc as u32,
+            });
+        }
+        let lifted;
+        let inst = match key {
+            Some(key) => {
+                if !self.cache.contains_key(&key) {
+                    let inst = lift_at(&self.machine, self.pc);
+                    self.cache.insert(key, inst);
+                }
+                &self.cache[&key]
+            }
+            None => {
+                lifted = lift_at(&self.machine, self.pc);
+                &lifted
+            }
+        };
+        let opcode = self.machine.peek(self.pc);
+        self.machine.cycles += inst.cycles as u64;
+        let out = execute(inst, &mut self.regs, &mut self.machine, &mut self.scratch);
+        if out.event == Event::Illegal {
+            return Err(CpuError::Illegal {
+                pc: self.pc,
+                opcode,
+            });
+        }
+        let extra = out.cycles - inst.cycles + self.regs.get(cpu::EXTRA);
+        self.regs.set(cpu::EXTRA, 0);
+        self.machine.cycles += extra as u64;
+        let i_after = self.regs.get(cpu::FI) != 0;
+        self.irq_mask = if matches!(opcode, 0x58 | 0x78 | 0x28) {
+            i_before
+        } else {
+            i_after
+        };
+        self.pc = out.next_pc as u16;
+        Ok(())
+    }
+
+    /// Run until the PPU finishes a frame.
+    pub fn run_frame(&mut self) -> Result<(), CpuError> {
+        self.machine.ppu.frame_done = false;
+        loop {
+            // The frame ends at the first instruction boundary after vblank starts.
+            self.machine.sync();
+            if self.machine.ppu.frame_done {
+                break;
+            }
+            self.step()?;
+        }
+        self.machine.sync_apu();
+        Ok(())
+    }
+
+    pub fn framebuffer(&self) -> &[u8] {
+        &self.machine.ppu.frame
+    }
+}
+
+/// P as pushed by an interrupt (B clear), from the flag registers.
+pub fn flags_p(get: &dyn Fn(hoist_ir::Reg) -> u32) -> u8 {
+    cpu::pack_p(
+        get(cpu::FC),
+        get(cpu::FZ),
+        get(cpu::FI),
+        get(cpu::FD),
+        get(cpu::FV),
+        get(cpu::FN),
+    )
+}
+
+/// Lift the instruction at `pc` without side effects (instruction fetch only
+/// reads RAM or cartridge memory).
+fn lift_at(m: &Machine, pc: u16) -> Inst {
+    Mos6502.lift(pc as u32, &mut |a| m.peek(a as u16))
+}

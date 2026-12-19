@@ -1,0 +1,75 @@
+// A loaded game module: a thin wrapper over its hoist_* exports. The host
+// knows nothing about any console; everything comes from these exports and
+// the module's hoist_info() description.
+
+const ABI_VERSION = 1;
+
+class GameModule {
+  static async load(bytes) {
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    return new GameModule(instance.exports);
+  }
+
+  constructor(exports) {
+    this.w = exports;
+    const abi = exports.hoist_abi_version?.();
+    if (abi !== ABI_VERSION) throw new Error(`module ABI ${abi}, host expects ${ABI_VERSION}`);
+    // Call first, then view memory: a call can grow memory and detach old views.
+    const ptr = exports.hoist_info(), len = exports.hoist_info_len();
+    if (len === 0) throw new Error(this.error());
+    this.info = JSON.parse(this.text(ptr, len));
+  }
+
+  bytes(ptr, len) { return new Uint8Array(this.w.memory.buffer, ptr, len); }
+  text(ptr, len) { return new TextDecoder().decode(this.bytes(ptr, len)); }
+  error() { return this.text(this.w.hoist_error(), this.w.hoist_error_len()); }
+
+  init() {
+    this.w.hoist_set_time(Date.now() / 1000);
+    if (this.w.hoist_init() !== 0) throw new Error(this.error());
+  }
+
+  reset() { this.w.hoist_reset(); }
+
+  // Runs one frame with the given button mask; throws if the game stops.
+  runFrame(buttons) {
+    this.w.hoist_input_buttons(0, buttons);
+    if (this.w.hoist_run_frame() !== 0) throw new Error(this.error());
+  }
+
+  video() {
+    const w = this.w.hoist_video_width(), h = this.w.hoist_video_height(), p = this.w.hoist_video();
+    return new ImageData(new Uint8ClampedArray(this.w.memory.buffer, p, w * h * 4).slice(), w, h);
+  }
+
+  // This frame's interleaved samples, or null if there are none.
+  audio() {
+    const p = this.w.hoist_audio(), n = this.w.hoist_audio_frames() * this.info.audio.channels;
+    return n ? new Float32Array(this.w.memory.buffer, p, n).slice() : null;
+  }
+
+  // Strength of port 0's rumble motor, 0 to 1.
+  rumble() { return this.w.hoist_rumble?.(0) ?? 0; }
+
+  // A copy of a save slot, or null if the slot is empty.
+  save(slot) {
+    const p = this.w.hoist_save(slot), n = this.w.hoist_save_size(slot);
+    return n ? this.bytes(p, n).slice() : null;
+  }
+
+  loadSave(slot, data) {
+    const p = this.w.hoist_save(slot), n = this.w.hoist_save_size(slot);
+    this.bytes(p, n).set(data.subarray(0, n));
+  }
+
+  saveDirty(slot) { return this.w.hoist_save_dirty(slot) !== 0; }
+
+  // Code that was not compiled and ran through the interpreter instead: the
+  // module's misses document (builds learn from it), or null for modules
+  // built before the export existed.
+  misses() {
+    if (!this.w.hoist_misses) return null;
+    const p = this.w.hoist_misses(), n = this.w.hoist_misses_len();
+    return n ? JSON.parse(this.text(p, n)) : null;
+  }
+}

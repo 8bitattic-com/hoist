@@ -1,0 +1,11 @@
+[package]
+name = "hoist-codegen"
+description = "Turns hoist IR into Rust source, laid out as region functions, which the Rust compiler then builds to WASM (or native code for testing)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hoist-discovery.workspace = true
+hoist-ir.workspace = true

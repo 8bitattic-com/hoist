@@ -1,0 +1,11 @@
+[package]
+name = "hoist-discovery"
+description = "Console-agnostic code discovery over hoist IR."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hoist-core.workspace = true
+hoist-ir.workspace = true

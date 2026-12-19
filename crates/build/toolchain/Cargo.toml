@@ -1,0 +1,13 @@
+[package]
+name = "hoist-toolchain"
+description = "The build pipeline every console shares: the Console trait, planning a build from play and discovery, and tying the generated program to its runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hoist-core.workspace = true
+hoist-ir.workspace = true
+hoist-discovery.workspace = true
+hoist-codegen.workspace = true

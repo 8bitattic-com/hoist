@@ -1,0 +1,12 @@
+/target/
+
+# Downloaded by scripts/fetch-test-roms.sh.
+/test-roms/
+
+# Game data never goes in the repository: test-host recordings and misses,
+# built modules and ROMs.
+/recordings/
+*.wasm
+*.gb
+*.gbc
+*.nes

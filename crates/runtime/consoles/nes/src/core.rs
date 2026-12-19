@@ -1,0 +1,161 @@
+//! [`GameCore`] for the NES.
+
+use crate::machine::{BUTTONS, Nes};
+use crate::ppu::{HEIGHT, WIDTH};
+use crate::rec::{Compiled, RunFn};
+use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::{CpuState, GameCore, Loc, Runtime};
+use std::collections::HashSet;
+
+/// NTSC frame rate: 1.789773 MHz / 29780.5 cycles.
+pub const FPS: f64 = 60.0988;
+pub use crate::apu::SAMPLE_RATE;
+
+pub struct NesCore {
+    rom: &'static [u8],
+    title: String,
+    nes: Nes,
+    audio: Vec<f32>,
+    /// Compiled code; without it the interpreter runs everything.
+    compiled: Option<Compiled>,
+}
+
+impl NesCore {
+    pub fn new(rom: &'static [u8], title: String) -> Result<Self, String> {
+        let nes = Nes::new(rom).map_err(|e| e.to_string())?;
+        Ok(NesCore {
+            rom,
+            title,
+            nes,
+            audio: Vec::new(),
+            compiled: None,
+        })
+    }
+
+    /// Run compiled code instead of the interpreter. Code that was not
+    /// compiled still runs, through the interpreter, which records where.
+    pub fn with_program(mut self, run: RunFn) -> Self {
+        self.compiled = Some(Compiled::new(run, &self.nes));
+        self.nes.trace = Some(HashSet::new());
+        self
+    }
+}
+
+impl GameCore for NesCore {
+    fn info(&self) -> GameInfo {
+        let pad = || PortInfo {
+            device: "nes-pad",
+            buttons: BUTTONS.to_vec(),
+            axes: vec![],
+        };
+        let cart = &self.nes.machine.cart;
+        let saves = if cart.has_battery() {
+            vec![SaveInfo {
+                slot: 0,
+                kind: "cart_ram",
+                size: cart.prg_ram.len() as u32,
+                battery: true,
+            }]
+        } else {
+            vec![]
+        };
+        GameInfo {
+            console: "nes",
+            model: "ntsc",
+            title: self.title.clone(),
+            video: VideoInfo {
+                width: WIDTH,
+                height: HEIGHT,
+                fps: FPS,
+            },
+            audio: AudioInfo {
+                sample_rate: SAMPLE_RATE,
+                channels: 1,
+            },
+            ports: vec![pad(), pad()],
+            saves,
+        }
+    }
+
+    fn reset(&mut self) {
+        // Battery RAM survives a reset; the rest of the console starts over.
+        let ram = std::mem::take(&mut self.nes.machine.cart.prg_ram);
+        let misses = self.nes.trace.take();
+        self.nes = Nes::new(self.rom).expect("ROM parsed before");
+        self.nes.machine.cart.prg_ram = ram;
+        self.nes.trace = misses;
+        self.compiled = self.compiled.take().map(|c| c.restart(&self.nes));
+    }
+
+    fn run_frame(&mut self) -> Result<(), String> {
+        match &mut self.compiled {
+            Some(c) => c.run_frame(&mut self.nes).map_err(|e| e.to_string())?,
+            None => self.nes.run_frame().map_err(|e| e.to_string())?,
+        }
+        self.audio = self.nes.machine.apu.take_samples();
+        Ok(())
+    }
+
+    fn video(&self) -> (&[u8], u32, u32) {
+        (self.nes.framebuffer(), WIDTH, HEIGHT)
+    }
+
+    fn audio(&self) -> &[f32] {
+        &self.audio
+    }
+
+    fn set_buttons(&mut self, port: u32, mask: u32) {
+        self.nes.machine.set_buttons(port as usize, mask as u8);
+    }
+
+    fn set_axis(&mut self, _port: u32, _axis: u32, _value: i32) {}
+
+    fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
+        let cart = &mut self.nes.machine.cart;
+        (slot == 0 && cart.has_battery()).then_some(cart.prg_ram.as_mut_slice())
+    }
+
+    fn take_save_dirty(&mut self, slot: u32) -> bool {
+        let cart = &mut self.nes.machine.cart;
+        slot == 0 && std::mem::take(&mut cart.prg_ram_dirty)
+    }
+
+    fn set_time(&mut self, _unix_seconds: f64) {}
+
+    fn misses(&self) -> Vec<Loc> {
+        hoist_core::loc::sorted(self.nes.trace.as_ref())
+    }
+
+    fn cpu_state(&self) -> CpuState {
+        let n = self.nes.regs.values().len();
+        let (pc, regs) = match &self.compiled {
+            Some(c) => (c.pc, c.regs[..n].to_vec()),
+            None => (self.nes.pc, self.nes.regs.values().to_vec()),
+        };
+        CpuState {
+            pc: pc as u32,
+            halted: false,
+            cycles: self.nes.machine.cycles,
+            regs,
+        }
+    }
+}
+
+/// The NES runtime, as a game module starts it.
+pub struct NesRuntime;
+
+impl Runtime for NesRuntime {
+    type Program = RunFn;
+
+    fn create(
+        rom: &'static [u8],
+        title: Option<String>,
+        program: Option<RunFn>,
+    ) -> Result<Box<dyn GameCore>, String> {
+        let core = NesCore::new(rom, title.unwrap_or_default())?;
+        Ok(Box::new(match program {
+            Some(run) => core.with_program(run),
+            None => core,
+        }))
+    }
+}

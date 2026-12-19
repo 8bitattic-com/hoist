@@ -1,0 +1,13 @@
+//! What every game module and console runtime share: the [`GameCore`] a
+//! runtime implements, the [`Runtime`] that starts it, and the [`GameInfo`]
+//! a module describes itself with; code locations ([`Loc`]); and the
+//! [`files`] the test host, modules and builds pass between them.
+//!
+//! Nothing in this crate knows about a specific console.
+
+pub mod files;
+pub mod game;
+pub mod loc;
+
+pub use game::{ABI_VERSION, CpuState, GameCore, GameInfo, Runtime};
+pub use loc::{Loc, RAM_SPACE};

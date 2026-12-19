@@ -1,0 +1,9 @@
+[package]
+name = "hoist-util"
+description = "Small utilities in place of external crates: SHA-1, JSON and base64."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]

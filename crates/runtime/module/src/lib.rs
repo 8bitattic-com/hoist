@@ -1,0 +1,241 @@
+//! A game module: one game plus its console's runtime, behind fixed exports.
+//!
+//! Every module, for every console, exports the same plain functions and
+//! imports nothing. All data passes through the module's own memory, so any
+//! host works: a page drawing to a canvas, a Web Worker, Node, or wasmtime.
+//!
+//! The exports are listed in the repository's README.
+//!
+//! The module is created on first use, so a host can call `hoist_info` and fill
+//! save slots before `hoist_init`.
+
+use hoist_core::{ABI_VERSION, GameCore, Runtime};
+use std::cell::RefCell;
+
+// Only the generated program names the console runtimes.
+#[cfg(feature = "gb")]
+use hoist_gb as _;
+#[cfg(feature = "nes")]
+use hoist_nes as _;
+
+/// The game: its console's runtime and its code compiled ahead of time
+/// (from `hoist build`).
+#[allow(warnings, clippy::all)]
+pub mod game {
+    include!(concat!(env!("OUT_DIR"), "/game.rs"));
+}
+
+/// The game's ROM. Compiled code reads it directly, so reads at constant addresses fold.
+pub static ROM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rom.bin"));
+static TITLE: &str = include_str!(concat!(env!("OUT_DIR"), "/title.txt"));
+
+/// The runtime of a module built without a game.
+pub struct NoGame;
+
+impl Runtime for NoGame {
+    type Program = ();
+
+    fn create(
+        _rom: &'static [u8],
+        _title: Option<String>,
+        _program: Option<()>,
+    ) -> Result<Box<dyn GameCore>, String> {
+        Err("this module was built without a game".into())
+    }
+}
+
+/// Start the game, running its compiled code (`compiled`) or the interpreter.
+pub fn start(compiled: bool) -> Result<Box<dyn GameCore>, String> {
+    let title = Some(TITLE.trim())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
+    let program = if compiled { game::PROGRAM } else { None };
+    <game::Runtime as Runtime>::create(ROM, title, program)
+}
+
+/// Whether the module holds compiled code (not only the interpreter).
+pub fn is_compiled() -> bool {
+    game::PROGRAM.is_some()
+}
+
+struct State {
+    core: Option<Box<dyn GameCore>>,
+    info: Vec<u8>,
+    error: Vec<u8>,
+    /// The text of the last [`hoist_misses`] call.
+    misses: Vec<u8>,
+    channels: u32,
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State::create());
+}
+
+impl State {
+    fn create() -> State {
+        let mut s = State {
+            core: None,
+            info: Vec::new(),
+            error: Vec::new(),
+            misses: Vec::new(),
+            channels: 1,
+        };
+        match start(true) {
+            Ok(core) => s.set_core(core),
+            Err(e) => s.error = e.into_bytes(),
+        }
+        s
+    }
+
+    fn set_core(&mut self, core: Box<dyn GameCore>) {
+        let info = core.info();
+        self.channels = info.audio.channels.max(1);
+        self.info = info.to_json().to_string().into_bytes();
+        self.core = Some(core);
+    }
+}
+
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    STATE.with(|s| f(&mut s.borrow_mut()))
+}
+
+fn with_core<R>(default: R, f: impl FnOnce(&mut dyn GameCore) -> R) -> R {
+    with(|s| match s.core.as_deref_mut() {
+        Some(c) => f(c),
+        None => default,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_abi_version() -> u32 {
+    ABI_VERSION
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_info() -> *const u8 {
+    with(|s| s.info.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_info_len() -> u32 {
+    with(|s| s.info.len() as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_init() -> i32 {
+    with(|s| if s.core.is_some() { 0 } else { -1 })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_reset() {
+    with_core((), |c| c.reset())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_run_frame() -> i32 {
+    with(|s| match s.core.as_deref_mut().map(|c| c.run_frame()) {
+        Some(Ok(())) => 0,
+        Some(Err(e)) => {
+            s.error = e.into_bytes();
+            -2
+        }
+        None => -1,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_video() -> *const u8 {
+    with_core(std::ptr::null(), |c| c.video().0.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_video_width() -> u32 {
+    with_core(0, |c| c.video().1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_video_height() -> u32 {
+    with_core(0, |c| c.video().2)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_audio() -> *const f32 {
+    with_core(std::ptr::null(), |c| c.audio().as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_audio_frames() -> u32 {
+    with(|s| {
+        let channels = s.channels;
+        s.core
+            .as_deref()
+            .map_or(0, |c| c.audio().len() as u32 / channels)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_input_buttons(port: u32, mask: u32) {
+    with_core((), |c| c.set_buttons(port, mask))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_input_axis(port: u32, axis: u32, value: i32) {
+    with_core((), |c| c.set_axis(port, axis, value))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_save(slot: u32) -> *mut u8 {
+    with_core(std::ptr::null_mut(), |c| {
+        c.save_mut(slot)
+            .map_or(std::ptr::null_mut(), |s| s.as_mut_ptr())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_save_size(slot: u32) -> u32 {
+    with_core(0, |c| c.save_mut(slot).map_or(0, |s| s.len() as u32))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_save_dirty(slot: u32) -> u32 {
+    with_core(0, |c| c.take_save_dirty(slot) as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_set_time(unix_seconds: f64) {
+    with_core((), |c| c.set_time(unix_seconds))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_rumble(port: u32) -> f32 {
+    with_core(0.0, |c| c.rumble(port))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_misses() -> *const u8 {
+    with(|s| {
+        s.misses = match s.core.as_deref() {
+            Some(c) => {
+                let info = c.info();
+                hoist_core::files::write_misses(info.console, &info.title, &c.misses()).into_bytes()
+            }
+            None => Vec::new(),
+        };
+        s.misses.as_ptr()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_misses_len() -> u32 {
+    with(|s| s.misses.len() as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_error() -> *const u8 {
+    with(|s| s.error.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_error_len() -> u32 {
+    with(|s| s.error.len() as u32)
+}

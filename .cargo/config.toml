@@ -1,0 +1,5 @@
+# Dependency cooldown: ignore crate versions published in the last 7 days
+# (already-locked versions are kept). A compromised release is usually
+# found and yanked within days. Needs Cargo 1.100 or later.
+[registry]
+global-min-publish-age = "7 days"

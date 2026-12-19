@@ -1,0 +1,19 @@
+[package]
+name = "hoist-cli"
+description = "Command-line driver for the hoist toolchain."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hoist"
+path = "src/main.rs"
+
+[dependencies]
+hoist-core.workspace = true
+hoist-discovery.workspace = true
+hoist-toolchain.workspace = true
+hoist-gb-build.workspace = true
+hoist-nes-build.workspace = true
+hoist-util.workspace = true

@@ -1,0 +1,347 @@
+mod consoles;
+mod labels;
+mod library;
+mod rom;
+
+use hoist_core::files::{self, MISSES_FORMAT, RECORDING_FORMAT, Recording};
+use hoist_discovery::Loc;
+use hoist_toolchain::Console;
+use hoist_util::json;
+use rom::Rom;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+usage:
+  hoist build -o <out.wasm> <rom>
+      Build a game module, learning from recordings/<library id>/.
+  hoist add [--labels <file>] <rom>
+      Add a ROM to the library, merging in the code locations of a
+      hoist-labels file.
+  hoist info <rom>
+      Identify a ROM and check it against the library.
+";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command: fn(&[String]) -> Result<ExitCode, String> = match args.first().map(String::as_str)
+    {
+        Some("build") => build,
+        Some("add") => add_cmd,
+        Some("info") => info,
+        _ => {
+            eprint!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match command(&args[1..]) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// The repository this binary was built from: the library, recordings and
+/// the module crate live here.
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+}
+
+/// Cargo's target directory: `CARGO_TARGET_DIR`, or the repository's `target/`.
+fn target_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("target"))
+}
+
+fn read_rom(path: &str) -> Result<Rom, String> {
+    Ok(Rom::new(
+        std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
+    ))
+}
+
+/// The one argument that is not an option: the ROM's path.
+fn rom_arg(rest: impl Iterator<Item = String>) -> Result<String, String> {
+    let mut rom = None;
+    for a in rest {
+        if a.starts_with('-') {
+            return Err(format!("unknown option {a}"));
+        }
+        if rom.replace(a).is_some() {
+            return Err("give one ROM".into());
+        }
+    }
+    rom.ok_or_else(|| "missing ROM path".into())
+}
+
+/// A new library entry's title: the ROM's file name, which for No-Intro
+/// dumps is the game's full name. Header titles are short internal names
+/// (`ZELDA NAYRU`) and stay in the entry's notes.
+fn file_title(path: &str) -> Option<String> {
+    Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+}
+
+fn info(args: &[String]) -> Result<ExitCode, String> {
+    let rom_path = rom_arg(args.iter().cloned())?;
+    let rom = read_rom(&rom_path)?;
+    let entry = library::find(&rom)?;
+    println!("File      {rom_path}");
+    println!("Size      {} bytes", rom.data_len());
+    println!("SHA-1     {}", rom.sha1());
+    let Ok(console) = consoles::of(&rom, entry.as_ref()) else {
+        println!("Console   unknown");
+        return Ok(ExitCode::from(1));
+    };
+    println!("Console   {}", console.name());
+    match &entry {
+        Some(e) => println!("Library   {} ({})", e.meta.title, e.meta.id),
+        None => println!("Library   not in the library (hoist add)"),
+    }
+    let inspection = console.inspect(rom.bytes());
+    for f in &inspection.header {
+        println!("  {:<16} {}", f.label, f.value);
+    }
+    for p in &inspection.problems {
+        println!("problem: {p}");
+    }
+    Ok(if inspection.problems.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn build(args: &[String]) -> Result<ExitCode, String> {
+    let mut out = None;
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-o" | "--out" => out = Some(it.next().ok_or("-o needs a path")?.clone()),
+            _ => rest.push(a.clone()),
+        }
+    }
+    let rom_path = rom_arg(rest.into_iter())?;
+    let out = out.ok_or("missing -o <out.wasm>")?;
+    let rom = read_rom(&rom_path)?;
+    let found = library::find(&rom)?;
+    let console = consoles::of(&rom, found.as_ref())?;
+    let entry = match found {
+        Some(e) => e,
+        None => {
+            let e = library::add(&rom, console, None, file_title(&rom_path))?;
+            eprintln!("library: added this ROM as {}", e.dir.display());
+            e
+        }
+    };
+    eprintln!("library: {} ({})", entry.meta.title, entry.meta.id);
+
+    let root = repo_root();
+    let target = target_dir();
+    let gen_dir = target.join("hoist-gen").join(&entry.meta.id);
+    if gen_dir.exists() {
+        std::fs::remove_dir_all(&gen_dir).map_err(|e| format!("{}: {e}", gen_dir.display()))?;
+    }
+    let play = load_play(&entry, console)?;
+    generate_program(console, rom.bytes(), &entry, &play, &gen_dir)?;
+    hoist_toolchain::write_runtime(console, &gen_dir)?;
+    let rom_abs = std::fs::canonicalize(&rom_path).map_err(|e| format!("{rom_path}: {e}"))?;
+    let status =
+        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+            .current_dir(&root)
+            .args([
+                "build",
+                "--release",
+                "--target",
+                "wasm32-unknown-unknown",
+                "-p",
+                "hoist-module",
+                "--features",
+                console.id(),
+            ])
+            .env("HOIST_ROM", &rom_abs)
+            .env("HOIST_TITLE", &entry.meta.title)
+            .env("HOIST_GEN", &gen_dir)
+            .status()
+            .map_err(|e| format!("running cargo: {e}"))?;
+    if !status.success() {
+        return Err("cargo build failed".into());
+    }
+    let built = target.join("wasm32-unknown-unknown/release/hoist_module.wasm");
+    std::fs::copy(&built, &out).map_err(|e| format!("copying {}: {e}", built.display()))?;
+    let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    eprintln!("wrote {out} ({size} bytes)");
+    eprintln!("note: the module contains the game; do not share or commit it");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Discover, check and generate the program.
+fn generate_program(
+    console: &dyn Console,
+    bytes: &[u8],
+    entry: &library::Entry,
+    play: &SavedPlay,
+    dir: &Path,
+) -> Result<(), String> {
+    let (symbols, learned) = entry.code()?;
+    eprintln!(
+        "library: {} imported code labels, {} learned from play",
+        symbols.len(),
+        learned.len()
+    );
+    let t = std::time::Instant::now();
+    let plan = hoist_toolchain::plan(
+        console,
+        bytes,
+        symbols,
+        learned,
+        &play.recordings,
+        &play.ran,
+    )?;
+    for (i, why) in &plan.stopped {
+        eprintln!(
+            "recording: {} stopped at {why}",
+            play.recording_paths[*i].display()
+        );
+    }
+    if plan.learned_new > 0 {
+        let new = entry.add_code(&plan.learned, true)?;
+        eprintln!(
+            "library: {new} new code locations from play saved to {}",
+            entry.labels_path().display()
+        );
+    }
+    eprintln!(
+        "discovery: {} instructions; play ran {} ({:.1}s)",
+        plan.map.insts.len(),
+        plan.traced,
+        t.elapsed().as_secs_f64()
+    );
+    if !plan.missing.is_empty() {
+        // The module runs code that was not compiled through its
+        // interpreter, so this costs speed there, not correctness.
+        eprintln!(
+            "warning: play ran {} instructions that discovery did not find; the module runs them through its interpreter: {}",
+            plan.missing.len(),
+            plan.missing
+                .iter()
+                .take(20)
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
+    for r in &plan.ram {
+        eprintln!("ram code: {:04x}, {} bytes", r.addr, r.bytes.len());
+    }
+    let g = console.generate(bytes, &plan, dir)?;
+    eprintln!(
+        "generated: {} instructions in {} regions over {} banks, {} lines of Rust in {}",
+        g.instructions,
+        g.regions,
+        g.banks,
+        g.lines,
+        dir.display()
+    );
+    Ok(())
+}
+
+/// What the test host saved about play: recordings to replay (and their
+/// files), and the instructions modules ran through their interpreter
+/// (misses files).
+struct SavedPlay {
+    recordings: Vec<Recording>,
+    recording_paths: Vec<PathBuf>,
+    ran: Vec<Loc>,
+}
+
+/// Every `.json` in `recordings/<library id>/`: recordings and misses files
+/// from the test host, each checked to be for this game.
+fn load_play(entry: &library::Entry, console: &dyn Console) -> Result<SavedPlay, String> {
+    let dir = repo_root().join("recordings").join(&entry.meta.id);
+    let mut paths: Vec<PathBuf> = match std::fs::read_dir(&dir) {
+        Ok(files) => files
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    paths.sort();
+    let mut play = SavedPlay {
+        recordings: Vec::new(),
+        recording_paths: Vec::new(),
+        ran: Vec::new(),
+    };
+    for p in paths {
+        let err = |e: &dyn std::fmt::Display| format!("{}: {e}", p.display());
+        let text = std::fs::read_to_string(&p).map_err(|e| err(&e))?;
+        let doc = json::parse(&text).map_err(|e| err(&e))?;
+        let (from_console, title) = files::game_of(&doc);
+        if from_console != console.id() || title != entry.meta.title {
+            return Err(err(&format!(
+                "from {title} ({from_console}), not {} ({})",
+                entry.meta.title,
+                console.id()
+            )));
+        }
+        match files::format_of(&doc) {
+            RECORDING_FORMAT => {
+                play.recordings
+                    .push(Recording::from_json(&doc).map_err(|e| err(&e))?);
+                play.recording_paths.push(p.clone());
+                eprintln!("recording: {}", p.display());
+            }
+            MISSES_FORMAT => {
+                // What a module ran through its interpreter fallback.
+                let locations = files::read_misses(&doc).map_err(|e| err(&e))?;
+                eprintln!("misses: {} ({} instructions)", p.display(), locations.len());
+                play.ran.extend(locations);
+            }
+            other => return Err(err(&format!("unknown format {other:?}"))),
+        }
+    }
+    Ok(play)
+}
+
+fn add_cmd(args: &[String]) -> Result<ExitCode, String> {
+    let mut labels_file = None;
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--labels" => labels_file = Some(it.next().ok_or("--labels needs a file")?.clone()),
+            _ => rest.push(a.clone()),
+        }
+    }
+    let rom_path = rom_arg(rest.into_iter())?;
+    let rom = read_rom(&rom_path)?;
+    let existing = library::find(&rom)?;
+    let console = consoles::of(&rom, existing.as_ref())?;
+    let entry = library::add(&rom, console, existing, file_title(&rom_path))?;
+    eprintln!("library: {} ({})", entry.meta.title, entry.dir.display());
+    if let Some(f) = labels_file {
+        let new = entry.add_code(&read_code_labels(&f, &rom, console)?, false)?;
+        eprintln!("library: {new} code labels imported from {f}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Code locations from a hoist-labels file, which must be for this ROM.
+fn read_code_labels(path: &str, rom: &Rom, console: &dyn Console) -> Result<Vec<Loc>, String> {
+    let err = |e: &dyn std::fmt::Display| format!("{path}: {e}");
+    let text = std::fs::read_to_string(path).map_err(|e| err(&e))?;
+    let f = labels::parse(&text).map_err(|e| err(&e))?;
+    if f.platform.as_deref().is_some_and(|p| p != console.id()) {
+        return Err(err(&"labels for another console"));
+    }
+    if f.game.as_ref().is_some_and(|g| !rom.is(&g.sha1, None)) {
+        return Err(err(&"labels for another ROM"));
+    }
+    Ok(f.labels.iter().map(|l| l.loc).collect())
+}

@@ -1,0 +1,691 @@
+//! The NES sound chip (2A03 APU, NTSC): two pulse channels, a triangle, a
+//! noise channel, the delta modulation (DMC) sample channel, and the frame
+//! counter that clocks their envelopes and lengths and can raise an IRQ.
+//!
+//! The APU is caught up lazily ([`Apu::run_to`]) and jumps from one change
+//! to the next. Output is the hardware's non-linear mix, averaged over each
+//! output sample, then high-passed like the console's output stage.
+
+use crate::cart::Cartridge;
+
+pub const CPU_HZ: u64 = 1_789_773;
+pub const SAMPLE_RATE: u32 = 48_000;
+
+const LENGTHS: [u8; 32] = [
+    10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14, 12, 16, 24, 18, 48, 20, 96, 22,
+    192, 24, 72, 26, 16, 28, 32, 30,
+];
+const NOISE_PERIODS: [u16; 16] = [
+    4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068,
+];
+const DMC_RATES: [u16; 16] = [
+    428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54,
+];
+const DUTIES: [u8; 4] = [0b0100_0000, 0b0110_0000, 0b0111_1000, 0b1001_1111];
+
+#[derive(Default)]
+struct Envelope {
+    start: bool,
+    loop_: bool,
+    constant: bool,
+    period: u8,
+    divider: u8,
+    decay: u8,
+}
+
+impl Envelope {
+    fn write(&mut self, v: u8) {
+        self.loop_ = v & 0x20 != 0;
+        self.constant = v & 0x10 != 0;
+        self.period = v & 0x0F;
+    }
+
+    fn clock(&mut self) {
+        if self.start {
+            self.start = false;
+            self.decay = 15;
+            self.divider = self.period;
+        } else if self.divider == 0 {
+            self.divider = self.period;
+            if self.decay > 0 {
+                self.decay -= 1;
+            } else if self.loop_ {
+                self.decay = 15;
+            }
+        } else {
+            self.divider -= 1;
+        }
+    }
+
+    fn volume(&self) -> u8 {
+        if self.constant {
+            self.period
+        } else {
+            self.decay
+        }
+    }
+}
+
+#[derive(Default)]
+struct Pulse {
+    second: bool,
+    enabled: bool,
+    duty: u8,
+    step: u8,
+    env: Envelope,
+    length: u8,
+    period: u16,
+    /// CPU cycles until the sequencer steps.
+    timer: u64,
+    sweep_on: bool,
+    sweep_period: u8,
+    sweep_negate: bool,
+    sweep_shift: u8,
+    sweep_reload: bool,
+    sweep_divider: u8,
+}
+
+impl Pulse {
+    fn target(&self) -> u16 {
+        let delta = self.period >> self.sweep_shift;
+        if self.sweep_negate {
+            // Pulse 1 negates with ones' complement, pulse 2 with two's.
+            self.period
+                .saturating_sub(delta)
+                .saturating_sub(if self.second { 0 } else { 1 })
+        } else {
+            self.period + delta
+        }
+    }
+
+    fn muted(&self) -> bool {
+        self.period < 8 || self.target() > 0x7FF
+    }
+
+    fn output(&self) -> u8 {
+        if self.length == 0 || self.muted() || (DUTIES[self.duty as usize] << self.step) & 0x80 == 0
+        {
+            0
+        } else {
+            self.env.volume()
+        }
+    }
+
+    fn cycle_period(&self) -> u64 {
+        (self.period as u64 + 1) * 2
+    }
+
+    fn clock_sweep(&mut self) {
+        if self.sweep_divider == 0 && self.sweep_on && self.sweep_shift > 0 && !self.muted() {
+            self.period = self.target();
+        }
+        if self.sweep_divider == 0 || self.sweep_reload {
+            self.sweep_divider = self.sweep_period;
+            self.sweep_reload = false;
+        } else {
+            self.sweep_divider -= 1;
+        }
+    }
+
+    fn write(&mut self, reg: u16, v: u8) {
+        match reg & 3 {
+            0 => {
+                self.duty = v >> 6;
+                self.env.write(v);
+            }
+            1 => {
+                self.sweep_on = v & 0x80 != 0;
+                self.sweep_period = (v >> 4) & 7;
+                self.sweep_negate = v & 0x08 != 0;
+                self.sweep_shift = v & 7;
+                self.sweep_reload = true;
+            }
+            2 => self.period = (self.period & 0x700) | v as u16,
+            _ => {
+                self.period = (self.period & 0xFF) | ((v as u16 & 7) << 8);
+                if self.enabled {
+                    self.length = LENGTHS[(v >> 3) as usize];
+                }
+                self.step = 0;
+                self.env.start = true;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Triangle {
+    enabled: bool,
+    control: bool,
+    linear_reload_value: u8,
+    linear: u8,
+    linear_reload: bool,
+    length: u8,
+    period: u16,
+    timer: u64,
+    step: u8,
+}
+
+impl Triangle {
+    fn output(&self) -> u8 {
+        if self.step < 16 {
+            15 - self.step
+        } else {
+            self.step - 16
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.length > 0 && self.linear > 0
+    }
+
+    fn clock_linear(&mut self) {
+        if self.linear_reload {
+            self.linear = self.linear_reload_value;
+        } else if self.linear > 0 {
+            self.linear -= 1;
+        }
+        if !self.control {
+            self.linear_reload = false;
+        }
+    }
+}
+
+struct Noise {
+    enabled: bool,
+    env: Envelope,
+    length: u8,
+    mode: bool,
+    period: u16,
+    timer: u64,
+    lfsr: u16,
+}
+
+impl Noise {
+    fn output(&self) -> u8 {
+        if self.length == 0 || self.lfsr & 1 != 0 {
+            0
+        } else {
+            self.env.volume()
+        }
+    }
+
+    fn step(&mut self) {
+        let other = if self.mode { 6 } else { 1 };
+        let fb = (self.lfsr ^ (self.lfsr >> other)) & 1;
+        self.lfsr = (self.lfsr >> 1) | (fb << 14);
+    }
+}
+
+#[derive(Default)]
+struct Dmc {
+    irq_enabled: bool,
+    loop_: bool,
+    rate: u16,
+    timer: u64,
+    level: u8,
+    sample_addr: u16,
+    sample_len: u16,
+    addr: u16,
+    remaining: u16,
+    buffer: Option<u8>,
+    shift: u8,
+    bits: u8,
+    silent: bool,
+}
+
+impl Dmc {
+    fn restart(&mut self) {
+        self.addr = self.sample_addr;
+        self.remaining = self.sample_len;
+    }
+}
+
+pub struct Apu {
+    p1: Pulse,
+    p2: Pulse,
+    tri: Triangle,
+    noise: Noise,
+    dmc: Dmc,
+    five_step: bool,
+    irq_inhibit: bool,
+    /// Frame counter position, in CPU cycles since it was reset.
+    frame_pos: u64,
+    /// A $4017 write takes effect a few cycles later: (when, value).
+    pending_4017: Option<(u64, u8)>,
+    /// When the frame IRQ flag was set (CPU cycle), while it stays set.
+    frame_irq: Option<u64>,
+    /// When the DMC IRQ flag was set (CPU cycle), while it stays set.
+    dmc_irq: Option<u64>,
+    /// CPU cycles the APU has run to.
+    pub cycles: u64,
+    /// Cycles the CPU lost to DMC sample fetches, for the machine to add.
+    pub stall: u64,
+    sample_clock: u64,
+    acc: f64,
+    acc_n: u64,
+    hp90: (f32, f32),
+    hp440: (f32, f32),
+    /// Mono samples produced since the last [`Apu::take_samples`].
+    pub samples: Vec<f32>,
+    pulse_table: [f32; 31],
+    tnd_table: Vec<f32>,
+}
+
+impl Default for Apu {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Apu {
+    pub fn new() -> Self {
+        let pulse_table = std::array::from_fn(|n| {
+            if n == 0 {
+                0.0
+            } else {
+                95.52 / (8128.0 / n as f32 + 100.0)
+            }
+        });
+        let tnd_table = (0..203)
+            .map(|n| {
+                if n == 0 {
+                    0.0
+                } else {
+                    163.67 / (24329.0 / n as f32 + 100.0)
+                }
+            })
+            .collect();
+        Apu {
+            p1: Pulse::default(),
+            p2: Pulse {
+                second: true,
+                ..Pulse::default()
+            },
+            tri: Triangle::default(),
+            noise: Noise {
+                enabled: false,
+                env: Envelope::default(),
+                length: 0,
+                mode: false,
+                period: NOISE_PERIODS[0],
+                timer: 0,
+                lfsr: 1,
+            },
+            dmc: Dmc {
+                rate: DMC_RATES[0],
+                silent: true,
+                bits: 8,
+                ..Dmc::default()
+            },
+            five_step: false,
+            irq_inhibit: false,
+            frame_pos: 0,
+            pending_4017: None,
+            frame_irq: None,
+            dmc_irq: None,
+            cycles: 0,
+            stall: 0,
+            sample_clock: 0,
+            acc: 0.0,
+            acc_n: 0,
+            hp90: (0.0, 0.0),
+            hp440: (0.0, 0.0),
+            samples: Vec::with_capacity(1024),
+            pulse_table,
+            tnd_table,
+        }
+    }
+
+    /// Whether an IRQ could be raised without a register access, so the CPU
+    /// must keep the APU caught up to see it on time.
+    pub fn may_irq(&self) -> bool {
+        (!self.irq_inhibit && !self.five_step) || (self.dmc.irq_enabled && self.dmc.remaining > 0)
+    }
+
+    /// The CPU cycle of the next DMC sample fetch (which stalls the CPU), or
+    /// `u64::MAX` if none is coming.
+    pub fn next_fetch(&self) -> u64 {
+        let d = &self.dmc;
+        if d.remaining == 0 {
+            return u64::MAX;
+        }
+        // The fetch follows the output unit taking the buffer, when its bit count runs out.
+        self.cycles + d.timer.max(1) + (d.bits as u64 - 1) * d.rate as u64
+    }
+
+    /// No APU IRQ can be raised before this CPU cycle (a lower bound).
+    pub fn next_irq_bound(&self) -> u64 {
+        let mut t = u64::MAX;
+        if !self.irq_inhibit && !self.five_step {
+            // Set at 29828-29830; read-clears in that window can see it set again.
+            t = if self.frame_pos >= 29828 {
+                self.cycles
+            } else {
+                self.cycles + (29828 - self.frame_pos)
+            };
+            if let Some((at, _)) = self.pending_4017 {
+                t = t.min(at);
+            }
+        }
+        let d = &self.dmc;
+        if d.irq_enabled && d.remaining > 0 && !d.loop_ {
+            // The last byte cannot be fetched sooner than one output unit per byte.
+            let bytes = d.remaining as u64 - 1;
+            t = t.min(self.next_fetch().saturating_add(bytes * 8 * d.rate as u64));
+        }
+        t
+    }
+
+    /// When the APU's IRQ output went high (CPU cycle), if it is high.
+    pub fn irq_at(&self) -> Option<u64> {
+        match (self.frame_irq, self.dmc_irq) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    pub fn read_status(&mut self) -> u8 {
+        let v = (self.p1.length > 0) as u8
+            | ((self.p2.length > 0) as u8) << 1
+            | ((self.tri.length > 0) as u8) << 2
+            | ((self.noise.length > 0) as u8) << 3
+            | ((self.dmc.remaining > 0) as u8) << 4
+            | (self.frame_irq.is_some() as u8) << 6
+            | (self.dmc_irq.is_some() as u8) << 7;
+        self.frame_irq = None;
+        v
+    }
+
+    pub fn write(&mut self, addr: u16, v: u8, cart: &Cartridge) {
+        match addr {
+            0x4000..=0x4003 => self.p1.write(addr, v),
+            0x4004..=0x4007 => self.p2.write(addr, v),
+            0x4008 => {
+                self.tri.control = v & 0x80 != 0;
+                self.tri.linear_reload_value = v & 0x7F;
+            }
+            0x400A => self.tri.period = (self.tri.period & 0x700) | v as u16,
+            0x400B => {
+                self.tri.period = (self.tri.period & 0xFF) | ((v as u16 & 7) << 8);
+                if self.tri.enabled {
+                    self.tri.length = LENGTHS[(v >> 3) as usize];
+                }
+                self.tri.linear_reload = true;
+            }
+            0x400C => self.noise.env.write(v),
+            0x400E => {
+                self.noise.mode = v & 0x80 != 0;
+                self.noise.period = NOISE_PERIODS[(v & 0x0F) as usize];
+            }
+            0x400F => {
+                if self.noise.enabled {
+                    self.noise.length = LENGTHS[(v >> 3) as usize];
+                }
+                self.noise.env.start = true;
+            }
+            0x4010 => {
+                self.dmc.irq_enabled = v & 0x80 != 0;
+                self.dmc.loop_ = v & 0x40 != 0;
+                self.dmc.rate = DMC_RATES[(v & 0x0F) as usize];
+                if !self.dmc.irq_enabled {
+                    self.dmc_irq = None;
+                }
+            }
+            0x4011 => self.dmc.level = v & 0x7F,
+            0x4012 => self.dmc.sample_addr = 0xC000 | (v as u16) << 6,
+            0x4013 => self.dmc.sample_len = (v as u16) << 4 | 1,
+            0x4015 => {
+                self.p1.enabled = v & 1 != 0;
+                self.p2.enabled = v & 2 != 0;
+                self.tri.enabled = v & 4 != 0;
+                self.noise.enabled = v & 8 != 0;
+                if !self.p1.enabled {
+                    self.p1.length = 0;
+                }
+                if !self.p2.enabled {
+                    self.p2.length = 0;
+                }
+                if !self.tri.enabled {
+                    self.tri.length = 0;
+                }
+                if !self.noise.enabled {
+                    self.noise.length = 0;
+                }
+                self.dmc_irq = None;
+                if v & 0x10 == 0 {
+                    self.dmc.remaining = 0;
+                } else if self.dmc.remaining == 0 {
+                    self.dmc.restart();
+                    // An empty buffer is filled at once.
+                    self.dmc_fetch(cart);
+                }
+            }
+            0x4017 => {
+                // Takes effect 3 or 4 cycles later, depending on the cycle's parity.
+                let delay = if self.cycles & 1 == 0 { 3 } else { 4 };
+                self.pending_4017 = Some((self.cycles + delay, v));
+                self.irq_inhibit = v & 0x40 != 0;
+                if self.irq_inhibit {
+                    self.frame_irq = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn quarter_frame(&mut self) {
+        self.p1.env.clock();
+        self.p2.env.clock();
+        self.noise.env.clock();
+        self.tri.clock_linear();
+    }
+
+    fn half_frame(&mut self) {
+        for (len, halt) in [
+            (&mut self.p1.length, self.p1.env.loop_),
+            (&mut self.p2.length, self.p2.env.loop_),
+            (&mut self.tri.length, self.tri.control),
+            (&mut self.noise.length, self.noise.env.loop_),
+        ] {
+            if *len > 0 && !halt {
+                *len -= 1;
+            }
+        }
+        self.p1.clock_sweep();
+        self.p2.clock_sweep();
+    }
+
+    /// The frame counter's events: (position in CPU cycles since reset,
+    /// quarter frame, half frame, IRQ, end of sequence).
+    fn frame_events(&self) -> &'static [(u64, bool, bool, bool, bool)] {
+        if self.five_step {
+            &[
+                (7457, true, false, false, false),
+                (14913, true, true, false, false),
+                (22371, true, false, false, false),
+                (37281, true, true, false, false),
+                (37282, false, false, false, true),
+            ]
+        } else {
+            // The IRQ flag is set on three cycles in a row.
+            &[
+                (7457, true, false, false, false),
+                (14913, true, true, false, false),
+                (22371, true, false, false, false),
+                (29828, false, false, true, false),
+                (29829, true, true, true, false),
+                (29830, false, false, true, true),
+            ]
+        }
+    }
+
+    fn frame_step(&mut self) {
+        let Some(&(_, q, h, irq, end)) = self.frame_events().iter().find(|e| e.0 == self.frame_pos)
+        else {
+            return;
+        };
+        if q {
+            self.quarter_frame();
+        }
+        if h {
+            self.half_frame();
+        }
+        if irq && !self.irq_inhibit {
+            self.frame_irq.get_or_insert(self.cycles);
+        }
+        if end {
+            self.frame_pos = 0;
+        }
+    }
+
+    /// CPU cycles until the frame counter next does something.
+    fn to_frame_step(&self) -> u64 {
+        self.frame_events()
+            .iter()
+            .map(|e| e.0)
+            .filter(|&p| p > self.frame_pos)
+            .map(|p| p - self.frame_pos)
+            .min()
+            .unwrap_or(1)
+    }
+
+    fn dmc_clock(&mut self, cart: &Cartridge) {
+        let d = &mut self.dmc;
+        if !d.silent {
+            if d.shift & 1 != 0 {
+                if d.level <= 125 {
+                    d.level += 2;
+                }
+            } else if d.level >= 2 {
+                d.level -= 2;
+            }
+            d.shift >>= 1;
+        }
+        d.bits -= 1;
+        if d.bits == 0 {
+            d.bits = 8;
+            match d.buffer.take() {
+                Some(b) => {
+                    d.silent = false;
+                    d.shift = b;
+                }
+                None => d.silent = true,
+            }
+        }
+        self.dmc_fetch(cart);
+    }
+
+    /// Refill the DMC's sample buffer from memory when it is empty.
+    fn dmc_fetch(&mut self, cart: &Cartridge) {
+        let d = &mut self.dmc;
+        if d.buffer.is_some() || d.remaining == 0 {
+            return;
+        }
+        d.buffer = Some(cart.cpu_read(d.addr).unwrap_or(0));
+        self.stall += 4;
+        d.addr = if d.addr == 0xFFFF { 0x8000 } else { d.addr + 1 };
+        d.remaining -= 1;
+        if d.remaining == 0 {
+            if d.loop_ {
+                d.restart();
+            } else if d.irq_enabled && self.dmc_irq.is_none() {
+                self.dmc_irq = Some(self.cycles);
+            }
+        }
+    }
+
+    fn mix(&self) -> f32 {
+        let p = (self.p1.output() + self.p2.output()) as usize;
+        let tnd = 3 * self.tri.output() as usize
+            + 2 * self.noise.output() as usize
+            + self.dmc.level as usize;
+        self.pulse_table[p] + self.tnd_table[tnd]
+    }
+
+    /// Catch up to CPU cycle `to`.
+    pub fn run_to(&mut self, to: u64, cart: &Cartridge) {
+        while self.cycles < to {
+            if let Some((at, v)) = self.pending_4017
+                && at <= self.cycles
+            {
+                self.pending_4017 = None;
+                self.five_step = v & 0x80 != 0;
+                self.frame_pos = 0;
+                if self.five_step {
+                    self.quarter_frame();
+                    self.half_frame();
+                }
+            }
+            // Cycles until something changes.
+            let mut n = to - self.cycles;
+            n = n.min(self.to_frame_step());
+            if let Some((at, _)) = self.pending_4017 {
+                n = n.min(at - self.cycles);
+            }
+            n = n.min(self.p1.timer.max(1)).min(self.p2.timer.max(1));
+            if self.tri.running() && self.tri.period >= 2 {
+                n = n.min(self.tri.timer.max(1));
+            }
+            n = n.min(self.noise.timer.max(1)).min(self.dmc.timer.max(1));
+            let to_sample = (CPU_HZ - self.sample_clock).div_ceil(SAMPLE_RATE as u64);
+            n = n.min(to_sample.max(1));
+
+            self.acc += self.mix() as f64 * n as f64;
+            self.acc_n += n;
+            self.cycles += n;
+            self.frame_pos += n;
+
+            for p in [&mut self.p1, &mut self.p2] {
+                if p.timer <= n {
+                    p.timer = p.cycle_period();
+                    p.step = (p.step + 1) & 7;
+                } else {
+                    p.timer -= n;
+                }
+            }
+            if self.tri.timer <= n {
+                self.tri.timer = self.tri.period as u64 + 1;
+                if self.tri.running() && self.tri.period >= 2 {
+                    self.tri.step = (self.tri.step + 1) & 31;
+                }
+            } else {
+                self.tri.timer -= n;
+            }
+            if self.noise.timer <= n {
+                self.noise.timer = self.noise.period as u64;
+                self.noise.step();
+            } else {
+                self.noise.timer -= n;
+            }
+            if self.dmc.timer <= n {
+                self.dmc.timer = self.dmc.rate as u64;
+                self.dmc_clock(cart);
+            } else {
+                self.dmc.timer -= n;
+            }
+            self.frame_step();
+
+            self.sample_clock += n * SAMPLE_RATE as u64;
+            if self.sample_clock >= CPU_HZ {
+                self.sample_clock -= CPU_HZ;
+                let s = (self.acc / self.acc_n as f64) as f32;
+                self.acc = 0.0;
+                self.acc_n = 0;
+                // The console's output stage: high-pass filters at 90 Hz and 440 Hz.
+                let hp = |state: &mut (f32, f32), x: f32, k: f32| {
+                    let y = k * (state.1 + x - state.0);
+                    *state = (x, y);
+                    y
+                };
+                let a = hp(&mut self.hp90, s, 0.988_35);
+                let b = hp(&mut self.hp440, a, 0.945_03);
+                self.samples.push(b);
+            }
+        }
+    }
+
+    pub fn take_samples(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.samples)
+    }
+}

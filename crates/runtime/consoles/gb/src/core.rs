@@ -1,0 +1,242 @@
+//! [`GameCore`] for the Game Boy.
+
+use crate::machine::{BUTTONS, GameBoy, Model};
+use crate::mbc::CYCLES_PER_SECOND;
+use crate::ppu::{FRAME_CYCLES, HEIGHT, WIDTH};
+use crate::rec::{Compiled, RunFn};
+use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::{CpuState, GameCore, Loc, Runtime};
+use std::collections::HashSet;
+
+pub struct GbCore {
+    rom: &'static [u8],
+    title: String,
+    gb: GameBoy,
+    /// Compiled code; without it the interpreter runs everything.
+    compiled: Option<Compiled>,
+    /// Save slot 1, the clock's state, as last handed to the host; the host
+    /// may write into it to restore a saved clock.
+    rtc_slot: Vec<u8>,
+    rtc_handed: Vec<u8>,
+    /// Vibration strength over the last frame.
+    rumble: f32,
+}
+
+/// Save slot holding the cartridge clock's state.
+const RTC_SLOT: u32 = 1;
+
+impl GbCore {
+    /// Start `rom` on the model its header asks for: a Game Boy Color for
+    /// colour games, a Game Boy for the rest.
+    pub fn new(rom: &'static [u8], title: Option<String>) -> Result<Self, String> {
+        let gb = GameBoy::new(rom).map_err(|e| e.to_string())?;
+        let title = title.unwrap_or_else(|| gb.header.title.clone());
+        Ok(GbCore {
+            rom,
+            title,
+            gb,
+            compiled: None,
+            rtc_slot: Vec::new(),
+            rtc_handed: Vec::new(),
+            rumble: 0.0,
+        })
+    }
+
+    /// Run compiled code instead of the interpreter. Code that was not
+    /// compiled still runs, through the interpreter, which records where.
+    pub fn with_program(mut self, run: RunFn) -> Self {
+        self.compiled = Some(Compiled::new(run, &self.gb.cpu));
+        self.gb.cpu.trace = Some(HashSet::new());
+        self
+    }
+
+    /// Take in a clock state the host wrote into save slot 1.
+    fn import_rtc(&mut self) {
+        if self.rtc_slot != self.rtc_handed {
+            if let Some(r) = crate::mbc::Rtc::from_bytes(&self.rtc_slot) {
+                self.gb.machine.cart.rtc = Some(r);
+            }
+            self.rtc_handed = self.rtc_slot.clone();
+        }
+    }
+}
+
+impl GameCore for GbCore {
+    fn info(&self) -> GameInfo {
+        let ram = &self.gb.machine.cart.ram;
+        GameInfo {
+            console: "gb",
+            model: match self.gb.model {
+                Model::Dmg => "dmg",
+                Model::Cgb => "cgb",
+            },
+            title: self.title.clone(),
+            video: VideoInfo {
+                width: WIDTH as u32,
+                height: HEIGHT as u32,
+                fps: CYCLES_PER_SECOND as f64 / FRAME_CYCLES as f64,
+            },
+            audio: AudioInfo {
+                sample_rate: crate::apu::SAMPLE_RATE,
+                channels: 2,
+            },
+            ports: vec![PortInfo {
+                device: "gamepad",
+                buttons: BUTTONS.to_vec(),
+                axes: vec![],
+            }],
+            saves: {
+                let mut v = Vec::new();
+                if !ram.is_empty() {
+                    v.push(SaveInfo {
+                        slot: 0,
+                        kind: "cart_ram",
+                        size: ram.len() as u32,
+                        battery: self.gb.machine.cart.has_battery(),
+                    });
+                }
+                if self.gb.machine.cart.rtc.is_some() {
+                    v.push(SaveInfo {
+                        slot: RTC_SLOT,
+                        kind: "rtc",
+                        size: crate::mbc::RTC_STATE_SIZE as u32,
+                        battery: true,
+                    });
+                }
+                v
+            },
+        }
+    }
+
+    fn reset(&mut self) {
+        self.import_rtc();
+        let ram = std::mem::take(&mut self.gb.machine.cart.ram);
+        let rtc = self.gb.machine.cart.rtc.take();
+        let misses = self.gb.cpu.trace.take();
+        self.gb = GameBoy::new(self.rom).expect("ROM parsed before");
+        self.gb.cpu.trace = misses;
+        if self.gb.machine.cart.ram.len() == ram.len() {
+            self.gb.machine.cart.ram = ram;
+        }
+        // The clock is on the cartridge: it keeps running through a reset.
+        self.gb.machine.cart.rtc = rtc;
+        self.compiled = self.compiled.take().map(|c| c.restart(&self.gb.cpu));
+    }
+
+    fn run_frame(&mut self) -> Result<(), String> {
+        self.import_rtc();
+        self.gb.machine.cart.rumble_cycles = 0;
+        let r = match &mut self.compiled {
+            Some(c) => c.run_frame(&mut self.gb).map_err(|e| e.to_string()),
+            None => self.gb.run_frame().map_err(|e| e.to_string()),
+        };
+        // Counted at the base clock rate, whatever the CPU speed.
+        self.rumble =
+            (self.gb.machine.cart.rumble_cycles as f32 / crate::ppu::FRAME_CYCLES as f32).min(1.0);
+        r
+    }
+
+    fn video(&self) -> (&[u8], u32, u32) {
+        (self.gb.framebuffer(), WIDTH as u32, HEIGHT as u32)
+    }
+
+    fn audio(&self) -> &[f32] {
+        self.gb.audio()
+    }
+
+    fn set_buttons(&mut self, port: u32, mask: u32) {
+        if port == 0 {
+            self.gb.set_buttons(mask as u8);
+        }
+    }
+
+    fn set_axis(&mut self, _port: u32, _axis: u32, _value: i32) {}
+
+    fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
+        if slot == RTC_SLOT {
+            self.import_rtc();
+            let rtc = self.gb.machine.cart.rtc.as_ref()?;
+            self.rtc_slot = rtc.to_bytes().to_vec();
+            self.rtc_handed = self.rtc_slot.clone();
+            return Some(self.rtc_slot.as_mut_slice());
+        }
+        let ram = &mut self.gb.machine.cart.ram;
+        (slot == 0 && !ram.is_empty()).then_some(ram.as_mut_slice())
+    }
+
+    fn take_save_dirty(&mut self, slot: u32) -> bool {
+        let cart = &mut self.gb.machine.cart;
+        match slot {
+            0 => {
+                let dirty = cart.ram_dirty();
+                cart.clear_dirty();
+                // The clock is saved along with the game.
+                if dirty && let Some(rtc) = &mut cart.rtc {
+                    rtc.dirty = true;
+                }
+                dirty
+            }
+            RTC_SLOT => cart
+                .rtc
+                .as_mut()
+                .is_some_and(|r| std::mem::take(&mut r.dirty)),
+            _ => false,
+        }
+    }
+
+    fn set_time(&mut self, unix_seconds: f64) {
+        self.import_rtc();
+        if let Some(rtc) = &mut self.gb.machine.cart.rtc {
+            rtc.catch_up(unix_seconds.max(0.0) as u64);
+        }
+    }
+
+    fn rumble(&self, port: u32) -> f32 {
+        if port == 0 { self.rumble } else { 0.0 }
+    }
+
+    fn misses(&self) -> Vec<Loc> {
+        hoist_core::loc::sorted(self.gb.cpu.trace.as_ref())
+    }
+
+    fn cpu_state(&self) -> CpuState {
+        // The first 14 registers are the CPU's; the rest are the
+        // interpreter's bookkeeping.
+        match &self.compiled {
+            Some(c) => CpuState {
+                pc: c.pc as u32,
+                halted: c.halted,
+                cycles: c.cycles,
+                regs: c.regs[..14].to_vec(),
+            },
+            None => {
+                let cpu = &self.gb.cpu;
+                CpuState {
+                    pc: cpu.pc as u32,
+                    halted: cpu.halted,
+                    cycles: cpu.cycles,
+                    regs: cpu.regs.values()[..14].to_vec(),
+                }
+            }
+        }
+    }
+}
+
+/// The Game Boy runtime, as a game module starts it.
+pub struct GbRuntime;
+
+impl Runtime for GbRuntime {
+    type Program = RunFn;
+
+    fn create(
+        rom: &'static [u8],
+        title: Option<String>,
+        program: Option<RunFn>,
+    ) -> Result<Box<dyn GameCore>, String> {
+        let core = GbCore::new(rom, title)?;
+        Ok(Box::new(match program {
+            Some(run) => core.with_program(run),
+            None => core,
+        }))
+    }
+}

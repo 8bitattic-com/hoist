@@ -1,0 +1,282 @@
+//! Console-agnostic code generation: hoist IR to Rust source.
+//!
+//! The generator writes Rust rather than WASM directly. The Rust compiler (LLVM)
+//! then does register allocation, constant folding, dead flag elimination
+//! and the rest, and the same source can be built natively to test it
+//! against the interpreter.
+//!
+//! This crate knows the IR, and code discovery's description of code copied
+//! to RAM, but no console. [`emit_ops`] turns one instruction's ops
+//! into Rust; [`regions`] lays a whole program out as region functions.
+//! Guest register `n` is the local `r{n}`. A console supplies a [`Target`]
+//! that says how memory is accessed, and a [`regions::Space`] for what its
+//! CPU needs at instruction boundaries.
+
+pub mod regions;
+
+use hoist_ir::{BinOp, Inst, Op, Reg, RegInfo, Temp};
+use std::fmt::{self, Write};
+
+/// A value in generated code: a constant known at build time, or a Rust expression of type `u32`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Val {
+    Const(u32),
+    Expr(String),
+}
+
+impl Val {
+    pub fn konst(&self) -> Option<u32> {
+        match self {
+            Val::Const(v) => Some(*v),
+            Val::Expr(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for Val {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Val::Const(v) if *v < 10 => write!(f, "{v}u32"),
+            Val::Const(v) => write!(f, "{v:#x}u32"),
+            Val::Expr(e) => f.write_str(e),
+        }
+    }
+}
+
+/// How the console's generated code reaches memory.
+pub trait Target {
+    /// A `u32` expression that loads the byte at `addr`.
+    fn load(&self, addr: &Val) -> String;
+    /// A statement (without `;`) that stores `value` to `addr`.
+    fn store(&self, addr: &Val, value: &Val) -> String;
+}
+
+/// The Rust code for one instruction's ops, plus how to refer to its temporaries afterwards.
+pub struct Emitted {
+    pub code: String,
+    vals: Vec<Option<Val>>,
+}
+
+impl Emitted {
+    /// The value of a temporary after the ops ran (for the exit's target or condition).
+    pub fn val(&self, t: Temp) -> Val {
+        self.vals[t.0 as usize]
+            .clone()
+            .unwrap_or_else(|| Val::Expr(temp_name(t)))
+    }
+}
+
+fn temp_name(t: Temp) -> String {
+    format!("t{}", t.0)
+}
+
+/// The local a region keeps guest register `reg` in.
+pub fn reg_name(reg: Reg) -> String {
+    format!("r{}", reg.0)
+}
+
+/// How often each temporary is assigned, and whether only at the top level.
+fn count_defs(ops: &[Op], depth: u32, defs: &mut [(u32, bool)]) {
+    for op in ops {
+        let dst = match op {
+            Op::Const { dst, .. }
+            | Op::Get { dst, .. }
+            | Op::Load { dst, .. }
+            | Op::Bin { dst, .. }
+            | Op::Select { dst, .. } => Some(*dst),
+            Op::If { ops, .. } => {
+                count_defs(ops, depth + 1, defs);
+                None
+            }
+            Op::Set { .. } | Op::Store { .. } => None,
+        };
+        if let Some(d) = dst {
+            let e = &mut defs[d.0 as usize];
+            e.0 += 1;
+            if depth > 0 {
+                e.1 = false;
+            }
+        }
+    }
+}
+
+fn bin_expr(op: BinOp, a: &Val, b: &Val) -> Val {
+    if let (Some(x), Some(y)) = (a.konst(), b.konst()) {
+        return Val::Const(op.eval(x, y));
+    }
+    let e = match op {
+        BinOp::Add => format!("{a}.wrapping_add({b})"),
+        BinOp::Sub => format!("{a}.wrapping_sub({b})"),
+        BinOp::And => format!("({a} & {b})"),
+        BinOp::Or => format!("({a} | {b})"),
+        BinOp::Xor => format!("({a} ^ {b})"),
+        BinOp::Shl => match b.konst() {
+            Some(k) if k < 32 => format!("({a} << {k})"),
+            Some(_) => return Val::Const(0),
+            None => format!("{a}.checked_shl({b}).unwrap_or(0)"),
+        },
+        BinOp::Shr => match b.konst() {
+            Some(k) if k < 32 => format!("({a} >> {k})"),
+            Some(_) => return Val::Const(0),
+            None => format!("{a}.checked_shr({b}).unwrap_or(0)"),
+        },
+        BinOp::Eq => format!("(({a}) == ({b})) as u32"),
+        BinOp::LtU => format!("(({a}) < ({b})) as u32"),
+        BinOp::GtU => format!("(({a}) > ({b})) as u32"),
+    };
+    Val::Expr(e)
+}
+
+struct Gen<'t> {
+    target: &'t dyn Target,
+    registers: &'t [RegInfo],
+    defs: Vec<(u32, bool)>,
+    vals: Vec<Option<Val>>,
+    out: String,
+}
+
+impl Gen<'_> {
+    fn val(&self, t: Temp) -> Val {
+        self.vals[t.0 as usize]
+            .clone()
+            .unwrap_or_else(|| Val::Expr(temp_name(t)))
+    }
+
+    /// Whether `t` is assigned once, outside any `If`: it can be a `let` or a constant.
+    fn single(&self, t: Temp) -> bool {
+        let (n, top) = self.defs[t.0 as usize];
+        n == 1 && top
+    }
+
+    fn define(&mut self, indent: &str, dst: Temp, v: Val) {
+        if self.single(dst) {
+            match v {
+                Val::Const(_) => self.vals[dst.0 as usize] = Some(v),
+                Val::Expr(e) => {
+                    let _ = writeln!(self.out, "{indent}let {}: u32 = {e};", temp_name(dst));
+                }
+            }
+        } else {
+            let _ = writeln!(self.out, "{indent}{} = {v};", temp_name(dst));
+        }
+    }
+
+    fn ops(&mut self, ops: &[Op], indent: &str) {
+        for op in ops {
+            match op {
+                Op::Const { dst, value } => self.define(indent, *dst, Val::Const(*value)),
+                Op::Get { dst, reg } => {
+                    self.define(indent, *dst, Val::Expr(reg_name(*reg)));
+                }
+                Op::Set { reg, src } => {
+                    let mask = self.registers[reg.0 as usize].mask();
+                    let place = reg_name(*reg);
+                    let v = match self.val(*src) {
+                        Val::Const(c) => Val::Const(c & mask).to_string(),
+                        e if mask == u32::MAX => e.to_string(),
+                        e => format!("{e} & {mask:#x}"),
+                    };
+                    let _ = writeln!(self.out, "{indent}{place} = {v};");
+                }
+                Op::Load { dst, addr } => {
+                    let e = self.target.load(&self.val(*addr));
+                    self.define(indent, *dst, Val::Expr(e));
+                }
+                Op::Store { addr, src } => {
+                    let s = self.target.store(&self.val(*addr), &self.val(*src));
+                    let _ = writeln!(self.out, "{indent}{s};");
+                }
+                Op::Bin { dst, op, a, b } => {
+                    let v = bin_expr(*op, &self.val(*a), &self.val(*b));
+                    self.define(indent, *dst, v);
+                }
+                Op::Select { dst, cond, a, b } => {
+                    let v = match self.val(*cond).konst() {
+                        Some(0) => self.val(*b),
+                        Some(_) => self.val(*a),
+                        None => Val::Expr(format!(
+                            "if {} != 0 {{ {} }} else {{ {} }}",
+                            self.val(*cond),
+                            self.val(*a),
+                            self.val(*b)
+                        )),
+                    };
+                    self.define(indent, *dst, v);
+                }
+                Op::If { cond, ops } => match self.val(*cond).konst() {
+                    Some(0) => {}
+                    Some(_) => self.ops(ops, indent),
+                    None => {
+                        let _ = writeln!(self.out, "{indent}if {} != 0 {{", self.val(*cond));
+                        let inner = format!("{indent}    ");
+                        self.ops(ops, &inner);
+                        let _ = writeln!(self.out, "{indent}}}");
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Emit the ops of one instruction as Rust statements. `registers` is the
+/// CPU's register file, whose widths mask register writes.
+pub fn emit_ops(inst: &Inst, target: &dyn Target, registers: &[RegInfo], indent: &str) -> Emitted {
+    let n = inst.temps as usize;
+    let mut defs = vec![(0u32, true); n];
+    count_defs(&inst.ops, 0, &mut defs);
+    let mut g = Gen {
+        target,
+        registers,
+        defs,
+        vals: vec![None; n],
+        out: String::new(),
+    };
+    // Temporaries assigned inside an `If` (or more than once) are plain mutable locals.
+    let multi: Vec<String> = (0..n)
+        .filter(|&i| g.defs[i].0 > 0 && !(g.defs[i].0 == 1 && g.defs[i].1))
+        .map(|i| format!("let mut {}: u32 = 0;", temp_name(Temp(i as u16))))
+        .collect();
+    if !multi.is_empty() {
+        let _ = writeln!(g.out, "{indent}{}", multi.join(" "));
+    }
+    g.ops(&inst.ops, indent);
+    Emitted {
+        code: g.out,
+        vals: g.vals,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hoist_ir::{Builder, Exit};
+
+    struct T;
+    impl Target for T {
+        fn load(&self, addr: &Val) -> String {
+            format!("rd({addr})")
+        }
+        fn store(&self, addr: &Val, value: &Val) -> String {
+            format!("wr({addr}, {value})")
+        }
+    }
+
+    #[test]
+    fn folds_constants() {
+        let mut b = Builder::new();
+        let x = b.konst(2);
+        let y = b.add_k(x, 3);
+        let v = b.load(y);
+        let a = b.get(Reg(0));
+        let s = b.add(a, v);
+        b.set(Reg(0), s);
+        let inst = b.finish(0, 1, 4, "t".into(), Exit::Next);
+        let e = emit_ops(&inst, &T, &[RegInfo { bits: 8 }], "");
+        assert!(e.code.contains("rd(5u32)"), "{}", e.code);
+        assert!(
+            e.code.contains("r0 = ") && e.code.contains("& 0xff"),
+            "{}",
+            e.code
+        );
+    }
+}

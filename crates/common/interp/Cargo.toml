@@ -1,0 +1,10 @@
+[package]
+name = "hoist-interp"
+description = "Generic interpreter for hoist IR: fallback path and reference for testing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hoist-ir.workspace = true

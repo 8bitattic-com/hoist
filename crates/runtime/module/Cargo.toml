@@ -1,0 +1,21 @@
+[package]
+name = "hoist-module"
+description = "A game module: one game plus its console runtime, behind the fixed hoist_* WASM exports."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# One feature per console, named by its id: it links the runtime the
+# generated program names. `hoist build` turns on the game's.
+[features]
+gb = ["dep:hoist-gb"]
+nes = ["dep:hoist-nes"]
+
+[dependencies]
+hoist-core.workspace = true
+hoist-gb = { workspace = true, optional = true }
+hoist-nes = { workspace = true, optional = true }

@@ -1,0 +1,28 @@
+:root { color-scheme: dark; font-family: system-ui, sans-serif; background: #111; color: #ddd; }
+body { margin: 0; display: flex; justify-content: center; }
+main { width: min(48rem, 100% - 2rem); padding: 1.5rem 0; font-size: .9rem; }
+
+header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1rem; }
+h1 { font-size: 1.1rem; margin: 0; font-weight: 600; }
+
+.button { cursor: pointer; border: 1px solid #555; border-radius: .4rem; padding: .4rem .8rem; }
+.button:hover { border-color: #888; }
+.button input { display: none; }
+
+canvas { display: block; width: 100%; aspect-ratio: 160 / 144; image-rendering: pixelated; background: #000; }
+canvas:fullscreen { object-fit: contain; }
+
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1.2rem; margin-top: .8rem; }
+.speed { display: flex; flex: 1; align-items: center; gap: .6rem; }
+.speed input { flex: 1; max-width: 16rem; }
+
+.status { opacity: .7; }
+.issues { border: 1px solid #6b5a2e; border-radius: .4rem; padding: .2rem 1rem .8rem; margin: 1rem 0; }
+.issues h2 { font-size: 1rem; color: #e8b960; }
+.issues h3 { font-size: .9rem; margin: .8rem 0 .3rem; }
+.issues ul { padding-left: 1.2rem; margin: .4rem 0; font-family: ui-monospace, monospace; font-size: .8rem; }
+button.button { background: none; color: inherit; font: inherit; }
+details { opacity: .8; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: .3rem 1rem; }
+dt { font-weight: 600; }
+dd { margin: 0; }

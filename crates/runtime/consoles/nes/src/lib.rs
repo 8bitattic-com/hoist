@@ -1,0 +1,22 @@
+//! The NES / Famicom (NTSC) runtime every NES module embeds. The console's
+//! part of the build is `hoist-nes-build`.
+//!
+//! - [`cart`]: iNES cartridges and mappers.
+//! - [`ppu`]: the picture chip, and [`palette`], its colours as RGB.
+//! - [`apu`]: the sound chip.
+//! - [`machine`]: memory map, controllers, OAM DMA and [`Nes`], which ties
+//!   them to the 6502 (lifted by `hoist-isa-6502`).
+//! - [`core`]: the [`GameCore`](hoist_core::GameCore) every module exposes,
+//!   and [`NesRuntime`], which starts it.
+//! - [`rec`]: the runtime and dispatcher for compiled game code.
+
+pub mod apu;
+pub mod cart;
+pub mod core;
+pub mod machine;
+pub mod palette;
+pub mod ppu;
+pub mod rec;
+
+pub use crate::core::NesRuntime;
+pub use machine::Nes;

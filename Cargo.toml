@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/common/util",
+    "crates/common/core",
+    "crates/common/ir",
+    "crates/common/interp",
+    "crates/common/isa/sm83",
+    "crates/common/isa/6502",
+    "crates/runtime/consoles/gb",
+    "crates/runtime/consoles/nes",
+    "crates/runtime/module",
+    "crates/build/discovery",
+    "crates/build/codegen",
+    "crates/build/toolchain",
+    "crates/build/consoles/gb",
+    "crates/build/consoles/nes",
+    "crates/build/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+hoist-core = { path = "crates/common/core" }
+hoist-util = { path = "crates/common/util" }
+hoist-ir = { path = "crates/common/ir" }
+hoist-interp = { path = "crates/common/interp" }
+hoist-discovery = { path = "crates/build/discovery" }
+hoist-codegen = { path = "crates/build/codegen" }
+hoist-toolchain = { path = "crates/build/toolchain" }
+hoist-isa-sm83 = { path = "crates/common/isa/sm83" }
+hoist-isa-6502 = { path = "crates/common/isa/6502" }
+hoist-gb = { path = "crates/runtime/consoles/gb" }
+hoist-nes = { path = "crates/runtime/consoles/nes" }
+hoist-gb-build = { path = "crates/build/consoles/gb" }
+hoist-nes-build = { path = "crates/build/consoles/nes" }
+
+[profile.release]
+opt-level = 3
+lto = true

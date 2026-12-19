@@ -1,0 +1,17 @@
+[package]
+name = "hoist-gb"
+description = "Game Boy / Game Boy Color: the runtime every Game Boy module embeds."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hoist-core.workspace = true
+hoist-ir.workspace = true
+hoist-interp.workspace = true
+hoist-isa-sm83.workspace = true
+
+[dev-dependencies]
+png = "0.18"
+

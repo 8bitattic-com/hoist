@@ -1,0 +1,302 @@
+// The test host page: opens a game module and runs it.
+
+const $ = (id) => document.getElementById(id);
+const showStatus = (msg) => { $("status").textContent = msg; };
+
+// The speed slider picks a multiple of normal speed; holding Tab runs as
+// fast as possible.
+const SPEEDS = [1, 2, 4, 8, 16, Infinity];
+const speedLabel = (s) => (s === Infinity ? "Max" : `${s}x`);
+const sliderSpeed = () => SPEEDS[+$("speed").value];
+
+// One running module.
+class Session {
+  static async start(bytes) {
+    const game = await GameModule.load(bytes);
+    const audio = new AudioOut(game.info.audio.sample_rate, game.info.audio.channels);
+    return new Session(game, audio);
+  }
+
+  constructor(game, audio) {
+    const { info } = game;
+    this.game = game;
+    this.audio = audio;
+    this.saves = new Saves(game);
+    this.saves.restore();
+    game.init();
+
+    document.title = info.title;
+    $("title").textContent = `${info.title} (${info.console}/${info.model})`;
+    this.canvas = $("screen");
+    this.canvas.width = info.video.width;
+    this.canvas.height = info.video.height;
+    this.canvas.style.aspectRatio = `${info.video.width} / ${info.video.height}`;
+    this.ctx = this.canvas.getContext("2d");
+
+    this.controls = new Controls(info.ports[0]?.buttons ?? []);
+    // Play is always recorded, from power-on, so a problem can be replayed
+    // by the next build. The recording is only kept if one happens.
+    this.recording = new Recording(info, this.startingSave());
+    this.replay = null;
+    this.issues = new Issues(info);
+    // This session's misses that were already downloaded or cleared.
+    this.handedOver = new Set();
+    this.showIssues();
+    this.paused = false;
+    this.turbo = false;
+    this.rumbling = false;
+
+    // Frame pacing: run frames at the module's rate, independent of the
+    // display's refresh rate.
+    this.frameMs = 1000 / info.video.fps;
+    this.running = true;
+    this.last = performance.now();
+    this.owed = 0;
+    this.frames = 0;
+    this.reportAt = this.last;
+    showStatus("Running. Click or press a key to enable sound.");
+    requestAnimationFrame(this.tick);
+  }
+
+  stop() {
+    this.running = false;
+    this.saves.persist();
+    this.audio.close();
+  }
+
+  tick = (now) => {
+    if (!this.running) return;
+    const speed = this.turbo ? Infinity : sliderSpeed();
+    this.owed += Math.min(now - this.last, 100) * (speed === Infinity ? 1e6 : speed);
+    this.last = now;
+    // Leave some of each display frame for drawing and the browser.
+    const deadline = now + 12;
+    let ran = false;
+    try {
+      if (this.replay) ran = this.runReplay(deadline);
+      while (!this.replay && !this.paused && this.owed >= this.frameMs) {
+        if (ran && performance.now() > deadline) { this.owed = 0; break; }
+        this.owed -= this.frameMs;
+        this.step(speed === 1);
+        ran = true;
+        this.frames++;
+      }
+    } catch (err) {
+      this.running = false;
+      this.saves.persist();
+      const where = this.replay ? ` during replay at frame ${this.replay.frame - 1}` : "";
+      this.checkMisses();
+      this.keepRecording("error", err.message);
+      showStatus(`Stopped${where}: ${err.message}. The recording up to here is kept below.`);
+      return;
+    }
+    if (ran) this.draw();
+    if (now - this.reportAt > 1000) this.report(now, speed);
+    requestAnimationFrame(this.tick);
+  };
+
+  step(sound) {
+    const mask = this.controls.mask();
+    this.recording.push(mask);
+    this.game.runFrame(mask);
+    if (sound) {
+      // Sound is muted when running faster than normal.
+      const pcm = this.game.audio();
+      if (pcm) this.audio.play(pcm);
+    }
+  }
+
+  // Replays as many frames as fit before the deadline, at any speed.
+  runReplay(deadline) {
+    const { replay } = this;
+    let ran = false;
+    while (!replay.done && performance.now() < deadline) {
+      this.game.runFrame(replay.mask());
+      ran = true;
+    }
+    const { doc } = replay;
+    if (replay.done) {
+      this.recording = Recording.after(replay);
+      this.replay = null;
+      this.owed = 0;
+      showStatus(`Replayed ${doc.frames} frames. Play on from here.`);
+    } else {
+      const other = doc.title === this.game.info.title ? "" : ` (recorded on ${doc.title})`;
+      showStatus(`Replaying${other}: frame ${replay.frame} of ${doc.frames}.`);
+    }
+    return ran;
+  }
+
+  draw() {
+    const strength = this.game.rumble();
+    if (strength > 0 || this.rumbling) {
+      this.rumbling = strength > 0;
+      rumble(strength);
+    }
+    const image = this.game.video();
+    if (this.canvas.width !== image.width || this.canvas.height !== image.height) {
+      this.canvas.width = image.width;
+      this.canvas.height = image.height;
+    }
+    this.ctx.putImageData(image, 0, 0);
+  }
+
+  // Once a second: show progress, store changed saves and note misses.
+  report(now, speed) {
+    if (!this.replay && !this.paused) {
+      showStatus(`Running at ${this.frames} fps${speed === 1 ? "" : ` (${speedLabel(speed)})`}.`);
+    }
+    this.frames = 0;
+    this.reportAt = now;
+    this.saves.persist();
+    if (!this.replay) this.checkMisses();
+  }
+
+  // Save slot 0 as the game starts, for the recording.
+  startingSave() {
+    const slot = this.saves.slots[0];
+    const save = slot === undefined ? null : this.game.save(slot);
+    return save && base64.encode(save);
+  }
+
+  // Notes code the module ran through its interpreter. Code in ROM only
+  // needs its address; code in RAM needs a replay for the build to compile
+  // it, so the session's recording is kept.
+  checkMisses() {
+    const doc = this.game.misses();
+    if (!doc) return;
+    const added = this.issues.noteMisses(doc.locations.filter((l) => !this.handedOver.has(l)));
+    const ram = added.filter((l) => l.startsWith(RAM_SPACE)).map((l) => l.slice(RAM_SPACE.length));
+    if (ram.length) this.keepRecording("ram", `code in RAM at ${ram.join(" ")} was not compiled`);
+    else if (added.length) this.showIssues();
+  }
+
+  // Empties the list once its files are downloaded (or thrown away). The
+  // module still reports the misses this session already had: leave those
+  // out, so only new ones come back.
+  handOver() {
+    this.issues.clear();
+    this.handedOver = new Set(this.game.misses()?.locations ?? []);
+    this.showIssues();
+  }
+
+  // Keeps the session's recording up to now, noting what happened.
+  keepRecording(kind, detail) {
+    if (this.replay) {
+      // A problem during a replay: keep the replay, cut where it got to.
+      this.recording = Recording.upTo(this.replay);
+      this.replay = null;
+    }
+    this.recording.issues.push({ frame: this.recording.frames, kind, detail });
+    this.issues.keep(this.recording);
+    this.showIssues();
+  }
+
+  // Lists the files for the next build, and the errors found.
+  showIssues() {
+    const { issues } = this;
+    try {
+      issues.persist();
+    } catch {
+      showStatus("Browser storage is full: download the files below now.");
+    }
+    $("issues").hidden = issues.empty;
+    const files = [];
+    if (issues.misses.size) {
+      const ram = [...issues.misses].filter((l) => l.startsWith(RAM_SPACE)).length;
+      files.push(`${issues.missesName()}.json: ${issues.misses.size} instructions not compiled (${ram} in RAM)`);
+    }
+    for (const { name, doc } of issues.recordings) {
+      const what = doc.issues.map((x) => x.kind === "error" ? "error" : "code in RAM").join(", ");
+      files.push(`${name}.json: recording of ${doc.frames} frames, up to ${what}`);
+    }
+    const errors = issues.errors().map((x) => `${x.name}, frame ${x.frame}: ${x.detail}`);
+    const fill = (id, lines) => $(id).replaceChildren(...lines.map((t) => {
+      const li = document.createElement("li");
+      li.textContent = t;
+      return li;
+    }));
+    fill("issueFiles", files);
+    fill("issueErrors", errors);
+    $("issueErrorsBlock").hidden = errors.length === 0;
+  }
+
+  key(e, down) {
+    if (e.code === "Tab") {
+      e.preventDefault();
+      this.turbo = down;
+    } else if (down && e.code === "KeyP") {
+      if (e.repeat) return;
+      this.paused = !this.paused;
+      showStatus(this.paused ? "Paused." : "");
+    } else if (this.controls.key(e.code, down)) {
+      e.preventDefault();
+    }
+  }
+
+  // Runs a recording from power-on at full speed, then carries on recording
+  // from where it ends.
+  async openReplay(file) {
+    if (!this.running) {
+      showStatus("The game has stopped. Open the module again to replay.");
+      return;
+    }
+    let replay;
+    try {
+      replay = new Replay(this.game.info, await file.text());
+    } catch (err) {
+      showStatus(`Cannot replay ${file.name}: ${err.message}.`);
+      return;
+    }
+    const slot = this.saves.slots[0];
+    if (replay.doc.save && slot !== undefined) this.game.loadSave(slot, base64.decode(replay.doc.save));
+    this.game.reset();
+    this.recording = null;
+    this.replay = replay;
+  }
+}
+
+let session = null;
+
+// Picks a file from an <input type="file">, clearing it so the same file can
+// be picked again.
+const picked = (id, handle) => $(id).addEventListener("change", (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (file) handle(file);
+});
+
+picked("file", async (file) => {
+  session?.stop();
+  session = null;
+  showStatus(`Loading ${file.name}…`);
+  try {
+    session = await Session.start(await file.arrayBuffer());
+  } catch (err) {
+    showStatus(`Cannot start ${file.name}: ${err.message}.`);
+  }
+});
+
+picked("replay", (file) => {
+  if (session) session.openReplay(file);
+  else showStatus("Open a game module first.");
+});
+
+$("issuesDownload").addEventListener("click", () => {
+  if (!session) return;
+  session.issues.download();
+  session.handOver();
+  showStatus("Downloaded, and the list is cleared. Put the files in recordings/<library id>/; the next hoist build learns from them.");
+});
+$("issuesClear").addEventListener("click", () => session?.handOver());
+
+const onSpeed = () => { $("speedValue").textContent = speedLabel(sliderSpeed()); };
+$("speed").addEventListener("input", onSpeed);
+onSpeed();
+
+window.addEventListener("keydown", (e) => {
+  if (e.code === "KeyF" && !e.repeat) $("screen").requestFullscreen?.();
+  else session?.key(e, true);
+});
+window.addEventListener("keyup", (e) => session?.key(e, false));
+window.addEventListener("beforeunload", () => session?.saves.persist());

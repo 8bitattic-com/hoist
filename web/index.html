@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>hoist test host</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <header>
+      <h1 id="title">hoist test host</h1>
+      <label class="button">
+        <input type="file" id="file" accept=".wasm">
+        Open game module (.wasm)
+      </label>
+    </header>
+    <canvas id="screen" width="160" height="144"></canvas>
+    <div class="toolbar">
+      <label class="button">
+        <input type="file" id="replay" accept=".json">
+        Replay recording (.json)
+      </label>
+      <label class="speed">Speed
+        <input type="range" id="speed" min="0" max="5" step="1" value="0">
+        <output id="speedValue">1x</output>
+      </label>
+    </div>
+    <p id="status" class="status">Open a module built with <code>hoist build</code>. Nothing leaves this tab.</p>
+    <section id="issues" class="issues" hidden>
+      <h2>For the next build</h2>
+      <p>Play ran code the build did not compile, or met an error; the game kept going where it could. Download these files into
+         <code>recordings/&lt;library id&gt;/</code> and the next <code>hoist build</code> learns from them.
+         The list is kept until you download (or clear) it, across reloads and rebuilds.</p>
+      <ul id="issueFiles"></ul>
+      <div id="issueErrorsBlock" hidden>
+        <h3>Errors</h3>
+        <ul id="issueErrors"></ul>
+      </div>
+      <div class="toolbar">
+        <button type="button" class="button" id="issuesDownload">Download</button>
+        <button type="button" class="button" id="issuesClear">Clear</button>
+      </div>
+    </section>
+    <details>
+      <summary>Controls</summary>
+      <dl>
+        <dt>Arrows, X, Z, Enter, Backspace or Right Shift</dt><dd>D-pad, A, B, Start, Select. A standard gamepad works too.</dd>
+        <dt>P</dt><dd>Pause.</dd>
+        <dt>F</dt><dd>Full screen.</dd>
+        <dt>Tab (hold)</dt><dd>Run at the fastest speed. Sound is muted above 1x.</dd>
+      </dl>
+      <p>Play is recorded from power-on. When the game stops with an error, or runs code in RAM the build did not compile,
+         the recording up to that point is kept for the next build. <em>Replay recording</em> runs a recording from
+         power-on as fast as possible, then hands control back.
+         Saves, and the files for the next build until they are downloaded, are kept in this browser's local storage.</p>
+    </details>
+  </main>
+  <!-- Classic scripts, not modules, so the page works opened straight from disk. -->
+  <script src="js/module.js"></script>
+  <script src="js/audio.js"></script>
+  <script src="js/input.js"></script>
+  <script src="js/saves.js"></script>
+  <script src="js/recording.js"></script>
+  <script src="js/issues.js"></script>
+  <script src="js/host.js"></script>
+</body>
+</html>
