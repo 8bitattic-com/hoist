@@ -6,6 +6,7 @@
 # Game data never goes in the repository: test-host recordings and misses,
 # built modules and ROMs.
 /recordings/
+/out/
 *.wasm
 *.gb
 *.gbc
