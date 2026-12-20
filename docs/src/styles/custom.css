@@ -3,3 +3,19 @@
 .names-table th:first-child {
 	white-space: nowrap;
 }
+
+/* Games tables: full width, with the same column widths on every page. */
+.sl-markdown-content .games-table table {
+	display: table;
+	width: 100%;
+	table-layout: fixed;
+}
+.games-table th:nth-child(2) {
+	width: 5rem;
+}
+.games-table th:nth-child(3) {
+	width: 8rem;
+}
+.games-table :is(th, td):nth-child(2) {
+	text-align: center;
+}

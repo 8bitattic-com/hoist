@@ -11,6 +11,8 @@ PAL. The region comes from the cartridge header.
 The library holds two games: A Link to the Past (LoROM) and Super Bomberman
 3 (HiROM, PAL). No ExHiROM game has been tested.
 
+Each section below lists what is implemented, then what isn't and why.
+
 ## Cartridges
 
 The layout is detected by scoring the three possible header locations, and
@@ -18,7 +20,7 @@ a 512-byte copier header is ignored. Save RAM is mirrored by its size, so
 anti-piracy checks on its size behave. It is saved when the header says it
 has a battery.
 
-**Every coprocessor is refused**: the build stops with an error. That rules
+Every coprocessor is refused: the build stops with an error. That rules
 out, among others:
 
 | Chip | Games |
@@ -33,113 +35,98 @@ out, among others:
 | OBC1, ST010, ST011, ST018 | Metal Combat, F1 ROC II, the Morita Shogi games |
 | S-RTC | Daikaijuu Monogatari II |
 
-The Super Game Boy and Satellaview are refused too.
+Not implemented:
 
-Other gaps:
-
-- **No real-time clock.**
-- **ROMs whose size isn't a power of two mirror wrongly**: a 1.5 MiB ROM
-  should repeat its last 512 KiB, but here the mirror wraps to the start.
-  Only games that read through the mirror are affected.
-- **Interleaved copier formats** (`.swc`, `.fig`, split files) aren't
-  recognised.
-- **The region can't be overridden.** Destination codes other than Japan,
-  North America, South Korea, Canada and Brazil run at 50 Hz.
+| Gap | Why not |
+| --- | --- |
+| The coprocessors above, the Super Game Boy and Satellaview | Not done yet |
+| Real-time clock | Not done yet |
+| Mirroring of ROMs whose size isn't a power of two | Not done yet. A 1.5 MiB ROM should repeat its last 512 KiB, but here the mirror wraps to the start. Only games that read through the mirror are affected |
+| Interleaved copier formats (`.swc`, `.fig`, split files) | Not done yet |
+| Overriding the region | Not done yet. Destination codes other than Japan, North America, South Korea, Canada and Brazil run at 50 Hz |
 
 ## CPU
 
-Every 65816 instruction, including decimal mode and block moves, timed in
-master clocks with each memory access charged by its region (and FastROM
-when the game turns it on). Also supported: NMI, the H, V and HV timer
+Implemented: every 65816 instruction, including decimal mode and block
+moves, timed in master clocks with each memory access charged by its region
+(and FastROM when the game turns it on). Also NMI, the H, V and HV timer
 IRQs, `WAI`, and the multiply and divide registers.
 
-Gaps:
+Not implemented:
 
-- **No DRAM refresh.** The CPU gets about 3% more time per frame than on
-  hardware, so games that slow down on hardware may slow down less.
-- **Every line is the same length**: no long dots, short NTSC line or extra
-  interlace line, so H and V counter reads and IRQ positions can be a few
-  dots off.
-- **An instruction's memory accesses come after its internal cycles**, and
-  interrupts are checked after the whole instruction. Only cycle-exact
-  raster code notices.
-- **Multiply and divide finish at once**, so reading early gets the final
-  result, not a partial one.
-- **Open bus is approximate**: unmapped reads return the last I/O value,
-  not the last byte on the bus.
-- **Reset is a power-on**: it keeps battery RAM but clears WRAM, VRAM and
-  the rest, so games that detect a warm boot see a cold one.
-- `STP` stops the game with an error. `$2137` latches the counters even when
-  `$4201` says not to.
+| Gap | Why not |
+| --- | --- |
+| DRAM refresh | Not done yet. The CPU gets about 3% more time per frame than on hardware, so games that slow down on hardware may slow down less |
+| Lines of different lengths (long dots, the short NTSC line, the extra interlace line) | Not done yet. H and V counter reads and IRQ positions can be a few dots off |
+| Memory accesses interleaved with internal cycles, and interrupts checked within an instruction | An instruction's accesses come after its internal cycles, and interrupts are checked after the whole instruction. Only cycle-exact raster code notices |
+| Multiply and divide taking time | They finish at once, so reading early gets the final result, not a partial one |
+| Exact open bus | Unmapped reads return the last I/O value, not the last byte on the bus |
+| Reset | Reset is a power-on: it keeps battery RAM but clears WRAM, VRAM and the rest, so games that detect a warm boot see a cold one |
+| `STP`; `$4201` gating the `$2137` latch | `STP` stops the game with an error, and `$2137` always latches the counters |
 
 ## DMA and HDMA
 
-All 8 channels and transfer patterns, both directions, HDMA direct and
-indirect, with the CPU stalled while they run. HDMA can interrupt a DMA in
-progress.
+Implemented: all 8 channels and transfer patterns, both directions, HDMA
+direct and indirect, with the CPU stalled while they run. HDMA can interrupt
+a DMA in progress.
 
-Gaps: the transfer overheads are fixed approximations, HDMA table reads cost
-the same whatever the memory speed, and the edge cases where HDMA and DMA
-on the same channel conflict aren't modelled.
+Not implemented:
+
+| Gap | Why not |
+| --- | --- |
+| Exact transfer overheads | Fixed approximations; HDMA table reads cost the same whatever the memory speed |
+| HDMA and DMA conflicting on the same channel | Not done yet |
 
 ## Video
 
-Drawn a line at a time. Supported: modes 0–7, 16×16 tiles, offset-per-tile,
+Implemented, a line at a time: modes 0–7, 16×16 tiles, offset-per-tile,
 mode 7 with the hardware's rounding and EXTBG, mosaic, both windows, full
 colour math, brightness, forced blank, and sprites in every size with the
 32-per-line and 34-tile limits. Changes between lines, from HDMA or IRQs,
 take effect.
 
-Gaps:
+Not implemented:
 
-- **Hi-res is drawn at half width.** Modes 5 and 6 are drawn 256 pixels wide
-  from every other column of their 512, main screen only, so hi-res text
-  loses half its columns.
-- **No interlace**: 448-line screens show one field at half height.
-- **No pseudo-hires**: games that blend the main and sub screens this way
-  show only the main screen.
-- **The 239-line mode is cut off**: the picture is always 224 lines, so the
-  bottom 15 are lost. PAL games use this mode more often.
-- **No mid-line changes**: a write part way along a line applies to the
-  whole line (Air Strike Patrol's effects).
-- **VRAM, OAM and CGRAM writes aren't blocked during display**, so a game
-  that writes late shows fewer glitches than on hardware, or different ones.
-- **Sprite overflow flags** are only set on lines drawn with sprites on.
-- Brightness is a linear scale.
+| Gap | Why not |
+| --- | --- |
+| Hi-res at full width | Not done yet. Modes 5 and 6 are drawn 256 pixels wide from every other column of their 512, main screen only, so hi-res text loses half its columns |
+| Interlace | Not done yet. 448-line screens show one field at half height |
+| Pseudo-hires | Not done yet. Games that blend the main and sub screens this way show only the main screen |
+| The 239-line mode | The picture is always 224 lines, so the bottom 15 are lost. PAL games use this mode more often |
+| Changes part way along a line | Lines are drawn whole: a write part way along a line applies to the whole line (Air Strike Patrol's effects) |
+| VRAM, OAM and CGRAM blocked during display | Not done yet. A game that writes late shows fewer glitches than on hardware, or different ones |
+| Sprite overflow flags on lines drawn without sprites | Not done yet |
+| Brightness on the hardware's curve | It is a linear scale |
 
 ## Audio
 
-The SPC700 runs every instruction with its timers. The DSP runs per sample
-at 32 kHz: BRR decoding, ADSR and every GAIN mode, noise, pitch modulation,
-and echo with its FIR filter. The APU is caught up exactly before every
-port access from the CPU.
+Implemented: the SPC700 runs every instruction with its timers. The DSP
+runs per sample at 32 kHz: BRR decoding, ADSR and every GAIN mode, noise,
+pitch modulation, and echo with its FIR filter. The APU is caught up
+exactly before every port access from the CPU.
 
-Gaps:
+Not implemented:
 
-- **The boot ROM is emulated, not run.** Games that upload with the standard
-  protocol work, including re-entering the loader. Uploaders that read the
-  boot ROM's bytes or depend on its exact timing may hang.
-- **Interpolation uses an approximate Gaussian table**, so tones differ
-  slightly from hardware.
-- **Register writes take effect at the next sample**, and SPC700 timers
-  advance after each instruction, not within it.
-- **The APU runs at exactly 1.024 MHz**, where real consoles run about 0.1%
-  fast.
-- **No output filter**, so the sound is brighter than on hardware.
+| Gap | Why not |
+| --- | --- |
+| The boot ROM | It is emulated, not run. Games that upload with the standard protocol work, including re-entering the loader. Uploaders that read the boot ROM's bytes or depend on its exact timing may hang |
+| Exact Gaussian interpolation | The table is approximate, so tones differ slightly from hardware |
+| Register writes and SPC700 timers within an instruction or sample | Writes take effect at the next sample, and timers advance after each instruction |
+| The APU's real clock | It runs at exactly 1.024 MHz, where real consoles run about 0.1% fast |
+| The output filter | Not done yet. The sound is brighter than on hardware |
 
 ## Input
 
-Two standard controllers, with the automatic read at V-blank.
+Implemented: two standard controllers, with the automatic read at V-blank.
 
-Gaps:
+Not implemented:
 
-- **The test host drives one controller**, and recordings hold one, so in
-  practice play is single-player.
-- **No multitap**: no 3 to 5 player modes (Super Bomberman 3).
-- **No mouse, Super Scope or Justifier** (Mario Paint, Super Scope 6,
-  Yoshi's Safari).
-- The automatic read fills its registers at once, and doesn't empty the
-  serial shift, so games that mix automatic and manual reads can misread.
+| Gap | Why not |
+| --- | --- |
+| Player 2 | The test host drives one controller, and recordings hold one |
+| Multitap (Super Bomberman 3's 3 to 5 player modes) | Not done yet |
+| Mouse, Super Scope, Justifier (Mario Paint, Super Scope 6, Yoshi's Safari) | Not done yet |
+| The automatic read's timing and the serial shift | It fills its registers at once and doesn't empty the shift, so games that mix automatic and manual reads can misread |
 
 ## Compiled code
 
@@ -147,29 +134,32 @@ The build finds code from the reset, NMI and IRQ vectors, tracking the
 accumulator and index widths and emulation mode through `REP`, `SEP`, `XCE`,
 `PHP`/`PLP` and calls. It reads `jmp (abs,x)` and `jsr (abs,x)` tables,
 and finds tables behind dispatch routines by running them in a sandbox.
-Anything the build missed runs on the interpreter, which is slower but
-exact.
+Anything the build missed runs on the interpreter: slower, never wrong.
 
-Gaps:
+Not compiled, so run on the interpreter:
 
-- **Code in RAM is never compiled**, even if a recording ran it. It always
-  runs on the interpreter.
-- **Code run through a ROM mirror** beyond the ROM's own extent is never
-  compiled.
-- **Discovery stops where it can't tell the CPU mode**, and doesn't follow
-  pointers built at run time, code after `BRK`, `COP`, `WDM` or `STP`, or
-  the emulation-mode interrupt vectors. Recordings teach these.
-- **A build fails** if discovery finds more instructions than a quarter of
-  the ROM's size, rather than compiling less.
+- Code in RAM, even if a recording ran it.
+- Code run through a ROM mirror beyond the ROM's own extent.
+- Code discovery can't reach on its own: where it can't tell the CPU mode,
+  behind pointers built at run time, after `BRK`, `COP`, `WDM` or `STP`, and
+  at the emulation-mode interrupt vectors. Recordings teach these.
+
+A build fails if discovery finds more instructions than a quarter of the
+ROM's size, rather than compiling less.
 
 ## Testing
 
-- gilyon's `cputest-full` and `spctest` pass, covering every 65816 and
-  SPC700 instruction. They check results and flags, not cycle timing.
-- Unit tests cover the PPU (scroll, VRAM and OAM access, mode 7, sprites,
-  windows, colour math, offset-per-tile), cartridge mapping, the APU boot
-  protocol and timers, and the DSP.
-- All of these run on the interpreter. Compiled code is compared with the
-  interpreter by hand, per game, with `crates/runtime/module/examples/diff.rs`.
-- Not tested: DMA and HDMA, IRQ and NMI timing, the automatic controller
-  read, ExHiROM and PAL timing. There are no timing or PPU test ROMs.
+`scripts/fetch-test-roms.sh` fetches the test ROMs, and
+`cargo test --release -p hoist-snes` runs them.
+
+| Suite | Passing |
+| --- | --- |
+| gilyon `cputest-full` (every 65816 instruction) | All: results and flags, not cycle timing |
+| gilyon `spctest` (every SPC700 instruction) | All: results and flags, not cycle timing |
+
+Unit tests cover the PPU (scroll, VRAM and OAM access, mode 7, sprites,
+windows, colour math, offset-per-tile), cartridge mapping, the APU boot
+protocol and timers, and the DSP. Not tested: DMA and HDMA, IRQ and NMI
+timing, the automatic controller read, ExHiROM and PAL timing; there are no
+timing or PPU test ROMs. Compiled code is compared with the interpreter per
+game with `crates/runtime/module/examples/diff.rs`.

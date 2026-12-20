@@ -11,6 +11,8 @@ The library holds five games: Super Mario Bros. (NROM), Castlevania
 (UxROM), The Legend of Zelda (MMC1), Super Mario Bros. 3 and Kirby's
 Adventure (both MMC3).
 
+Each section below lists what is implemented, then what isn't and why.
+
 ## Cartridges
 
 | Board | State |
@@ -26,7 +28,7 @@ single-screen and four-screen mirroring. Boards get 8 KiB of save RAM at
 `$6000`, saved when the header says it has a battery, and 8 KiB of CHR RAM
 when they have no CHR ROM.
 
-**Mappers that aren't supported** rule out, among others:
+The mappers that aren't supported rule out, among others:
 
 | Mapper | Games |
 | --- | --- |
@@ -43,103 +45,83 @@ when they have no CHR ROM.
 | VRC2, 4, 6, 7, Namco 163 | Many Konami and Namco Famicom games |
 | TxSROM (118), TQROM (119) | Armadillo, Pro Sport Hockey, Pin\*Bot, High Speed |
 
-Other gaps:
+Not implemented:
 
-- **MMC6 is treated as MMC3**, so StarTropics and Zoda's Revenge read its RAM
-  protection bits wrongly. Their saves are likely broken.
-- **SOROM and SXROM** boards (Koei games such as Nobunaga's Ambition) get 8
-  KiB of save RAM instead of 16 or 32 KiB.
-- **MMC3's IRQ counter** is clocked from the pattern table settings, not from
-  real fetches. That is right for the usual layouts, but unusual ones can
-  get a wrong or extra IRQ.
-- **NES 2.0 is only partly read**: the submapper, RAM sizes and region are
-  ignored, and ROMs using the exponent size notation fail to load.
-- **Trainers** are skipped rather than loaded at `$7000`, so old hacked dumps
-  that need them fail.
-- **Every board has save RAM**, even NROM and UxROM, which have none on
-  hardware. Saves are always 8 KiB, and a mislabelled dump without the
-  battery bit loses its saves.
+| Gap | Why not |
+| --- | --- |
+| The mappers above | Not done yet |
+| MMC6's RAM protection | Not done yet. StarTropics and Zoda's Revenge read it wrongly, so their saves are likely broken |
+| SOROM and SXROM save RAM banking | Not done yet. Koei games such as Nobunaga's Ambition get 8 KiB of save RAM instead of 16 or 32 KiB |
+| MMC3's IRQ counter clocked by real fetches | It is clocked from the pattern table settings, which is right for the usual layouts. Unusual ones can get a wrong or extra IRQ |
+| NES 2.0's submapper, RAM sizes, region and exponent sizes | Not done yet. ROMs using the exponent size notation fail to load |
+| Trainers | Skipped rather than loaded at `$7000`, so old hacked dumps that need them fail |
+| Boards without save RAM | Every board gets 8 KiB, even NROM and UxROM. A mislabelled dump without the battery bit loses its saves |
 
 ## CPU
 
-All 151 official 6502 instructions, without decimal mode as on the 2A03,
-with page-crossing and branch cycles. NMI and IRQ are polled at the
-second-to-last cycle, and the delayed I flag of `CLI`, `SEI` and `PLP` is
-modelled. OAM DMA and DMC DMA stall the CPU.
+Implemented: all 151 official 6502 instructions, without decimal mode as on
+the 2A03, with page-crossing and branch cycles. NMI and IRQ are polled at
+the second-to-last cycle, and the delayed I flag of `CLI`, `SEI` and `PLP`
+is modelled. OAM DMA and DMC DMA stall the CPU.
 
-Gaps:
+Not implemented:
 
-- **Unofficial opcodes stop the game with an error.** A few licensed games
-  use them, as do many homebrew and unlicensed ones.
-- **Memory accesses happen at the end of each instruction**, not on their
-  real cycles, and dummy reads aren't modelled. Cycle-exact raster code can
-  be a cycle or two off, and games relying on a dummy read's side effect
-  behave differently.
-- **Interrupt edge cases are missing**: NMI hijacking `BRK` or IRQ, and the
-  delay after a taken branch that doesn't cross a page.
-- **DMC DMA always stalls 4 cycles**, where hardware takes 1 to 4, and its
-  stray read never double-clocks the controller.
-- **OAM DMA copies at once**, then stalls.
-- **Open bus is approximate**: unmapped reads return the address's high
-  byte, with no decay.
-- **Reset is a power-on**: RAM, VRAM and mapper registers are cleared, only
-  save RAM is kept. Power-on state is fixed, with RAM zeroed and no PPU
-  warm-up.
+| Gap | Why not |
+| --- | --- |
+| Unofficial opcodes | Not done yet. They stop the game with an error; a few licensed games use them, as do many homebrew and unlicensed ones |
+| Memory accesses on their own cycles, and dummy reads | Not done yet. Accesses happen at the end of each instruction, so cycle-exact raster code can be a cycle or two off, and games relying on a dummy read's side effect behave differently |
+| NMI hijacking `BRK` or IRQ, and the delay after a taken branch that doesn't cross a page | Not done yet |
+| DMC DMA's 1 to 4 cycle stall, and its stray read double-clocking the controller | It always stalls 4 cycles |
+| OAM DMA timing | It copies at once, then stalls |
+| Exact open bus | Unmapped reads return the address's high byte, with no decay |
+| Reset | Reset is a power-on: RAM, VRAM and mapper registers are cleared, only save RAM is kept. Power-on state is fixed, with RAM zeroed and no PPU warm-up |
 
 ## Video
 
-Timed per dot, 341 by 262, with the odd-frame skip, V-blank flag and NMI
-timing, read suppression, and the scroll registers copied at the right dots.
-Sprite 0 hit is at the exact dot. The 8-sprite limit, 8×16 sprites,
-left-edge clipping and the sprite priority quirk are all modelled. The
-palette is generated from the NTSC signal levels.
+Implemented: timing per dot, 341 by 262, with the odd-frame skip, V-blank
+flag and NMI timing, read suppression, and the scroll registers copied at
+the right dots. Sprite 0 hit is at the exact dot. The 8-sprite limit, 8×16
+sprites, left-edge clipping and the sprite priority quirk are all modelled.
+The palette is generated from the NTSC signal levels.
 
-Gaps:
+Not implemented:
 
-- **Each line is drawn whole at its start**, so changes part way along a
-  line (scroll, mask, CHR bank switches) aren't seen. Splits between lines,
-  like status bars and MMC3 IRQ splits, are exact.
-- **The palette and greyscale apply once per frame**: mid-frame palette
-  changes are lost, and the whole frame shows the final palette.
-- **Colour emphasis is ignored**, so tints and flashes made with it don't
-  show.
-- **Sprite overflow is idealised**, without the hardware's scan bug, and is
-  set a line late.
-- **Smaller quirks are missing**: the colour shown while rendering is off,
-  `$2007` access during rendering, `$2004` reads, OAM decay.
-- **NTSC only**: no PAL or Dendy timing, so PAL releases run fast with high
-  music, and no RGB palettes for VS System or PlayChoice.
-- **No overscan crop or aspect correction**: the full 256×240 is shown with
-  square pixels, so the top and bottom 8 lines TVs hide are visible, and the
-  picture is about 12% narrower than on a TV.
+| Gap | Why not |
+| --- | --- |
+| Changes part way along a line (scroll, mask, CHR bank switches) | Each line is drawn whole at its start. Splits between lines, like status bars and MMC3 IRQ splits, are exact |
+| Mid-frame palette and greyscale changes | They apply once per frame, so the whole frame shows the final palette |
+| Colour emphasis | Not done yet. Tints and flashes made with it don't show |
+| Sprite overflow's scan bug | Overflow is idealised, and set a line late |
+| The colour shown while rendering is off, `$2007` access during rendering, `$2004` reads, OAM decay | Not done yet |
+| PAL and Dendy timing; RGB palettes for VS System and PlayChoice | NTSC only, so PAL releases run fast with high music |
+| Overscan crop and aspect correction | The full 256×240 is shown with square pixels, so the top and bottom 8 lines TVs hide are visible, and the picture is about 12% narrower than on a TV |
 
 ## Audio
 
-Both pulse channels with sweep, the triangle, noise and DMC, the frame
-counter in both modes with its IRQ, and the non-linear mixer. Output is
-48 kHz mono. Blargg's `apu_test` 1–8 pass.
+Implemented: both pulse channels with sweep, the triangle, noise and DMC,
+the frame counter in both modes with its IRQ, and the non-linear mixer.
+Output is 48 kHz mono.
 
-Gaps:
+Not implemented:
 
-- **No expansion audio** (FDS, VRC6, VRC7, MMC5, Namco 163, Sunsoft 5B), as
-  their boards aren't supported.
-- **NTSC rates only**, so PAL games play at the wrong pitch and tempo.
-- **No output low-pass**, so the sound is brighter than hardware.
-- Small timing simplifications: DMC starts at once after a `$4015` write,
-  and the frame counter starts at 0 on power-on.
+| Gap | Why not |
+| --- | --- |
+| Expansion audio (FDS, VRC6, VRC7, MMC5, Namco 163, Sunsoft 5B) | Their boards aren't supported |
+| PAL rates | NTSC only, so PAL games play at the wrong pitch and tempo |
+| The output low-pass | Not done yet. The sound is brighter than hardware |
+| DMC start delay after a `$4015` write; the frame counter's power-on state | DMC starts at once, and the frame counter starts at 0 |
 
 ## Input and accessories
 
-Two standard controllers in the runtime.
+Implemented: two standard controllers in the runtime.
 
-Gaps:
+Not implemented:
 
-- **Player 2 can't be used**: the test host drives one controller, and
-  recordings hold one.
-- **No Zapper** (Duck Hunt, Hogan's Alley), **Four Score**, Power Pad,
-  Arkanoid controller, R.O.B. or Famicom microphone.
-- **No Famicom Disk System, VS System or PlayChoice-10.** VS dumps on
-  supported boards boot, but with wrong colours and no coin input.
+| Gap | Why not |
+| --- | --- |
+| Player 2 | The test host drives one controller, and recordings hold one |
+| Zapper (Duck Hunt, Hogan's Alley), Four Score, Power Pad, Arkanoid controller, R.O.B., Famicom microphone | Not done yet |
+| Famicom Disk System, VS System, PlayChoice-10 | Not done yet. VS dumps on supported boards boot, but with wrong colours and no coin input |
 
 ## Compiled code
 
@@ -149,31 +131,37 @@ resolves indirect jumps whose targets are constant, reads jump tables after
 dispatch routines (like Super Mario Bros.' `JumpEngine`) and tables seen in
 play. Code in RAM is compiled if a recording ran it, with its operands read
 live so self-modifying code works. Anything the build missed runs on the
-interpreter, which is slower but exact.
+interpreter: slower, never wrong.
 
-Gaps:
+Not compiled, so run on the interpreter:
 
-- **No bank tracking**: discovery follows code within its own 8 KiB window
-  and into windows the board keeps fixed. Code in switchable banks comes
-  only from recordings and labels.
-- **Fixed windows are assumed from the usual setup**: MMC1 with the last
-  bank at `$C000`, MMC3 in PRG mode 0. Games using other modes get less
-  found statically.
-- **MMC1 code never reads other windows straight from the ROM**, which costs
-  speed only.
-- **Known issue**: an instruction whose operand runs past the end of an
-  8 KiB window into a switchable one is compiled with `0x02` in place of the
-  operand bytes. This can happen at `$9FFF` on UxROM and MMC1, `$DFFF` on
-  MMC1, and `$9FFF` and `$BFFF` on MMC3. The interpreter is unaffected.
+- Code in switchable banks that no recording or label reached. There is no
+  bank tracking: discovery follows code within its own 8 KiB window and
+  into windows the board keeps fixed.
+- Code in games that set the fixed windows up unusually. MMC1 is assumed to
+  keep the last bank at `$C000`, and MMC3 to be in PRG mode 0.
+
+Also: MMC1 code never reads other windows straight from the ROM, which costs
+speed only.
+
+**Known issue**: an instruction whose operand runs past the end of an 8 KiB
+window into a switchable one is compiled with `0x02` in place of the operand
+bytes. This can happen at `$9FFF` on UxROM and MMC1, `$DFFF` on MMC1, and
+`$9FFF` and `$BFFF` on MMC3. The interpreter is unaffected.
 
 ## Testing
 
-- nestest passes cycle for cycle over the official opcodes.
-- Blargg's `ppu_vbl_nmi`, `oam_read`, `mmc3_test_2` 1–5, `instr_test-v5`
-  (official opcodes), `apu_test` 1–8, `sprite_hit_tests_2005` and
-  `cpu_timing_test6` pass.
-- All of these run on the interpreter. Compiled code is compared with the
-  interpreter by hand, per game, with `crates/runtime/module/examples/diff.rs`.
-- Not tested: unofficial opcodes, `cpu_interrupts_v2`, dummy reads, sprite
-  overflow, PPU open bus, palettes and emphasis, mid-line effects, the
-  mixer, DMC DMA conflicts, MMC1 and UxROM specifics, and battery saves.
+`scripts/fetch-test-roms.sh` fetches the test ROMs, and
+`cargo test --release -p hoist-nes` runs them.
+
+| Suite | Passing |
+| --- | --- |
+| nestest | Cycle for cycle, over the official opcodes |
+| Blargg `instr_test-v5` | The official opcodes |
+| Blargg `cpu_timing_test6`, `ppu_vbl_nmi`, `oam_read`, `sprite_hit_tests_2005`, `apu_test` 1–8, `mmc3_test_2` 1–5 | All |
+
+Not tested: unofficial opcodes, `cpu_interrupts_v2`, dummy reads, sprite
+overflow, PPU open bus, palettes and emphasis, mid-line effects, the mixer,
+DMC DMA conflicts, MMC1 and UxROM specifics, and battery saves. Compiled
+code is compared with the interpreter per game with
+`crates/runtime/module/examples/diff.rs`.

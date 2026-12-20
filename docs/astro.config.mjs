@@ -35,7 +35,22 @@ export default defineConfig({
 			],
 			sidebar: [
 				{ label: 'Overview', slug: 'index' },
-				{ label: 'Compatibility', items: [{ autogenerate: { directory: 'compatibility' } }] },
+				{
+					label: 'Compatibility',
+					items: [
+						{ label: 'Overview', slug: 'compatibility' },
+						{
+							label: 'Consoles',
+							items: [
+								'compatibility/game-boy-color',
+								'compatibility/nes',
+								'compatibility/super-nes',
+								'compatibility/playstation',
+							],
+						},
+						{ label: 'Games', items: [{ autogenerate: { directory: 'compatibility/games' } }] },
+					],
+				},
 				{ label: 'Guides', items: [{ autogenerate: { directory: 'guides' } }] },
 				{ label: 'Internals', items: [{ autogenerate: { directory: 'internals' } }] },
 				{ label: 'Reference', items: [{ autogenerate: { directory: 'reference' } }] },
