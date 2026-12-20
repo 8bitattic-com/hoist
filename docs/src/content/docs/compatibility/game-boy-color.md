@@ -72,11 +72,23 @@ Gaps:
 
 ## Video
 
-A scanline renderer: each line is drawn in one go at the end of its drawing
-period. Supported: background, window (including its line counter), 10
-sprites per line with the right priority on each model, 8×16 sprites, STAT
-interrupts with their blocking behaviour, Game Boy Color attributes, VRAM
-banking, palettes, HDMA and general DMA, and OAM DMA.
+Supported: background, window (including its line counter), 10 sprites per
+line with the right priority on each model, 8×16 sprites, STAT interrupts
+with their blocking behaviour, Game Boy Color attributes, VRAM banking,
+palettes, HDMA and general DMA, and OAM DMA.
+
+Drawing takes as long as on hardware: 172 dots plus the fine scroll and
+the stalls for the window and each sprite, so H-blank starts later on busy
+lines. Lines are drawn in runs. When a game changes scroll, palettes, LCDC
+or the window during a line, the line is first drawn up to the pixel the
+hardware has reached, so the change takes effect part way along it. Scroll
+and the tile map and tile data bits take effect from the next tile
+fetched. The window starts when drawing reaches WX − 7, as on hardware.
+
+Also modelled: LY reading 0 for most of line 153 (so an `LYC=0` interrupt
+comes then), the mode 2 interrupt as V-blank starts, the Game Boy's STAT
+write bug (Road Rash and Zerd no Densetsu rely on it), and a blank first
+frame after the screen is switched on.
 
 Colours are shown as the screens showed them. Game Boy Color colours are
 corrected for its screen, which mixed and darkened them (the correction
@@ -84,21 +96,16 @@ Gambatte and higan use), and Game Boy games are in four shades of green.
 
 Gaps:
 
-- **No mid-line effects.** Changes to scroll, palettes, LCDC or the window
-  during a line don't take effect part way along it. Per-line effects
-  (status bars, wavy screens) are fine.
-- **Drawing always takes 172 dots**, whatever the scroll, window and
-  sprites, so H-blank starts at the same point on every line.
+- **Mid-line changes land a few pixels off.** The CPU's register writes are
+  timed per instruction, not per access, so a change takes effect within a
+  few pixels of where hardware shows it. Turning the window off and on
+  again within a line, and WX quirks such as WX = 6, aren't modelled.
 - **No VRAM, OAM or palette lockout** while the screen is drawing, so writes
   hardware would drop take effect.
-- **Missing quirks**: line 153 reading as 0 early (an `LYC=0` interrupt
-  comes about a line late), the Game Boy STAT write bug (Road Rash and Zerd
-  no Densetsu rely on it), and the mode 2 interrupt at the start of line
-  144.
-- **Turning the screen on** shows the first frame instead of blanking it.
 - **DMA is instant.** OAM DMA has no transfer time or bus conflicts, and
-  HDMA and general DMA don't stall the CPU. `HDMA5` reads `0xFF` after a
-  cancelled transfer, not the remaining length.
+  HDMA and general DMA don't stall the CPU. An HDMA started with the screen
+  off copies only its first block until the screen is on. `HDMA5` reads
+  `0xFF` after a cancelled transfer, not the remaining length.
 
 ## Audio
 
@@ -175,9 +182,9 @@ known failure starts passing.
 | Blargg `dmg_sound` | 9 of 12: not the wave RAM quirks |
 | Blargg `mem_timing`, `mem_timing-2`, `halt_bug` | None |
 | Blargg `oam_bug` | 2 of 8 |
-| mooneye, Game Boy tests | 58 of 94: all mapper tests but the MBC1 multicart, and the timer, interrupt and HALT tests; not instruction memory timing, OAM DMA timing or most picture timing |
+| mooneye, Game Boy tests | 59 of 94: all mapper tests but the MBC1 multicart, and the timer, interrupt and HALT tests; not instruction memory timing, OAM DMA timing or most picture timing |
 | SameSuite | 8 of 71: the sound tests sample `PCM12` and `PCM34` at exact cycles |
-| Mealybug Tearoom | None of 24: they change registers part way along a line |
+| Mealybug Tearoom | 1 of 24: the rest differ by a few pixels where a mid-line change lands |
 
 Unit tests cover header parsing, the real-time clock, every opcode, and
 code discovery. All of these run on the interpreter. Compiled code is

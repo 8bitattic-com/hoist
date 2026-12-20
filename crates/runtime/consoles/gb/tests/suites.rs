@@ -225,7 +225,6 @@ fn mooneye() {
             "acceptance/ppu/lcdon_timing-GS.gb",
             "acceptance/ppu/lcdon_write_timing-GS.gb",
             "acceptance/ppu/stat_lyc_onoff.gb",
-            "acceptance/ppu/vblank_stat_intr-GS.gb",
             // The timer's delay on overflow.
             "acceptance/timer/tima_reload.gb",
             "acceptance/timer/tima_write_reloading.gb",
@@ -406,7 +405,9 @@ fn blargg_screens() {
 }
 
 /// The Mealybug Tearoom tests: register changes part way along a line,
-/// compared with screenshots from a Game Boy.
+/// compared with screenshots from a Game Boy. Most now differ by a few
+/// pixels where a change takes effect: matching them needs the CPU's
+/// accesses timed to the cycle.
 #[test]
 fn mealybug() {
     let root = common::rom_dir().join("gb/mealybug-tearoom-tests");
@@ -422,7 +423,6 @@ fn mealybug() {
 }
 
 const MEALYBUG_FAILURES: &[&str] = &[
-    "ppu/m2_win_en_toggle.gb",
     "ppu/m3_bgp_change.gb",
     "ppu/m3_bgp_change_sprites.gb",
     "ppu/m3_lcdc_bg_en_change.gb",
