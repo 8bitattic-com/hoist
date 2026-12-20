@@ -105,6 +105,7 @@ impl GameCore for GbCore {
                 }
                 v
             },
+            media: None,
         }
     }
 

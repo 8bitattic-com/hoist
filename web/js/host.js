@@ -11,16 +11,20 @@ const sliderSpeed = () => SPEEDS[+$("speed").value];
 
 // One running module.
 class Session {
-  static async start(bytes) {
-    const game = await GameModule.load(bytes);
+  static start(game, disc) {
     const audio = new AudioOut(game.info.audio.sample_rate, game.info.audio.channels);
-    return new Session(game, audio);
+    return new Session(game, audio, disc);
   }
 
-  constructor(game, audio) {
+  constructor(game, audio, disc) {
     const { info } = game;
     this.game = game;
     this.audio = audio;
+    // The game's disc, if it has one; while sectors are read, `loading`
+    // holds the read and the frame waits (`midFrame`) to carry on.
+    this.disc = disc;
+    this.loading = null;
+    this.midFrame = false;
     this.saves = new Saves(game);
     this.saves.restore();
     game.init();
@@ -66,6 +70,11 @@ class Session {
 
   tick = (now) => {
     if (!this.running) return;
+    if (this.loading) {
+      this.last = now;
+      requestAnimationFrame(this.tick);
+      return;
+    }
     const speed = this.turbo ? Infinity : sliderSpeed();
     this.owed += Math.min(now - this.last, 100) * (speed === Infinity ? 1e6 : speed);
     this.last = now;
@@ -74,10 +83,10 @@ class Session {
     let ran = false;
     try {
       if (this.replay) ran = this.runReplay(deadline);
-      while (!this.replay && !this.paused && this.owed >= this.frameMs) {
+      while (!this.replay && !this.paused && !this.loading && this.owed >= this.frameMs) {
         if (ran && performance.now() > deadline) { this.owed = 0; break; }
+        if (!this.step(speed === 1)) break;
         this.owed -= this.frameMs;
-        this.step(speed === 1);
         ran = true;
         this.frames++;
       }
@@ -95,23 +104,33 @@ class Session {
     requestAnimationFrame(this.tick);
   };
 
+  // Runs a frame (or the rest of one that waited for the disc). Returns
+  // false while the frame waits for sectors.
   step(sound) {
-    const mask = this.controls.mask();
-    this.recording.push(mask);
-    this.game.runFrame(mask);
+    let done;
+    if (this.midFrame) {
+      done = this.game.resume();
+    } else {
+      const mask = this.controls.mask();
+      this.recording.push(mask);
+      done = this.game.runFrame(mask);
+    }
+    if (!this.waited(done)) return false;
     if (sound) {
       // Sound is muted when running faster than normal.
       const pcm = this.game.audio();
       if (pcm) this.audio.play(pcm);
     }
+    return true;
   }
 
   // Replays as many frames as fit before the deadline, at any speed.
   runReplay(deadline) {
     const { replay } = this;
     let ran = false;
-    while (!replay.done && performance.now() < deadline) {
-      this.game.runFrame(replay.mask());
+    while (!replay.done && !this.loading && performance.now() < deadline) {
+      const done = this.midFrame ? this.game.resume() : this.game.runFrame(replay.mask());
+      if (!this.waited(done)) break;
       ran = true;
     }
     const { doc } = replay;
@@ -125,6 +144,22 @@ class Session {
       showStatus(`Replaying${other}: frame ${replay.frame} of ${doc.frames}.`);
     }
     return ran;
+  }
+
+  // After running (part of) a frame: whether it is done. If it waits for
+  // the disc, starts reading the sectors it wants.
+  waited(done) {
+    this.midFrame = !done;
+    if (done) return true;
+    const { first, count } = this.game.mediaWanted();
+    this.loading = this.disc.read(first, count).then((bytes) => {
+      this.game.supplyMedia(first, bytes);
+      this.loading = null;
+    }, (err) => {
+      this.running = false;
+      showStatus(`Cannot read the disc: ${err.message}.`);
+    });
+    return false;
   }
 
   draw() {
@@ -251,6 +286,7 @@ class Session {
     const slot = this.saves.slots[0];
     if (replay.doc.save && slot !== undefined) this.game.loadSave(slot, base64.decode(replay.doc.save));
     this.game.reset();
+    this.midFrame = false;
     this.recording = null;
     this.replay = replay;
   }
@@ -266,14 +302,42 @@ const picked = (id, handle) => $(id).addEventListener("change", (e) => {
   if (file) handle(file);
 });
 
+// A module whose game is on a disc waits here until its files are opened.
+let waitingForDisc = null;
+
 picked("file", async (file) => {
   session?.stop();
   session = null;
+  waitingForDisc = null;
+  $("discButton").hidden = true;
   showStatus(`Loading ${file.name}…`);
   try {
-    session = await Session.start(await file.arrayBuffer());
+    const game = await GameModule.load(await file.arrayBuffer());
+    const { media } = game.info;
+    if (media) {
+      waitingForDisc = game;
+      $("discButton").hidden = false;
+      showStatus(`${game.info.title} is on a disc: open its files (${media.files.map((f) => f.name).join(", ")}).`);
+      return;
+    }
+    session = Session.start(game, null);
   } catch (err) {
     showStatus(`Cannot start ${file.name}: ${err.message}.`);
+  }
+});
+
+$("disc").addEventListener("change", (e) => {
+  // Copied first: clearing the input empties its live FileList.
+  const files = [...e.target.files];
+  e.target.value = "";
+  const game = waitingForDisc;
+  if (!game || !files.length) return;
+  try {
+    const disc = new Disc(game.info.media, files);
+    waitingForDisc = null;
+    session = Session.start(game, disc);
+  } catch (err) {
+    showStatus(`Cannot use those files: ${err.message}.`);
   }
 });
 

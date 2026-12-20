@@ -8,9 +8,11 @@ members = [
     "crates/common/isa/sm83",
     "crates/common/isa/6502",
     "crates/common/isa/65816",
+    "crates/common/isa/r3000",
     "crates/runtime/consoles/gb",
     "crates/runtime/consoles/nes",
     "crates/runtime/consoles/snes",
+    "crates/runtime/consoles/ps1",
     "crates/runtime/module",
     "crates/build/discovery",
     "crates/build/codegen",
@@ -18,6 +20,7 @@ members = [
     "crates/build/consoles/gb",
     "crates/build/consoles/nes",
     "crates/build/consoles/snes",
+    "crates/build/consoles/ps1",
     "crates/build/cli",
 ]
 
@@ -38,12 +41,15 @@ hoist-toolchain = { path = "crates/build/toolchain" }
 hoist-isa-sm83 = { path = "crates/common/isa/sm83" }
 hoist-isa-6502 = { path = "crates/common/isa/6502" }
 hoist-isa-65816 = { path = "crates/common/isa/65816" }
+hoist-isa-r3000 = { path = "crates/common/isa/r3000" }
 hoist-gb = { path = "crates/runtime/consoles/gb" }
 hoist-nes = { path = "crates/runtime/consoles/nes" }
 hoist-snes = { path = "crates/runtime/consoles/snes" }
+hoist-ps1 = { path = "crates/runtime/consoles/ps1" }
 hoist-gb-build = { path = "crates/build/consoles/gb" }
 hoist-nes-build = { path = "crates/build/consoles/nes" }
 hoist-snes-build = { path = "crates/build/consoles/snes" }
+hoist-ps1-build = { path = "crates/build/consoles/ps1" }
 
 [profile.release]
 opt-level = 3

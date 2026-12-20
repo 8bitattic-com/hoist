@@ -1,0 +1,713 @@
+//! The CD-ROM controller: commands and their responses, reading sectors,
+//! and the drive's audio (CD audio tracks, and XA-ADPCM sound interleaved
+//! with data), which goes to the SPU.
+//!
+//! Responses come as interrupts, one at a time: a new one waits until the
+//! CPU has acknowledged the last. Timing is approximate: a fixed delay
+//! before each command's first response, seeks by distance, and sectors at
+//! the drive's speed.
+
+use crate::disc::{self, Disc, SECTOR, bcd, from_bcd};
+use crate::machine::CLOCK_HZ;
+use std::collections::VecDeque;
+
+/// Cycles a sector takes at single speed.
+const SECTOR_TIME: u64 = CLOCK_HZ / 75;
+/// Cycles before a command's first response.
+const ACK_DELAY: u64 = 25_000;
+/// Stereo samples of drive audio kept for the SPU (a quarter second).
+const AUDIO_MAX: usize = 44_100 / 4;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Drive {
+    Idle,
+    /// Seeking; what to do once there.
+    Seeking(After),
+    Reading,
+    Playing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum After {
+    Read,
+    Play,
+    /// A seek command: answer with a second response.
+    Answer,
+}
+
+/// An interrupt waiting to be delivered: its type, response, and for a
+/// sector the sector.
+struct Irq {
+    kind: u8,
+    response: Vec<u8>,
+    sector: Option<Box<[u8]>>,
+}
+
+/// XA-ADPCM decoder state for one channel, plus resampling to 44.1 kHz.
+#[derive(Clone, Copy, Default)]
+struct XaChannel {
+    old: i32,
+    older: i32,
+    prev: i32,
+    /// Position between `prev` and the next input sample, in 1/65536ths.
+    phase: u32,
+}
+
+pub struct Cdrom {
+    index: u8,
+    params: VecDeque<u8>,
+    response: VecDeque<u8>,
+    data: VecDeque<u8>,
+    irq_enable: u8,
+    irq_flags: u8,
+    queue: VecDeque<Irq>,
+    /// The command being processed, and when it answers.
+    command: Option<(u64, u8, Vec<u8>)>,
+    /// A command's second response: when, and its type and bytes.
+    second: Option<(u64, u8, Vec<u8>)>,
+    drive: Drive,
+    /// When the drive next needs a look (end of seek, next sector).
+    drive_at: u64,
+    motor: bool,
+    error: bool,
+    mode: u8,
+    setloc: Option<u32>,
+    /// The sector under the head.
+    pos: u32,
+    /// The sector the CPU sees (its last data sector), counted.
+    sector: Box<[u8]>,
+    sector_count: u64,
+    /// Which sector the data FIFO was filled from.
+    fifo_count: u64,
+    /// Header and subheader of the last sector read.
+    last_header: [u8; 8],
+    filter: (u8, u8),
+    muted: bool,
+    /// CD audio volumes: left to left, left to right, right to right, right to left.
+    volume: [u8; 4],
+    pending_volume: [u8; 4],
+    xa: [XaChannel; 2],
+    /// Sectors since the last play report.
+    report_count: u32,
+    pub audio: VecDeque<(i16, i16)>,
+    /// The drive needs a sector the host has not supplied yet.
+    pub waiting: bool,
+    /// Log commands and interrupts to stderr (development).
+    pub debug: bool,
+}
+
+impl Default for Cdrom {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Cdrom {
+    pub fn new() -> Cdrom {
+        Cdrom {
+            index: 0,
+            params: VecDeque::new(),
+            response: VecDeque::new(),
+            data: VecDeque::new(),
+            irq_enable: 0,
+            irq_flags: 0,
+            queue: VecDeque::new(),
+            command: None,
+            second: None,
+            drive: Drive::Idle,
+            drive_at: u64::MAX,
+            motor: true,
+            error: false,
+            mode: 0,
+            setloc: None,
+            pos: 0,
+            sector: vec![0; SECTOR].into(),
+            sector_count: 0,
+            fifo_count: 0,
+            last_header: [0; 8],
+            filter: (0, 0),
+            muted: false,
+            volume: [0x80, 0, 0x80, 0],
+            pending_volume: [0x80, 0, 0x80, 0],
+            xa: [XaChannel::default(); 2],
+            report_count: 0,
+            audio: VecDeque::new(),
+            waiting: false,
+            debug: false,
+        }
+    }
+
+    fn stat(&self) -> u8 {
+        let mut s = 0;
+        if self.error {
+            s |= 1;
+        }
+        if self.motor {
+            s |= 2;
+        }
+        match self.drive {
+            Drive::Reading => s |= 1 << 5,
+            Drive::Seeking(_) => s |= 1 << 6,
+            Drive::Playing => s |= 1 << 7,
+            Drive::Idle => {}
+        }
+        s
+    }
+
+    fn sector_time(&self) -> u64 {
+        if self.mode & 0x80 != 0 {
+            SECTOR_TIME / 2
+        } else {
+            SECTOR_TIME
+        }
+    }
+
+    pub fn next_event(&self) -> u64 {
+        let a = self.command.as_ref().map_or(u64::MAX, |c| c.0);
+        let b = self.second.as_ref().map_or(u64::MAX, |c| c.0);
+        let c = if self.drive == Drive::Idle {
+            u64::MAX
+        } else {
+            self.drive_at
+        };
+        a.min(b).min(c)
+    }
+
+    /// Queue an interrupt. Returns whether it interrupts now.
+    fn raise(&mut self, kind: u8, response: Vec<u8>, sector: Option<Box<[u8]>>) -> bool {
+        self.queue.push_back(Irq {
+            kind,
+            response,
+            sector,
+        });
+        self.deliver()
+    }
+
+    /// Deliver the next queued interrupt once the last is acknowledged.
+    fn deliver(&mut self) -> bool {
+        if self.irq_flags & 7 != 0 {
+            return false;
+        }
+        let Some(irq) = self.queue.pop_front() else {
+            return false;
+        };
+        if self.debug {
+            eprintln!("cdrom: INT{} {:02x?}", irq.kind, irq.response);
+        }
+        self.irq_flags = irq.kind;
+        self.response = irq.response.into();
+        if let Some(s) = irq.sector {
+            self.sector = s;
+            self.sector_count += 1;
+        }
+        self.irq_flags & self.irq_enable & 0x1F != 0
+    }
+
+    /// Run up to `clock`. Returns whether the controller interrupts.
+    pub fn run(&mut self, clock: u64, disc: &mut Option<Disc>) -> bool {
+        let mut irq = false;
+        self.waiting = false;
+        loop {
+            let next = self.next_event();
+            if next > clock {
+                break;
+            }
+            if self.command.as_ref().is_some_and(|c| c.0 == next) {
+                let (_, cmd, params) = self.command.take().unwrap_or_default();
+                irq |= self.execute(next, cmd, &params, disc);
+            } else if self.second.as_ref().is_some_and(|c| c.0 == next) {
+                let (_, kind, resp) = self.second.take().unwrap_or_default();
+                irq |= self.raise(kind, resp, None);
+            } else {
+                match self.step_drive(next, disc) {
+                    Some(i) => irq |= i,
+                    None => {
+                        self.waiting = true;
+                        break;
+                    }
+                }
+            }
+        }
+        irq
+    }
+
+    fn start_seek(&mut self, now: u64, after: After) {
+        let target = self.setloc.take().unwrap_or(self.pos);
+        let distance = target.abs_diff(self.pos) as u64;
+        self.pos = target;
+        self.drive = Drive::Seeking(after);
+        self.drive_at = now + (20_000 + distance * 40).min(CLOCK_HZ / 3);
+    }
+
+    /// The drive's next event. `None` when it waits for a sector.
+    fn step_drive(&mut self, now: u64, disc: &mut Option<Disc>) -> Option<bool> {
+        match self.drive {
+            Drive::Idle => {
+                self.drive_at = u64::MAX;
+                Some(false)
+            }
+            Drive::Seeking(after) => {
+                match after {
+                    After::Read => self.drive = Drive::Reading,
+                    After::Play => self.drive = Drive::Playing,
+                    After::Answer => self.drive = Drive::Idle,
+                }
+                self.drive_at = now + self.sector_time();
+                if after == After::Answer {
+                    return Some(self.raise(2, vec![self.stat()], None));
+                }
+                Some(false)
+            }
+            Drive::Reading => {
+                let Some(d) = disc.as_mut() else {
+                    self.drive = Drive::Idle;
+                    return Some(false);
+                };
+                let s: Box<[u8]> = d.sector(self.pos)?.into();
+                self.pos += 1;
+                self.drive_at = now + self.sector_time();
+                self.last_header.copy_from_slice(&s[12..20]);
+                let sub = &s[16..20];
+                let audio_sector = sub[2] & 0x04 != 0 && s[15] == 2;
+                if self.mode & 0x40 != 0 && audio_sector {
+                    let matches = self.mode & 0x08 == 0
+                        || (sub[0] == self.filter.0 && sub[1] == self.filter.1);
+                    if matches && !self.muted {
+                        self.decode_xa(&s);
+                    }
+                    return Some(false);
+                }
+                if self.mode & 0x08 != 0 && sub[2] & 0x40 != 0 && audio_sector {
+                    return Some(false);
+                }
+                Some(self.raise(1, vec![self.stat()], Some(s)))
+            }
+            Drive::Playing => {
+                let Some(d) = disc.as_mut() else {
+                    self.drive = Drive::Idle;
+                    return Some(false);
+                };
+                if self.pos >= d.info.sectors {
+                    self.drive = Drive::Idle;
+                    return Some(self.raise(4, vec![self.stat()], None));
+                }
+                let track = d.info.track_at(self.pos).clone();
+                let s: Box<[u8]> = d.sector(self.pos)?.into();
+                let next_track = d.info.track_at(self.pos + 1).number != track.number;
+                self.pos += 1;
+                self.drive_at = now + self.sector_time();
+                if track.audio && !self.muted {
+                    for f in s.as_chunks::<4>().0 {
+                        let l = i16::from_le_bytes([f[0], f[1]]);
+                        let r = i16::from_le_bytes([f[2], f[3]]);
+                        self.push_audio(l as i32, r as i32);
+                    }
+                }
+                if self.mode & 0x02 != 0 && next_track {
+                    // Auto-pause at the end of the track.
+                    self.drive = Drive::Idle;
+                    return Some(self.raise(4, vec![self.stat()], None));
+                }
+                self.report_count += 1;
+                if self.mode & 0x04 != 0 && self.report_count >= 10 {
+                    self.report_count = 0;
+                    let (m, sec, f) = disc::msf(self.pos);
+                    let resp = vec![
+                        self.stat(),
+                        bcd(track.number),
+                        1,
+                        bcd(m),
+                        bcd(sec) | 0x80,
+                        bcd(f),
+                        0,
+                        0,
+                    ];
+                    return Some(self.raise(1, resp, None));
+                }
+                Some(false)
+            }
+        }
+    }
+
+    fn push_audio(&mut self, l: i32, r: i32) {
+        let [ll, lr, rr, rl] = self.volume.map(|v| v as i32);
+        let out_l = ((l * ll + r * rl) >> 7).clamp(-32768, 32767) as i16;
+        let out_r = ((l * lr + r * rr) >> 7).clamp(-32768, 32767) as i16;
+        if self.audio.len() >= AUDIO_MAX {
+            self.audio.pop_front();
+        }
+        self.audio.push_back((out_l, out_r));
+    }
+
+    /// Decode an XA-ADPCM sector into drive audio.
+    fn decode_xa(&mut self, s: &[u8]) {
+        const K0: [i32; 4] = [0, 60, 115, 98];
+        const K1: [i32; 4] = [0, 0, -52, -55];
+        let coding = s[19];
+        let stereo = coding & 1 != 0;
+        let rate = if coding & 4 != 0 { 18_900 } else { 37_800 };
+        let eight = coding & 0x10 != 0;
+        let units = if eight { 4 } else { 8 };
+        let mut left = Vec::with_capacity(4032);
+        let mut right = Vec::with_capacity(2016);
+        for portion in 0..18 {
+            let p = &s[24 + portion * 128..24 + portion * 128 + 128];
+            for u in 0..units {
+                let param = p[4 + u];
+                let filter = ((param >> 4) & 3) as usize;
+                let shift = (if eight { 8 } else { 12 }) - (param & 0xF).min(12) as i32;
+                let ch = if stereo { u & 1 } else { 0 };
+                let st = &mut self.xa[ch];
+                for i in 0..28 {
+                    let raw = if eight {
+                        ((p[16 + i * 4 + u] as i8 as i32) << 8) >> shift.max(0)
+                    } else {
+                        let nib = (p[16 + i * 4 + u / 2] >> ((u & 1) * 4)) & 0xF;
+                        (((nib as i32) << 28) >> 16) >> shift.max(0)
+                    };
+                    let v = (raw + (st.old * K0[filter] + st.older * K1[filter] + 32) / 64)
+                        .clamp(-32768, 32767);
+                    st.older = st.old;
+                    st.old = v;
+                    if ch == 0 {
+                        left.push(v);
+                    } else {
+                        right.push(v);
+                    }
+                }
+            }
+        }
+        // Resample to 44.1 kHz by linear interpolation.
+        let step = (rate as u64 * 65536 / 44_100) as u32;
+        for (i, &l) in left.iter().enumerate() {
+            let r = if stereo {
+                right.get(i).copied().unwrap_or(l)
+            } else {
+                l
+            };
+            let (pl, pr) = (
+                self.xa[0].prev,
+                if stereo {
+                    self.xa[1].prev
+                } else {
+                    self.xa[0].prev
+                },
+            );
+            let mut phase = self.xa[0].phase;
+            while phase < 65536 {
+                let f = phase as i32;
+                let ol = pl + (((l - pl) * f) >> 16);
+                let or = pr + (((r - pr) * f) >> 16);
+                self.push_audio(ol, or);
+                phase += step;
+            }
+            self.xa[0].phase = phase - 65536;
+            self.xa[0].prev = l;
+            self.xa[1].prev = r;
+        }
+    }
+
+    /// The command's first response, and what it starts.
+    fn execute(&mut self, now: u64, cmd: u8, p: &[u8], disc: &mut Option<Disc>) -> bool {
+        let param = |i: usize| p.get(i).copied().unwrap_or(0);
+        let stat = self.stat();
+        let ack = |s: &mut Self, resp: Vec<u8>| s.raise(3, resp, None);
+        let later = |s: &mut Self, delay: u64, kind: u8, resp: Vec<u8>| {
+            s.second = Some((now + delay, kind, resp));
+        };
+        match cmd {
+            0x01 => ack(self, vec![stat]),
+            0x02 => {
+                let lba =
+                    disc::lba_of_msf(from_bcd(param(0)), from_bcd(param(1)), from_bcd(param(2)));
+                self.setloc = Some(lba.saturating_sub(disc::LEAD_IN));
+                ack(self, vec![stat])
+            }
+            0x03 => {
+                let track = from_bcd(param(0));
+                if track > 0
+                    && let Some(t) = disc
+                        .as_ref()
+                        .and_then(|d| d.info.tracks.iter().find(|t| t.number == track))
+                {
+                    self.setloc = Some(t.start);
+                }
+                self.report_count = 0;
+                let r = ack(self, vec![stat]);
+                self.start_seek(now, After::Play);
+                r
+            }
+            0x04 | 0x05 | 0x0B | 0x0C | 0x0D | 0x0E | 0x1C => {
+                match cmd {
+                    0x0B => self.muted = true,
+                    0x0C => self.muted = false,
+                    0x0D => self.filter = (param(0), param(1)),
+                    0x0E => self.mode = param(0),
+                    _ => {}
+                }
+                ack(self, vec![stat])
+            }
+            0x06 | 0x1B => {
+                if disc.is_none() {
+                    return self.raise(5, vec![stat | 1, 0x80], None);
+                }
+                let r = ack(self, vec![stat]);
+                if self.setloc.is_some() || self.drive != Drive::Reading {
+                    self.start_seek(now, After::Read);
+                }
+                r
+            }
+            0x07 => {
+                self.motor = true;
+                let r = ack(self, vec![stat]);
+                later(self, 50_000, 2, vec![self.stat()]);
+                r
+            }
+            0x08 => {
+                let was = self.motor;
+                self.drive = Drive::Idle;
+                let r = ack(self, vec![stat]);
+                self.motor = false;
+                later(
+                    self,
+                    if was { CLOCK_HZ / 10 } else { 7_000 },
+                    2,
+                    vec![self.stat()],
+                );
+                r
+            }
+            0x09 => {
+                let was_active = self.drive != Drive::Idle;
+                let r = ack(self, vec![stat]);
+                self.drive = Drive::Idle;
+                let delay = if was_active {
+                    self.sector_time()
+                } else {
+                    7_000
+                };
+                later(self, delay, 2, vec![self.stat()]);
+                r
+            }
+            0x0A => {
+                self.mode = 0x20;
+                self.drive = Drive::Idle;
+                self.motor = true;
+                self.muted = false;
+                let r = ack(self, vec![stat]);
+                later(self, 80_000, 2, vec![self.stat()]);
+                r
+            }
+            0x0F => ack(self, vec![stat, self.mode, 0, self.filter.0, self.filter.1]),
+            0x10 => {
+                let h = self.last_header.to_vec();
+                ack(self, h)
+            }
+            0x11 => {
+                let pos = self.pos.saturating_sub(1);
+                let (track, start) = disc
+                    .as_ref()
+                    .map(|d| {
+                        let t = d.info.track_at(pos);
+                        (t.number, t.start)
+                    })
+                    .unwrap_or((1, 0));
+                let rel = pos.saturating_sub(start);
+                let (am, asec, af) = disc::msf(pos);
+                let (rm, rs, rf) = ((rel / 4500) as u8, (rel / 75 % 60) as u8, (rel % 75) as u8);
+                ack(
+                    self,
+                    vec![
+                        bcd(track),
+                        1,
+                        bcd(rm),
+                        bcd(rs),
+                        bcd(rf),
+                        bcd(am),
+                        bcd(asec),
+                        bcd(af),
+                    ],
+                )
+            }
+            0x12 => {
+                let r = ack(self, vec![stat]);
+                later(self, 50_000, 2, vec![self.stat()]);
+                r
+            }
+            0x13 => {
+                let last = disc
+                    .as_ref()
+                    .map_or(1, |d| d.info.tracks.last().map_or(1, |t| t.number));
+                ack(self, vec![stat, 1, bcd(last)])
+            }
+            0x14 => {
+                let track = from_bcd(param(0));
+                let lba = match disc.as_ref() {
+                    Some(d) if track == 0 => d.info.sectors,
+                    Some(d) => match d.info.tracks.iter().find(|t| t.number == track) {
+                        Some(t) => t.start,
+                        None => return self.raise(5, vec![stat | 1, 0x10], None),
+                    },
+                    None => 0,
+                };
+                let (m, s, _) = disc::msf(lba);
+                ack(self, vec![stat, bcd(m), bcd(s)])
+            }
+            0x15 | 0x16 => {
+                let r = ack(self, vec![stat]);
+                self.start_seek(now, After::Answer);
+                r
+            }
+            0x19 => match param(0) {
+                0x20 => ack(self, vec![0x94, 0x09, 0x19, 0xC0]),
+                _ => ack(self, vec![stat]),
+            },
+            0x1A => {
+                let r = ack(self, vec![stat]);
+                match disc.as_ref() {
+                    Some(d) => {
+                        let mut resp = vec![0x02, 0x00, 0x20, 0x00];
+                        resp.extend(
+                            d.info
+                                .licence
+                                .bytes()
+                                .chain(std::iter::repeat(b' '))
+                                .take(4),
+                        );
+                        later(self, 30_000, 2, resp);
+                    }
+                    None => later(self, 30_000, 5, vec![0x08, 0x40, 0, 0, 0, 0, 0, 0]),
+                }
+                r
+            }
+            0x1E => {
+                let r = ack(self, vec![stat]);
+                later(self, CLOCK_HZ / 2, 2, vec![self.stat()]);
+                r
+            }
+            _ => self.raise(5, vec![stat | 1, 0x40], None),
+        }
+    }
+
+    pub fn read(&mut self, addr: u32) -> u8 {
+        match addr & 3 {
+            0 => {
+                // Bit 2 (XA-ADPCM playing) is not modelled.
+                let mut s = self.index;
+                if self.params.is_empty() {
+                    s |= 1 << 3;
+                }
+                if self.params.len() < 16 {
+                    s |= 1 << 4;
+                }
+                if !self.response.is_empty() {
+                    s |= 1 << 5;
+                }
+                if !self.data.is_empty() {
+                    s |= 1 << 6;
+                }
+                if self.command.is_some() {
+                    s |= 1 << 7;
+                }
+                s
+            }
+            1 => self.response.pop_front().unwrap_or(0),
+            2 => self.data.pop_front().unwrap_or(0),
+            _ => match self.index & 1 {
+                0 => self.irq_enable | 0xE0,
+                _ => self.irq_flags | 0xE0,
+            },
+        }
+    }
+
+    /// Read a word of sector data (DMA).
+    pub fn read_data_word(&mut self) -> u32 {
+        let mut b = [0u8; 4];
+        for x in &mut b {
+            *x = self.data.pop_front().unwrap_or(0);
+        }
+        u32::from_le_bytes(b)
+    }
+
+    /// Returns whether the controller interrupts.
+    pub fn write(&mut self, clock: u64, addr: u32, v: u8) -> bool {
+        match (addr & 3, self.index) {
+            (0, _) => {
+                self.index = v & 3;
+                false
+            }
+            (1, 0) => {
+                let params: Vec<u8> = self.params.drain(..).collect();
+                if self.debug {
+                    eprintln!("cdrom: command {v:02x} {params:02x?} at {clock}");
+                }
+                self.response.clear();
+                let delay = if v == 0x0A { 80_000 } else { ACK_DELAY };
+                self.command = Some((clock + delay, v, params));
+                false
+            }
+            (2, 0) => {
+                if self.params.len() < 16 {
+                    self.params.push_back(v);
+                }
+                false
+            }
+            (2, 1) => {
+                self.irq_enable = v & 0x1F;
+                self.irq_flags & self.irq_enable != 0
+            }
+            (3, 0) => {
+                if v & 0x80 != 0 {
+                    // The FIFO takes the sector, unless it still holds this one.
+                    if self.data.is_empty() || self.fifo_count != self.sector_count {
+                        self.data.clear();
+                        self.fifo_count = self.sector_count;
+                        let s = &self.sector;
+                        let part = if self.mode & 0x20 != 0 {
+                            &s[12..12 + 0x924]
+                        } else {
+                            &s[24..24 + 0x800]
+                        };
+                        self.data.extend(part.iter().copied());
+                    }
+                } else {
+                    self.data.clear();
+                }
+                false
+            }
+            (3, 1) => {
+                self.irq_flags &= !(v & 0x1F);
+                if v & 0x40 != 0 {
+                    self.params.clear();
+                }
+                if self.irq_flags & 7 == 0 {
+                    self.deliver()
+                } else {
+                    false
+                }
+            }
+            (2, 2) => {
+                self.pending_volume[0] = v;
+                false
+            }
+            (3, 2) => {
+                self.pending_volume[1] = v;
+                false
+            }
+            (1, 3) => {
+                self.pending_volume[2] = v;
+                false
+            }
+            (2, 3) => {
+                self.pending_volume[3] = v;
+                false
+            }
+            (3, 3) => {
+                if v & 0x20 != 0 {
+                    self.volume = self.pending_volume;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+}

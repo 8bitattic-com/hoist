@@ -31,10 +31,31 @@ class GameModule {
 
   reset() { this.w.hoist_reset(); }
 
-  // Runs one frame with the given button mask; throws if the game stops.
+  // Runs one frame with the given button mask: true once it is done, false
+  // when the game waits for disc sectors (supply them, then resume()).
+  // Throws if the game stops.
   runFrame(buttons) {
     this.w.hoist_input_buttons(0, buttons);
-    if (this.w.hoist_run_frame() !== 0) throw new Error(this.error());
+    return this.resume();
+  }
+
+  // Carries on with a frame that waited for disc sectors.
+  resume() {
+    const r = this.w.hoist_run_frame();
+    if (r < 0) throw new Error(this.error());
+    return r === 0;
+  }
+
+  // The disc sectors the game waits for.
+  mediaWanted() {
+    return { first: this.w.hoist_media_first(), count: this.w.hoist_media_count() };
+  }
+
+  // Hands over whole sectors from `first`.
+  supplyMedia(first, bytes) {
+    const p = this.w.hoist_media_buffer(bytes.length);
+    this.bytes(p, bytes.length).set(bytes);
+    this.w.hoist_media_supply(first);
   }
 
   video() {

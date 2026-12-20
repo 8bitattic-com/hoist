@@ -22,15 +22,24 @@ fn game_data(bytes: &[u8]) -> &[u8] {
 pub struct Rom {
     bytes: Vec<u8>,
     sha1: String,
+    /// Where the game's own bytes are in `bytes`.
+    data: std::ops::Range<usize>,
 }
 
 impl Rom {
     pub fn new(bytes: Vec<u8>) -> Self {
-        let sha1 = hoist_util::sha1::digest(game_data(&bytes))
+        let start = bytes.len() - game_data(&bytes).len();
+        let data = start..bytes.len();
+        Self::with_data(bytes, data)
+    }
+
+    /// An image a console made, such as a disc with its BIOS, whose game is `data`.
+    pub fn with_data(bytes: Vec<u8>, data: std::ops::Range<usize>) -> Self {
+        let sha1 = hoist_util::sha1::digest(&bytes[data.clone()])
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        Rom { bytes, sha1 }
+        Rom { bytes, sha1, data }
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -46,7 +55,7 @@ impl Rom {
 
     /// Size of the game's own bytes (without a dump's header).
     pub fn data_len(&self) -> usize {
-        game_data(&self.bytes).len()
+        self.data.len()
     }
 
     /// Whether this is the ROM a library entry names by `sha1` and `size`.

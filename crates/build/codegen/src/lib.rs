@@ -14,7 +14,7 @@
 
 pub mod regions;
 
-use hoist_ir::{BinOp, Inst, Op, Reg, RegInfo, Temp};
+use hoist_ir::{BinOp, Inst, Op, Reg, RegInfo, Size, Temp};
 use std::fmt::{self, Write};
 
 /// A value in generated code: a constant known at build time, or a Rust expression of type `u32`.
@@ -45,10 +45,16 @@ impl fmt::Display for Val {
 
 /// How the console's generated code reaches memory.
 pub trait Target {
-    /// A `u32` expression that loads the byte at `addr`.
-    fn load(&self, addr: &Val) -> String;
-    /// A statement (without `;`) that stores `value` to `addr`.
-    fn store(&self, addr: &Val, value: &Val) -> String;
+    /// A `u32` expression that loads `size` bytes at `addr`. CPUs with an
+    /// 8-bit bus only load bytes.
+    fn load(&self, addr: &Val, size: Size) -> String;
+    /// A statement (without `;`) that stores the low `size` bytes of `value` to `addr`.
+    fn store(&self, addr: &Val, value: &Val, size: Size) -> String;
+    /// A `u32` expression that calls the console's function `func`
+    /// ([`Op::Call`]). CPUs without any never call it.
+    fn call(&self, func: u16, _args: &[Val]) -> String {
+        panic!("this console has no function {func}")
+    }
 }
 
 /// The Rust code for one instruction's ops, plus how to refer to its temporaries afterwards.
@@ -82,6 +88,7 @@ fn count_defs(ops: &[Op], depth: u32, defs: &mut [(u32, bool)]) {
             Op::Const { dst, .. }
             | Op::Get { dst, .. }
             | Op::Load { dst, .. }
+            | Op::Call { dst, .. }
             | Op::Bin { dst, .. }
             | Op::Select { dst, .. } => Some(*dst),
             Op::If { ops, .. } => {
@@ -123,6 +130,25 @@ fn bin_expr(op: BinOp, a: &Val, b: &Val) -> Val {
         BinOp::Eq => format!("(({a}) == ({b})) as u32"),
         BinOp::LtU => format!("(({a}) < ({b})) as u32"),
         BinOp::GtU => format!("(({a}) > ({b})) as u32"),
+        BinOp::LtS => format!("((({a}) as i32) < (({b}) as i32)) as u32"),
+        BinOp::Sar => match b.konst() {
+            Some(k) => format!("((({a}) as i32) >> {}) as u32", k.min(31)),
+            None => format!("((({a}) as i32) >> ({b}).min(31)) as u32"),
+        },
+        BinOp::Mul => format!("{a}.wrapping_mul({b})"),
+        BinOp::MulHiU => format!("((({a}) as u64 * ({b}) as u64) >> 32) as u32"),
+        BinOp::MulHiS => {
+            format!("((({a}) as i32 as i64 * ({b}) as i32 as i64) >> 32) as u32")
+        }
+        // As the IR defines dividing by 0, which is as a MIPS CPU does.
+        BinOp::DivU => format!("({a}).checked_div({b}).unwrap_or(u32::MAX)"),
+        BinOp::RemU => format!("match ({a}, {b}) {{ (x, 0) => x, (x, y) => x % y }}"),
+        BinOp::DivS => format!(
+            "match ({a}, {b}) {{ (x, 0) => if (x as i32) < 0 {{ 1 }} else {{ u32::MAX }}, (x, y) => (x as i32).wrapping_div(y as i32) as u32 }}"
+        ),
+        BinOp::RemS => format!(
+            "match ({a}, {b}) {{ (x, 0) => x, (x, y) => (x as i32).wrapping_rem(y as i32) as u32 }}"
+        ),
     };
     Val::Expr(e)
 }
@@ -178,13 +204,23 @@ impl Gen<'_> {
                     };
                     let _ = writeln!(self.out, "{indent}{place} = {v};");
                 }
-                Op::Load { dst, addr } => {
-                    let e = self.target.load(&self.val(*addr));
+                Op::Load { dst, addr, size } => {
+                    let e = self.target.load(&self.val(*addr), *size);
                     self.define(indent, *dst, Val::Expr(e));
                 }
-                Op::Store { addr, src } => {
-                    let s = self.target.store(&self.val(*addr), &self.val(*src));
+                Op::Store { addr, src, size } => {
+                    let s = self.target.store(&self.val(*addr), &self.val(*src), *size);
                     let _ = writeln!(self.out, "{indent}{s};");
+                }
+                Op::Call { dst, func, args } => {
+                    let args: Vec<Val> = args.iter().map(|a| self.val(*a)).collect();
+                    let e = self.target.call(*func, &args);
+                    // Always a statement of its own: calls have side effects.
+                    if self.single(*dst) {
+                        let _ = writeln!(self.out, "{indent}let {}: u32 = {e};", temp_name(*dst));
+                    } else {
+                        let _ = writeln!(self.out, "{indent}{} = {e};", temp_name(*dst));
+                    }
                 }
                 Op::Bin { dst, op, a, b } => {
                     let v = bin_expr(*op, &self.val(*a), &self.val(*b));
@@ -253,10 +289,10 @@ mod tests {
 
     struct T;
     impl Target for T {
-        fn load(&self, addr: &Val) -> String {
+        fn load(&self, addr: &Val, _size: Size) -> String {
             format!("rd({addr})")
         }
-        fn store(&self, addr: &Val, value: &Val) -> String {
+        fn store(&self, addr: &Val, value: &Val, _size: Size) -> String {
             format!("wr({addr}, {value})")
         }
     }

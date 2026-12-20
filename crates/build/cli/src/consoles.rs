@@ -6,10 +6,11 @@ use crate::rom::Rom;
 use hoist_toolchain::Console;
 
 /// Every supported console.
-pub const ALL: [&dyn Console; 3] = [
+pub const ALL: [&dyn Console; 4] = [
     &hoist_gb_build::GbConsole,
     &hoist_nes_build::NesConsole,
     &hoist_snes_build::SnesConsole,
+    &hoist_ps1_build::Ps1Console,
 ];
 
 /// The console a ROM is for: its library entry's, or else judged from the

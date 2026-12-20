@@ -24,6 +24,14 @@ contain or derive from the game). `.gitignore` excludes them.
   tested. Code a game runs from RAM is not compiled (the interpreter runs
   it), the sound chip's interpolation table is an approximation, and
   modes 5 and 6 are drawn at half their width.
+- **PlayStation** (NTSC, discs as bin/cue): runs on the console's own BIOS,
+  which the module embeds. The disc stays outside the module: the host
+  supplies its sectors as the game reads them. Crash Bandicoot, Spyro the
+  Dragon and Rayman boot to their title screens and intros, and on Crash
+  compiled code matches the interpreter frame for frame. Full-motion video
+  does not play yet (Tomb Raider and Crash Team Racing stop at theirs), the SPU interpolates linearly rather
+  than with the hardware's Gaussian filter, and the CPU's load delay slots
+  are not modelled.
 - **Next**: optimising the compiled code, then playing games through to the
   end, so that the interpreter is never needed.
 
@@ -46,6 +54,19 @@ contain or derive from the game). `.gitignore` excludes them.
    over again. The game keeps playing with exact timing, and the module
    reports each such instruction for the next build.
 
+A PlayStation game runs almost all of its code from RAM, where it loads it
+from the disc. The build boots the console (and replays recordings),
+snapshotting RAM whenever code runs whose bytes have changed, finds the code
+in each snapshot, and compiles it a 4 KiB page at a time. A page that held
+different code at different times (overlays) gets a version for each.
+Before a page's compiled code runs, the module checks that RAM holds the
+words it was compiled from, and trusts that until a store hits one of them.
+Code play reached in RAM that booting already puts there (the game's boot
+program) is saved to the library as labels, so later builds find it without
+the recordings. Code loaded later (overlays) can only come from replays. A
+build says of each recording whether it still adds anything; one that adds
+nothing can be deleted.
+
 Every optimisation is a generic pass; nothing is specific to one game.
 
 ## Use
@@ -66,9 +87,20 @@ as on a Game Boy Color, the rest as on a Game Boy. `hoist add --labels
 library, and `hoist info` identifies a ROM; `hoist` with no arguments lists
 the commands.
 
-To play, open `web/index.html` straight from disk and open a module. Arrows,
+A PlayStation game is built from its disc's cue sheet, with the console's
+BIOS (an NTSC one, such as SCPH-1001):
+
+```sh
+cargo run --release -p hoist-cli -- build --bios SCPH1001.BIN -o out/game.wasm game.cue
+```
+
+The module embeds the BIOS but not the disc.
+
+To play, open `web/index.html` straight from disk and open a module (for a
+PlayStation game, then the disc's `.bin` files). Arrows,
 X, Z, Enter and Backspace are the D-pad, A, B, Start and Select, and S, A, Q
-and W are X, Y, L and R on a Super NES; a gamepad works too. Saves stay in the browser. Play is recorded from power-on, and
+and W are X, Y, L and R on a Super NES (triangle, square, L1 and R1 on a
+PlayStation, with 1 and 2 for L2 and R2); a gamepad works too. Saves stay in the browser. Play is recorded from power-on, and
 when code that was not compiled runs, or the game stops with an error, the
 page lists the misses and the recording. *Download* saves them: put them in
 `recordings/<library id>/` and build again.
@@ -95,7 +127,8 @@ A location is `<space>:<address>` in hex. On Game Boy and NES the space is
 the ROM bank. On Super NES it is the CPU mode the code runs in (bit 0 for an
 8-bit accumulator, bit 1 for 8-bit index registers, bit 2 for emulation
 mode), since the same bytes decode differently by mode, and the address
-includes the bank: `03:808000`. `from=play` marks what builds learned from play; the rest
+includes the bank: `03:808000`. On PlayStation the space is 0 for the BIOS and `ffff` for
+RAM, and the address is the CPU's: `ffff:8003e018`. `from=play` marks what builds learned from play; the rest
 come from a disassembly, converted into this format once.
 
 ## Layout
@@ -110,13 +143,13 @@ may use runtime crates, never the other way round.
 | `crates/common/core` | What modules, runtimes and builds share: `GameCore` and `Runtime` (what every console's runtime implements), code locations, and the recording and misses files |
 | `crates/common/ir` | The shared IR: ops, exits, register descriptions |
 | `crates/common/interp` | Generic IR interpreter: the fallback in every module, and the reference compiled code is tested against |
-| `crates/common/isa/{sm83,6502,65816}` | CPUs described in IR |
-| `crates/runtime/consoles/{gb,nes,snes}` | Each console's hardware runtime |
+| `crates/common/isa/{sm83,6502,65816,r3000}` | CPUs described in IR |
+| `crates/runtime/consoles/{gb,nes,snes,ps1}` | Each console's hardware runtime |
 | `crates/runtime/module` | The game module: one game and its runtime behind the `hoist_*` exports |
 | `crates/build/discovery` | Generic code discovery and play traces |
 | `crates/build/codegen` | Generic code generator: IR to Rust, laid out as region functions |
 | `crates/build/toolchain` | The build pipeline: the `Console` trait each console implements, and build planning |
-| `crates/build/consoles/{gb,nes,snes}` | Each console's part of the build: discovery, replaying recordings, code generation and its `Console` |
+| `crates/build/consoles/{gb,nes,snes,ps1}` | Each console's part of the build: discovery, replaying recordings, code generation and its `Console` |
 | `crates/build/cli` | The `hoist` command, the game library and its labels format, and the list of supported consoles |
 | `library/` | The game library. No ROM data |
 | `web/` | Test host page, opened from disk (development only) |
@@ -132,15 +165,19 @@ it in `crates/build/cli/src/consoles.rs`, and adding its runtime as a
 
 Every module imports nothing and exports the same functions. All data
 passes through the module's memory, so a host can be a canvas page, a Web
-Worker, Node or wasmtime.
+Worker, Node or wasmtime. A game on a disc gets the disc's sectors from the
+host: `hoist_run_frame` stops part way through a frame to ask for them, and
+carries on when called again.
 
 | Export | Meaning |
 | --- | --- |
 | `hoist_abi_version() -> u32` | Interface version (1) |
-| `hoist_info() -> ptr`, `hoist_info_len()` | JSON: console and model, title, video size and fps, audio rate and channels, controller ports and buttons, save slots |
+| `hoist_info() -> ptr`, `hoist_info_len()` | JSON: console and model, title, video size and fps, audio rate and channels, controller ports and buttons, save slots, and `media`: a disc's files (names and sizes, end to end) and sector size, or null |
 | `hoist_init() -> i32` | Start; 0 on success. Fill save slots first |
 | `hoist_reset()` | Power-cycle, keeping saves |
-| `hoist_run_frame() -> i32` | Advance one video frame; 0 on success |
+| `hoist_run_frame() -> i32` | Advance one video frame; 0 on success, 1 when the game waits for disc sectors (supply them, then call again to finish the frame) |
+| `hoist_media_first() -> u32`, `hoist_media_count() -> u32` | The disc sectors the game waits for: the first, and how many from there it would like |
+| `hoist_media_buffer(bytes) -> ptr`, `hoist_media_supply(first)` | Fill the buffer with whole sectors from `first`, then hand them over |
 | `hoist_video() -> ptr`, `hoist_video_width()`, `hoist_video_height()` | RGBA8888 pixels |
 | `hoist_audio() -> ptr`, `hoist_audio_frames()` | Interleaved `f32` samples from the last frame |
 | `hoist_input_buttons(port, mask)`, `hoist_input_axis(port, axis, value)` | Controller input; bit order from `hoist_info` |
@@ -173,3 +210,8 @@ cargo run --release -p hoist-cli -- build -o out/game.wasm game.gbc
 HOIST_ROM="$PWD/game.gbc" HOIST_GEN="$PWD/target/hoist-gen/<library id>" \
     cargo run --release -p hoist-module --features gb --example diff -- 20000
 ```
+
+For a PlayStation game, `HOIST_ROM` is the `embedded.bin` the build wrote into
+the generated directory, and `HOIST_MEDIA` is the folder with the disc's
+files. The `boot` example of `hoist-ps1-build` runs a disc (or a `PS-X EXE`)
+through the interpreter alone and saves pictures of it.

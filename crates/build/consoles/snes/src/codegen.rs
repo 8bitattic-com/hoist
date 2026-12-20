@@ -16,7 +16,7 @@ use crate::discovery;
 use hoist_codegen::regions::{self, Generated, Space};
 use hoist_codegen::{Target, Val, reg_name};
 use hoist_discovery::{CodeMap, RAM_SPACE};
-use hoist_ir::{Exit, Inst, Op, Reg, RegInfo};
+use hoist_ir::{Exit, Inst, Op, Reg, RegInfo, Size};
 use hoist_isa_65816 as isa;
 use hoist_snes::cart::Cartridge;
 use hoist_snes::cpu;
@@ -34,10 +34,10 @@ struct Code {
 struct Bus;
 
 impl Target for Bus {
-    fn load(&self, addr: &Val) -> String {
+    fn load(&self, addr: &Val, _size: Size) -> String {
         format!("cx.read({addr})")
     }
-    fn store(&self, addr: &Val, value: &Val) -> String {
+    fn store(&self, addr: &Val, value: &Val, _size: Size) -> String {
         format!("cx.write({addr}, {value})")
     }
 }

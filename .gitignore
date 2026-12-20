@@ -13,3 +13,5 @@
 *.nes
 *.sfc
 *.smc
+*.bin
+*.cue

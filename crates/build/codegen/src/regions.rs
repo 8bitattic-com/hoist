@@ -4,7 +4,7 @@
 //! compiles in. Each file holds the code of one space (a ROM bank, or code
 //! copied to RAM) as region functions: a run of consecutive instructions
 //! compiled as `loop { match pc { ... } }`, of the shape
-//! `fn(&mut Ctx, &mut [u32; 16], pc) -> pc`. Jumps inside a region stay
+//! `fn(&mut Ctx, &mut [u32; N], pc) -> pc` ([`Space::reg_slots`]). Jumps inside a region stay
 //! inside; anything else returns to the console's dispatcher.
 //!
 //! - Guest registers live in locals while a region runs and are written back
@@ -51,6 +51,11 @@ pub trait Space {
     fn target(&self, inst: &Inst) -> Self::Target;
     /// The CPU's register file. Regions keep register `n` in the local `rn`.
     fn registers(&self) -> &'static [RegInfo];
+    /// Length of the register array regions are passed: 16, unless the
+    /// CPU has more registers.
+    fn reg_slots(&self) -> usize {
+        16
+    }
     /// The cycle counter compiled code adds to, such as `cx.cyc`.
     fn cycles(&self) -> &'static str;
     /// Whether an instruction's cycles are counted before its ops (true) or after.
@@ -270,7 +275,8 @@ impl<S: Space> Emitter<'_, S> {
     fn region(&mut self, name: &str, items: &[Inst], shadows: &BTreeSet<u32>) {
         let _ = writeln!(
             self.out,
-            "#[inline(never)]\nfn {name}(cx: &mut Ctx, r: &mut [u32; 16], mut pc: u32) -> u32 {{"
+            "#[inline(never)]\nfn {name}(cx: &mut Ctx, r: &mut [u32; {}], mut pc: u32) -> u32 {{",
+            self.space.reg_slots()
         );
         if let Some(g) = self.ram {
             // RAM code is compiled from the bytes seen at build time; refuse to run anything else.
@@ -347,7 +353,8 @@ fn emit_space<S: Space>(space: &S, items: &[Inst]) -> (String, usize) {
     }
     let _ = writeln!(
         out,
-        "pub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {{\n    match pc & {:#x} {{",
+        "pub fn run(cx: &mut Ctx, r: &mut [u32; {}], pc: u32) -> u32 {{\n    match pc & {:#x} {{",
+        space.reg_slots(),
         space.pc_mask()
     );
     for (lo, hi, name) in &ranges {
@@ -379,7 +386,8 @@ fn emit_ram<S: Space>(space: &S, routines: &[(RamRoutine, Vec<Inst>)]) -> (Strin
     }
     let _ = write!(
         text,
-        "pub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {{\n    match pc & {:#x} {{\n{arms}        _ => pc,\n    }}\n}}\n",
+        "pub fn run(cx: &mut Ctx, r: &mut [u32; {}], pc: u32) -> u32 {{\n    match pc & {:#x} {{\n{arms}        _ => pc,\n    }}\n}}\n",
+        space.reg_slots(),
         space.pc_mask()
     );
     (text, routines.len())

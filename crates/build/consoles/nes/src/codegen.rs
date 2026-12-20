@@ -19,7 +19,7 @@ use hoist_codegen::{Target, Val, reg_name};
 use hoist_discovery::CodeMap;
 use hoist_discovery::RAM_SPACE;
 use hoist_discovery::play::RamRoutine;
-use hoist_ir::{Exit, Inst, JumpKind, Op, RegInfo};
+use hoist_ir::{Exit, Inst, JumpKind, Op, RegInfo, Size};
 use hoist_isa_6502 as cpu;
 use hoist_nes::cart::Cartridge;
 use std::collections::BTreeMap;
@@ -41,10 +41,10 @@ struct NesTarget {
 }
 
 impl Target for NesTarget {
-    fn load(&self, addr: &Val) -> String {
+    fn load(&self, addr: &Val, _size: Size) -> String {
         format!("rd::<{}, {}>(cx, {addr})", self.bank, self.window)
     }
-    fn store(&self, addr: &Val, value: &Val) -> String {
+    fn store(&self, addr: &Val, value: &Val, _size: Size) -> String {
         format!("cx.write({addr}, {value})")
     }
 }

@@ -17,7 +17,7 @@ use hoist_codegen::{Target, Val, reg_name};
 use hoist_discovery::play::RamRoutine;
 use hoist_discovery::{CodeMap, RAM_SPACE};
 use hoist_gb::header::{Header, Mapper};
-use hoist_ir::{Exit, Inst, Isa, JumpKind, Op, RegInfo};
+use hoist_ir::{Exit, Inst, Isa, JumpKind, Op, RegInfo, Size};
 use hoist_isa_sm83::{self as sm83, Sm83};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -35,10 +35,10 @@ struct Bank {
 }
 
 impl Target for &Bank {
-    fn load(&self, addr: &Val) -> String {
+    fn load(&self, addr: &Val, _size: Size) -> String {
         format!("rd::<{}>(cx, {addr})", self.bank)
     }
-    fn store(&self, addr: &Val, value: &Val) -> String {
+    fn store(&self, addr: &Val, value: &Val, _size: Size) -> String {
         format!("cx.write({addr}, {value})")
     }
 }

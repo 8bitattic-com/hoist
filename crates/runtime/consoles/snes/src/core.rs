@@ -74,6 +74,7 @@ impl GameCore for SnesCore {
             },
             ports: vec![pad(), pad()],
             saves,
+            media: None,
         }
     }
 

@@ -57,6 +57,7 @@ dependencies = [
  "hoist-discovery",
  "hoist-gb-build",
  "hoist-nes-build",
+ "hoist-ps1-build",
  "hoist-snes-build",
  "hoist-toolchain",
  "hoist-util",
@@ -137,6 +138,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hoist-isa-r3000"
+version = "0.1.0"
+dependencies = [
+ "hoist-interp",
+ "hoist-ir",
+]
+
+[[package]]
 name = "hoist-isa-sm83"
 version = "0.1.0"
 dependencies = [
@@ -151,6 +160,7 @@ dependencies = [
  "hoist-core",
  "hoist-gb",
  "hoist-nes",
+ "hoist-ps1",
  "hoist-snes",
 ]
 
@@ -174,6 +184,31 @@ dependencies = [
  "hoist-ir",
  "hoist-isa-6502",
  "hoist-nes",
+ "hoist-toolchain",
+]
+
+[[package]]
+name = "hoist-ps1"
+version = "0.1.0"
+dependencies = [
+ "hoist-core",
+ "hoist-interp",
+ "hoist-ir",
+ "hoist-isa-r3000",
+ "hoist-util",
+]
+
+[[package]]
+name = "hoist-ps1-build"
+version = "0.1.0"
+dependencies = [
+ "hoist-codegen",
+ "hoist-core",
+ "hoist-discovery",
+ "hoist-interp",
+ "hoist-ir",
+ "hoist-isa-r3000",
+ "hoist-ps1",
  "hoist-toolchain",
 ]
 

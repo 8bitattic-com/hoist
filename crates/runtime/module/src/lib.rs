@@ -17,6 +17,8 @@ use std::cell::RefCell;
 use hoist_gb as _;
 #[cfg(feature = "nes")]
 use hoist_nes as _;
+#[cfg(feature = "ps1")]
+use hoist_ps1 as _;
 #[cfg(feature = "snes")]
 use hoist_snes as _;
 
@@ -66,6 +68,8 @@ struct State {
     error: Vec<u8>,
     /// The text of the last [`hoist_misses`] call.
     misses: Vec<u8>,
+    /// Disc sectors the host is filling in.
+    media: Vec<u8>,
     channels: u32,
 }
 
@@ -80,6 +84,7 @@ impl State {
             info: Vec::new(),
             error: Vec::new(),
             misses: Vec::new(),
+            media: Vec::new(),
             channels: 1,
         };
         match start(true) {
@@ -133,15 +138,53 @@ pub extern "C" fn hoist_reset() {
     with_core((), |c| c.reset())
 }
 
+/// 0 when the frame is done; 1 when the game waits for disc sectors
+/// (`hoist_media_*`), after which another call carries on with the frame.
 #[unsafe(no_mangle)]
 pub extern "C" fn hoist_run_frame() -> i32 {
-    with(|s| match s.core.as_deref_mut().map(|c| c.run_frame()) {
-        Some(Ok(())) => 0,
-        Some(Err(e)) => {
-            s.error = e.into_bytes();
-            -2
-        }
+    with(|s| match s.core.as_deref_mut() {
+        Some(c) => match c.run_frame() {
+            Ok(()) if c.media_wanted().is_some() => 1,
+            Ok(()) => 0,
+            Err(e) => {
+                s.error = e.into_bytes();
+                -2
+            }
+        },
         None => -1,
+    })
+}
+
+/// The first disc sector the game waits for.
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_media_first() -> u32 {
+    with_core(0, |c| c.media_wanted().map_or(0, |w| w.0))
+}
+
+/// How many sectors from there the game would like.
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_media_count() -> u32 {
+    with_core(0, |c| c.media_wanted().map_or(0, |w| w.1))
+}
+
+/// A buffer of `bytes` for the host to put sectors in.
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_media_buffer(bytes: u32) -> *mut u8 {
+    with(|s| {
+        s.media.resize(bytes as usize, 0);
+        s.media.as_mut_ptr()
+    })
+}
+
+/// The buffer holds whole sectors from `first`.
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_media_supply(first: u32) {
+    with(|s| {
+        let data = std::mem::take(&mut s.media);
+        if let Some(c) = s.core.as_deref_mut() {
+            c.media_supply(first, &data);
+        }
+        s.media = data;
     })
 }
 

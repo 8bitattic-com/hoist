@@ -9,5 +9,5 @@ pub mod files;
 pub mod game;
 pub mod loc;
 
-pub use game::{ABI_VERSION, CpuState, GameCore, GameInfo, Runtime};
+pub use game::{ABI_VERSION, CpuState, GameCore, GameInfo, MediaInfo, Runtime};
 pub use loc::{Loc, RAM_SPACE};

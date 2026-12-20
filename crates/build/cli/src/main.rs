@@ -13,13 +13,16 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 usage:
-  hoist build -o <out.wasm> <rom>
+  hoist build [--bios <file>] -o <out.wasm> <rom>
       Build a game module, learning from recordings/<library id>/.
-  hoist add [--labels <file>] <rom>
+  hoist add [--bios <file>] [--labels <file>] <rom>
       Add a ROM to the library, merging in the code locations of a
       hoist-labels file.
-  hoist info <rom>
+  hoist info [--bios <file>] <rom>
       Identify a ROM and check it against the library.
+
+A PlayStation game is its disc's cue sheet (.cue) and needs the console's
+BIOS (--bios).
 ";
 
 fn main() -> ExitCode {
@@ -57,10 +60,37 @@ fn target_dir() -> PathBuf {
         .unwrap_or_else(|| repo_root().join("target"))
 }
 
-fn read_rom(path: &str) -> Result<Rom, String> {
+/// Read a ROM, or a game a console reads itself (a disc's cue sheet),
+/// with the firmware (BIOS) at `bios`.
+fn read_rom(path: &str, bios: Option<&str>) -> Result<Rom, String> {
+    let firmware = match bios {
+        Some(b) => Some(std::fs::read(b).map_err(|e| format!("{b}: {e}"))?),
+        None => None,
+    };
+    for c in consoles::ALL {
+        if let Some(r) = c.load(Path::new(path), firmware.as_deref()) {
+            let (bytes, data) = r?;
+            return Ok(Rom::with_data(bytes, data));
+        }
+    }
     Ok(Rom::new(
         std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
     ))
+}
+
+/// Take `--bios <file>` out of `args`.
+fn bios_arg(args: &[String]) -> Result<(Option<String>, Vec<String>), String> {
+    let mut bios = None;
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--bios" {
+            bios = Some(it.next().ok_or("--bios needs a file")?.clone());
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    Ok((bios, rest))
 }
 
 /// The one argument that is not an option: the ROM's path.
@@ -87,8 +117,9 @@ fn file_title(path: &str) -> Option<String> {
 }
 
 fn info(args: &[String]) -> Result<ExitCode, String> {
+    let (bios, args) = bios_arg(args)?;
     let rom_path = rom_arg(args.iter().cloned())?;
-    let rom = read_rom(&rom_path)?;
+    let rom = read_rom(&rom_path, bios.as_deref())?;
     let entry = library::find(&rom)?;
     println!("File      {rom_path}");
     println!("Size      {} bytes", rom.data_len());
@@ -117,6 +148,7 @@ fn info(args: &[String]) -> Result<ExitCode, String> {
 }
 
 fn build(args: &[String]) -> Result<ExitCode, String> {
+    let (bios, args) = bios_arg(args)?;
     let mut out = None;
     let mut rest = Vec::new();
     let mut it = args.iter();
@@ -128,7 +160,7 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
     }
     let rom_path = rom_arg(rest.into_iter())?;
     let out = out.ok_or("missing -o <out.wasm>")?;
-    let rom = read_rom(&rom_path)?;
+    let rom = read_rom(&rom_path, bios.as_deref())?;
     let found = library::find(&rom)?;
     let console = consoles::of(&rom, found.as_ref())?;
     let entry = match found {
@@ -150,7 +182,16 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
     let play = load_play(&entry, console)?;
     generate_program(console, rom.bytes(), &entry, &play, &gen_dir)?;
     hoist_toolchain::write_runtime(console, &gen_dir)?;
-    let rom_abs = std::fs::canonicalize(&rom_path).map_err(|e| format!("{rom_path}: {e}"))?;
+    // What the module embeds: the ROM, or what the console says (a disc's
+    // boot pack, without the sectors the host supplies).
+    let rom_abs = match console.embedded(rom.bytes()) {
+        Some(bytes) => {
+            let path = gen_dir.join("embedded.bin");
+            std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?
+        }
+        None => std::fs::canonicalize(&rom_path).map_err(|e| format!("{rom_path}: {e}"))?,
+    };
     let status =
         std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
             .current_dir(&root)
@@ -203,6 +244,19 @@ fn generate_program(
         &play.recordings,
         &play.ran,
     )?;
+    for (path, &n) in play.recording_paths.iter().zip(&plan.replay_only) {
+        if n == 0 {
+            eprintln!(
+                "recording: {} adds nothing the labels do not: it can be deleted",
+                path.display()
+            );
+        } else {
+            eprintln!(
+                "recording: {} still needed: it ran {n} instructions that only a replay brings back",
+                path.display()
+            );
+        }
+    }
     for (i, why) in &plan.stopped {
         eprintln!(
             "recording: {} stopped at {why}",
@@ -310,6 +364,8 @@ fn load_play(entry: &library::Entry, console: &dyn Console) -> Result<SavedPlay,
 }
 
 fn add_cmd(args: &[String]) -> Result<ExitCode, String> {
+    let (bios, args) = bios_arg(args)?;
+    let args = &args[..];
     let mut labels_file = None;
     let mut rest = Vec::new();
     let mut it = args.iter();
@@ -320,7 +376,7 @@ fn add_cmd(args: &[String]) -> Result<ExitCode, String> {
         }
     }
     let rom_path = rom_arg(rest.into_iter())?;
-    let rom = read_rom(&rom_path)?;
+    let rom = read_rom(&rom_path, bios.as_deref())?;
     let existing = library::find(&rom)?;
     let console = consoles::of(&rom, existing.as_ref())?;
     let entry = library::add(&rom, console, existing, file_title(&rom_path))?;

@@ -21,6 +21,18 @@ pub struct Trace {
     pub stopped: Option<String>,
     /// 16-bit values read from ROM as data: `(where, value)`.
     pub rom_words: HashSet<(Loc, u16)>,
+    /// RAM as code ran from it, for consoles that compile code in RAM from
+    /// snapshots rather than from [`RamRoutine`]s.
+    pub images: Vec<RamImage>,
+}
+
+/// RAM as it was while code ran from it: its bytes from `base`, and the
+/// addresses (as the CPU ran them) of the instructions run while it held them.
+#[derive(Debug, Clone)]
+pub struct RamImage {
+    pub base: u32,
+    pub bytes: Vec<u8>,
+    pub ran: Vec<u32>,
 }
 
 impl Trace {
@@ -61,6 +73,7 @@ impl Trace {
             ram_code,
             stopped: None,
             rom_words,
+            images: Vec::new(),
         }
     }
 }
@@ -98,11 +111,13 @@ impl RamRoutine {
 }
 
 /// What play saw, for finding jump tables: every instruction run, and the
-/// 16-bit values read from ROM as data, as `(where, value)`.
+/// 16-bit values read from ROM as data, as `(where, value)`; and RAM as code
+/// ran from it ([`Trace::images`]).
 #[derive(Default)]
 pub struct Play {
     pub executed: HashSet<Loc>,
     pub rom_words: HashSet<(Loc, u16)>,
+    pub images: Vec<RamImage>,
 }
 
 /// How much of what ran discovery found.

@@ -4,12 +4,28 @@
 //! (through [`hoist_ir::Isa`]) and a [`Bus`] for memory, then calls
 //! [`execute`] once per instruction.
 
-use hoist_ir::{Exit, Inst, Op, RegInfo};
+use hoist_ir::{Exit, Inst, Op, RegInfo, Size};
 
 /// Guest memory as seen by the CPU. Accesses may have side effects (I/O registers).
 pub trait Bus {
     fn read8(&mut self, addr: u32) -> u8;
     fn write8(&mut self, addr: u32, value: u8);
+    /// Read `size` bytes, little-endian. By default, byte by byte.
+    fn read(&mut self, addr: u32, size: Size) -> u32 {
+        (0..size.bytes()).fold(0, |v, i| {
+            v | (self.read8(addr.wrapping_add(i)) as u32) << (8 * i)
+        })
+    }
+    /// Write the low `size` bytes of `value`, little-endian. By default, byte by byte.
+    fn write(&mut self, addr: u32, size: Size, value: u32) {
+        for i in 0..size.bytes() {
+            self.write8(addr.wrapping_add(i), (value >> (8 * i)) as u8);
+        }
+    }
+    /// The console's function `func` ([`Op::Call`]). CPUs without any never call it.
+    fn call(&mut self, func: u16, _args: &[u32]) -> u32 {
+        panic!("this console has no function {func}")
+    }
 }
 
 /// Register values plus their masks.
@@ -112,8 +128,29 @@ fn run_ops(ops: &[Op], regs: &mut Registers, bus: &mut dyn Bus, t: &mut [u32]) {
             Op::Const { dst, value } => t[dst.0 as usize] = value,
             Op::Get { dst, reg } => t[dst.0 as usize] = regs.get(reg),
             Op::Set { reg, src } => regs.set(reg, t[src.0 as usize]),
-            Op::Load { dst, addr } => t[dst.0 as usize] = bus.read8(t[addr.0 as usize]) as u32,
-            Op::Store { addr, src } => bus.write8(t[addr.0 as usize], t[src.0 as usize] as u8),
+            Op::Load {
+                dst,
+                addr,
+                size: Size::Byte,
+            } => t[dst.0 as usize] = bus.read8(t[addr.0 as usize]) as u32,
+            Op::Load { dst, addr, size } => t[dst.0 as usize] = bus.read(t[addr.0 as usize], size),
+            Op::Store {
+                addr,
+                src,
+                size: Size::Byte,
+            } => bus.write8(t[addr.0 as usize], t[src.0 as usize] as u8),
+            Op::Store { addr, src, size } => bus.write(t[addr.0 as usize], size, t[src.0 as usize]),
+            Op::Call {
+                dst,
+                func,
+                ref args,
+            } => {
+                let mut v = [0u32; 8];
+                for (slot, a) in v.iter_mut().zip(args) {
+                    *slot = t[a.0 as usize];
+                }
+                t[dst.0 as usize] = bus.call(func, &v[..args.len()]);
+            }
             Op::Bin { dst, op, a, b } => {
                 t[dst.0 as usize] = op.eval(t[a.0 as usize], t[b.0 as usize])
             }

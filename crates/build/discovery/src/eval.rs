@@ -77,11 +77,23 @@ fn run(
                 // A set that may not happen leaves the register unknown unless it already matched.
                 c.regs[i] = if certain || c.regs[i] == v { v } else { None };
             }
-            Op::Load { dst, addr } => t[dst.0 as usize] = t[addr.0 as usize].and_then(load),
-            Op::Store { addr, src } => out.stores.push(Store {
-                addr: t[addr.0 as usize],
-                value: t[src.0 as usize],
-            }),
+            Op::Load { dst, addr, size } => {
+                t[dst.0 as usize] = t[addr.0 as usize].and_then(|a| {
+                    (0..size.bytes()).try_fold(0u32, |v, i| {
+                        Some(v | (load(a.wrapping_add(i))? & 0xFF) << (8 * i))
+                    })
+                })
+            }
+            Op::Store { addr, src, size } => {
+                // Each byte as its own store, as consoles watch byte addresses.
+                for i in 0..size.bytes() {
+                    out.stores.push(Store {
+                        addr: t[addr.0 as usize].map(|a| a.wrapping_add(i)),
+                        value: t[src.0 as usize].map(|v| v >> (8 * i) & 0xFF),
+                    })
+                }
+            }
+            Op::Call { dst, .. } => t[dst.0 as usize] = None,
             Op::Bin { dst, op, a, b } => {
                 t[dst.0 as usize] = match (t[a.0 as usize], t[b.0 as usize]) {
                     (Some(x), Some(y)) => Some(op.eval(x, y)),

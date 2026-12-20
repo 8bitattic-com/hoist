@@ -1,0 +1,195 @@
+//! [`GameCore`] for the PlayStation.
+
+use crate::cpu::{Progress, Ps1};
+use crate::disc::{BootPack, Disc, HostSectors, SECTOR, Sectors};
+use crate::gpu::video;
+use crate::machine::Machine;
+use crate::rec::{Compiled, Program};
+use crate::sio::{BUTTONS, CARD_SIZE};
+use crate::spu::SAMPLE_RATE;
+use hoist_core::game::{AudioInfo, GameInfo, MediaInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::{CpuState, GameCore, Loc, Runtime};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+/// Start the console from a boot pack: with the disc's sectors after it
+/// (a build), the disc is read from there; without, the host supplies them.
+pub fn boot(pack: &[u8]) -> Result<Ps1, String> {
+    let (pack, data) = BootPack::read(pack)?;
+    let sectors = if data.is_empty() {
+        Sectors::Host(HostSectors::default())
+    } else {
+        Sectors::Image(Arc::from(data))
+    };
+    let disc = Disc {
+        info: pack.disc,
+        sectors,
+    };
+    Ok(Ps1::new(Machine::new(pack.bios, Some(disc))))
+}
+
+pub struct Ps1Core {
+    pack: &'static [u8],
+    title: String,
+    ps1: Ps1,
+    audio: Vec<f32>,
+    compiled: Option<Compiled>,
+}
+
+impl Ps1Core {
+    pub fn new(pack: &'static [u8], title: String) -> Result<Self, String> {
+        Ok(Ps1Core {
+            pack,
+            title,
+            ps1: boot(pack)?,
+            audio: Vec::new(),
+            compiled: None,
+        })
+    }
+
+    /// Run compiled code instead of the interpreter. Code that was not
+    /// compiled still runs, through the interpreter, which records where.
+    pub fn with_program(mut self, program: Program) -> Self {
+        self.compiled = Some(Compiled::new(program, &mut self.ps1));
+        self.ps1.trace = Some(HashSet::new());
+        self
+    }
+}
+
+impl GameCore for Ps1Core {
+    fn info(&self) -> GameInfo {
+        let (_, w, h) = self.ps1.machine.gpu.frame();
+        let disc = self.ps1.machine.disc.as_ref().map(|d| &d.info);
+        GameInfo {
+            console: "ps1",
+            model: "ntsc",
+            title: self.title.clone(),
+            video: VideoInfo {
+                width: w,
+                height: h,
+                fps: video::fps(),
+            },
+            audio: AudioInfo {
+                sample_rate: SAMPLE_RATE,
+                channels: 2,
+            },
+            ports: vec![PortInfo {
+                device: "ps1-pad",
+                buttons: BUTTONS.to_vec(),
+                axes: vec![],
+            }],
+            saves: vec![SaveInfo {
+                slot: 0,
+                kind: "memory_card",
+                size: CARD_SIZE as u32,
+                battery: true,
+            }],
+            media: disc.map(|d| MediaInfo {
+                sector_size: SECTOR as u32,
+                files: d.files.iter().map(|f| (f.name.clone(), f.size)).collect(),
+            }),
+        }
+    }
+
+    fn reset(&mut self) {
+        // The memory card stays; the rest of the console starts over. The
+        // host's sectors are kept too.
+        let card = std::mem::take(&mut self.ps1.machine.sio.card);
+        let disc = self.ps1.machine.disc.take();
+        let misses = self.ps1.trace.take();
+        let Ok(mut ps1) = boot(self.pack) else { return };
+        ps1.machine.sio.card = card;
+        ps1.machine.disc = disc;
+        ps1.trace = misses;
+        self.ps1 = ps1;
+        self.compiled = self.compiled.take().map(|c| c.restart(&mut self.ps1));
+    }
+
+    fn run_frame(&mut self) -> Result<(), String> {
+        let r = match &mut self.compiled {
+            Some(c) => c.run_frame(&mut self.ps1),
+            None => self.ps1.run_frame(),
+        };
+        if r.map_err(|e| e.to_string())? == Progress::Frame {
+            self.audio = self.ps1.machine.spu.take_samples();
+        }
+        Ok(())
+    }
+
+    fn media_wanted(&self) -> Option<(u32, u32)> {
+        let m = &self.ps1.machine;
+        if !m.media_wait() {
+            return None;
+        }
+        m.disc.as_ref().and_then(|d| d.wanted())
+    }
+
+    fn media_supply(&mut self, first: u32, data: &[u8]) {
+        if let Some(d) = &mut self.ps1.machine.disc {
+            d.supply(first, data);
+        }
+    }
+
+    fn video(&self) -> (&[u8], u32, u32) {
+        self.ps1.machine.gpu.frame()
+    }
+
+    fn audio(&self) -> &[f32] {
+        &self.audio
+    }
+
+    fn set_buttons(&mut self, port: u32, mask: u32) {
+        if port == 0 {
+            self.ps1.machine.sio.buttons = mask as u16;
+        }
+    }
+
+    fn set_axis(&mut self, _port: u32, _axis: u32, _value: i32) {}
+
+    fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
+        (slot == 0).then_some(self.ps1.machine.sio.card.as_mut_slice())
+    }
+
+    fn take_save_dirty(&mut self, slot: u32) -> bool {
+        slot == 0 && std::mem::take(&mut self.ps1.machine.sio.card_dirty)
+    }
+
+    fn set_time(&mut self, _unix_seconds: f64) {}
+
+    fn misses(&self) -> Vec<Loc> {
+        hoist_core::loc::sorted(self.ps1.trace.as_ref())
+    }
+
+    fn cpu_state(&self) -> CpuState {
+        let (pc, regs) = match &self.compiled {
+            Some(c) => (c.pc, c.regs[..hoist_isa_r3000::COUNT].to_vec()),
+            None => (self.ps1.pc, self.ps1.regs.values().to_vec()),
+        };
+        CpuState {
+            pc,
+            halted: false,
+            cycles: self.ps1.machine.clock,
+            regs,
+        }
+    }
+}
+
+/// The PlayStation runtime, as a game module starts it. Its "ROM" is a
+/// [`BootPack`].
+pub struct Ps1Runtime;
+
+impl Runtime for Ps1Runtime {
+    type Program = Program;
+
+    fn create(
+        rom: &'static [u8],
+        title: Option<String>,
+        program: Option<Program>,
+    ) -> Result<Box<dyn GameCore>, String> {
+        let core = Ps1Core::new(rom, title.unwrap_or_default())?;
+        Ok(Box::new(match program {
+            Some(p) => core.with_program(p),
+            None => core,
+        }))
+    }
+}

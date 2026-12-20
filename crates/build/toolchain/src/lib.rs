@@ -9,7 +9,7 @@
 
 pub use hoist_codegen::regions::Generated;
 use hoist_core::files::Recording;
-use hoist_discovery::play::{self, Play, RamRoutine, Trace};
+use hoist_discovery::play::{self, Play, RamImage, RamRoutine, Trace};
 use hoist_discovery::{CodeMap, Loc, RAM_SPACE};
 use hoist_ir::{Exit, Inst};
 use std::collections::{BTreeSet, HashSet};
@@ -32,6 +32,10 @@ impl HeaderField {
     }
 }
 
+/// An image a console read itself ([`Console::load`]), and where in it
+/// are the game's own bytes.
+pub type Loaded = (Vec<u8>, std::ops::Range<usize>);
+
 /// What a console can say about a ROM before building it.
 #[derive(Debug)]
 pub struct Inspection {
@@ -52,6 +56,19 @@ pub trait Console: Sync {
     fn inspect(&self, rom: &[u8]) -> Inspection;
     /// Rust path of the console's [`hoist_core::Runtime`].
     fn runtime(&self) -> &'static str;
+    /// Read a game kept in a form of the console's own, such as a disc's
+    /// cue sheet and its files, with `firmware` (such as a BIOS) when the
+    /// console needs one. Returns the image the rest of the build works
+    /// on, and where in it are the game's own bytes, which identify it.
+    /// `None` when `path` is not such a form.
+    fn load(&self, _path: &Path, _firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
+        None
+    }
+    /// What a module embeds in place of the image, when not all of it
+    /// (a disc's sectors come from the host).
+    fn embedded(&self, _rom: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
 
     /// Replay a recording through the interpreter.
     fn record(&self, rom: &[u8], recording: &Recording) -> Result<Trace, String>;
@@ -64,6 +81,28 @@ pub trait Console: Sync {
         learned: &[Loc],
         play: &Play,
     ) -> Result<CodeMap, String>;
+    /// Code play ran from RAM that later builds can find from labels
+    /// alone, without the recordings: locations to keep as learned. By
+    /// default none, as code in RAM is compiled from replays.
+    fn learn_ram(
+        &self,
+        _rom: &[u8],
+        _symbols: &[Loc],
+        _learned: &[Loc],
+        _play: &Play,
+    ) -> Result<Vec<Loc>, String> {
+        Ok(Vec::new())
+    }
+    /// How many instructions a recording ran that only replaying it can
+    /// bring back (code in RAM that labels cannot). Once its labels are
+    /// saved, a recording with none adds nothing to a build.
+    fn replay_only(&self, _rom: &[u8], trace: &Trace) -> usize {
+        trace
+            .executed
+            .iter()
+            .filter(|l| l.space == RAM_SPACE)
+            .count()
+    }
     /// Entries of jump tables play used, to keep as learned locations.
     fn tables_seen(&self, _rom: &[u8], _symbols: &[Loc], _play: &Play) -> Result<Vec<Loc>, String> {
         Ok(Vec::new())
@@ -92,6 +131,11 @@ pub struct Plan {
     pub learned_new: usize,
     /// Recordings in which the game stopped: their index, and why.
     pub stopped: Vec<(usize, String)>,
+    /// For each recording, how many instructions it ran that only replaying
+    /// it brings back ([`Console::replay_only`]).
+    pub replay_only: Vec<usize>,
+    /// RAM as code ran from it in play ([`Trace::images`]).
+    pub images: Vec<RamImage>,
 }
 
 /// Most rounds of learning from play in one build; see [`plan`].
@@ -114,13 +158,16 @@ pub fn plan(
     seen.executed.extend(ran.iter().copied());
     let mut ram_code: Vec<RamRoutine> = Vec::new();
     let mut stopped = Vec::new();
+    let mut replay_only = Vec::new();
     for (i, recording) in recordings.iter().enumerate() {
         let t = console.record(rom, recording)?;
+        replay_only.push(console.replay_only(rom, &t));
         if let Some(why) = t.stopped {
             stopped.push((i, why));
         }
         seen.executed.extend(t.executed);
         seen.rom_words.extend(t.rom_words);
+        seen.images.extend(t.images);
         for rc in t.ram_code {
             if !ram_code.iter().any(|x| x.addr == rc.addr) {
                 ram_code.push(rc);
@@ -135,7 +182,9 @@ pub fn plan(
     let known: BTreeSet<Loc> = learned.iter().copied().collect();
     let tables = console.tables_seen(rom, &symbols, &seen)?;
     let mut all = known.clone();
-    let mut map = console.discover(rom, &symbols, &learned, &seen)?;
+    all.extend(console.learn_ram(rom, &symbols, &learned, &seen)?);
+    let seeds: Vec<Loc> = all.iter().copied().collect();
+    let mut map = console.discover(rom, &symbols, &seeds, &seen)?;
     for _ in 0..LEARN_ROUNDS {
         let new: Vec<Loc> = missed_starts(console, rom, &map, &seen.executed)?
             .into_iter()
@@ -179,6 +228,8 @@ pub fn plan(
         learned,
         learned_new,
         stopped,
+        replay_only,
+        images: seen.images,
     })
 }
 

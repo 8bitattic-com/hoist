@@ -20,6 +20,16 @@ pub struct GameInfo {
     pub audio: AudioInfo,
     pub ports: Vec<PortInfo>,
     pub saves: Vec<SaveInfo>,
+    /// The disc the host supplies, for consoles whose games are on one.
+    pub media: Option<MediaInfo>,
+}
+
+/// A disc the host supplies sector by sector: the files that make up its
+/// image, in order. Sector `n` is at byte `n * sector_size` of them, end to end.
+#[derive(Debug)]
+pub struct MediaInfo {
+    pub sector_size: u32,
+    pub files: Vec<(String, u64)>,
 }
 
 #[derive(Debug)]
@@ -112,6 +122,29 @@ impl GameInfo {
                         .collect(),
                 ),
             ),
+            (
+                "media",
+                match &self.media {
+                    None => Value::Null,
+                    Some(m) => Value::object([
+                        ("sector_size", m.sector_size.into()),
+                        (
+                            "files",
+                            Value::Array(
+                                m.files
+                                    .iter()
+                                    .map(|(name, size)| {
+                                        Value::object([
+                                            ("name", name.as_str().into()),
+                                            ("size", Value::Number(*size as f64)),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                    ]),
+                },
+            ),
         ])
     }
 }
@@ -120,8 +153,17 @@ impl GameInfo {
 pub trait GameCore {
     fn info(&self) -> GameInfo;
     fn reset(&mut self);
-    /// Advance exactly one video frame.
+    /// Advance exactly one video frame. With a disc, it can stop before
+    /// the frame is done, to wait for sectors ([`GameCore::media_wanted`]);
+    /// calling it again carries on with the same frame.
     fn run_frame(&mut self) -> Result<(), String>;
+    /// The disc sectors the game waits for, `(first, count)`, when
+    /// `run_frame` stopped early for them.
+    fn media_wanted(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// The host supplies whole sectors from `first`.
+    fn media_supply(&mut self, _first: u32, _data: &[u8]) {}
     /// RGBA8888 pixels of the last frame, with its width and height.
     fn video(&self) -> (&[u8], u32, u32);
     /// Interleaved samples produced by the last frame.

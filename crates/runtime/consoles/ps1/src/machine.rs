@@ -1,0 +1,586 @@
+//! The PlayStation's memory map and the hardware on it: RAM, the BIOS,
+//! the interrupt controller, DMA, and the devices.
+//!
+//! Hardware is caught up lazily: [`Machine::sync`] runs every device up to
+//! the clock, which happens when the CPU touches I/O and when
+//! [`Machine::due`], the next time any device needs a look, is reached.
+//! Both the interpreter and compiled code reach memory through here, and
+//! charge the same cycles for it.
+
+use crate::cdrom::Cdrom;
+use crate::disc::Disc;
+use crate::gpu::Gpu;
+use crate::gte::Gte;
+use crate::mdec::Mdec;
+use crate::sio::Sio;
+use crate::spu::Spu;
+use crate::timers::Timers;
+use hoist_interp::Bus;
+use hoist_ir::Size;
+use hoist_isa_r3000 as isa;
+
+/// The CPU's clock.
+pub const CLOCK_HZ: u64 = 33_868_800;
+pub const RAM_SIZE: usize = 2 * 1024 * 1024;
+pub const BIOS_SIZE: usize = 512 * 1024;
+/// Code is watched for changes in pages of this many bytes.
+pub const PAGE_BITS: u32 = 12;
+pub const PAGES: usize = RAM_SIZE >> PAGE_BITS;
+
+/// Extra cycles a load costs, by where it reads.
+const RAM_LOAD: u64 = 4;
+const BIOS_LOAD: u64 = 12;
+const IO_LOAD: u64 = 2;
+
+/// Interrupt controller bits.
+pub mod irq {
+    pub const VBLANK: u32 = 1 << 0;
+    pub const GPU: u32 = 1 << 1;
+    pub const CDROM: u32 = 1 << 2;
+    pub const DMA: u32 = 1 << 3;
+    pub const SIO: u32 = 1 << 7;
+    pub const SPU: u32 = 1 << 9;
+}
+
+/// Which RAM words hold compiled code, and how often each page of them
+/// has been written: compiled code for a page is good while the page's
+/// count is the one it was checked at.
+#[derive(Clone)]
+pub struct CodeWatch {
+    bits: Vec<u64>,
+    pub generation: Vec<u32>,
+    /// A store hit compiled code since the dispatcher last looked.
+    pub hit: bool,
+}
+
+impl CodeWatch {
+    fn new() -> CodeWatch {
+        CodeWatch {
+            bits: vec![0; RAM_SIZE / 4 / 64],
+            generation: vec![1; PAGES],
+            hit: false,
+        }
+    }
+
+    /// Mark the RAM word at `phys` as compiled code.
+    pub fn watch(&mut self, phys: u32) {
+        let w = (phys as usize & (RAM_SIZE - 1)) >> 2;
+        self.bits[w >> 6] |= 1 << (w & 63);
+    }
+
+    #[inline]
+    fn written(&mut self, phys: u32) {
+        let w = (phys as usize & (RAM_SIZE - 1)) >> 2;
+        if self.bits[w >> 6] >> (w & 63) & 1 != 0 {
+            self.generation[w >> (PAGE_BITS - 2)] += 1;
+            self.hit = true;
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct Dma {
+    madr: [u32; 7],
+    bcr: [u32; 7],
+    chcr: [u32; 7],
+    dpcr: u32,
+    dicr: u32,
+}
+
+pub struct Machine {
+    /// CPU cycles since power-on.
+    pub clock: u64,
+    pub ram: Vec<u8>,
+    scratch: Vec<u8>,
+    pub bios: Vec<u8>,
+    /// The status register's cache isolation: stores go to the cache only.
+    pub isolated: bool,
+    pub i_stat: u32,
+    pub i_mask: u32,
+    dma: Dma,
+    pub timers: Timers,
+    pub gpu: Gpu,
+    pub cdrom: Cdrom,
+    pub spu: Spu,
+    pub mdec: Mdec,
+    pub sio: Sio,
+    pub gte: Gte,
+    pub disc: Option<Disc>,
+    memctrl: [u32; 9],
+    ram_size: u32,
+    cache_control: u32,
+    /// A vertical blank started: the frame is done.
+    pub frame_done: bool,
+    /// Something changed when the hardware next needs a look, or an
+    /// interrupt may now be due: compiled code returns to the dispatcher.
+    pub replan: bool,
+    pub code: CodeWatch,
+    /// Text the game printed (the BIOS's console output), for tests.
+    pub tty: Vec<u8>,
+}
+
+impl Machine {
+    pub fn new(bios: Vec<u8>, disc: Option<Disc>) -> Machine {
+        let mut b = bios;
+        b.resize(BIOS_SIZE, 0);
+        Machine {
+            clock: 0,
+            ram: vec![0; RAM_SIZE],
+            scratch: vec![0; 1024],
+            bios: b,
+            isolated: false,
+            i_stat: 0,
+            i_mask: 0,
+            dma: Dma::default(),
+            timers: Timers::new(),
+            gpu: Gpu::new(),
+            cdrom: Cdrom::new(),
+            spu: Spu::new(),
+            mdec: Mdec::new(),
+            sio: Sio::new(),
+            gte: Gte::default(),
+            disc,
+            memctrl: [0; 9],
+            ram_size: 0,
+            cache_control: 0,
+            frame_done: false,
+            replan: false,
+            code: CodeWatch::new(),
+            tty: Vec::new(),
+        }
+    }
+
+    /// Whether the interrupt line to the CPU is up.
+    pub fn irq_line(&self) -> bool {
+        self.i_stat & self.i_mask & 0x7FF != 0
+    }
+
+    fn raise(&mut self, bits: u32) {
+        if bits != 0 {
+            self.i_stat |= bits;
+            self.replan = true;
+        }
+    }
+
+    /// Run every device up to the clock.
+    pub fn sync(&mut self) {
+        let c = self.clock;
+        if self.gpu.run(c) {
+            self.raise(irq::VBLANK);
+            self.frame_done = true;
+        }
+        self.timers.dot_div = self.gpu.dot_div();
+        let t = self.timers.run(c);
+        self.raise(t);
+        if self.cdrom.run(c, &mut self.disc) {
+            self.raise(irq::CDROM);
+        }
+        if self.spu.run(c, &mut self.cdrom.audio) {
+            self.raise(irq::SPU);
+        }
+        if self.sio.run(c) {
+            self.raise(irq::SIO);
+        }
+    }
+
+    /// The next clock at which a device needs a look.
+    pub fn due(&self) -> u64 {
+        self.gpu
+            .next_event()
+            .min(self.timers.next_event())
+            .min(self.cdrom.next_event())
+            .min(self.spu.next_event())
+            .min(self.sio.next_event())
+    }
+
+    /// The drive waits for a sector the host has not supplied.
+    pub fn media_wait(&self) -> bool {
+        self.cdrom.waiting
+    }
+
+    // ---- Memory ----
+
+    pub fn ram_word(&self, phys: u32) -> u32 {
+        let a = phys as usize & (RAM_SIZE - 4);
+        u32::from_le_bytes(self.ram[a..a + 4].try_into().unwrap_or_default())
+    }
+
+    fn ram_store(&mut self, phys: u32, size: Size, v: u32) {
+        let a = phys as usize & (RAM_SIZE - 1);
+        match size {
+            Size::Byte => self.ram[a] = v as u8,
+            Size::Half => self.ram[a & !1..(a & !1) + 2].copy_from_slice(&(v as u16).to_le_bytes()),
+            Size::Word => self.ram[a & !3..(a & !3) + 4].copy_from_slice(&v.to_le_bytes()),
+        }
+        self.code.written(phys);
+    }
+
+    /// Read without side effects or cost (for lifting code).
+    pub fn peek(&self, addr: u32) -> u8 {
+        let p = addr & 0x1FFF_FFFF;
+        if (p as usize) < RAM_SIZE * 4 {
+            self.ram[p as usize & (RAM_SIZE - 1)]
+        } else if (0x1FC0_0000..0x1FC8_0000).contains(&p) {
+            self.bios[(p - 0x1FC0_0000) as usize]
+        } else {
+            0
+        }
+    }
+
+    fn load(slice: &[u8], a: usize, size: Size) -> u32 {
+        match size {
+            Size::Byte => slice[a] as u32,
+            Size::Half => u16::from_le_bytes([slice[a & !1], slice[(a & !1) + 1]]) as u32,
+            Size::Word => {
+                u32::from_le_bytes(slice[a & !3..(a & !3) + 4].try_into().unwrap_or_default())
+            }
+        }
+    }
+
+    pub fn read(&mut self, addr: u32, size: Size) -> u32 {
+        if addr >= 0xFFFE_0000 {
+            return self.cache_control;
+        }
+        let p = addr & 0x1FFF_FFFF;
+        if (p as usize) < RAM_SIZE * 4 {
+            self.clock += RAM_LOAD;
+            return Self::load(&self.ram, p as usize & (RAM_SIZE - 1), size);
+        }
+        if (0x1F80_0000..0x1F80_0400).contains(&p) {
+            return Self::load(&self.scratch, (p & 0x3FF) as usize, size);
+        }
+        if (0x1FC0_0000..0x1FC8_0000).contains(&p) {
+            self.clock += BIOS_LOAD;
+            return Self::load(&self.bios, (p - 0x1FC0_0000) as usize, size);
+        }
+        if (0x1F80_1000..0x1F80_3000).contains(&p) {
+            self.clock += IO_LOAD;
+            self.sync();
+            return match size {
+                Size::Word => self.io_read(p & !3),
+                _ => {
+                    // Byte and halfword registers answer narrow reads themselves.
+                    if p == 0x1F80_1802 && size == Size::Half {
+                        // The data port gives two bytes to a halfword read.
+                        let lo = self.cdrom.read(p) as u32;
+                        lo | (self.cdrom.read(p) as u32) << 8
+                    } else if (0x1F80_1800..0x1F80_1804).contains(&p) {
+                        self.cdrom.read(p) as u32
+                    } else if (0x1F80_1C00..0x1F80_2000).contains(&p) {
+                        let h = self.spu.read(p & !1) as u32;
+                        if size == Size::Byte {
+                            (h >> ((p & 1) * 8)) & 0xFF
+                        } else {
+                            h
+                        }
+                    } else if p & !0xF == 0x1F80_1040 {
+                        self.sio.read(p)
+                    } else {
+                        let w = self.io_read(p & !3) >> ((p & 3) * 8);
+                        if size == Size::Byte {
+                            w & 0xFF
+                        } else {
+                            w & 0xFFFF
+                        }
+                    }
+                }
+            };
+        }
+        // Expansion areas read as all ones.
+        u32::MAX >> (32 - 8 * size.bytes())
+    }
+
+    pub fn write(&mut self, addr: u32, size: Size, v: u32) {
+        if self.isolated {
+            return;
+        }
+        if addr >= 0xFFFE_0000 {
+            self.cache_control = v;
+            return;
+        }
+        let p = addr & 0x1FFF_FFFF;
+        if (p as usize) < RAM_SIZE * 4 {
+            self.ram_store(p, size, v);
+            return;
+        }
+        if (0x1F80_0000..0x1F80_0400).contains(&p) {
+            let a = (p & 0x3FF) as usize;
+            match size {
+                Size::Byte => self.scratch[a] = v as u8,
+                Size::Half => {
+                    self.scratch[a & !1..(a & !1) + 2].copy_from_slice(&(v as u16).to_le_bytes())
+                }
+                Size::Word => self.scratch[a & !3..(a & !3) + 4].copy_from_slice(&v.to_le_bytes()),
+            }
+            return;
+        }
+        if (0x1F80_1000..0x1F80_3000).contains(&p) {
+            self.sync();
+            self.replan = true;
+            if (0x1F80_1800..0x1F80_1804).contains(&p) {
+                if self.cdrom.write(self.clock, p, v as u8) {
+                    self.raise(irq::CDROM);
+                }
+            } else if (0x1F80_1C00..0x1F80_2000).contains(&p) {
+                let mut irq = self.spu.write(p & !1, v as u16);
+                if size == Size::Word {
+                    irq |= self.spu.write((p & !1) + 2, (v >> 16) as u16);
+                }
+                if irq {
+                    self.raise(irq::SPU);
+                }
+            } else if p & !0xF == 0x1F80_1040 {
+                self.sio.write(self.clock, p, v);
+            } else if (0x1F80_2000..0x1F80_3000).contains(&p) {
+                if p == 0x1F80_2023 || p == 0x1F80_2080 {
+                    self.tty.push(v as u8);
+                }
+            } else {
+                let shift = (p & 3) * 8;
+                self.io_write(p & !3, v << shift);
+            }
+        }
+    }
+
+    fn io_read(&mut self, p: u32) -> u32 {
+        match p {
+            0x1F80_1000..=0x1F80_1020 => self.memctrl[((p - 0x1F80_1000) / 4) as usize],
+            0x1F80_1060 => self.ram_size,
+            0x1F80_1040..=0x1F80_104F => self.sio.read(p),
+            0x1F80_1070 => self.i_stat,
+            0x1F80_1074 => self.i_mask,
+            0x1F80_1080..=0x1F80_10FF => self.dma_read(p),
+            0x1F80_1100..=0x1F80_112F => {
+                let (v, irq) = self.timers.read(self.clock, p);
+                self.raise(irq);
+                v
+            }
+            0x1F80_1800 => u32::from_le_bytes([0, 1, 2, 3].map(|i| self.cdrom.read(p + i))),
+            0x1F80_1810 => self.gpu.read(),
+            0x1F80_1814 => self.gpu.status(self.clock),
+            0x1F80_1820 => self.mdec.read(),
+            0x1F80_1824 => self.mdec.status(),
+            0x1F80_1C00..=0x1F80_1FFF => {
+                self.spu.read(p) as u32 | (self.spu.read(p + 2) as u32) << 16
+            }
+            _ => 0,
+        }
+    }
+
+    fn io_write(&mut self, p: u32, v: u32) {
+        match p {
+            0x1F80_1000..=0x1F80_1020 => self.memctrl[((p - 0x1F80_1000) / 4) as usize] = v,
+            0x1F80_1060 => self.ram_size = v,
+            0x1F80_1070 => self.i_stat &= v,
+            0x1F80_1074 => self.i_mask = v & 0x7FF,
+            0x1F80_1080..=0x1F80_10FF => self.dma_write(p, v),
+            0x1F80_1100..=0x1F80_112F => {
+                let irq = self.timers.write(self.clock, p, v);
+                self.raise(irq);
+            }
+            0x1F80_1810 => {
+                let before = self.gpu.irq;
+                self.gpu.gp0(v);
+                if self.gpu.irq && !before {
+                    self.raise(irq::GPU);
+                }
+            }
+            0x1F80_1814 => self.gpu.gp1(v),
+            0x1F80_1820 => self.mdec.write(v),
+            0x1F80_1824 => self.mdec.control(v),
+            _ => {}
+        }
+    }
+
+    // ---- DMA ----
+
+    fn dma_read(&self, p: u32) -> u32 {
+        let ch = ((p >> 4) & 7) as usize;
+        match (ch, p & 0xF) {
+            (7, 0) => self.dma.dpcr,
+            (7, 4) => self.dma.dicr,
+            (7, _) => 0,
+            (c, 0) => self.dma.madr[c],
+            (c, 4) => self.dma.bcr[c],
+            (c, 8) => self.dma.chcr[c],
+            _ => 0,
+        }
+    }
+
+    fn dma_write(&mut self, p: u32, v: u32) {
+        let ch = ((p >> 4) & 7) as usize;
+        match (ch, p & 0xF) {
+            (7, 0) => self.dma.dpcr = v,
+            (7, 4) => {
+                let keep = self.dma.dicr & (0x7F00_0000 & !(v & 0x7F00_0000) | 1 << 31);
+                self.dma.dicr = (v & 0x00FF_803F) | keep;
+                self.dma_irq();
+            }
+            (7, _) => {}
+            (c, 0) => self.dma.madr[c] = v & 0xFF_FFFF,
+            (c, 4) => self.dma.bcr[c] = v,
+            (c, 8) => {
+                self.dma.chcr[c] = v;
+                let mode = (v >> 9) & 3;
+                let start = v & (1 << 24) != 0 && (mode != 0 || v & (1 << 28) != 0);
+                if start && self.dma.dpcr & (8 << (c * 4)) != 0 {
+                    self.run_dma(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn dma_irq(&mut self) {
+        let d = self.dma.dicr;
+        let master =
+            d & (1 << 15) != 0 || (d & (1 << 23) != 0 && (d >> 16) & (d >> 24) & 0x7F != 0);
+        // The interrupt is raised as the master flag goes up.
+        if master && d & (1 << 31) == 0 {
+            self.raise(irq::DMA);
+        }
+        self.dma.dicr = if master { d | 1 << 31 } else { d & !(1 << 31) };
+    }
+
+    fn dma_ram_write(&mut self, addr: u32, v: u32) {
+        self.ram_store(addr & 0x1F_FFFC, Size::Word, v);
+    }
+
+    fn run_dma(&mut self, ch: usize) {
+        let chcr = self.dma.chcr[ch];
+        if self.cdrom.debug && ch != 2 && ch != 6 {
+            eprintln!(
+                "dma{ch}: madr {:#x} bcr {:#x} chcr {chcr:#x}",
+                self.dma.madr[ch], self.dma.bcr[ch]
+            );
+        }
+        let from_ram = chcr & 1 != 0;
+        let step: u32 = if chcr & 2 != 0 {
+            4u32.wrapping_neg()
+        } else {
+            4
+        };
+        let mode = (chcr >> 9) & 3;
+        let mut addr = self.dma.madr[ch] & 0x1F_FFFC;
+        let bcr = self.dma.bcr[ch];
+        let mut words: u64 = 0;
+        if mode == 2 {
+            // Linked list (GPU): packets of words, each with a header.
+            let mut guard = 0;
+            loop {
+                let header = self.ram_word(addr);
+                let n = header >> 24;
+                for i in 1..=n {
+                    let w = self.ram_word((addr + 4 * i) & 0x1F_FFFC);
+                    self.gp0(w);
+                }
+                words += n as u64 + 1;
+                guard += 1;
+                if header & 0x80_0000 != 0 || guard > 0x10_0000 {
+                    break;
+                }
+                addr = header & 0x1F_FFFC;
+            }
+            self.dma.madr[ch] = 0xFF_FFFF;
+        } else {
+            let count = if mode == 0 {
+                match bcr & 0xFFFF {
+                    0 => 0x1_0000,
+                    n => n,
+                }
+            } else {
+                (bcr & 0xFFFF) * (bcr >> 16)
+            };
+            for i in 0..count {
+                if ch == 6 {
+                    let v = if i == count - 1 {
+                        0xFF_FFFF
+                    } else {
+                        addr.wrapping_sub(4) & 0x1F_FFFF
+                    };
+                    self.dma_ram_write(addr, v);
+                } else if from_ram {
+                    let w = self.ram_word(addr);
+                    match ch {
+                        0 => self.mdec.write(w),
+                        2 => self.gp0(w),
+                        4 => {
+                            self.spu.write_ram(w as u16);
+                            self.spu.write_ram((w >> 16) as u16);
+                        }
+                        _ => {}
+                    }
+                } else {
+                    let w = match ch {
+                        1 => self.mdec.read(),
+                        2 => self.gpu.read(),
+                        3 => self.cdrom.read_data_word(),
+                        4 => self.spu.read_ram() as u32 | (self.spu.read_ram() as u32) << 16,
+                        _ => 0,
+                    };
+                    self.dma_ram_write(addr, w);
+                }
+                addr = addr.wrapping_add(step) & 0x1F_FFFC;
+            }
+            words = count as u64;
+            if mode == 1 {
+                self.dma.madr[ch] = addr;
+                self.dma.bcr[ch] &= 0xFFFF;
+            }
+        }
+        // The CPU waits while DMA has the bus.
+        self.clock += words;
+        self.dma.chcr[ch] &= !(1 << 24 | 1 << 28);
+        if self.dma.dicr & (1 << (16 + ch)) != 0 {
+            self.dma.dicr |= 1 << (24 + ch);
+        }
+        self.dma_irq();
+    }
+
+    fn gp0(&mut self, w: u32) {
+        let before = self.gpu.irq;
+        self.gpu.gp0(w);
+        if self.gpu.irq && !before {
+            self.raise(irq::GPU);
+        }
+    }
+
+    // ---- Coprocessor 2 ----
+
+    pub fn gte_call(&mut self, func: u16, args: &[u32]) -> u32 {
+        match func {
+            isa::GTE_READ => self.gte.read(args[0]),
+            isa::GTE_WRITE => {
+                self.gte.write(args[0], args[1]);
+                0
+            }
+            isa::GTE_READ_CONTROL => self.gte.read_control(args[0]),
+            isa::GTE_WRITE_CONTROL => {
+                self.gte.write_control(args[0], args[1]);
+                0
+            }
+            _ => {
+                self.gte.command(args[0]);
+                0
+            }
+        }
+    }
+}
+
+impl Bus for Machine {
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.read(addr, Size::Byte) as u8
+    }
+    fn write8(&mut self, addr: u32, value: u8) {
+        self.write(addr, Size::Byte, value as u32);
+    }
+    fn read(&mut self, addr: u32, size: Size) -> u32 {
+        Machine::read(self, addr, size)
+    }
+    fn write(&mut self, addr: u32, size: Size, value: u32) {
+        Machine::write(self, addr, size, value);
+    }
+    fn call(&mut self, func: u16, args: &[u32]) -> u32 {
+        self.gte_call(func, args)
+    }
+}

@@ -1,4 +1,4 @@
-use crate::{BinOp, Exit, Inst, JumpKind, Op, Reg, Temp};
+use crate::{BinOp, Exit, Inst, JumpKind, Op, Reg, Size, Temp};
 
 /// Helper for writing lifters: allocates temporaries and appends ops.
 #[derive(Debug)]
@@ -57,14 +57,35 @@ impl Builder {
 
     /// Read the byte at `addr`.
     pub fn load(&mut self, addr: Temp) -> Temp {
-        let dst = self.temp();
-        self.push(Op::Load { dst, addr });
-        dst
+        self.load_sized(addr, Size::Byte)
     }
 
     /// Write the low byte of `src` to `addr`.
     pub fn store(&mut self, addr: Temp, src: Temp) {
-        self.push(Op::Store { addr, src });
+        self.store_sized(addr, src, Size::Byte);
+    }
+
+    /// Read `size` bytes at `addr`, zero-extended.
+    pub fn load_sized(&mut self, addr: Temp, size: Size) -> Temp {
+        let dst = self.temp();
+        self.push(Op::Load { dst, addr, size });
+        dst
+    }
+
+    /// Write the low `size` bytes of `src` to `addr`.
+    pub fn store_sized(&mut self, addr: Temp, src: Temp, size: Size) {
+        self.push(Op::Store { addr, src, size });
+    }
+
+    /// Call the console's function `func` with `args`; see [`Op::Call`].
+    pub fn call(&mut self, func: u16, args: &[Temp]) -> Temp {
+        let dst = self.temp();
+        self.push(Op::Call {
+            dst,
+            func,
+            args: args.to_vec(),
+        });
+        dst
     }
 
     pub fn bin(&mut self, op: BinOp, a: Temp, b: Temp) -> Temp {

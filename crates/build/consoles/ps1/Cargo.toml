@@ -1,0 +1,17 @@
+[package]
+name = "hoist-ps1-build"
+description = "PlayStation: the console's part of the build (reading discs, discovery, replaying recordings, code generation)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hoist-core.workspace = true
+hoist-ps1.workspace = true
+hoist-ir.workspace = true
+hoist-interp.workspace = true
+hoist-isa-r3000.workspace = true
+hoist-discovery.workspace = true
+hoist-codegen.workspace = true
+hoist-toolchain.workspace = true

@@ -11,10 +11,12 @@
 //!
 //! `HOIST_RECORDING=<recording.json>` replays a test-host recording (for at
 //! most its length); without one no buttons are pressed. A second argument
-//! skips the comparison and times only that engine.
+//! skips the comparison and times only that engine. For a game on a disc,
+//! `HOIST_MEDIA=<dir>` is the folder with the disc's files.
 
 use hoist_core::GameCore;
 use hoist_core::files::Recording;
+use std::io::{Read, Seek, SeekFrom};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -69,11 +71,11 @@ fn main() -> ExitCode {
         let b = input(f);
         interp.set_buttons(0, b);
         comp.set_buttons(0, b);
-        if let Err(e) = interp.run_frame() {
+        if let Err(e) = frame(interp.as_mut()) {
             eprintln!("frame {f}: interpreter: {e}");
             return ExitCode::from(1);
         }
-        if let Err(e) = comp.run_frame() {
+        if let Err(e) = frame(comp.as_mut()) {
             eprintln!("frame {f}: compiled: {e}");
             return ExitCode::from(1);
         }
@@ -112,7 +114,7 @@ fn main() -> ExitCode {
         let t = Instant::now();
         for f in 0..frames {
             core.set_buttons(0, input(f));
-            core.run_frame().expect("ran above");
+            frame(core.as_mut()).expect("ran above");
         }
         let s = t.elapsed().as_secs_f64();
         println!(
@@ -157,4 +159,38 @@ fn differences(a: &mut dyn GameCore, b: &mut dyn GameCore) -> Vec<String> {
         diffs.push("save memory".into());
     }
     diffs
+}
+
+/// Run a frame, supplying disc sectors from `HOIST_MEDIA` as the game asks.
+fn frame(core: &mut dyn GameCore) -> Result<(), String> {
+    loop {
+        core.run_frame()?;
+        let Some((first, count)) = core.media_wanted() else {
+            return Ok(());
+        };
+        let info = core.info();
+        let media = info.media.ok_or("the game wants a disc but has none")?;
+        let dir =
+            std::env::var("HOIST_MEDIA").map_err(|_| "set HOIST_MEDIA to the disc's folder")?;
+        let size = media.sector_size as u64;
+        let mut data = vec![0u8; (count as u64 * size) as usize];
+        let mut at = first as u64 * size;
+        let mut done = 0usize;
+        let mut base = 0u64;
+        for (name, len) in &media.files {
+            while done < data.len() && at >= base && at < base + len {
+                let mut f = std::fs::File::open(std::path::Path::new(&dir).join(name))
+                    .map_err(|e| format!("{name}: {e}"))?;
+                f.seek(SeekFrom::Start(at - base))
+                    .map_err(|e| e.to_string())?;
+                let n = ((base + len - at) as usize).min(data.len() - done);
+                f.read_exact(&mut data[done..done + n])
+                    .map_err(|e| e.to_string())?;
+                done += n;
+                at += n as u64;
+            }
+            base += len;
+        }
+        core.media_supply(first, &data[..done]);
+    }
 }

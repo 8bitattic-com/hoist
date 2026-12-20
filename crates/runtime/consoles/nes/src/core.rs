@@ -74,6 +74,7 @@ impl GameCore for NesCore {
             },
             ports: vec![pad(), pad()],
             saves,
+            media: None,
         }
     }
 

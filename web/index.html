@@ -10,10 +10,16 @@
   <main>
     <header>
       <h1 id="title">hoist test host</h1>
-      <label class="button">
-        <input type="file" id="file" accept=".wasm">
-        Open game module (.wasm)
-      </label>
+      <div class="toolbar">
+        <label class="button">
+          <input type="file" id="file" accept=".wasm">
+          Open game module (.wasm)
+        </label>
+        <label class="button" id="discButton" hidden>
+          <input type="file" id="disc" accept=".bin" multiple>
+          Open disc (.bin)
+        </label>
+      </div>
     </header>
     <canvas id="screen" width="160" height="144"></canvas>
     <div class="toolbar">
@@ -46,11 +52,14 @@
       <summary>Controls</summary>
       <dl>
         <dt>Arrows, X, Z, Enter, Backspace or Right Shift</dt><dd>D-pad, A, B, Start, Select. A standard gamepad works too.</dd>
-        <dt>S, A, Q, W</dt><dd>X, Y, L, R, on consoles that have them.</dd>
+        <dt>S, A, Q, W</dt><dd>X, Y, L, R, on consoles that have them. On a PlayStation: triangle, square, L1, R1; X and Z are circle and cross.</dd>
+        <dt>1, 2</dt><dd>L2, R2.</dd>
         <dt>P</dt><dd>Pause.</dd>
         <dt>F</dt><dd>Full screen.</dd>
         <dt>Tab (hold)</dt><dd>Run at the fastest speed. Sound is muted above 1x.</dd>
       </dl>
+      <p>A PlayStation game is on a disc: after opening its module, open the disc's .bin files (all of them, for a disc with
+         several). They are read as the game asks, and never copied.</p>
       <p>Play is recorded from power-on. When the game stops with an error, or runs code in RAM the build did not compile,
          the recording up to that point is kept for the next build. <em>Replay recording</em> runs a recording from
          power-on as fast as possible, then hands control back.
@@ -59,6 +68,7 @@
   </main>
   <!-- Classic scripts, not modules, so the page works opened straight from disk. -->
   <script src="js/module.js"></script>
+  <script src="js/disc.js"></script>
   <script src="js/audio.js"></script>
   <script src="js/input.js"></script>
   <script src="js/saves.js"></script>
