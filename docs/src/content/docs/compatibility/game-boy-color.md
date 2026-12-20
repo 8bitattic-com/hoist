@@ -16,7 +16,6 @@ Mario Bros. Deluxe) and one Game Boy game (Tetris). Metal Gear Solid and
 Tetris have no disassembly labels: their code comes from discovery and play.
 
 Each section below lists what is implemented, then what isn't and why.
-[Possible next steps](#possible-next-steps) collects the gaps worth closing.
 
 ## Cartridges
 
@@ -71,7 +70,6 @@ Not implemented:
 | The HALT bug (the byte after `HALT` runs twice) | Only test ROMs depend on it |
 | `STOP`'s low-power wait, and the pause after a speed switch | No known game depends on them |
 | Interrupt dispatch timed per access (writing `IE` during the push cancels it) | Only a test ROM depends on it |
-| Waking from `HALT` takes 4 cycles less than on hardware | Not yet looked at |
 
 ## Video
 
@@ -99,7 +97,7 @@ Not implemented:
 | Turning the window off and on within a line; WX quirks such as WX = 6 | Same: needs the pixel queue |
 | VRAM, OAM and palette lockout during drawing | Games avoid writing then; a write hardware would drop takes effect |
 | OAM DMA timing and bus conflicts | Games run OAM DMA from high RAM, where neither matters. Many of mooneye's timing tests use it to time other instructions |
-| HDMA and general DMA stalling the CPU | Not yet looked at |
+| HDMA and general DMA stalling the CPU | No test or known game depends on it. A game copying every line gets about 7% more CPU time than on hardware. Stalling would make compiled code sync at every HBlank while a copy runs |
 | The OAM corruption bug (Game Boy only) | Games avoid it, and it would cost time on every 16-bit increment |
 
 ## Audio
@@ -176,20 +174,3 @@ Unit tests cover header parsing, the mappers the suites don't (MBC30, MBC7,
 HuC1, HuC3), the clocks, every opcode, and code discovery. Compiled code is
 compared with the interpreter per game with
 `crates/runtime/module/examples/diff.rs`.
-
-## Possible next steps
-
-Roughly in order of value for effort.
-
-| Step | Gain | Effort |
-| --- | --- | --- |
-| Run an MBC7 game (Kirby Tilt 'n' Tumble) and a HuC3 game (Robopon) | Confirms two mappers tested only on paper | Hours, given the ROMs |
-| Run `diff.rs` over the library automatically | Catches compiled code drifting from the interpreter | Hours |
-| Timer overflow delay | 3 mooneye tests | Hours |
-| HALT bug | Blargg `halt_bug` | Hours |
-| Interrupt dispatch timed per access | mooneye `ie_push` | Hours |
-| OAM DMA timing and bus conflicts | Up to 18 mooneye tests, including the instruction timing ones | Days |
-| MMM01 | A handful of multicarts | A day |
-| Game Boy wave RAM quirks | 3 Blargg tests | A day |
-| Clock saves in the common footer format | Saves move to and from other emulators | Hours |
-| OAM bug | 6 Blargg tests | Days, and a cost on every 16-bit increment |
