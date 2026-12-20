@@ -1,5 +1,11 @@
 //! What the test-ROM tests share.
 
+#![allow(dead_code)]
+
+use hoist_gb::header::Header;
+use hoist_gb::machine::Machine;
+use hoist_gb::mbc::Cartridge;
+use hoist_gb::{Cpu, GameBoy, Model};
 use std::path::PathBuf;
 
 /// Where `scripts/fetch-test-roms.sh` puts the test ROMs, or `HOIST_TEST_ROMS`.
@@ -21,4 +27,53 @@ pub fn read(rel: &str) -> Option<Vec<u8>> {
         );
     }
     bytes
+}
+
+/// Power on `rom` as its header asks, or as a Game Boy when `dmg` is set:
+/// some Game Boy tests are marked as colour-compatible but test the Game
+/// Boy's behaviour.
+pub fn boot(rom: &[u8], dmg: bool) -> GameBoy {
+    let gb = GameBoy::new(rom).expect("test ROM header");
+    if !dmg || gb.model == Model::Dmg {
+        return gb;
+    }
+    let header = Header::parse(rom).unwrap();
+    let cart = Cartridge::new(rom, &header);
+    GameBoy {
+        cpu: Cpu::post_boot_dmg(),
+        machine: Machine::new(cart, Model::Dmg),
+        model: Model::Dmg,
+        header,
+    }
+}
+
+/// A reference image's pixels as RGB.
+pub fn reference_rgb(png_bytes: &[u8]) -> Vec<u8> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    // Expand palettes and low bit depths to 8-bit samples.
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let frame = reader.next_frame(&mut buf).unwrap();
+    let channels = frame.color_type.samples();
+    buf[..frame.buffer_size()]
+        .chunks(channels)
+        .flat_map(|px| {
+            if channels < 3 {
+                [px[0]; 3]
+            } else {
+                [px[0], px[1], px[2]]
+            }
+        })
+        .collect()
+}
+
+/// How many pixels of the screen differ from a reference image.
+pub fn pixels_differing(gb: &GameBoy, reference_png: &[u8]) -> usize {
+    let want = reference_rgb(reference_png);
+    gb.framebuffer()
+        .chunks(4)
+        .zip(want.chunks(3))
+        .filter(|(a, b)| a[..3] != b[..])
+        .count()
 }

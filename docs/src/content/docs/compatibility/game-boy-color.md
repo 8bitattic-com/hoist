@@ -158,14 +158,25 @@ Gaps:
 
 ## Testing
 
-- Blargg's `cpu_instrs` and `instr_timing` pass. They run on a simplified
-  test machine, so they check the CPU, not the shipped timer, mappers or
-  interrupt sources.
-- dmg-acid2 and cgb-acid2 match their reference images exactly, on the real
-  machine.
-- Unit tests cover header parsing, the real-time clock, every opcode, and
-  code discovery.
-- All of these run on the interpreter. Compiled code is compared with the
-  interpreter by hand, per game, with `crates/runtime/module/examples/diff.rs`.
-- Not run: Blargg's memory timing, HALT bug, sound and OAM bug tests, the
-  mooneye suites and `rtc3test`.
+`scripts/fetch-test-roms.sh` fetches the
+[c-sp collection](https://github.com/c-sp/game-boy-test-roms) of test ROMs,
+and `cargo test --release -p hoist-gb` runs them on the real machine. Each
+suite lists the tests known to fail, and fails if another test fails or a
+known failure starts passing.
+
+| Suite | Passing |
+| --- | --- |
+| dmg-acid2, cgb-acid2 | Both, pixel for pixel |
+| Blargg `cpu_instrs`, `instr_timing`, `interrupt_time` | All |
+| Blargg `dmg_sound` | 5 of 12 |
+| Blargg `cgb_sound` | 8 of 12 |
+| Blargg `mem_timing`, `mem_timing-2`, `halt_bug` | None |
+| Blargg `oam_bug` | 2 of 8 |
+| mooneye, Game Boy tests | 58 of 94: all mapper tests but the MBC1 multicart, and the timer, interrupt and HALT tests; not instruction memory timing, OAM DMA timing or most picture timing |
+| SameSuite | 4 of 71: the sound tests need `PCM12` and `PCM34` |
+| Mealybug Tearoom | None of 24: they change registers part way along a line |
+
+Unit tests cover header parsing, the real-time clock, every opcode, and
+code discovery. All of these run on the interpreter. Compiled code is
+compared with the interpreter by hand, per game, with
+`crates/runtime/module/examples/diff.rs`.

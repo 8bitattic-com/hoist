@@ -24,10 +24,10 @@ fn check(rel: &str) {
 
 #[test]
 fn blargg_cpu_instrs() {
-    check("gb/blargg/cpu_instrs.gb");
+    check("gb/blargg/cpu_instrs/cpu_instrs.gb");
 }
 
 #[test]
 fn blargg_instr_timing() {
-    check("gb/blargg/instr_timing.gb");
+    check("gb/blargg/instr_timing/instr_timing.gb");
 }

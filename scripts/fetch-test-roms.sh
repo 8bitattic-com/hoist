@@ -4,15 +4,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 get() { mkdir -p "$(dirname "$1")"; curl -fsSL -o "$1" "$2"; }
 
-# Game Boy: Blargg's CPU tests, and the acid2 picture tests with their reference images.
+# Game Boy: the c-sp collection, which bundles Blargg's tests, mooneye, SameSuite,
+# the Mealybug Tearoom tests and the acid2 tests with their reference images.
 gb=test-roms/gb
-blargg=https://raw.githubusercontent.com/retrio/gb-test-roms/master
-get $gb/blargg/cpu_instrs.gb "$blargg/cpu_instrs/cpu_instrs.gb"
-get $gb/blargg/instr_timing.gb "$blargg/instr_timing/instr_timing.gb"
-get $gb/acid/dmg-acid2.gb "https://github.com/mattcurrie/dmg-acid2/releases/download/v1.0/dmg-acid2.gb"
-get $gb/acid/cgb-acid2.gbc "https://github.com/mattcurrie/cgb-acid2/releases/download/v1.1/cgb-acid2.gbc"
-get $gb/acid/dmg-acid2-ref.png "https://raw.githubusercontent.com/mattcurrie/dmg-acid2/master/img/reference-dmg.png"
-get $gb/acid/cgb-acid2-ref.png "https://raw.githubusercontent.com/mattcurrie/cgb-acid2/master/img/reference.png"
+rm -rf $gb
+get $gb/bundle.zip "https://github.com/c-sp/game-boy-test-roms/releases/download/v7.0/game-boy-test-roms-v7.0.zip"
+unzip -q -o $gb/bundle.zip 'blargg/*' 'mooneye-test-suite/*' 'same-suite/*' \
+    'mealybug-tearoom-tests/*' 'dmg-acid2/*' 'cgb-acid2/*' -d $gb
+rm $gb/bundle.zip
 echo "Game Boy test ROMs in $gb"
 
 # NES: nestest (with its log), CPU, picture chip, sound chip and MMC3 tests.
