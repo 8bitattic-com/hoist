@@ -61,12 +61,13 @@ class Recording {
     this.frames++;
   }
 
-  // The file `hoist build` reads.
+  // The file `hoist build` reads, as of now: copies, so play carrying on
+  // after a problem doesn't add inputs past the frames the file says it has.
   doc() {
     const { info } = this;
     return {
-      format: RECORDING_FORMAT, console: info.console, title: info.title,
-      frames: this.frames, save: this.save, inputs: this.inputs, axes: this.axes, issues: this.issues,
+      format: RECORDING_FORMAT, console: info.console, title: info.title, frames: this.frames,
+      save: this.save, inputs: this.inputs.slice(), axes: this.axes.slice(), issues: this.issues.slice(),
     };
   }
 }
