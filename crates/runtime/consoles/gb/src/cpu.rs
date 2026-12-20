@@ -21,6 +21,46 @@ pub trait GbBus: Bus {
     fn stop(&mut self) {}
 }
 
+/// Whether an access to `addr` reaches an I/O register, so it must see the
+/// hardware as of the access's own cycle.
+#[inline(always)]
+pub(crate) fn is_io(addr: u16) -> bool {
+    addr >= 0xFF00 && (addr < 0xFF80 || addr == 0xFFFF)
+}
+
+/// The bus for one instruction: before each I/O access, the hardware is
+/// ticked up to the cycle the access happens at ([`sm83::first_access`]).
+struct Timed<'a, B: GbBus> {
+    bus: &'a mut B,
+    /// When the next data access happens, and how far the hardware has been
+    /// ticked, in T-cycles from the instruction's start.
+    at: u32,
+    ticked: u32,
+}
+
+impl<B: GbBus> Timed<'_, B> {
+    #[inline(always)]
+    fn reach(&mut self, addr: u32) {
+        if is_io(addr as u16) && self.at > self.ticked {
+            self.bus.tick(self.at - self.ticked);
+            self.ticked = self.at;
+        }
+        self.at += sm83::ACCESS_CYCLES;
+    }
+}
+
+impl<B: GbBus> Bus for Timed<'_, B> {
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.reach(addr);
+        self.bus.read8(addr)
+    }
+
+    fn write8(&mut self, addr: u32, v: u8) {
+        self.reach(addr);
+        self.bus.write8(addr, v)
+    }
+}
+
 /// Why [`Cpu::step`] could not continue.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CpuError {
@@ -127,20 +167,27 @@ impl Cpu {
                 addr: self.pc as u32,
             });
         }
-        let outcome = match key {
+        let uncached;
+        let inst = match key {
             Some(key) => {
                 if !self.cache.contains_key(&key) {
                     let inst = self.lift_at(bus);
                     self.cache.insert(key, inst);
                 }
-                let inst = &self.cache[&key];
-                execute(inst, &mut self.regs, bus, &mut self.scratch)
+                &self.cache[&key]
             }
             None => {
-                let inst = self.lift_at(bus);
-                execute(&inst, &mut self.regs, bus, &mut self.scratch)
+                uncached = self.lift_at(bus);
+                &uncached
             }
         };
+        let mut timed = Timed {
+            at: sm83::first_access(inst),
+            ticked: 0,
+            bus,
+        };
+        let outcome = execute(inst, &mut self.regs, &mut timed, &mut self.scratch);
+        let ticked = timed.ticked;
 
         if ei_was_pending && self.regs.get(sm83::IME_PENDING) != 0 {
             self.regs.set(sm83::IME, 1);
@@ -162,7 +209,7 @@ impl Cpu {
             _ => {}
         }
         self.pc = next;
-        bus.tick(outcome.cycles);
+        bus.tick(outcome.cycles - ticked);
         self.cycles += outcome.cycles as u64;
         if outcome.event == Event::Stop {
             bus.stop();

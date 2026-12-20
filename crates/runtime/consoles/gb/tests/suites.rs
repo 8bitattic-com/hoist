@@ -193,7 +193,8 @@ fn mooneye() {
         "mooneye",
         cases,
         &[
-            // Memory accesses inside an instruction happen at its end.
+            // These time an instruction's accesses by running it while OAM
+            // DMA blocks the bus, and OAM DMA is instant.
             "acceptance/add_sp_e_timing.gb",
             "acceptance/call_cc_timing.gb",
             "acceptance/call_cc_timing2.gb",
@@ -202,7 +203,6 @@ fn mooneye() {
             "acceptance/jp_cc_timing.gb",
             "acceptance/jp_timing.gb",
             "acceptance/ld_hl_sp_e_timing.gb",
-            "acceptance/pop_timing.gb",
             "acceptance/push_timing.gb",
             "acceptance/ret_cc_timing.gb",
             "acceptance/ret_timing.gb",
@@ -218,9 +218,7 @@ fn mooneye() {
             "acceptance/oam_dma_timing.gb",
             // Picture timing.
             "acceptance/ppu/hblank_ly_scx_timing-GS.gb",
-            "acceptance/ppu/intr_2_mode0_timing.gb",
             "acceptance/ppu/intr_2_mode0_timing_sprites.gb",
-            "acceptance/ppu/intr_2_mode3_timing.gb",
             "acceptance/ppu/intr_2_oam_ok_timing.gb",
             "acceptance/ppu/lcdon_timing-GS.gb",
             "acceptance/ppu/lcdon_write_timing-GS.gb",
@@ -229,8 +227,6 @@ fn mooneye() {
             "acceptance/timer/tima_reload.gb",
             "acceptance/timer/tima_write_reloading.gb",
             "acceptance/timer/tma_write_reloading.gb",
-            // DIV's phase as the boot ROM leaves it, read mid-instruction.
-            "acceptance/boot_div-dmgABCmgb.gb",
         ],
         |c| run_until(&mut common::boot(&read(&c.path), false), 60 * 20, fibonacci),
     );
@@ -307,13 +303,9 @@ const SAME_SUITE_FAILURES: &[&str] = &[
     "apu/channel_4/channel_4_equivalent_frequencies.gb",
     "apu/channel_4/channel_4_freq_change.gb",
     "apu/channel_4/channel_4_frequency_alignment.gb",
-    "apu/channel_4/channel_4_lfsr.gb",
-    "apu/channel_4/channel_4_lfsr15.gb",
-    "apu/channel_4/channel_4_lfsr_15_7.gb",
     "apu/channel_4/channel_4_lfsr_7_15.gb",
     "apu/channel_4/channel_4_lfsr_restart.gb",
     "apu/channel_4/channel_4_lfsr_restart_fast.gb",
-    "apu/channel_4/channel_4_volume_div.gb",
     "apu/div_trigger_volume_10.gb",
     "apu/div_write_trigger_10.gb",
     "apu/div_write_trigger_volume_10.gb",
@@ -334,9 +326,6 @@ fn blargg_singles() {
             "dmg_sound/rom_singles/09-wave read while on.gb",
             "dmg_sound/rom_singles/10-wave trigger while on.gb",
             "dmg_sound/rom_singles/12-wave write while on.gb",
-            "mem_timing-2/rom_singles/01-read_timing.gb",
-            "mem_timing-2/rom_singles/02-write_timing.gb",
-            "mem_timing-2/rom_singles/03-modify_timing.gb",
             "oam_bug/rom_singles/1-lcd_sync.gb",
             "oam_bug/rom_singles/2-causes.gb",
             "oam_bug/rom_singles/4-scanline_timing.gb",
@@ -382,19 +371,14 @@ fn blargg_screens() {
         return;
     };
     let root = common::rom_dir().join("gb/blargg");
-    judge(
-        "Blargg screens",
-        cases,
-        &["halt_bug.gb", "mem_timing/mem_timing.gb"],
-        |c| {
-            let (_, reference, seconds) = TESTS.iter().find(|t| t.0 == c.name).unwrap();
-            screenshot(
-                &mut common::boot(&read(&c.path), false),
-                seconds * 60,
-                &root.join(reference),
-            )
-        },
-    );
+    judge("Blargg screens", cases, &["halt_bug.gb"], |c| {
+        let (_, reference, seconds) = TESTS.iter().find(|t| t.0 == c.name).unwrap();
+        screenshot(
+            &mut common::boot(&read(&c.path), false),
+            seconds * 60,
+            &root.join(reference),
+        )
+    });
 }
 
 /// The Mealybug Tearoom tests: register changes part way along a line,

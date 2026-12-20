@@ -178,12 +178,18 @@ impl Cx<'_> {
 
     // ---- stack ----
 
+    /// The high byte goes first, to SP - 1, as on hardware: the order
+    /// matters when the stack reaches I/O registers.
     fn push16(&mut self, v: Temp) {
         let sp = self.b.get(SP);
+        let hi_at = self.b.bin_k(BinOp::Sub, sp, 1);
+        let hi_at = self.b.and_k(hi_at, 0xFFFF);
+        let hi = self.b.shr_k(v, 8);
+        self.b.store(hi_at, hi);
         let sp = self.b.bin_k(BinOp::Sub, sp, 2);
         let sp = self.b.and_k(sp, 0xFFFF);
+        self.b.store(sp, v);
         self.b.set(SP, sp);
-        self.store16(sp, v);
     }
 
     fn pop16(&mut self) -> Temp {

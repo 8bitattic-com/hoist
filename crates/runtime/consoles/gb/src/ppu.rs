@@ -39,11 +39,11 @@ pub const INT_STAT: u8 = 0x02;
 const DRAW_LEAD: u32 = 12;
 /// The longest drawing can take.
 const MAX_DRAW: u32 = 289;
-/// The hardware is caught up to the start of the instruction that writes a
-/// register, but the write lands at its end: roughly this many dots later.
-const WRITE_DELAY: u32 = 4;
+/// Dots from the CPU's write to the pixel its change reaches. Fitted to the
+/// Mealybug screenshots, as is the next.
+const WRITE_DELAY: i32 = -2;
 /// How far ahead of the pixels coming out the tile fetcher works.
-const FETCH_LEAD: usize = 0;
+const FETCH_LEAD: usize = 4;
 
 pub struct Ppu {
     pub cgb: bool,
@@ -249,7 +249,7 @@ impl Ppu {
                 _ => false,
             };
             if fetched || matches!(addr, 0xFF40 | 0xFF47..=0xFF4B | 0xFF69 | 0xFF6B) {
-                let x = self.pixel_at(self.dot + WRITE_DELAY);
+                let x = self.pixel_at(self.dot.saturating_add_signed(WRITE_DELAY));
                 self.draw_to(if fetched { self.next_fetch(x) } else { x });
             }
         }

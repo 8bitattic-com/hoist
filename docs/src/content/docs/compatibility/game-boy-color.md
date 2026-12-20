@@ -64,21 +64,23 @@ Gaps, and which games they affect:
 Every documented SM83 instruction runs, with per-instruction cycle counts,
 interrupt priority, the delay after `EI`, and Game Boy Color double speed.
 `EI` then `HALT` with an interrupt already waiting takes the interrupt and
-returns to the `HALT`, as hardware does. Undefined opcodes stop the game with an error rather than locking up.
+returns to the `HALT`, as hardware does. Undefined opcodes stop the game
+with an error rather than locking up.
+
+Each memory access happens at its own machine cycle: an I/O register read
+or write inside an instruction sees the hardware as of that cycle, not the
+instruction's start. Compiled code does the same, passing each access's
+cycle as a constant.
 
 Gaps:
 
-- **Timing is per instruction, not per memory access.** Hardware catches up
-  after each instruction, so an I/O access inside a long instruction sees
-  the hardware a few cycles early. Cycle-timed raster code can be slightly
-  off.
 - **The HALT bug** (HALT with interrupts disabled and one pending runs the
   next byte twice) is not modelled. Only test ROMs depend on it.
 - **STOP doesn't stop.** It switches speed when a switch is prepared, and
   otherwise acts as a NOP: no low-power wait for a button press. The pause
   after a speed switch is also missing.
-- Interrupt dispatch is atomic, so the quirk where writing IE during the
-  push cancels the interrupt is missing. Waking from HALT is 4 cycles
+- Interrupt dispatch is atomic, writing the stack at its start, so the
+  quirk where writing IE during the push cancels the interrupt is missing. Waking from HALT is 4 cycles
   quicker than on hardware.
 
 ## Video
@@ -107,10 +109,11 @@ Gambatte and higan use), and Game Boy games are in four shades of green.
 
 Gaps:
 
-- **Mid-line changes land a few pixels off.** The CPU's register writes are
-  timed per instruction, not per access, so a change takes effect within a
-  few pixels of where hardware shows it. Turning the window off and on
-  again within a line, and WX quirks such as WX = 6, aren't modelled.
+- **Mid-line changes can land a few pixels off.** Lines are drawn in runs,
+  not pixel by pixel through the hardware's pixel queue, so where a change
+  shows comes from two delays fitted to the Mealybug screenshots. Turning
+  the window off and on again within a line, and WX quirks such as WX = 6,
+  aren't modelled.
 - **No VRAM, OAM or palette lockout** while the screen is drawing, so writes
   hardware would drop take effect.
 - **DMA is instant.** OAM DMA has no transfer time or bus conflicts, and
@@ -129,9 +132,9 @@ length counters surviving power-off, and `PCM12` and `PCM34`. Output is
 
 Gaps:
 
-- The sound hardware steps 4 cycles at a time, and the CPU's accesses land
-  at instruction boundaries, so effects that depend on the exact cycle
-  differ. Most of SameSuite's sound tests check exactly this.
+- The sound hardware steps 4 cycles at a time, so effects that depend on
+  the exact cycle differ. Most of SameSuite's sound tests check exactly
+  this.
 - The Game Boy's wave RAM quirks are missing: reads and writes while the
   channel plays always miss (hardware reaches the RAM in a 2-cycle
   window), and retriggering doesn't corrupt wave RAM.
@@ -189,10 +192,11 @@ known failure starts passing.
 | dmg-acid2, cgb-acid2 | Both, pixel for pixel |
 | Blargg `cpu_instrs`, `instr_timing`, `interrupt_time`, `cgb_sound` | All |
 | Blargg `dmg_sound` | 9 of 12: not the wave RAM quirks |
-| Blargg `mem_timing`, `mem_timing-2`, `halt_bug` | None |
+| Blargg `mem_timing`, `mem_timing-2` | All |
+| Blargg `halt_bug` | No |
 | Blargg `oam_bug` | 2 of 8 |
-| mooneye, Game Boy tests | 62 of 94: all mapper tests, the timer, interrupt and HALT tests, and the register state after boot; not instruction memory timing, OAM DMA timing or most picture timing |
-| SameSuite | 11 of 71: all but the sound tests, which sample `PCM12` and `PCM34` at exact cycles |
+| mooneye, Game Boy tests | 66 of 94: all mapper tests, the timer, interrupt and HALT tests, and the register state after boot; not the instruction timing tests, which time accesses with OAM DMA, nor OAM DMA itself or most picture timing |
+| SameSuite | 15 of 71: all but most sound tests, which sample `PCM12` and `PCM34` at exact cycles |
 | Mealybug Tearoom | 1 of 24: the rest differ by a few pixels where a mid-line change lands |
 
 Unit tests cover header parsing, the mappers the suites don't (MBC30,

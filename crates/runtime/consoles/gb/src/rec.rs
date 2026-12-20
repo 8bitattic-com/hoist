@@ -10,7 +10,8 @@
 //!
 //! - Compiled code adds each instruction's cycles to [`Ctx::cyc`] but does
 //!   not tick the hardware. The hardware is caught up ("synced") before any
-//!   I/O register access, and whenever the budget runs out.
+//!   I/O register access, to the cycle within the instruction the access
+//!   happens at, and whenever the budget runs out.
 //! - The budget is [`Machine::next_event`]: the earliest point the hardware
 //!   could raise an interrupt or otherwise change what the CPU sees. Because
 //!   the hardware steps are split-invariant (ticking `a` then `b` cycles is
@@ -21,7 +22,7 @@
 //!   anything that can change `IE`, `IF` or `IME` (I/O writes, `RETI`, the
 //!   instruction after `EI`).
 
-use crate::cpu::GbBus;
+use crate::cpu::{GbBus, is_io};
 use crate::machine::{GameBoy, Machine};
 use hoist_interp::Bus;
 use hoist_ir::Reg;
@@ -40,7 +41,10 @@ pub type RunFn = fn(&mut Ctx, &mut [u32; 16], u32) -> u32;
 /// State shared between compiled code and the dispatcher.
 pub struct Ctx<'a> {
     m: &'a mut Machine,
-    /// Cycles run since the hardware was last caught up.
+    /// Cycles run since the hardware was last caught up, up to the start of
+    /// the current instruction. After a sync part way through an
+    /// instruction it is below zero (wrapping) until the instruction adds
+    /// its cycles.
     pub cyc: u32,
     /// Compiled code returns to the dispatcher once `cyc >= budget`.
     pub budget: u32,
@@ -49,40 +53,48 @@ pub struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
-    /// Catch the hardware up with the CPU.
+    /// Catch the hardware up with the CPU, to `at` cycles into the current
+    /// instruction.
     #[inline]
-    fn sync(&mut self) {
-        if self.cyc > 0 {
-            self.m.tick(self.cyc);
-            self.total += self.cyc as u64;
-            self.budget = self.budget.saturating_sub(self.cyc);
-            self.cyc = 0;
+    fn sync_at(&mut self, at: u32) {
+        let n = self.cyc.wrapping_add(at);
+        if n as i32 > 0 {
+            self.m.tick(n);
+            self.total += n as u64;
+            self.budget = self.budget.saturating_sub(n);
+            self.cyc = 0u32.wrapping_sub(at);
         }
     }
 
-    #[inline(always)]
-    fn is_io(a: u16) -> bool {
-        a >= 0xFF00 && (a < 0xFF80 || a == 0xFFFF)
+    /// Catch the hardware up to the start of the current instruction, unless
+    /// an I/O access in it has already taken it further (as the interpreter
+    /// only ticks for I/O).
+    #[inline]
+    fn sync(&mut self) {
+        if (self.cyc as i32) >= 0 {
+            self.sync_at(0);
+        }
     }
 
-    /// Read a byte for compiled code: RAM directly, I/O once the hardware has
+    /// Read a byte for compiled code, `at` cycles into the instruction
+    /// ([`sm83::first_access`]): RAM directly, I/O once the hardware has
     /// caught up. Compiled code calls this rather than inlining it, which
     /// keeps every memory access small (and in WASM is no slower).
     #[inline(never)]
-    pub fn read(&mut self, addr: u32) -> u8 {
+    pub fn read(&mut self, addr: u32, at: u32) -> u8 {
         let a = addr as u16;
         if let Some(b) = self.m.plain_ram(a) {
             return *b;
         }
-        if Self::is_io(a) {
-            self.sync();
+        if is_io(a) {
+            self.sync_at(at);
         }
         self.m.peek(a)
     }
 
     /// Write a byte for compiled code; see [`Ctx::read`].
     #[inline(never)]
-    pub fn write(&mut self, addr: u32, v: u32) {
+    pub fn write(&mut self, addr: u32, v: u32, at: u32) {
         let a = addr as u16;
         if let Some(b) = self.m.plain_ram(a) {
             *b = v as u8;
@@ -90,10 +102,12 @@ impl<'a> Ctx<'a> {
         }
         if a < 0x8000 {
             self.write_rom(a, v as u8)
-        } else if Self::is_io(a) {
-            self.write_io(a, v as u8)
+        } else if is_io(a) {
+            self.write_io(a, v as u8, at)
         } else if (0xA000..0xC000).contains(&a) && self.m.cart.ram_write_needs_sync() {
-            // Setting the clock: it must have counted up to now first.
+            // Setting the clock: it must have counted up to now first. The
+            // interpreter ticks only for I/O, so this is as of the
+            // instruction's start there too.
             self.sync();
             self.m.write8(a as u32, v as u8)
         } else {
@@ -116,8 +130,8 @@ impl<'a> Ctx<'a> {
 
     /// An I/O write may change interrupts or the hardware's next event:
     /// return to the dispatcher after this instruction.
-    fn write_io(&mut self, a: u16, v: u8) {
-        self.sync();
+    fn write_io(&mut self, a: u16, v: u8, at: u32) {
+        self.sync_at(at);
         self.m.write8(a as u32, v);
         self.budget = 0;
     }
@@ -279,8 +293,8 @@ impl Compiled {
                 self.regs[IME] = 0;
                 let sp = (self.regs[sm83::SP.0 as usize] as u16).wrapping_sub(2);
                 self.regs[sm83::SP.0 as usize] = sp as u32;
-                cx.write(sp as u32, self.pc as u32 & 0xFF);
-                cx.write(sp.wrapping_add(1) as u32, self.pc as u32 >> 8);
+                cx.write(sp as u32, self.pc as u32 & 0xFF, 0);
+                cx.write(sp.wrapping_add(1) as u32, self.pc as u32 >> 8, 0);
                 self.pc = sm83::interrupt_vector(n as u16);
                 cx.cyc += sm83::INTERRUPT_CYCLES;
                 continue;

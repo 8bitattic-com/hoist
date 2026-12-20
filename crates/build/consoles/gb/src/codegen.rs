@@ -19,6 +19,7 @@ use hoist_discovery::{CodeMap, RAM_SPACE};
 use hoist_gb::header::{Header, Mapper};
 use hoist_ir::{Exit, Inst, Isa, JumpKind, Op, RegInfo, Size};
 use hoist_isa_sm83::{self as sm83, Sm83};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
@@ -32,14 +33,32 @@ const _: () = assert!(regions::SHADOW_KEY == hoist_gb::rec::SHADOW);
 struct Bank {
     /// Bank whose 0x4000..=0x7FFF reads can be folded, or 0 for "ask the runtime".
     bank: usize,
+    /// When the next load or store of the instruction being generated
+    /// happens, in cycles from its start ([`sm83::first_access`]).
+    at: Cell<u32>,
+}
+
+impl Bank {
+    fn new(bank: usize) -> Self {
+        Bank {
+            bank,
+            at: Cell::new(0),
+        }
+    }
+
+    fn next_access(&self) -> u32 {
+        let at = self.at.get();
+        self.at.set(at + sm83::ACCESS_CYCLES);
+        at
+    }
 }
 
 impl Target for &Bank {
     fn load(&self, addr: &Val, _size: Size) -> String {
-        format!("rd::<{}>(cx, {addr})", self.bank)
+        format!("rd::<{}>(cx, {addr}, {})", self.bank, self.next_access())
     }
     fn store(&self, addr: &Val, value: &Val, _size: Size) -> String {
-        format!("cx.write({addr}, {value})")
+        format!("cx.write({addr}, {value}, {})", self.next_access())
     }
 }
 
@@ -70,6 +89,9 @@ impl<'a> Space for &'a Bank {
     }
     fn registers(&self) -> &'static [RegInfo] {
         sm83::REGISTERS
+    }
+    fn before(&self, inst: &Inst, _out: &mut String) {
+        self.at.set(sm83::first_access(inst));
     }
     fn cycles(&self) -> &'static str {
         "cx.cyc"
@@ -135,16 +157,17 @@ fn root_rs(rom_len: usize, low_fixed: bool, banks: &[u16], dir: &Path) -> String
          const LOW_FIXED: bool = {low_fixed};\n"
     );
     s.push_str(
-        r#"/// Read a byte. `B` is the bank the calling code was compiled for (0 = ask the runtime).
+        r#"/// Read a byte, `at` cycles into the instruction. `B` is the bank the calling
+/// code was compiled for (0 = ask the runtime).
 #[inline(always)]
-fn rd<const B: usize>(cx: &mut Ctx, a: u32) -> u32 {
+fn rd<const B: usize>(cx: &mut Ctx, a: u32, at: u32) -> u32 {
     let a = a & 0xFFFF;
     if LOW_FIXED && a < 0x4000 {
         ROM[a as usize] as u32
     } else if B != 0 && a >= 0x4000 && a < 0x8000 {
         ROM[B * 0x4000 + (a as usize - 0x4000)] as u32
     } else {
-        cx.read(a) as u32
+        cx.read(a, at) as u32
     }
 }
 
@@ -196,9 +219,9 @@ pub fn generate(
     }
     let ram: Vec<(RamRoutine, Vec<Inst>)> = ram.iter().map(|r| (r.clone(), lift_ram(r))).collect();
     let banks: Vec<Bank> = (0..=by_bank.keys().max().copied().unwrap_or(0))
-        .map(|b| Bank { bank: b as usize })
+        .map(|b| Bank::new(b as usize))
         .collect();
-    let in_ram = Bank { bank: 0 };
+    let in_ram = Bank::new(0);
     let mut g = Generated::default();
     let written = regions::write_program(
         &dir,

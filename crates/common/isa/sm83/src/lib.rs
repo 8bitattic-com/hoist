@@ -59,6 +59,24 @@ pub const fn interrupt_vector(n: u16) -> u16 {
 /// Interrupt dispatch cost in T-cycles (5 machine cycles).
 pub const INTERRUPT_CYCLES: u32 = 20;
 
+/// When an instruction's first data access (a load or store op) happens,
+/// in T-cycles from its start. Each machine cycle does one memory access:
+/// the opcode and operand bytes are fetched first, then the data accesses
+/// follow one per machine cycle, in the order of the instruction's ops.
+/// Pushes (`PUSH`, `CALL`, `RST`) and a taken `RET cc` spend a machine
+/// cycle on their own before the stack.
+pub fn first_access(inst: &Inst) -> u32 {
+    let a = inst.asm.as_str();
+    let waits = a.starts_with("push")
+        || a.starts_with("call")
+        || a.starts_with("rst")
+        || a.starts_with("ret ");
+    4 * (inst.len + waits as u32)
+}
+
+/// T-cycles between one data access and the next.
+pub const ACCESS_CYCLES: u32 = 4;
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Sm83;
 
