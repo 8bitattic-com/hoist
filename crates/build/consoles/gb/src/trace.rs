@@ -18,10 +18,14 @@ pub fn record(rom: &[u8], recording: &Recording) -> Result<Trace, String> {
     gb.machine.rom_reads = Some(Default::default());
     let frames = recording.frames;
     let mut replay = recording.replay();
+    let mut axes = recording.replay_axes();
     // A game that stops (a recording of a crash) keeps what ran until then.
     let mut stopped = None;
     for f in 0..frames {
         gb.set_buttons(replay(f) as u8);
+        for &(_, axis, value) in axes(f) {
+            gb.machine.cart.set_tilt(axis as usize, value);
+        }
         if let Err(e) = gb.run_frame() {
             stopped = Some(format!("frame {f}: {e}"));
             break;

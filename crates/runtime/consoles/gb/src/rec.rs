@@ -92,7 +92,7 @@ impl<'a> Ctx<'a> {
             self.write_rom(a, v as u8)
         } else if Self::is_io(a) {
             self.write_io(a, v as u8)
-        } else if (0xA000..0xC000).contains(&a) && self.m.cart.rtc_selected() {
+        } else if (0xA000..0xC000).contains(&a) && self.m.cart.ram_write_needs_sync() {
             // Setting the clock: it must have counted up to now first.
             self.sync();
             self.m.write8(a as u32, v as u8)
@@ -105,9 +105,7 @@ impl<'a> Ctx<'a> {
     /// is only valid while that bank is mapped, so return to the dispatcher
     /// after this instruction.
     fn write_rom(&mut self, a: u16, v: u8) {
-        if (a >= 0x6000 && self.m.cart.rtc.is_some())
-            || ((0x4000..0x6000).contains(&a) && self.m.cart.has_rumble())
-        {
+        if self.m.cart.control_write_needs_sync(a) {
             // A clock latch copies the clock as of now; the rumble motor
             // switches now.
             self.sync();
@@ -135,6 +133,12 @@ impl<'a> Ctx<'a> {
     #[inline]
     pub fn high_bank(&self) -> u16 {
         self.m.cart.high_bank()
+    }
+
+    /// The ROM bank mapped at 0x0000..=0x3FFF.
+    #[inline]
+    pub fn bank0(&self) -> usize {
+        self.m.cart.bank0()
     }
 }
 

@@ -25,6 +25,10 @@ PlayStation game, then the disc's `.bin` files). Saves stay in the browser.
 
 A gamepad works too.
 
+Games on a cartridge with a tilt sensor (Kirby Tilt 'n' Tumble) are tilted
+with I, J, K and L (halfway), a gamepad's right stick, or by tilting a
+phone or tablet with a motion sensor.
+
 ## Recordings and misses
 
 Play is recorded from power-on. When code that was not compiled runs, or

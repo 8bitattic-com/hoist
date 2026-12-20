@@ -37,7 +37,7 @@ class Session {
     this.canvas.style.aspectRatio = `${info.video.width} / ${info.video.height}`;
     this.ctx = this.canvas.getContext("2d");
 
-    this.controls = new Controls(info.ports[0]?.buttons ?? []);
+    this.controls = new Controls(info.ports[0]);
     // Play is always recorded, from power-on, so a problem can be replayed
     // by the next build. The recording is only kept if one happens.
     this.recording = new Recording(info, this.startingSave());
@@ -111,9 +111,9 @@ class Session {
     if (this.midFrame) {
       done = this.game.resume();
     } else {
-      const mask = this.controls.mask();
-      this.recording.push(mask);
-      done = this.game.runFrame(mask);
+      const input = { buttons: this.controls.mask(), axes: this.controls.axes() };
+      this.recording.push(input);
+      done = this.game.runFrame(input);
     }
     if (!this.waited(done)) return false;
     if (sound) {
@@ -129,7 +129,7 @@ class Session {
     const { replay } = this;
     let ran = false;
     while (!replay.done && !this.loading && performance.now() < deadline) {
-      const done = this.midFrame ? this.game.resume() : this.game.runFrame(replay.mask());
+      const done = this.midFrame ? this.game.resume() : this.game.runFrame(replay.input());
       if (!this.waited(done)) break;
       ran = true;
     }

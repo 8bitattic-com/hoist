@@ -1,6 +1,6 @@
-// Input recordings: the button mask at each frame where it changes, from
-// power-on, plus the save the game started with. `hoist build` replays every
-// recording in recordings/<library id>/.
+// Input recordings: the button mask at each frame where it changes, and each
+// axis value where it changes, from power-on, plus the save the game started
+// with. `hoist build` replays every recording in recordings/<library id>/.
 
 const RECORDING_FORMAT = "hoist-inputs-1";
 
@@ -16,12 +16,15 @@ const downloadJson = (doc, name) => {
 const slug = (title) => title.replace(/[^\w.-]+/g, "_");
 
 class Recording {
-  constructor(info, save, frames = 0, inputs = [], last = -1) {
+  constructor(info, save, frames = 0, inputs = [], last = -1, axes = [], lastAxes = []) {
     this.info = info;
     this.save = save;
     this.frames = frames;
     this.inputs = inputs;
     this.last = last;
+    // Axis changes as [frame, axis, value]; every axis starts at 0.
+    this.axes = axes;
+    this.lastAxes = lastAxes.slice();
     // Named by when it started, so each play session has its own file.
     const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
     this.name = `${slug(info.title)}-${stamp}`;
@@ -32,21 +35,29 @@ class Recording {
   // Carries on recording after a replay finishes.
   static after(replay) {
     const { doc } = replay;
-    return new Recording(replay.info, doc.save, doc.frames, doc.inputs.slice(), replay.held);
+    return new Recording(replay.info, doc.save, doc.frames, doc.inputs.slice(), replay.held,
+      (doc.axes ?? []).slice(), replay.axesHeld);
   }
 
   // A replay that is still running, cut where it has got to.
   static upTo(replay) {
     const { doc } = replay;
     const inputs = doc.inputs.filter(([f]) => f < replay.frame);
-    return new Recording(replay.info, doc.save, replay.frame, inputs, replay.held);
+    const axes = (doc.axes ?? []).filter(([f]) => f < replay.frame);
+    return new Recording(replay.info, doc.save, replay.frame, inputs, replay.held, axes, replay.axesHeld);
   }
 
-  push(mask) {
-    if (mask !== this.last) {
-      this.inputs.push([this.frames, mask]);
-      this.last = mask;
+  push({ buttons, axes }) {
+    if (buttons !== this.last) {
+      this.inputs.push([this.frames, buttons]);
+      this.last = buttons;
     }
+    axes.forEach((v, i) => {
+      if (v !== (this.lastAxes[i] ?? 0)) {
+        this.axes.push([this.frames, i, v]);
+        this.lastAxes[i] = v;
+      }
+    });
     this.frames++;
   }
 
@@ -55,7 +66,7 @@ class Recording {
     const { info } = this;
     return {
       format: RECORDING_FORMAT, console: info.console, title: info.title,
-      frames: this.frames, save: this.save, inputs: this.inputs, issues: this.issues,
+      frames: this.frames, save: this.save, inputs: this.inputs, axes: this.axes, issues: this.issues,
     };
   }
 }
@@ -77,15 +88,22 @@ class Replay {
     this.frame = 0;
     this.next = 0;
     this.held = 0;
+    this.nextAxis = 0;
+    this.axesHeld = (info.ports[0]?.axes ?? []).map(() => 0);
   }
 
   get done() { return this.frame >= this.doc.frames; }
 
-  // The button mask for the next frame.
-  mask() {
+  // The input for the next frame: the button mask and the axis values.
+  input() {
     const { inputs } = this.doc;
+    const axes = this.doc.axes ?? [];
     while (this.next < inputs.length && inputs[this.next][0] <= this.frame) this.held = inputs[this.next++][1];
+    while (this.nextAxis < axes.length && axes[this.nextAxis][0] <= this.frame) {
+      const [, i, v] = axes[this.nextAxis++];
+      if (i < this.axesHeld.length) this.axesHeld[i] = v;
+    }
     this.frame++;
-    return this.held;
+    return { buttons: this.held, axes: this.axesHeld.slice() };
   }
 }

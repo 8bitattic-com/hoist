@@ -229,8 +229,6 @@ fn mooneye() {
             "acceptance/timer/tima_reload.gb",
             "acceptance/timer/tima_write_reloading.gb",
             "acceptance/timer/tma_write_reloading.gb",
-            // MBC1 multicarts.
-            "emulator-only/mbc1/multicart_rom_8Mb.gb",
             // State the boot ROM leaves: DIV's phase, unused I/O bits.
             "acceptance/boot_div-dmgABCmgb.gb",
             "acceptance/boot_hwio-dmgABCmgb.gb",

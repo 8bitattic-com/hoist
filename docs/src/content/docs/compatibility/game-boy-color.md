@@ -20,32 +20,41 @@ discovery alone.
 
 | Mapper | State |
 | --- | --- |
-| ROM only | Supported |
-| MBC1 | Supported, except multicart wiring (MBC1M) |
+| ROM only | Supported, with RAM (types 0x08 and 0x09) always enabled |
+| MBC1 | Supported, including multi-game carts (MBC1M) |
 | MBC2 | Supported, with its built-in RAM |
 | MBC3 | Supported, with the real-time clock |
+| MBC30 | Supported: 8-bit ROM bank and eight RAM banks |
 | MBC5 | Supported, with rumble |
-| MBC30 | Not supported: ROM bank capped at 7 bits, RAM banks 4–7 ignored |
-| MMM01, MBC6, MBC7, HuC1, HuC3, TAMA5, Pocket Camera | Run as MBC5, so their extra hardware is missing |
+| MBC7 | Supported: accelerometer and EEPROM |
+| HuC1 | Supported, with infrared that never sees light |
+| HuC3 | Supported: RAM and clock; infrared never sees light, no speaker |
+| MMM01, MBC6, TAMA5, Pocket Camera | Run as MBC5, so their extra hardware is missing |
 
-Battery-backed RAM is save slot 0. The MBC3 clock is save slot 1, counts
-emulated time, and catches up from the host's clock between sessions.
+Battery-backed RAM, or MBC7's EEPROM, is save slot 0. The MBC3 and HuC3
+clocks are save slot 1, count emulated time, and catch up from the host's
+clock between sessions.
+
+A ROM is detected as MBC30 when it has more than 32 KiB of RAM or more than
+2 MiB of ROM (the Japanese Pokémon Crystal), and as MBC1M when it is 1 MiB
+with a second Nintendo logo in bank 0x10. A ROM with an unknown cartridge
+type runs as MBC5; one with an unknown size code uses the file's size.
+
+MBC7's accelerometer is read from port 0's `tilt_x` and `tilt_y` axes. The
+host decides where they come from: the web player uses a phone's motion
+sensor, a gamepad's right stick, or I, J, K and L. Kirby Tilt 'n' Tumble's
+jump is a flick of the console, which a motion sensor passes on (up to
+4 g); a stick or keys only tilt, so it may not trigger. No MBC7 game has
+been run yet: the mapper is tested against its documentation only.
 
 Gaps, and which games they affect:
 
-- **MBC7**: no accelerometer or EEPROM. Kirby Tilt 'n' Tumble and Command
-  Master are unplayable.
-- **HuC3**: no clock, infrared or speaker, and saves are not marked as
-  battery-backed, so a host may not keep them (Robopon).
-- **MMM01** multicarts and **MBC1M** collections (such as Mortal Kombat I &
-  II) map the wrong banks.
-- **MBC30**: the Japanese Pokémon Crystal can't use its 64 KiB of save RAM.
+- **MMM01** multicarts map the wrong banks.
 - **MBC6** (Net de Get), **TAMA5** (Tamagotchi 3) and the **Pocket Camera**
   sensor don't work.
-- ROM+RAM cartridges (types 0x08 and 0x09) never enable their RAM. No
-  licensed game is known to use them.
-- ROMs with unknown cartridge types, or ROM size codes 0x52–0x54, are
-  rejected.
+- **HuC3**'s alarm doesn't fire and its tone generator is silent.
+- MBC7's EEPROM is always the 256-byte 93LC56 of Kirby Tilt 'n' Tumble;
+  Command Master's 512-byte 93LC66 only gets half.
 - The clock's save is hoist's own 24-byte layout, not the footer other
   emulators use.
 
@@ -162,10 +171,9 @@ Gaps:
 - **Code in RAM gets one version per address**: if a game puts different
   code at the same address over time, only the last version recorded is
   compiled.
-- **Known bug**: on an MBC1 cartridge in mode 1, compiled code always runs
-  bank 0 at `0x0000–0x3FFF`, where the interpreter runs the bank the mapper
-  selects. This only affects MBC1 cartridges over 512 KiB that use mode 1,
-  mostly multicarts.
+- **Code at `0x0000–0x3FFF` runs on the interpreter while MBC1's mode 1
+  maps a bank other than 0 there**, as multi-game carts do for every game
+  but the first.
 
 ## Testing
 
@@ -182,11 +190,11 @@ known failure starts passing.
 | Blargg `dmg_sound` | 9 of 12: not the wave RAM quirks |
 | Blargg `mem_timing`, `mem_timing-2`, `halt_bug` | None |
 | Blargg `oam_bug` | 2 of 8 |
-| mooneye, Game Boy tests | 59 of 94: all mapper tests but the MBC1 multicart, and the timer, interrupt and HALT tests; not instruction memory timing, OAM DMA timing or most picture timing |
+| mooneye, Game Boy tests | 60 of 94: all mapper tests, and the timer, interrupt and HALT tests; not instruction memory timing, OAM DMA timing or most picture timing |
 | SameSuite | 8 of 71: the sound tests sample `PCM12` and `PCM34` at exact cycles |
 | Mealybug Tearoom | 1 of 24: the rest differ by a few pixels where a mid-line change lands |
 
-Unit tests cover header parsing, the real-time clock, every opcode, and
-code discovery. All of these run on the interpreter. Compiled code is
+Unit tests cover header parsing, the mappers the suites don't (MBC30,
+MBC7, HuC1, HuC3), the real-time clocks, every opcode, and code discovery. All of these run on the interpreter. Compiled code is
 compared with the interpreter by hand, per game, with
 `crates/runtime/module/examples/diff.rs`.

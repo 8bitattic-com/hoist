@@ -27,11 +27,13 @@ pub fn format_of(doc: &Value) -> &str {
 }
 
 /// A recording from the test host: port 0's buttons from power-on, as
-/// `(frame, button mask)` changes, the save memory at the start, and how many
-/// frames it lasts.
+/// `(frame, button mask)` changes, its axes as `(frame, axis, value)`
+/// changes, the save memory at the start, and how many frames it lasts.
 #[derive(Debug)]
 pub struct Recording {
     pub inputs: Vec<(u32, u32)>,
+    /// Absent from recordings of games without axes; every axis starts at 0.
+    pub axes: Vec<(u32, u32, i32)>,
     pub save: Option<Vec<u8>>,
     pub frames: u32,
 }
@@ -62,6 +64,26 @@ impl Recording {
             })
             .collect::<Option<Vec<_>>>()
             .ok_or("inputs must be [frame, buttons] pairs")?;
+        let axes = match doc.get("axes") {
+            None => Vec::new(),
+            Some(a) => a
+                .as_array()
+                .ok_or("axes must be a list")?
+                .iter()
+                .map(|t| match t.as_array() {
+                    Some([frame, axis, value]) => Some((
+                        u32::try_from(frame.as_u64()?).ok()?,
+                        u32::try_from(axis.as_u64()?).ok()?,
+                        value
+                            .as_f64()
+                            .filter(|v| v.fract() == 0.0 && v.abs() <= i32::MAX as f64)?
+                            as i32,
+                    )),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or("axes must be [frame, axis, value] triples")?,
+        };
         let save = match doc.get("save").and_then(Value::as_str) {
             Some(s) => Some(base64::decode(s).ok_or("save is not base64")?),
             None => None,
@@ -73,6 +95,7 @@ impl Recording {
             .ok_or("no frames")?;
         Ok(Recording {
             inputs,
+            axes,
             save,
             frames,
         })
@@ -88,6 +111,20 @@ impl Recording {
                 next += 1;
             }
             held
+        }
+    }
+
+    /// The axis changes to apply before each frame, asked for in order, as
+    /// `(frame, axis, value)`.
+    pub fn replay_axes<'a>(&'a self) -> impl FnMut(u32) -> &'a [(u32, u32, i32)] + 'a {
+        let axes = &self.axes;
+        let mut next = 0usize;
+        move |f| {
+            let start = next;
+            while next < axes.len() && axes[next].0 <= f {
+                next += 1;
+            }
+            &axes[start..next]
         }
     }
 }
@@ -131,18 +168,22 @@ mod tests {
     fn parses_recording() {
         // As the test host writes one: `save` is null without save memory.
         let json = r#"{"format":"hoist-inputs-1","console":"gb","title":"T","frames":300,
-            "save":"AAEC/w==","inputs":[[0,0],[120,16],[130,0]],"issues":[{"kind":"ram","detail":"\"inputs\""}]}"#;
+            "save":"AAEC/w==","inputs":[[0,0],[120,16],[130,0]],"axes":[[5,1,-32767]],
+            "issues":[{"kind":"ram","detail":"\"inputs\""}]}"#;
         let r = Recording::parse(json).unwrap();
         assert_eq!(r.inputs, vec![(0, 0), (120, 16), (130, 0)]);
+        assert_eq!(r.axes, vec![(5, 1, -32767)]);
         assert_eq!(r.save.unwrap(), vec![0, 1, 2, 255]);
         assert_eq!(r.frames, 300);
         assert_eq!(game_of(&json::parse(json).unwrap()), ("gb", "T"));
         let r =
             Recording::parse(r#"{"format":"hoist-inputs-1","frames":2,"save":null,"inputs":[]}"#);
-        assert!(r.unwrap().save.is_none());
+        let r = r.unwrap();
+        assert!(r.save.is_none() && r.axes.is_empty());
         for bad in [
             r#"{"format":"hoist-inputs-1","frames":2,"inputs":[[1]]}"#,
             r#"{"format":"hoist-inputs-1","inputs":[]}"#,
+            r#"{"format":"hoist-inputs-1","frames":2,"inputs":[],"axes":[[1,0]]}"#,
             r#"{"format":"hoist-misses-1","frames":2,"inputs":[]}"#,
         ] {
             assert!(Recording::parse(bad).is_err(), "{bad}");
@@ -153,12 +194,16 @@ mod tests {
     fn replays_button_changes() {
         let r = Recording {
             inputs: vec![(0, 0), (2, 16), (4, 0)],
+            axes: vec![(0, 1, 5), (3, 0, -7), (3, 1, 0)],
             save: None,
             frames: 6,
         };
         let mut at = r.replay();
         let held: Vec<u32> = (0..6).map(&mut at).collect();
         assert_eq!(held, vec![0, 0, 16, 16, 0, 0]);
+        let mut axes = r.replay_axes();
+        let changes: Vec<usize> = (0..6).map(|f| axes(f).len()).collect();
+        assert_eq!(changes, vec![1, 0, 0, 2, 0, 0]);
     }
 
     #[test]

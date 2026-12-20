@@ -31,11 +31,12 @@ class GameModule {
 
   reset() { this.w.hoist_reset(); }
 
-  // Runs one frame with the given button mask: true once it is done, false
-  // when the game waits for disc sectors (supply them, then resume()).
-  // Throws if the game stops.
-  runFrame(buttons) {
+  // Runs one frame with port 0's button mask and axis values: true once it
+  // is done, false when the game waits for disc sectors (supply them, then
+  // resume()). Throws if the game stops.
+  runFrame({ buttons, axes }) {
     this.w.hoist_input_buttons(0, buttons);
+    axes.forEach((v, i) => this.w.hoist_input_axis(0, i, v));
     return this.resume();
   }
 

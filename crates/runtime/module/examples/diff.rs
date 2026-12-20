@@ -35,14 +35,19 @@ fn main() -> ExitCode {
         let text = std::fs::read_to_string(&p).expect("recording");
         Recording::parse(&text).expect("recording")
     });
-    // The buttons held on each frame.
-    let play = || -> Box<dyn FnMut(u32) -> u32 + '_> {
+    // Sets each frame's input: the buttons held, and the axes that changed.
+    let play = || -> Box<dyn FnMut(u32, &mut dyn GameCore) + '_> {
         match &recording {
             Some(r) => {
-                let replay = r.replay();
-                Box::new(replay)
+                let (mut buttons, mut axes) = (r.replay(), r.replay_axes());
+                Box::new(move |f, core| {
+                    core.set_buttons(0, buttons(f));
+                    for &(_, axis, value) in axes(f) {
+                        core.set_axis(0, axis, value);
+                    }
+                })
             }
-            None => Box::new(|_| 0),
+            None => Box::new(|_, _| {}),
         }
     };
 
@@ -59,7 +64,7 @@ fn main() -> ExitCode {
             }
         }
     }
-    let mut input = play();
+    let (mut input, mut input2) = (play(), play());
     // A checksum of every frame's picture and sound, to compare runtime changes across builds.
     let mut sum: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
@@ -68,9 +73,8 @@ fn main() -> ExitCode {
         }
     };
     for f in (0..frames).take_while(|_| only.is_none()) {
-        let b = input(f);
-        interp.set_buttons(0, b);
-        comp.set_buttons(0, b);
+        input(f, interp.as_mut());
+        input2(f, comp.as_mut());
         if let Err(e) = frame(interp.as_mut()) {
             eprintln!("frame {f}: interpreter: {e}");
             return ExitCode::from(1);
@@ -113,7 +117,7 @@ fn main() -> ExitCode {
         let mut input = play();
         let t = Instant::now();
         for f in 0..frames {
-            core.set_buttons(0, input(f));
+            input(f, core.as_mut());
             frame(core.as_mut()).expect("ran above");
         }
         let s = t.elapsed().as_secs_f64();

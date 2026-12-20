@@ -25,6 +25,11 @@ pub struct GbCore {
 /// Save slot holding the cartridge clock's state.
 const RTC_SLOT: u32 = 1;
 
+/// Port 0's axes on a cartridge with an accelerometer (MBC7): how far the
+/// console is tilted, ±32767 for on its side, positive with its right side
+/// or its bottom lower.
+const TILT_AXES: [&str; 2] = ["tilt_x", "tilt_y"];
+
 impl GbCore {
     /// Start `rom` on the model its header asks for: a Game Boy Color for
     /// colour games, a Game Boy for the rest.
@@ -53,8 +58,8 @@ impl GbCore {
     /// Take in a clock state the host wrote into save slot 1.
     fn import_rtc(&mut self) {
         if self.rtc_slot != self.rtc_handed {
-            if let Some(r) = crate::mbc::Rtc::from_bytes(&self.rtc_slot) {
-                self.gb.machine.cart.rtc = Some(r);
+            if let Some(clock) = &mut self.gb.machine.cart.clock {
+                clock.load(&self.rtc_slot);
             }
             self.rtc_handed = self.rtc_slot.clone();
         }
@@ -83,19 +88,27 @@ impl GameCore for GbCore {
             ports: vec![PortInfo {
                 device: "gamepad",
                 buttons: BUTTONS.to_vec(),
-                axes: vec![],
+                axes: if self.gb.machine.cart.has_tilt() {
+                    TILT_AXES.to_vec()
+                } else {
+                    vec![]
+                },
             }],
             saves: {
                 let mut v = Vec::new();
                 if !ram.is_empty() {
                     v.push(SaveInfo {
                         slot: 0,
-                        kind: "cart_ram",
+                        kind: if self.gb.machine.cart.has_eeprom() {
+                            "eeprom"
+                        } else {
+                            "cart_ram"
+                        },
                         size: ram.len() as u32,
                         battery: self.gb.machine.cart.has_battery(),
                     });
                 }
-                if self.gb.machine.cart.rtc.is_some() {
+                if self.gb.machine.cart.clock.is_some() {
                     v.push(SaveInfo {
                         slot: RTC_SLOT,
                         kind: "rtc",
@@ -112,7 +125,7 @@ impl GameCore for GbCore {
     fn reset(&mut self) {
         self.import_rtc();
         let ram = std::mem::take(&mut self.gb.machine.cart.ram);
-        let rtc = self.gb.machine.cart.rtc.take();
+        let clock = self.gb.machine.cart.clock.take();
         let misses = self.gb.cpu.trace.take();
         self.gb = GameBoy::new(self.rom).expect("ROM parsed before");
         self.gb.cpu.trace = misses;
@@ -120,7 +133,7 @@ impl GameCore for GbCore {
             self.gb.machine.cart.ram = ram;
         }
         // The clock is on the cartridge: it keeps running through a reset.
-        self.gb.machine.cart.rtc = rtc;
+        self.gb.machine.cart.clock = clock;
         self.compiled = self.compiled.take().map(|c| c.restart(&self.gb.cpu));
     }
 
@@ -151,13 +164,17 @@ impl GameCore for GbCore {
         }
     }
 
-    fn set_axis(&mut self, _port: u32, _axis: u32, _value: i32) {}
+    fn set_axis(&mut self, port: u32, axis: u32, value: i32) {
+        if port == 0 {
+            self.gb.machine.cart.set_tilt(axis as usize, value);
+        }
+    }
 
     fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
         if slot == RTC_SLOT {
             self.import_rtc();
-            let rtc = self.gb.machine.cart.rtc.as_ref()?;
-            self.rtc_slot = rtc.to_bytes().to_vec();
+            let clock = self.gb.machine.cart.clock.as_ref()?;
+            self.rtc_slot = clock.to_bytes().to_vec();
             self.rtc_handed = self.rtc_slot.clone();
             return Some(self.rtc_slot.as_mut_slice());
         }
@@ -172,23 +189,23 @@ impl GameCore for GbCore {
                 let dirty = cart.ram_dirty();
                 cart.clear_dirty();
                 // The clock is saved along with the game.
-                if dirty && let Some(rtc) = &mut cart.rtc {
-                    rtc.dirty = true;
+                if dirty && let Some(clock) = &mut cart.clock {
+                    *clock.dirty() = true;
                 }
                 dirty
             }
             RTC_SLOT => cart
-                .rtc
+                .clock
                 .as_mut()
-                .is_some_and(|r| std::mem::take(&mut r.dirty)),
+                .is_some_and(|c| std::mem::take(c.dirty())),
             _ => false,
         }
     }
 
     fn set_time(&mut self, unix_seconds: f64) {
         self.import_rtc();
-        if let Some(rtc) = &mut self.gb.machine.cart.rtc {
-            rtc.catch_up(unix_seconds.max(0.0) as u64);
+        if let Some(clock) = &mut self.gb.machine.cart.clock {
+            clock.catch_up(unix_seconds.max(0.0) as u64);
         }
     }
 

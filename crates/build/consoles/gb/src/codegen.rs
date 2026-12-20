@@ -131,7 +131,7 @@ fn root_rs(rom_len: usize, low_fixed: bool, banks: &[u16], dir: &Path) -> String
          use hoist_gb::rec::{{Ctx, HALT, ILLEGAL, SHADOW, STOP}};\n\n\
          // The game, embedded once by the module; compiled for a {rom_len}-byte ROM.\n\
          use crate::ROM;\n\
-         /// Whether 0x0000..=0x3FFF always maps bank 0 (every mapper but MBC1).\n\
+         /// Whether 0x0000..=0x3FFF always maps bank 0 (every mapper but MBC1's).\n\
          const LOW_FIXED: bool = {low_fixed};\n"
     );
     s.push_str(
@@ -159,9 +159,13 @@ fn rd<const B: usize>(cx: &mut Ctx, a: u32) -> u32 {
     s.push_str(
         "pub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {\n    let a = pc & 0xFFFF;\n",
     );
+    // Code there is compiled for bank 0: if MBC1's mode 1 maps another,
+    // returning `pc` untouched runs it on the interpreter.
+    s.push_str("    if a < 0x4000 {\n");
     if banks.contains(&0) {
-        s.push_str("    if a < 0x4000 {\n        return b00::run(cx, r, pc);\n    }\n");
+        s.push_str("        if LOW_FIXED || cx.bank0() == 0 {\n            return b00::run(cx, r, pc);\n        }\n");
     }
+    s.push_str("        return pc;\n    }\n");
     s.push_str("    if a < 0x8000 {\n        return match cx.high_bank() {\n");
     for b in banks.iter().filter(|&&b| b != 0) {
         let _ = writeln!(s, "            {b} => b{b:02x}::run(cx, r, pc),");
@@ -205,7 +209,7 @@ pub fn generate(
         &in_ram,
         &mut g,
     )?;
-    let low_fixed = header.cartridge.mapper != Mapper::Mbc1;
+    let low_fixed = !matches!(header.cartridge.mapper, Mapper::Mbc1 | Mapper::Mbc1M);
     std::fs::write(
         dir.join("root.rs"),
         root_rs(rom.len(), low_fixed, &written, &dir),

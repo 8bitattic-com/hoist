@@ -19,9 +19,14 @@ const NINTENDO_LOGO: [u8; 48] = [
 pub enum Mapper {
     RomOnly,
     Mbc1,
+    /// MBC1 wired for 1 MiB multi-game carts: the upper bank bits select one
+    /// of four 256 KiB games.
+    Mbc1M,
     Mbc2,
     Mmm01,
     Mbc3,
+    /// MBC3 with an 8-bit ROM bank and eight RAM banks.
+    Mbc30,
     Mbc5,
     Mbc6,
     Mbc7,
@@ -36,9 +41,11 @@ impl fmt::Display for Mapper {
         f.write_str(match self {
             Mapper::RomOnly => "ROM only",
             Mapper::Mbc1 => "MBC1",
+            Mapper::Mbc1M => "MBC1M",
             Mapper::Mbc2 => "MBC2",
             Mapper::Mmm01 => "MMM01",
             Mapper::Mbc3 => "MBC3",
+            Mapper::Mbc30 => "MBC30",
             Mapper::Mbc5 => "MBC5",
             Mapper::Mbc6 => "MBC6",
             Mapper::Mbc7 => "MBC7",
@@ -59,6 +66,8 @@ pub struct CartridgeType {
     pub battery: bool,
     pub timer: bool,
     pub rumble: bool,
+    /// The code is not one we know: the cartridge runs as MBC5.
+    pub guessed: bool,
 }
 
 impl CartridgeType {
@@ -91,7 +100,7 @@ impl CartridgeType {
             0x22 => (Mbc7, true, true, false, true),
             0xFC => (PocketCamera, false, false, false, false),
             0xFD => (Tama5, false, false, false, false),
-            0xFE => (HuC3, false, false, false, false),
+            0xFE => (HuC3, true, true, true, false),
             0xFF => (HuC1, true, true, false, false),
             _ => return None,
         };
@@ -102,12 +111,30 @@ impl CartridgeType {
             battery,
             timer,
             rumble,
+            guessed: false,
         })
+    }
+
+    /// An unknown code: run as MBC5, the most capable common mapper, with
+    /// battery-backed RAM if the header gives a RAM size.
+    fn guess(code: u8, ram: bool) -> Self {
+        CartridgeType {
+            code,
+            mapper: Mapper::Mbc5,
+            ram,
+            battery: ram,
+            timer: false,
+            rumble: false,
+            guessed: true,
+        }
     }
 }
 
 impl fmt::Display for CartridgeType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.guessed {
+            f.write_str("unknown, run as ")?;
+        }
         write!(f, "{}", self.mapper)?;
         for (on, name) in [
             (self.ram, "RAM"),
@@ -137,9 +164,6 @@ pub enum CgbSupport {
 #[derive(Debug, PartialEq, Eq)]
 pub enum HeaderError {
     TooSmall(usize),
-    UnknownCartridgeType(u8),
-    UnknownRomSize(u8),
-    UnknownRamSize(u8),
 }
 
 impl fmt::Display for HeaderError {
@@ -148,9 +172,6 @@ impl fmt::Display for HeaderError {
             HeaderError::TooSmall(n) => {
                 write!(f, "file is {n} bytes, too small for a Game Boy ROM")
             }
-            HeaderError::UnknownCartridgeType(c) => write!(f, "unknown cartridge type 0x{c:02X}"),
-            HeaderError::UnknownRomSize(c) => write!(f, "unknown ROM size code 0x{c:02X}"),
-            HeaderError::UnknownRamSize(c) => write!(f, "unknown RAM size code 0x{c:02X}"),
         }
     }
 }
@@ -209,11 +230,11 @@ impl Header {
             })
             .collect();
 
-        let cartridge = CartridgeType::decode(rom[0x147])
-            .ok_or(HeaderError::UnknownCartridgeType(rom[0x147]))?;
+        // Unknown size codes (including 0x52-0x54, which no known cartridge
+        // uses) fall back to the file's size and no RAM.
         let rom_size = match rom[0x148] {
             c @ 0x00..=0x08 => (32 * 1024) << c,
-            c => return Err(HeaderError::UnknownRomSize(c)),
+            _ => rom.len().next_power_of_two().max(32 * 1024),
         };
         let ram_size = match rom[0x149] {
             0x00 => 0,
@@ -222,7 +243,20 @@ impl Header {
             0x03 => 32 * 1024,
             0x04 => 128 * 1024,
             0x05 => 64 * 1024,
-            c => return Err(HeaderError::UnknownRamSize(c)),
+            _ => 0,
+        };
+        let mut cartridge = CartridgeType::decode(rom[0x147])
+            .unwrap_or_else(|| CartridgeType::guess(rom[0x147], ram_size > 0));
+        cartridge.mapper = match cartridge.mapper {
+            // The Japanese Pokémon Crystal: 64 KiB of RAM needs MBC30's
+            // eight banks (and more than 2 MiB of ROM its 8-bit bank).
+            Mapper::Mbc3 if ram_size > 32 * 1024 || rom_size > 2 * 1024 * 1024 => Mapper::Mbc30,
+            // A 1 MiB multi-game cart repeats the Nintendo logo at the start
+            // of each game, the second one in bank 0x10.
+            Mapper::Mbc1 if rom.len() == 1 << 20 && rom[0x40104..0x40134] == NINTENDO_LOGO => {
+                Mapper::Mbc1M
+            }
+            m => m,
         };
 
         let computed_hc = rom[0x134..=0x14C]
@@ -272,8 +306,10 @@ fn is_game_code(c: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) const LOGO: [u8; 48] = NINTENDO_LOGO;
 
     /// Build a minimal synthetic ROM with valid checksums.
     fn synthetic(cart: u8, rom_code: u8, ram_code: u8, cgb: u8) -> Vec<u8> {
@@ -336,13 +372,27 @@ mod tests {
     }
 
     #[test]
-    fn rejects_short_and_unknown() {
+    fn rejects_short_and_guesses_unknown() {
         assert_eq!(Header::parse(&[0; 16]), Err(HeaderError::TooSmall(16)));
-        let mut rom = synthetic(0x00, 0x00, 0x00, 0x00);
+        let mut rom = synthetic(0x00, 0x00, 0x03, 0x00);
         rom[0x147] = 0x42;
-        assert_eq!(
-            Header::parse(&rom),
-            Err(HeaderError::UnknownCartridgeType(0x42))
-        );
+        rom[0x148] = 0x53;
+        let h = Header::parse(&rom).unwrap();
+        assert_eq!(h.cartridge.mapper, Mapper::Mbc5);
+        assert!(h.cartridge.guessed && h.cartridge.battery);
+        assert_eq!(h.rom_size, 32 * 1024);
+    }
+
+    #[test]
+    fn detects_mbc30_and_multicarts() {
+        let h = Header::parse(&synthetic(0x10, 0x06, 0x05, 0x80)).unwrap();
+        assert_eq!(h.cartridge.mapper, Mapper::Mbc30);
+        let h = Header::parse(&synthetic(0x10, 0x06, 0x03, 0x80)).unwrap();
+        assert_eq!(h.cartridge.mapper, Mapper::Mbc3);
+
+        let mut rom = synthetic(0x01, 0x05, 0x00, 0x00);
+        assert_eq!(Header::parse(&rom).unwrap().cartridge.mapper, Mapper::Mbc1);
+        rom[0x40104..0x40134].copy_from_slice(&NINTENDO_LOGO);
+        assert_eq!(Header::parse(&rom).unwrap().cartridge.mapper, Mapper::Mbc1M);
     }
 }

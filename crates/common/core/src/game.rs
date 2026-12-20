@@ -50,6 +50,9 @@ pub struct PortInfo {
     pub device: &'static str,
     /// Button names in bit order: bit 0 is the first name.
     pub buttons: Vec<&'static str>,
+    /// Axis names, numbered from 0. Values run from -32767 to 32767 at full
+    /// deflection; the host picks a source for each by its name (`tilt_x`
+    /// and `tilt_y` from a motion sensor or a stick, say).
     pub axes: Vec<&'static str>,
 }
 
