@@ -78,6 +78,10 @@ sprites per line with the right priority on each model, 8×16 sprites, STAT
 interrupts with their blocking behaviour, Game Boy Color attributes, VRAM
 banking, palettes, HDMA and general DMA, and OAM DMA.
 
+Colours are shown as the screens showed them. Game Boy Color colours are
+corrected for its screen, which mixed and darkened them (the correction
+Gambatte and higan use), and Game Boy games are in four shades of green.
+
 Gaps:
 
 - **No mid-line effects.** Changes to scroll, palettes, LCDC or the window
@@ -95,9 +99,6 @@ Gaps:
 - **DMA is instant.** OAM DMA has no transfer time or bus conflicts, and
   HDMA and general DMA don't stall the CPU. `HDMA5` reads `0xFF` after a
   cancelled transfer, not the remaining length.
-- **No colour correction**: colours are shown as stored, so they look
-  brighter and more saturated than on the real screen, and Game Boy games
-  are grey rather than green.
 
 ## Audio
 

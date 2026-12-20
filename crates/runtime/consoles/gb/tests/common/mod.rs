@@ -5,6 +5,7 @@
 use hoist_gb::header::Header;
 use hoist_gb::machine::Machine;
 use hoist_gb::mbc::Cartridge;
+use hoist_gb::ppu;
 use hoist_gb::{Cpu, GameBoy, Model};
 use std::path::PathBuf;
 
@@ -68,9 +69,25 @@ pub fn reference_rgb(png_bytes: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// A reference image as hoist shows it. Test suites take their screenshots
+/// with plain colours: four greys on the Game Boy, and each 5-bit channel
+/// scaled to 8 bits on the Game Boy Color.
+pub fn as_shown(reference: Vec<u8>, model: Model) -> Vec<u8> {
+    reference
+        .chunks(3)
+        .flat_map(|p| match model {
+            Model::Dmg => ppu::DMG_SHADES[3 - (p[0] / 0x55) as usize],
+            Model::Cgb => {
+                let c = |v: u8| (v >> 3) as u16;
+                ppu::cgb_rgb(c(p[0]), c(p[1]), c(p[2]))
+            }
+        })
+        .collect()
+}
+
 /// How many pixels of the screen differ from a reference image.
 pub fn pixels_differing(gb: &GameBoy, reference_png: &[u8]) -> usize {
-    let want = reference_rgb(reference_png);
+    let want = as_shown(reference_rgb(reference_png), gb.model);
     gb.framebuffer()
         .chunks(4)
         .zip(want.chunks(3))

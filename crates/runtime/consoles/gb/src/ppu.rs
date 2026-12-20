@@ -9,12 +9,25 @@ pub const WIDTH: usize = 160;
 pub const HEIGHT: usize = 144;
 pub const FRAME_CYCLES: u32 = 70224;
 
-const DMG_SHADES: [[u8; 3]; 4] = [
-    [0xFF, 0xFF, 0xFF],
-    [0xAA, 0xAA, 0xAA],
-    [0x55, 0x55, 0x55],
-    [0x00, 0x00, 0x00],
+/// The Game Boy's four shades, lightest first: the green of its screen.
+pub const DMG_SHADES: [[u8; 3]; 4] = [
+    [0xE0, 0xF8, 0xD0],
+    [0x88, 0xC0, 0x70],
+    [0x34, 0x68, 0x56],
+    [0x08, 0x18, 0x20],
 ];
+
+/// How a Game Boy Color screen shows a colour with 5-bit channels. Its
+/// screen mixes the channels and is darker than the raw values, so colours
+/// shown as stored look too bright and saturated. This is the correction
+/// Gambatte and higan use.
+pub fn cgb_rgb(r: u16, g: u16, b: u16) -> [u8; 3] {
+    [
+        ((r * 13 + g * 2 + b) >> 1) as u8,
+        ((g * 3 + b) << 1) as u8,
+        ((r * 3 + g * 2 + b * 11) >> 1) as u8,
+    ]
+}
 
 pub const INT_VBLANK: u8 = 0x01;
 pub const INT_STAT: u8 = 0x02;
@@ -82,7 +95,7 @@ impl Ppu {
             window_seen_wy: false,
             stat_line: false,
             colors: None,
-            framebuffer: vec![0xFF; WIDTH * HEIGHT * 4],
+            framebuffer: blank_screen(cgb),
             frame_done: false,
             hblank_entered: false,
         }
@@ -157,7 +170,7 @@ impl Ppu {
                     self.ly = 0;
                     self.dot = 0;
                     self.mode = 0;
-                    self.framebuffer.fill(0xFF);
+                    self.framebuffer = blank_screen(self.cgb);
                 } else if !was_on && self.lcd_on() {
                     self.ly = 0;
                     self.dot = 0;
@@ -280,8 +293,7 @@ impl Ppu {
     fn cgb_color(pal: &[u8; 64], palette: u8, ci: u8) -> [u8; 3] {
         let i = (palette as usize * 4 + ci as usize) * 2;
         let c = pal[i] as u16 | ((pal[i + 1] as u16) << 8);
-        let scale = |v: u16| ((v << 3) | (v >> 2)) as u8;
-        [scale(c & 31), scale((c >> 5) & 31), scale((c >> 10) & 31)]
+        cgb_rgb(c & 31, (c >> 5) & 31, (c >> 10) & 31)
     }
 
     /// RGBA (as little-endian `u32`) for all 8 palettes x 4 colours of a CGB palette memory.
@@ -535,6 +547,13 @@ struct Line {
     /// Background colour index (bits 0-1) and CGB priority attribute (bit 2).
     bg: [u8; WIDTH],
     rgba: [u32; WIDTH],
+}
+
+/// What a switched-off screen shows: white on the Game Boy Color, the
+/// lightest shade on the Game Boy.
+fn blank_screen(cgb: bool) -> Vec<u8> {
+    let c = if cgb { [0xFF; 3] } else { DMG_SHADES[0] };
+    rgba(c).to_le_bytes().repeat(WIDTH * HEIGHT)
 }
 
 fn rgba(c: [u8; 3]) -> u32 {
