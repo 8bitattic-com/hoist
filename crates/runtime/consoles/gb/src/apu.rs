@@ -560,7 +560,9 @@ impl Apu {
             out: Output::new(),
             samples: Vec::with_capacity(2048),
         };
+        // The boot chime leaves channel 1 on, its envelope run down to 0.
         apu.ch1.env.write(0xF3, false);
+        apu.ch1.enabled = true;
         apu.ch1.duty = 2;
         apu.ch4.lfsr = 0x7FFF;
         apu

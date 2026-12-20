@@ -229,10 +229,8 @@ fn mooneye() {
             "acceptance/timer/tima_reload.gb",
             "acceptance/timer/tima_write_reloading.gb",
             "acceptance/timer/tma_write_reloading.gb",
-            // State the boot ROM leaves: DIV's phase, unused I/O bits.
+            // DIV's phase as the boot ROM leaves it, read mid-instruction.
             "acceptance/boot_div-dmgABCmgb.gb",
-            "acceptance/boot_hwio-dmgABCmgb.gb",
-            "acceptance/serial/boot_sclk_align-dmgABCmgb.gb",
         ],
         |c| run_until(&mut common::boot(&read(&c.path), false), 60 * 20, fibonacci),
     );
@@ -319,9 +317,6 @@ const SAME_SUITE_FAILURES: &[&str] = &[
     "apu/div_trigger_volume_10.gb",
     "apu/div_write_trigger_10.gb",
     "apu/div_write_trigger_volume_10.gb",
-    "dma/hdma_lcd_off.gb",
-    "dma/hdma_mode0.gb",
-    "interrupt/ei_delay_halt.gb",
 ];
 
 /// Blargg's tests that report through cartridge RAM. The sound and OAM bug

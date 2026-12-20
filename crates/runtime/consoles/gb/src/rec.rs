@@ -306,7 +306,14 @@ impl Compiled {
                     return Err(RecError { pc: self.pc });
                 }
                 if out & HALT != 0 {
-                    self.halted = true;
+                    if entry & SHADOW != 0 && pending != 0 {
+                        // `EI; HALT` with an interrupt waiting (a shadow
+                        // entry runs just the one instruction): the interrupt
+                        // returns to the HALT, as in `Cpu::step`.
+                        self.pc = self.pc.wrapping_sub(1);
+                    } else {
+                        self.halted = true;
+                    }
                 }
                 if out & STOP != 0 {
                     cx.sync();

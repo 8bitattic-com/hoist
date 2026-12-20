@@ -60,6 +60,7 @@ pub struct Machine {
     // Serial
     sb: u8,
     sc: u8,
+    /// CPU cycles until a transfer on the internal clock completes.
     serial_cycles: u32,
     // CGB
     double_speed: bool,
@@ -90,7 +91,8 @@ impl Machine {
             tima: 0,
             tma: 0,
             tac: 0xF8,
-            joyp_select: 0x30,
+            // The boot ROM leaves both button groups selected.
+            joyp_select: 0x00,
             buttons: 0,
             sb: 0,
             sc: 0x7E,
@@ -212,12 +214,9 @@ impl Machine {
             0xFF0F => self.iflag | 0xE0,
             0xFF10..=0xFF3F => self.apu.read(addr),
             0xFF4D if self.cgb => 0x7E | ((self.double_speed as u8) << 7) | self.key1_prepare as u8,
+            // Blocks left, less one; bit 7 set when no H-blank transfer runs.
             0xFF55 if self.cgb => {
-                if self.hdma_active {
-                    self.hdma_remaining.wrapping_sub(1) & 0x7F
-                } else {
-                    0xFF
-                }
+                ((!self.hdma_active as u8) << 7) | (self.hdma_remaining.wrapping_sub(1) & 0x7F)
             }
             0xFF70 if self.cgb => 0xF8 | self.wram_bank,
             0xFF76 | 0xFF77 if self.cgb => self.apu.read_pcm(addr),
@@ -233,8 +232,13 @@ impl Machine {
             0xFF02 => {
                 self.sc = v;
                 if v & 0x81 == 0x81 {
-                    // No link partner: the transfer shifts in 0xFF after 8 bits at 8192 Hz.
-                    self.serial_cycles = 8 * 512;
+                    // No link partner: the transfer shifts in 0xFF after 8
+                    // bits. The clock is a DIV bit (8192 Hz, or 262144 Hz
+                    // with the Game Boy Color's fast bit), so the first
+                    // shift waits for its next fall.
+                    let period = if self.cgb && v & 0x02 != 0 { 16 } else { 512 };
+                    let first = period - self.div_counter as u32 % period;
+                    self.serial_cycles = first + 7 * period;
                 }
             }
             0xFF04 => self.reset_div(),
@@ -258,11 +262,14 @@ impl Machine {
             0xFF54 if self.cgb => self.hdma_dst = (self.hdma_dst & 0xFF00) | (v & 0xF0) as u16,
             0xFF55 if self.cgb => {
                 if self.hdma_active && v & 0x80 == 0 {
+                    // Cancelled: the length written replaces what was left.
                     self.hdma_active = false;
+                    self.hdma_remaining = (v & 0x7F) + 1;
                 } else if v & 0x80 == 0 {
                     for _ in 0..=(v & 0x7F) {
                         self.hdma_block();
                     }
+                    self.hdma_remaining = 0;
                 } else {
                     self.hdma_remaining = (v & 0x7F) + 1;
                     self.hdma_active = true;
@@ -332,7 +339,7 @@ impl Machine {
         let speed = if self.double_speed { 2 } else { 1 };
         let mut n = self.ppu.dots_to_event().saturating_mul(speed);
         if self.serial_cycles > 0 {
-            n = n.min(self.serial_cycles.saturating_mul(speed));
+            n = n.min(self.serial_cycles);
         }
         if self.tac & 4 != 0 {
             let period = 1u32 << (self.timer_bit() + 1);
@@ -419,7 +426,7 @@ impl GbBus for Machine {
                 self.increment_tima();
             }
         }
-        // PPU, APU and serial run at a fixed rate; in double speed the CPU covers twice the cycles.
+        // The PPU and APU run at a fixed rate; in double speed the CPU covers twice the cycles.
         let dots = if self.double_speed {
             cycles / 2
         } else {
@@ -427,13 +434,14 @@ impl GbBus for Machine {
         };
         self.cart.tick(dots);
         if self.serial_cycles > 0 {
-            if self.serial_cycles <= dots {
+            // The serial clock comes from DIV, so it runs at CPU speed.
+            if self.serial_cycles <= cycles {
                 self.serial_cycles = 0;
                 self.sb = 0xFF;
                 self.sc &= 0x7F;
                 self.iflag |= INT_SERIAL;
             } else {
-                self.serial_cycles -= dots;
+                self.serial_cycles -= cycles;
             }
         }
         self.iflag |= self.ppu.step(dots);

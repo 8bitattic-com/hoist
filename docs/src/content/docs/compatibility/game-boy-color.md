@@ -8,7 +8,8 @@ sidebar:
 Runs Game Boy Color games, and original Game Boy games too. Colour games
 run as on a Game Boy Color, the rest as on a Game Boy; there is no choice
 of model. There is no boot ROM: a game starts at its entry point with the
-registers the boot ROM would leave.
+CPU and I/O registers the boot ROM would leave, including the joypad
+selection and the boot chime's sound channel still on.
 
 The library holds seven colour games: Link's Awakening DX, Metal Gear
 Solid, Oracle of Ages, Pokémon Crystal, Pokémon Pinball, Pokémon Yellow and
@@ -62,7 +63,8 @@ Gaps, and which games they affect:
 
 Every documented SM83 instruction runs, with per-instruction cycle counts,
 interrupt priority, the delay after `EI`, and Game Boy Color double speed.
-Undefined opcodes stop the game with an error rather than locking up.
+`EI` then `HALT` with an interrupt already waiting takes the interrupt and
+returns to the `HALT`, as hardware does. Undefined opcodes stop the game with an error rather than locking up.
 
 Gaps:
 
@@ -112,9 +114,7 @@ Gaps:
 - **No VRAM, OAM or palette lockout** while the screen is drawing, so writes
   hardware would drop take effect.
 - **DMA is instant.** OAM DMA has no transfer time or bus conflicts, and
-  HDMA and general DMA don't stall the CPU. An HDMA started with the screen
-  off copies only its first block until the screen is on. `HDMA5` reads
-  `0xFF` after a cancelled transfer, not the remaining length.
+  HDMA and general DMA don't stall the CPU.
 
 ## Audio
 
@@ -144,7 +144,8 @@ One controller, with rumble and the joypad interrupt. The timer counts from
 Gaps:
 
 - **No link cable or printer.** A transfer on the internal clock completes
-  with no partner; one on an external clock waits forever, as on hardware
+  with no partner, its 8 bits timed from `DIV` as on hardware; one on an
+  external clock waits forever, as on hardware
   with no cable. Trading and link battles don't work.
 - **No infrared**, so Pokémon Crystal's Mystery Gift and similar features
   find no partner.
@@ -190,8 +191,8 @@ known failure starts passing.
 | Blargg `dmg_sound` | 9 of 12: not the wave RAM quirks |
 | Blargg `mem_timing`, `mem_timing-2`, `halt_bug` | None |
 | Blargg `oam_bug` | 2 of 8 |
-| mooneye, Game Boy tests | 60 of 94: all mapper tests, and the timer, interrupt and HALT tests; not instruction memory timing, OAM DMA timing or most picture timing |
-| SameSuite | 8 of 71: the sound tests sample `PCM12` and `PCM34` at exact cycles |
+| mooneye, Game Boy tests | 62 of 94: all mapper tests, the timer, interrupt and HALT tests, and the register state after boot; not instruction memory timing, OAM DMA timing or most picture timing |
+| SameSuite | 11 of 71: all but the sound tests, which sample `PCM12` and `PCM34` at exact cycles |
 | Mealybug Tearoom | 1 of 24: the rest differ by a few pixels where a mid-line change lands |
 
 Unit tests cover header parsing, the mappers the suites don't (MBC30,

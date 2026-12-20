@@ -147,6 +147,7 @@ impl Cpu {
             self.regs.set(sm83::IME_PENDING, 0);
         }
 
+        let mut next = outcome.next_pc as u16;
         match outcome.event {
             Event::Illegal => {
                 return Err(CpuError::Illegal {
@@ -154,10 +155,13 @@ impl Cpu {
                     opcode: bus.peek(self.pc),
                 });
             }
+            // `EI; HALT` with an interrupt waiting: the interrupt is taken
+            // before the CPU halts, and returns to the HALT.
+            Event::Halt if ei_was_pending && pending != 0 => next = self.pc,
             Event::Halt => self.halted = true,
             _ => {}
         }
-        self.pc = outcome.next_pc as u16;
+        self.pc = next;
         bus.tick(outcome.cycles);
         self.cycles += outcome.cycles as u64;
         if outcome.event == Event::Stop {
