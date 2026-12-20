@@ -32,6 +32,9 @@ impl Model {
 /// The joypad's buttons in the bit order of [`GameBoy::set_buttons`] masks.
 pub const BUTTONS: [&str; 8] = ["right", "left", "up", "down", "a", "b", "select", "start"];
 
+/// DIV's internal counter when the boot ROM hands over.
+const DIV_AT_BOOT: u16 = 0xABCC;
+
 const INT_TIMER: u8 = 0x04;
 const INT_SERIAL: u8 = 0x08;
 const INT_JOYPAD: u8 = 0x10;
@@ -76,14 +79,14 @@ impl Machine {
         Machine {
             cart,
             ppu: Ppu::new(cgb),
-            apu: Apu::new(),
+            apu: Apu::new(cgb, DIV_AT_BOOT),
             cgb,
             wram: Box::new([0; 0x8000]),
             wram_bank: 1,
             hram: [0; 0x7F],
             ie: 0,
             iflag: 0xE1,
-            div_counter: 0xABCC,
+            div_counter: DIV_AT_BOOT,
             tima: 0,
             tma: 0,
             tac: 0xF8,
@@ -156,6 +159,14 @@ impl Machine {
         }
     }
 
+    /// Clear DIV's counter. The falls of its bits clock the timer and the
+    /// sound's frame sequencer, so clearing a set bit clocks them.
+    fn reset_div(&mut self) {
+        let bit = if self.double_speed { 13 } else { 12 };
+        self.apu.div_reset((self.div_counter >> bit) & 1 != 0);
+        self.write_timer(|m| m.div_counter = 0);
+    }
+
     /// Set a timer register, ticking TIMA if the change causes a falling edge.
     fn write_timer(&mut self, f: impl FnOnce(&mut Self)) {
         let before = self.timer_signal();
@@ -209,6 +220,7 @@ impl Machine {
                 }
             }
             0xFF70 if self.cgb => 0xF8 | self.wram_bank,
+            0xFF76 | 0xFF77 if self.cgb => self.apu.read_pcm(addr),
             0xFF40..=0xFF7F => self.ppu.read_reg(addr),
             _ => 0xFF,
         }
@@ -225,7 +237,7 @@ impl Machine {
                     self.serial_cycles = 8 * 512;
                 }
             }
-            0xFF04 => self.write_timer(|m| m.div_counter = 0),
+            0xFF04 => self.reset_div(),
             0xFF05 => self.tima = v,
             0xFF06 => self.tma = v,
             0xFF07 => self.write_timer(|m| m.tac = v & 7),
@@ -300,9 +312,9 @@ impl Machine {
     /// `STOP`: on the Game Boy Color, switch speed if a switch was prepared.
     pub fn stop(&mut self) {
         if self.cgb && self.key1_prepare {
+            self.reset_div();
             self.double_speed = !self.double_speed;
             self.key1_prepare = false;
-            self.div_counter = 0;
         }
     }
 

@@ -102,20 +102,23 @@ Gaps:
 
 ## Audio
 
-All four channels, with sweep, envelopes, length counters, the 512 Hz frame
-sequencer, panning, master volume and power-off. Output is 48 kHz stereo.
+All four channels, with sweep, envelopes, length counters, panning, master
+volume and power-off. The frame sequencer follows `DIV`, so resetting `DIV`
+clocks it. Writing an envelope register while its channel plays changes
+the volume as on hardware ("zombie mode"). Also modelled: extra length
+clocks, the sweep's negate-mode quirk, the wave channel's sample buffer and
+wave RAM access while it plays, noise shifts 14 and 15, the Game Boy's
+length counters surviving power-off, and `PCM12` and `PCM34`. Output is
+48 kHz stereo, band-limited so high tones don't alias.
 
 Gaps:
 
-- The frame sequencer has its own timer, rather than following `DIV`, so
-  resetting `DIV` doesn't shorten its steps.
-- **"Zombie mode"** (changing a playing channel's volume by writing its
-  envelope register) is missing; games that slide volume this way won't.
-- Smaller quirks are missing: extra length clocks, wave RAM corruption on
-  retrigger, wave RAM reads while playing, noise shifts 14 and 15 stopping
-  the channel. Blargg's sound tests would fail some cases.
-- `PCM12` and `PCM34` read `0xFF`.
-- Downsampling is a plain average, so very high tones can alias.
+- The sound hardware steps 4 cycles at a time, and the CPU's accesses land
+  at instruction boundaries, so effects that depend on the exact cycle
+  differ. Most of SameSuite's sound tests check exactly this.
+- The Game Boy's wave RAM quirks are missing: reads and writes while the
+  channel plays always miss (hardware reaches the RAM in a 2-cycle
+  window), and retriggering doesn't corrupt wave RAM.
 
 ## Input and accessories
 
@@ -168,13 +171,12 @@ known failure starts passing.
 | Suite | Passing |
 | --- | --- |
 | dmg-acid2, cgb-acid2 | Both, pixel for pixel |
-| Blargg `cpu_instrs`, `instr_timing`, `interrupt_time` | All |
-| Blargg `dmg_sound` | 5 of 12 |
-| Blargg `cgb_sound` | 8 of 12 |
+| Blargg `cpu_instrs`, `instr_timing`, `interrupt_time`, `cgb_sound` | All |
+| Blargg `dmg_sound` | 9 of 12: not the wave RAM quirks |
 | Blargg `mem_timing`, `mem_timing-2`, `halt_bug` | None |
 | Blargg `oam_bug` | 2 of 8 |
 | mooneye, Game Boy tests | 58 of 94: all mapper tests but the MBC1 multicart, and the timer, interrupt and HALT tests; not instruction memory timing, OAM DMA timing or most picture timing |
-| SameSuite | 4 of 71: the sound tests need `PCM12` and `PCM34` |
+| SameSuite | 8 of 71: the sound tests sample `PCM12` and `PCM34` at exact cycles |
 | Mealybug Tearoom | None of 24: they change registers part way along a line |
 
 Unit tests cover header parsing, the real-time clock, every opcode, and

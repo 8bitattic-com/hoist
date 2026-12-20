@@ -259,7 +259,8 @@ fn same_suite() {
 }
 
 /// SameSuite's sound tests read the channels' output through PCM12 and
-/// PCM34, sample by sample.
+/// PCM34 at exact cycles, finer than the APU's 4-cycle steps and the CPU's
+/// per-instruction timing.
 const SAME_SUITE_FAILURES: &[&str] = &[
     "apu/channel_1/channel_1_align.gb",
     "apu/channel_1/channel_1_align_cpu.gb",
@@ -302,9 +303,7 @@ const SAME_SUITE_FAILURES: &[&str] = &[
     "apu/channel_3/channel_3_restart_delay.gb",
     "apu/channel_3/channel_3_restart_during_delay.gb",
     "apu/channel_3/channel_3_restart_stop_delay.gb",
-    "apu/channel_3/channel_3_shift_delay.gb",
     "apu/channel_3/channel_3_shift_skip_delay.gb",
-    "apu/channel_3/channel_3_stop_delay.gb",
     "apu/channel_3/channel_3_stop_div.gb",
     "apu/channel_3/channel_3_wave_ram_locked_write.gb",
     "apu/channel_3/channel_3_wave_ram_sync.gb",
@@ -321,9 +320,7 @@ const SAME_SUITE_FAILURES: &[&str] = &[
     "apu/channel_4/channel_4_lfsr_restart_fast.gb",
     "apu/channel_4/channel_4_volume_div.gb",
     "apu/div_trigger_volume_10.gb",
-    "apu/div_write_trigger.gb",
     "apu/div_write_trigger_10.gb",
-    "apu/div_write_trigger_volume.gb",
     "apu/div_write_trigger_volume_10.gb",
     "dma/hdma_lcd_off.gb",
     "dma/hdma_mode0.gb",
@@ -341,16 +338,9 @@ fn blargg_singles() {
         "Blargg",
         cases,
         &[
-            "cgb_sound/rom_singles/03-trigger.gb",
-            "cgb_sound/rom_singles/05-sweep details.gb",
-            "cgb_sound/rom_singles/09-wave read while on.gb",
-            "cgb_sound/rom_singles/12-wave.gb",
-            "dmg_sound/rom_singles/03-trigger.gb",
-            "dmg_sound/rom_singles/05-sweep details.gb",
-            "dmg_sound/rom_singles/08-len ctr during power.gb",
+            // The Game Boy's wave RAM access window, 2 cycles wide.
             "dmg_sound/rom_singles/09-wave read while on.gb",
             "dmg_sound/rom_singles/10-wave trigger while on.gb",
-            "dmg_sound/rom_singles/11-regs after power.gb",
             "dmg_sound/rom_singles/12-wave write while on.gb",
             "mem_timing-2/rom_singles/01-read_timing.gb",
             "mem_timing-2/rom_singles/02-write_timing.gb",
