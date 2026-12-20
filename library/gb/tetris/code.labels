@@ -1,0 +1,15 @@
+# hoist-labels 1
+# platform gb
+title Tetris (World)
+game sha1=74591cc9501af93873f9a5d3eb12da12c0723bbc size=32768
+note Title: TETRIS
+note Colour: Game Boy only
+note Super Game Boy: no
+note Cartridge: ROM only (0x00)
+note ROM: 32 KiB, 2 banks
+note Save RAM: 0 KiB, 0 banks
+note Region: Japan
+note Version: 1
+note Logo: ok
+note Header checksum: ok
+note Global checksum: ok

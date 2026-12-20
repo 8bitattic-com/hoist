@@ -1,0 +1,16 @@
+# hoist-labels 1
+# platform gb
+title Metal Gear Solid (USA)
+game sha1=2266499cfa10351b23fefd2216308867d1f1558b size=2097152
+note Title: METALGEARGB
+note Game code: BMGE
+note Colour: Game Boy Color only
+note Super Game Boy: no
+note Cartridge: MBC5 + RAM + battery (0x1B)
+note ROM: 2048 KiB, 128 banks
+note Save RAM: 8 KiB, 1 banks
+note Region: Overseas
+note Version: 0
+note Logo: ok
+note Header checksum: ok
+note Global checksum: ok
