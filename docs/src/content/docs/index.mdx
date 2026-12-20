@@ -1,0 +1,15 @@
+---
+title: hoist
+description: A Rust ROM recompiler for the browser.
+---
+
+<img src={`${import.meta.env.BASE_URL}/hoist-og.jpg`.replace('//', '/')} alt="hoist: a Rust ROM recompiler for the browser" />
+
+hoist recompiles console ROMs ahead of time into self-contained WebAssembly
+game modules. The game's own code is translated to WASM and runs directly,
+not inside a CPU emulator. The module carries a runtime for the console's
+hardware (screen, sound, cartridge, controllers), and every module, for
+every console, exposes the same `hoist_*` interface.
+
+**ROMs, built modules and recordings never go in the repository** (they
+contain or derive from the game).

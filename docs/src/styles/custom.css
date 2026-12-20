@@ -1,0 +1,5 @@
+/* Tables whose first column holds names that shouldn't wrap. */
+.names-table td:first-child,
+.names-table th:first-child {
+	white-space: nowrap;
+}
