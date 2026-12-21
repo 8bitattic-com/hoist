@@ -173,6 +173,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hoist-n64"
+version = "0.1.0"
+dependencies = [
+ "hoist-core",
+ "hoist-interp",
+ "hoist-ir",
+ "hoist-isa-vr4300",
+ "png",
+]
+
+[[package]]
 name = "hoist-nes"
 version = "0.1.0"
 dependencies = [

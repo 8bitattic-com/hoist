@@ -151,6 +151,30 @@ pub mod cost {
     pub const DMULT: u32 = 7;
     pub const DIV: u32 = 36;
     pub const DDIV: u32 = 68;
+
+    /// Extra cycles of the FPU instruction `w`, as the VR4300's manual
+    /// gives its latencies (0 for moves and branches).
+    pub const fn fpu(w: u32) -> u32 {
+        let fmt = (w >> 21) & 31;
+        if fmt < 0x10 {
+            return 0;
+        }
+        let double = fmt == 0x11 || fmt == 0x15;
+        let latency = match w & 63 {
+            0x00 | 0x01 => 3,
+            0x02 if double => 8,
+            0x02 => 5,
+            0x03 | 0x04 if double => 58,
+            0x03 | 0x04 => 29,
+            0x05..=0x07 => 1,
+            // Conversions: to single from double is 2, to double from single 1.
+            0x20 if fmt == 0x11 => 2,
+            0x21 if fmt == 0x10 => 1,
+            0x08..=0x0F | 0x20 | 0x21 | 0x24 | 0x25 => 5,
+            _ => 1,
+        };
+        latency - 1
+    }
 }
 
 /// Register names, for assembly text.

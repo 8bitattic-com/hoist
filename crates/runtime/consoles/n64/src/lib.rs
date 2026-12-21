@@ -1,0 +1,28 @@
+//! The Nintendo 64 runtime every N64 module embeds. Every game runs with
+//! the Expansion Pak's 8 MiB, and the console is NTSC or PAL by the
+//! cart's region.
+//!
+//! - [`cart`]: the image's byte order, its header and its boot chip.
+//! - [`machine`]: the memory map, the MI's interrupts, lazy catch-up of the
+//!   devices ([`vi`], [`ai`], [`pi`], [`si`] with the PIF, and [`rsp`]),
+//!   and the boot.
+//! - [`cop0`] and [`fpu`]: the CPU's coprocessors, which lifted code calls.
+//! - [`cpu`]: the VR4300 (lifted by `hoist-isa-vr4300`), interrupts, and
+//!   [`N64`], the interpreter.
+//! - [`core`]: the [`GameCore`](hoist_core::GameCore) every module
+//!   exposes, and [`N64Runtime`], which starts it.
+
+pub mod ai;
+pub mod cart;
+pub mod cop0;
+pub mod core;
+pub mod cpu;
+pub mod fpu;
+pub mod machine;
+pub mod pi;
+pub mod rsp;
+pub mod si;
+pub mod vi;
+
+pub use crate::core::N64Runtime;
+pub use cpu::N64;

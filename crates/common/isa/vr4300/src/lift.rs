@@ -461,7 +461,10 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
             Flow::Next
         }
         0x10 => cop0(b, w, rs, rt, rd),
-        0x11 => cop1(b, w, rs, rt, rd, branch_to),
+        0x11 => {
+            extra = cost::fpu(w);
+            cop1(b, w, rs, rt, rd, branch_to)
+        }
         // There is no coprocessor 2 (and its usable bit is never set).
         0x12 => Flow::Next,
         // DADDI, DADDIU

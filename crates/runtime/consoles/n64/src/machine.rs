@@ -1,0 +1,657 @@
+//! The Nintendo 64's memory map and the hardware on it: RDRAM, the cart,
+//! the MI's interrupts, the devices, and the boot.
+//!
+//! Hardware is caught up lazily, as on the PlayStation: [`Machine::sync`]
+//! runs every device up to the clock, which happens when the CPU touches
+//! I/O and when [`Machine::due`], the next time any device needs a look,
+//! is reached. Memory is big-endian, as the console's.
+
+use crate::ai::Ai;
+use crate::cart::{Cic, Header, Region};
+use crate::cop0::{Cop0, status};
+use crate::fpu::Fpu;
+use crate::pi::Pi;
+use crate::rsp::{Dp, Irq, Sp};
+use crate::si::{self, Si};
+use crate::vi::{self, Vi};
+use hoist_interp::Bus;
+use hoist_ir::Size;
+use hoist_isa_vr4300 as isa;
+
+/// The CPU's clock.
+pub const CPU_HZ: u64 = 93_750_000;
+/// RDRAM, with the Expansion Pak.
+pub const RDRAM_SIZE: usize = 8 * 1024 * 1024;
+
+/// The MI's interrupt bits.
+pub mod mi {
+    pub const SP: u32 = 1 << 0;
+    pub const SI: u32 = 1 << 1;
+    pub const AI: u32 = 1 << 2;
+    pub const VI: u32 = 1 << 3;
+    pub const PI: u32 = 1 << 4;
+    pub const DP: u32 = 1 << 5;
+}
+
+/// The ISViewer's buffer, where development carts print (as test ROMs do).
+const ISV_BASE: u32 = 0x13FF_0000;
+const ISV_SIZE: usize = 0x1_0000;
+
+pub struct Machine {
+    /// CPU cycles since power-on.
+    pub clock: u64,
+    pub rdram: Vec<u8>,
+    pub rom: &'static [u8],
+    pub region: Region,
+    pub cic: Cic,
+    pub cop0: Cop0,
+    pub fpu: Fpu,
+    pub sp: Sp,
+    pub dp: Dp,
+    pub vi: Vi,
+    pub ai: Ai,
+    pub pi: Pi,
+    pub si: Si,
+    pub mi_intr: u32,
+    pub mi_mask: u32,
+    mi_mode: u32,
+    ri: [u32; 8],
+    rdram_regs: [u32; 10],
+    /// The clock the timer interrupt is next due at.
+    timer_due: u64,
+    /// The clock the VI interrupt is next due at.
+    vi_intr_due: u64,
+    /// The clock the AI has played up to, in VI clocks.
+    ai_vi_clocks: u64,
+    isv: Vec<u8>,
+    /// Text the game printed through the ISViewer, for tests.
+    pub tty: Vec<u8>,
+    /// A field ended: the frame is done.
+    pub frame_done: bool,
+    /// Something changed when the hardware next needs a look, or an
+    /// interrupt may now be due.
+    pub replan: bool,
+}
+
+impl Machine {
+    /// The console with `rom` (in the console's byte order) in its slot,
+    /// booted as the PIF and the cart's boot code would leave it.
+    pub fn new(rom: &'static [u8]) -> Result<Machine, String> {
+        let header = Header::parse(rom).ok_or("not an N64 ROM image")?;
+        // Homebrew may have no valid check: boot it as the common chip.
+        let cic = Cic::detect(rom).unwrap_or(Cic::X102);
+        let region = header.region();
+        let mut m = Machine {
+            clock: 0,
+            rdram: vec![0; RDRAM_SIZE],
+            rom,
+            region,
+            cic,
+            cop0: Cop0::new(),
+            fpu: Fpu::default(),
+            sp: Sp::new(),
+            dp: Dp::default(),
+            vi: Vi::new(region),
+            ai: Ai::new(),
+            pi: Pi::new(header.pi_config),
+            si: Si::new(cic == Cic::X105),
+            mi_intr: 0,
+            mi_mask: 0,
+            mi_mode: 0,
+            ri: [0x0E, 0x40, 0, 0x14, 0x0006_3634, 0, 0, 0],
+            rdram_regs: [0; 10],
+            timer_due: u64::MAX,
+            vi_intr_due: 0,
+            ai_vi_clocks: 0,
+            isv: vec![0; ISV_SIZE],
+            tty: Vec::new(),
+            frame_done: false,
+            replan: true,
+        };
+        m.boot(&header);
+        m.vi_intr_due = m.vi.intr_due(0, CPU_HZ);
+        Ok(m)
+    }
+
+    /// Where the game starts: the header's address, less what the chip takes off.
+    pub fn entry(&self) -> u32 {
+        let header = Header::parse(self.rom).map_or(0x8000_0400, |h| h.entry);
+        header.wrapping_sub(self.cic.load_offset())
+    }
+
+    /// What the boot leaves: the game's first MiB in RDRAM at its entry,
+    /// the variables libultra reads from low RDRAM, and the CPU's state.
+    fn boot(&mut self, _header: &Header) {
+        let entry = self.entry();
+        let dst = (entry & 0x1FFF_FFFF) as usize;
+        let src = self.rom.get(0x1000..).unwrap_or(&[]);
+        let n = src.len().min(0x10_0000).min(RDRAM_SIZE.saturating_sub(dst));
+        self.rdram[dst..dst + n].copy_from_slice(&src[..n]);
+        let tv = match self.region {
+            Region::Ntsc => 1,
+            Region::Pal => 0,
+        };
+        let cic_id: u32 = match self.cic {
+            Cic::X102 => 6102,
+            Cic::X103 => 6103,
+            Cic::X105 => 6105,
+            Cic::X106 => 6106,
+        };
+        let mem_size_at = if self.cic == Cic::X105 { 0x3F0 } else { 0x318 };
+        for (at, v) in [
+            (0x300, tv),
+            (0x304, 0),
+            (0x308, 0xB000_0000),
+            (0x30C, 0),
+            (0x310, cic_id),
+            (0x314, 0),
+            (mem_size_at, RDRAM_SIZE as u32),
+        ] {
+            self.rdram[at..at + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        // Coprocessor 0 as a console leaves it after its boot code (the
+        // values PeterLemon's exception tests read on one).
+        let c = &mut self.cop0.r;
+        c[isa::cop0::STATUS as usize] = 0x2410_00E0;
+        c[isa::cop0::CAUSE as usize] = 0xB000_007C;
+        c[isa::cop0::EPC as usize] = u64::MAX;
+        c[isa::cop0::ERROR_EPC as usize] = u64::MAX;
+        c[isa::cop0::BAD_VADDR as usize] = u64::MAX;
+        c[isa::cop0::CONTEXT as usize] = 0x007F_FFF0;
+        self.fpu.fr = true;
+        // The boot code's last DMA (the game) and read (the header's entry).
+        self.pi.dram_addr = dst as u32 + 0x10_0000;
+        self.pi.cart_addr = 0x1000_000C;
+    }
+
+    /// The registers the boot leaves the game: the stack in DMEM, the
+    /// cart type, TV type, reset type, seed and version in s3 to s7.
+    pub fn boot_registers(&self) -> [(u32, u64); 6] {
+        let tv = match self.region {
+            Region::Ntsc => 1,
+            Region::Pal => 0,
+        };
+        [
+            (29, 0xFFFF_FFFF_A400_1FF0),
+            (19, 0),
+            (20, tv),
+            (21, 0),
+            (22, self.cic.seed() as u64),
+            (23, 0),
+        ]
+    }
+
+    /// The RCP's interrupt line to the CPU.
+    pub fn rcp_line(&self) -> bool {
+        self.mi_intr & self.mi_mask != 0
+    }
+
+    pub fn raise(&mut self, bit: u32) {
+        self.mi_intr |= bit;
+        self.replan = true;
+    }
+
+    pub fn lower(&mut self, bit: u32) {
+        self.mi_intr &= !bit;
+        self.replan = true;
+    }
+
+    /// The physical address of `vaddr`, if it is mapped.
+    pub fn phys(&self, vaddr: u32) -> Option<u32> {
+        match vaddr >> 29 {
+            4 | 5 => Some(vaddr & 0x1FFF_FFFF),
+            _ => self.cop0.translate(vaddr),
+        }
+    }
+
+    /// Read without side effects or cost (for lifting code).
+    pub fn peek(&self, vaddr: u32) -> u8 {
+        let Some(p) = self.phys(vaddr) else { return 0 };
+        let p = p as usize;
+        match p {
+            _ if p < RDRAM_SIZE => self.rdram[p],
+            0x0400_0000..=0x0400_0FFF => self.sp.dmem[p & 0xFFF],
+            0x0400_1000..=0x0400_1FFF => self.sp.imem[p & 0xFFF],
+            0x1000_0000..=0x1FBF_FFFF => self.rom.get(p - 0x1000_0000).copied().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// The next clock any device needs a look at.
+    pub fn due(&self) -> u64 {
+        let mut t = self.vi.field_due(CPU_HZ).min(self.vi_intr_due);
+        t = t.min(self.timer_due);
+        if let Some(b) = self.pi.busy_until {
+            t = t.min(b);
+        }
+        if let Some(b) = self.si.busy_until {
+            t = t.min(b);
+        }
+        if let Some(v) = self.ai.until_end() {
+            t = t.min(self.clock + (v * CPU_HZ).div_ceil(self.vi_hz()));
+        }
+        t.max(self.clock + 1)
+    }
+
+    fn vi_hz(&self) -> u64 {
+        match self.region {
+            Region::Ntsc => vi::NTSC_HZ,
+            Region::Pal => vi::PAL_HZ,
+        }
+    }
+
+    /// Catch every device up to the clock.
+    pub fn sync(&mut self) {
+        let clock = self.clock;
+        // Audio, in the VI's clock.
+        let vi_now = clock as u128 * self.vi_hz() as u128 / CPU_HZ as u128;
+        let vi_now = vi_now as u64;
+        if vi_now > self.ai_vi_clocks {
+            let n = vi_now - self.ai_vi_clocks;
+            self.ai_vi_clocks = vi_now;
+            let hz = self.vi_hz();
+            self.ai.run(n, hz, &self.rdram);
+        }
+        if std::mem::take(&mut self.ai.irq) {
+            self.raise(mi::AI);
+        }
+        // The VI interrupt, once a field at its line; then the field's end.
+        if self.vi_intr_due <= clock {
+            self.raise(mi::VI);
+            self.vi_intr_due = u64::MAX;
+        }
+        if self.vi.field_due(CPU_HZ) <= clock {
+            let at = self.vi.field_due(CPU_HZ);
+            self.vi.render(&self.rdram);
+            self.vi.next_field(at);
+            self.frame_done = true;
+        }
+        if self.vi_intr_due == u64::MAX {
+            self.vi_intr_due = self.vi.intr_due(clock, CPU_HZ);
+        }
+        if self.timer_due <= clock {
+            self.cop0.timer();
+            self.timer_due = self.cop0.compare_due(clock);
+        }
+        if self.pi.busy_until.is_some_and(|t| t <= clock) {
+            self.pi.busy_until = None;
+            self.raise(mi::PI);
+        }
+        if self.si.busy_until.is_some_and(|t| t <= clock) {
+            self.si.busy_until = None;
+            self.raise(mi::SI);
+        }
+    }
+
+    /// Plan the timer after `Count` or `Compare` changed.
+    fn plan_timer(&mut self) {
+        self.timer_due = self.cop0.compare_due(self.clock);
+        self.replan = true;
+    }
+
+    /// A word of I/O at physical `p`.
+    fn io_read(&mut self, p: u32) -> u32 {
+        self.sync();
+        let clock = self.clock;
+        match p {
+            0x0404_0000..=0x0404_001F => self.sp.read(p & 0x1F),
+            0x0408_0000 => self.sp.pc,
+            0x0410_0000..=0x0410_001F => self.dp.read(p & 0x1F),
+            0x0430_0000 => self.mi_mode,
+            0x0430_0004 => 0x0202_0102,
+            0x0430_0008 => self.mi_intr,
+            0x0430_000C => self.mi_mask,
+            0x0440_0000..=0x0440_0037 => {
+                let i = ((p & 0x3F) >> 2) as usize;
+                if i == vi::V_CURRENT {
+                    self.vi.v_current(clock, CPU_HZ)
+                } else {
+                    self.vi.regs[i]
+                }
+            }
+            0x0450_0000..=0x0450_0017 => self.ai.read(p & 0x1F),
+            0x0460_0000 => self.pi.dram_addr,
+            0x0460_0004 => self.pi.cart_addr,
+            // The lengths read back as 0x7F, whatever was written.
+            0x0460_0008 => 0x7F,
+            0x0460_000C => self.pi.len_read,
+            0x0460_0010 => self.pi.status(clock) | ((self.mi_intr & mi::PI != 0) as u32) << 3,
+            0x0460_0014..=0x0460_0033 => self.pi.bsd[((p - 0x0460_0014) >> 2) as usize],
+            0x0470_0000..=0x0470_001F => self.ri[((p & 0x1F) >> 2) as usize],
+            0x0480_0000 => self.si.dram_addr,
+            0x0480_0018 => self.si.status(clock, self.mi_intr & mi::SI != 0),
+            0x03F0_0000..=0x03FF_FFFF => self.rdram_regs[((p & 0x3F) >> 2) as usize % 10],
+            _ => 0,
+        }
+    }
+
+    fn io_write(&mut self, p: u32, v: u32) {
+        self.sync();
+        self.replan = true;
+        match p {
+            0x0404_0000..=0x0404_001F => match self.sp.write(p & 0x1F, v, &mut self.rdram) {
+                Irq::Set => self.raise(mi::SP),
+                Irq::Clear => self.lower(mi::SP),
+                Irq::None => {}
+            },
+            0x0408_0000 => self.sp.pc = v & 0xFFC,
+            0x0410_0000..=0x0410_001F => self.dp.write(p & 0x1F, v),
+            0x0430_0000 => {
+                let mut m = self.mi_mode & !0x7F | v & 0x7F;
+                for (bit, clear) in [(7, 7), (8, 9), (9, 12)] {
+                    if v & (1 << clear) != 0 {
+                        m &= !(1 << bit);
+                    }
+                    if v & (1 << (clear + 1)) != 0 {
+                        m |= 1 << bit;
+                    }
+                }
+                self.mi_mode = m;
+                if v & (1 << 11) != 0 {
+                    self.lower(mi::DP);
+                }
+            }
+            0x0430_000C => {
+                for i in 0..6 {
+                    if v & (1 << (i * 2)) != 0 {
+                        self.mi_mask &= !(1 << i);
+                    }
+                    if v & (1 << (i * 2 + 1)) != 0 {
+                        self.mi_mask |= 1 << i;
+                    }
+                }
+            }
+            0x0440_0000..=0x0440_0037 => {
+                let i = ((p & 0x3F) >> 2) as usize;
+                if i == vi::V_CURRENT {
+                    self.lower(mi::VI);
+                } else {
+                    self.vi.write(i, v);
+                    self.vi_intr_due = self.vi.intr_due(self.clock, CPU_HZ);
+                }
+            }
+            0x0450_0000..=0x0450_0017 => {
+                if p & 0x1F == 0x0C {
+                    self.lower(mi::AI);
+                }
+                self.ai.write(p & 0x1F, v);
+                if std::mem::take(&mut self.ai.irq) {
+                    self.raise(mi::AI);
+                }
+            }
+            0x0460_0000 => self.pi.dram_addr = v & 0x00FF_FFFE,
+            0x0460_0004 => self.pi.cart_addr = v & 0xFFFF_FFFE,
+            // RD_LEN reads RDRAM, to the cart; WR_LEN writes RDRAM, from the cart.
+            0x0460_0008 => self.pi_dma(v & 0x00FF_FFFF, true),
+            0x0460_000C => self.pi_dma(v & 0x00FF_FFFF, false),
+            0x0460_0010 => {
+                if v & 1 != 0 {
+                    self.pi.busy_until = None;
+                    self.pi.error = false;
+                }
+                if v & 2 != 0 {
+                    self.lower(mi::PI);
+                }
+            }
+            0x0460_0014..=0x0460_0033 => {
+                let i = ((p - 0x0460_0014) >> 2) as usize;
+                self.pi.bsd[i] = v & [0xFF, 0xFF, 0x0F, 0x03][i % 4];
+            }
+            0x0470_0000..=0x0470_001F => self.ri[((p & 0x1F) >> 2) as usize] = v,
+            0x0480_0000 => self.si.dram_addr = v & 0x00FF_FFF8,
+            0x0480_0004 => self.si_dma(false),
+            0x0480_0010 => self.si_dma(true),
+            0x0480_0018 => self.lower(mi::SI),
+            0x03F0_0000..=0x03FF_FFFF => self.rdram_regs[((p & 0x3F) >> 2) as usize % 10] = v,
+            _ => {}
+        }
+    }
+
+    /// A PI DMA of `len + 1` bytes: from the cart to RDRAM, or (`to_cart`)
+    /// the other way (to save memory, once there is any).
+    ///
+    /// A transfer to RDRAM goes in blocks of up to 128 bytes that stay in
+    /// a 2 KiB RDRAM page, as n64brew describes the hardware: the first
+    /// block counts its length from the start of its RDRAM doubleword, so
+    /// that many fewer bytes of it are written, and the RDRAM address then
+    /// rounds up to a doubleword. Later blocks of an odd length write one
+    /// byte more, as the bus moves 16 bits at a time.
+    fn pi_dma(&mut self, len: u32, to_cart: bool) {
+        let total = len + 1;
+        let mut dram = self.pi.dram_addr;
+        let mut cart = self.pi.cart_addr;
+        let misalign = dram & 7;
+        let mut left = total;
+        let mut first = true;
+        while left > 0 {
+            let skip = if first { misalign } else { 0 };
+            let room = 0x800 - (dram & 0x7FF);
+            let block = left.min(128 - skip).min(room);
+            let written = if first {
+                block.saturating_sub(skip)
+            } else {
+                block + (block & 1)
+            };
+            if !to_cart {
+                for i in 0..written {
+                    let b = self.cart_byte(cart.wrapping_add(i));
+                    if let Some(d) = self.rdram.get_mut((dram + i) as usize) {
+                        *d = b;
+                    }
+                }
+            }
+            left -= block;
+            cart = cart.wrapping_add(block + (block & 1));
+            dram += block;
+            if first {
+                dram = (dram + 7) & !7;
+            }
+            first = false;
+        }
+        self.pi.dram_addr = dram & 0x00FF_FFFE;
+        self.pi.cart_addr = cart & 0xFFFF_FFFE;
+        // Short transfers' length reads back less the misalignment.
+        self.pi.len_read = if total < 8 { 0x7F - misalign } else { 0x7F };
+        self.pi.busy_until = Some(self.clock + self.pi.cycles(total));
+    }
+
+    /// A byte of the cart's address space (domain 1's ROM).
+    fn cart_byte(&self, p: u32) -> u8 {
+        match p {
+            0x1000_0000..=0x1FBF_FFFF => match self.rom.get((p - 0x1000_0000) as usize) {
+                Some(&b) => b,
+                // Past the ROM's end the bus reads back each halfword's address.
+                None => ((p & !1) >> (8 * (1 - (p & 1))) & 0xFF) as u8,
+            },
+            _ => 0,
+        }
+    }
+
+    /// A PIF DMA of its 64 bytes: from RDRAM to the PIF (`to_pif`), which
+    /// then acts on them, or back.
+    fn si_dma(&mut self, to_pif: bool) {
+        let a = self.si.dram_addr as usize;
+        if to_pif {
+            self.si.ram.copy_from_slice(&self.rdram[a..a + 64]);
+            self.si.run();
+        } else {
+            self.rdram[a..a + 64].copy_from_slice(&self.si.ram);
+        }
+        self.si.busy_until = Some(self.clock + si::DMA_CYCLES);
+    }
+
+    /// Read `size` bytes at physical `p`.
+    fn read_phys(&mut self, p: u32, size: Size) -> u32 {
+        let pu = p as usize;
+        let n = size.bytes() as usize;
+        let be = |s: &[u8], a: usize| -> u32 {
+            let a = a & !(n - 1);
+            s[a..a + n].iter().fold(0u32, |v, &b| v << 8 | b as u32)
+        };
+        match p {
+            _ if pu < RDRAM_SIZE => be(&self.rdram, pu),
+            0x0400_0000..=0x0403_FFFF => {
+                let (mem, a) = self.sp.mem(p);
+                be(mem, a)
+            }
+            0x1000_0000..=0x1FBF_FFFF if (ISV_BASE..ISV_BASE + ISV_SIZE as u32).contains(&p) => {
+                be(&self.isv, (p - ISV_BASE) as usize)
+            }
+            0x1000_0000..=0x1FBF_FFFF => {
+                let word = |a: u32| (0..4).fold(0, |v, i| v << 8 | self.cart_byte(a + i) as u32);
+                match n {
+                    4 => word(p & !3),
+                    // The bus reads only words: a narrower read gets the top
+                    // half of the word at the next halfword's, as consoles do.
+                    _ => {
+                        let half = word((p + 2) & !3) >> 16;
+                        match n {
+                            2 => half,
+                            _ if p & 1 == 0 => half >> 8,
+                            _ => half & 0xFF,
+                        }
+                    }
+                }
+            }
+            0x1FC0_07C0..=0x1FC0_07FF => be(&self.si.ram, pu & 0x3F),
+            _ => {
+                // Registers are words; narrower reads take part of one.
+                let w = self.io_read(p & !3);
+                let shift = (4 - n - (pu & 3 & !(n - 1))) * 8;
+                if n == 4 {
+                    w
+                } else {
+                    w >> shift & ((1 << (8 * n)) - 1)
+                }
+            }
+        }
+    }
+
+    /// Write the low `size` bytes of `v` at physical `p`.
+    fn write_phys(&mut self, p: u32, size: Size, v: u32) {
+        let pu = p as usize;
+        let n = size.bytes() as usize;
+        let put = |s: &mut [u8], a: usize| {
+            let a = a & !(n - 1);
+            for i in 0..n {
+                s[a + i] = (v >> (8 * (n - 1 - i))) as u8;
+            }
+        };
+        match p {
+            _ if pu < RDRAM_SIZE => put(&mut self.rdram, pu),
+            0x0400_0000..=0x0403_FFFF => {
+                let (mem, a) = self.sp.mem(p);
+                put(mem, a);
+            }
+            0x1000_0000..=0x1FBF_FFFF => {
+                if (ISV_BASE..ISV_BASE + ISV_SIZE as u32).contains(&p) {
+                    let a = (p - ISV_BASE) as usize;
+                    put(&mut self.isv, a);
+                    // Writing the length prints the buffer from 0x20.
+                    if a & !3 == 0x14 {
+                        let len = (v as usize).min(ISV_SIZE - 0x20);
+                        let text = self.isv[0x20..0x20 + len].to_vec();
+                        self.tty.extend_from_slice(&text);
+                    }
+                }
+            }
+            0x1FC0_07C0..=0x1FC0_07FF => {
+                put(&mut self.si.ram, pu & 0x3F);
+                self.si.run();
+            }
+            _ => {
+                // A narrower write to a register is shifted into place in a word.
+                let shift = (4 - n - (pu & 3 & !(n - 1))) * 8;
+                self.io_write(p & !3, v << shift);
+            }
+        }
+    }
+}
+
+impl Bus for Machine {
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.read(addr, Size::Byte) as u8
+    }
+
+    fn write8(&mut self, addr: u32, value: u8) {
+        self.write(addr, Size::Byte, value as u32);
+    }
+
+    fn read(&mut self, addr: u32, size: Size) -> u32 {
+        match self.phys(addr) {
+            Some(p) => self.read_phys(p, size),
+            None => 0,
+        }
+    }
+
+    fn write(&mut self, addr: u32, size: Size, value: u32) {
+        if let Some(p) = self.phys(addr) {
+            self.write_phys(p, size, value);
+        }
+    }
+
+    fn read64(&mut self, addr: u32) -> u64 {
+        let a = addr & !7;
+        (self.read(a, Size::Word) as u64) << 32 | self.read(a.wrapping_add(4), Size::Word) as u64
+    }
+
+    fn write64(&mut self, addr: u32, value: u64) {
+        let a = addr & !7;
+        self.write(a, Size::Word, (value >> 32) as u32);
+        self.write(a.wrapping_add(4), Size::Word, value as u32);
+    }
+
+    fn call(&mut self, func: u16, args: &[u32]) -> u32 {
+        let arg = |i: usize| args.get(i).copied().unwrap_or(0);
+        match func {
+            isa::COP0_READ => self.cop0.read(arg(0), self.clock) as u32,
+            isa::COP0_READ_HI => (self.cop0.read(arg(0), self.clock) >> 32) as u32,
+            isa::COP0_WRITE => {
+                let n = arg(0);
+                let v = (arg(2) as u64) << 32 | arg(1) as u64;
+                self.cop0.write(n, v, self.clock);
+                match n {
+                    isa::cop0::STATUS => {
+                        self.fpu.fr = self.cop0.status() & status::FR != 0;
+                        self.replan = true;
+                    }
+                    isa::cop0::COUNT | isa::cop0::COMPARE => self.plan_timer(),
+                    isa::cop0::CAUSE => self.replan = true,
+                    _ => {}
+                }
+                0
+            }
+            isa::TLB => {
+                self.cop0.tlb_command(arg(0));
+                0
+            }
+            isa::EXCEPTION => self.cop0.exception(arg(0), arg(1), false),
+            isa::ERET => {
+                self.replan = true;
+                self.cop0.eret()
+            }
+            isa::FPU_OP => {
+                self.fpu.op(arg(0));
+                0
+            }
+            isa::FPU_READ => self.fpu.read32(arg(0)),
+            isa::FPU_READ_HI => (self.fpu.read64(arg(0)) >> 32) as u32,
+            isa::FPU_WRITE => {
+                self.fpu.write32(arg(0), arg(1));
+                0
+            }
+            isa::FPU_WRITE64 => {
+                self.fpu
+                    .write64(arg(0), (arg(2) as u64) << 32 | arg(1) as u64);
+                0
+            }
+            isa::FPU_READ_CONTROL => self.fpu.read_control(arg(0)),
+            isa::FPU_WRITE_CONTROL => {
+                self.fpu.write_control(arg(0), arg(1));
+                0
+            }
+            isa::FPU_CONDITION => self.fpu.condition() as u32,
+            _ => 0,
+        }
+    }
+}
