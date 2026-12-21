@@ -39,3 +39,13 @@ cargo run --release -p hoist-cli -- build --bios SCPH1001.BIN -o out/game.wasm g
 ```
 
 The module embeds the BIOS but not the disc.
+
+A game on several discs is built into one module from every disc's cue
+sheet, in order, or from an `.m3u` playlist that lists them:
+
+```sh
+cargo run --release -p hoist-cli -- build --bios SCPH-7502.BIN -o out/game.wasm "game (Disc 1).cue" "game (Disc 2).cue"
+```
+
+The build boots each disc, and its library entry is named without the
+`(Disc 1)` tag. In the test host, *Disc* changes discs while the game runs.

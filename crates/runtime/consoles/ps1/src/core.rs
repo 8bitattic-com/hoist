@@ -1,7 +1,7 @@
 //! [`GameCore`] for the PlayStation.
 
 use crate::cpu::{PageLog, Progress, Ps1};
-use crate::disc::{BootPack, Disc, HostSectors, SECTOR, Sectors};
+use crate::disc::{BootPack, Discs, SECTOR};
 use crate::gpu::video;
 use crate::machine::Machine;
 use crate::rec::{Compiled, Program};
@@ -11,22 +11,19 @@ use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, MediaInfo, PortInfo, SaveInfo, VideoInfo};
 use hoist_core::{CpuState, GameCore, Loc, Runtime};
 use std::collections::HashSet;
-use std::sync::Arc;
 
-/// Start the console from a boot pack: with the disc's sectors after it
-/// (a build), the disc is read from there; without, the host supplies them.
+/// Start the console from a boot pack, with its first disc in: with the
+/// discs' sectors after it (a build), discs are read from there; without,
+/// the host supplies them.
 pub fn boot(pack: &[u8]) -> Result<Ps1, String> {
+    boot_disc(pack, 0)
+}
+
+/// Start the console with disc `first` in.
+pub fn boot_disc(pack: &[u8], first: usize) -> Result<Ps1, String> {
     let (pack, data) = BootPack::read(pack)?;
-    let sectors = if data.is_empty() {
-        Sectors::Host(HostSectors::default())
-    } else {
-        Sectors::Image(Arc::from(data))
-    };
-    let disc = Disc {
-        info: pack.disc,
-        sectors,
-    };
-    Ok(Ps1::new(Machine::new(pack.bios, Some(disc))))
+    let discs = Discs::new(pack.discs, data);
+    Ok(Ps1::new(Machine::new(pack.bios, discs, first)))
 }
 
 pub struct Ps1Core {
@@ -61,7 +58,7 @@ impl Ps1Core {
 impl GameCore for Ps1Core {
     fn info(&self) -> GameInfo {
         let (_, w, h) = self.ps1.machine.gpu.frame();
-        let disc = self.ps1.machine.disc.as_ref().map(|d| &d.info);
+        let discs = &self.ps1.machine.discs.infos;
         GameInfo {
             console: "ps1",
             model: if self.ps1.machine.gpu.timing == video::PAL {
@@ -90,23 +87,28 @@ impl GameCore for Ps1Core {
                 size: CARD_SIZE as u32,
                 battery: true,
             }],
-            media: disc.map(|d| MediaInfo {
+            media: (!discs.is_empty()).then(|| MediaInfo {
                 sector_size: SECTOR as u32,
-                files: d.files.iter().map(|f| (f.name.clone(), f.size)).collect(),
+                discs: discs
+                    .iter()
+                    .map(|d| d.files.iter().map(|f| (f.name.clone(), f.size)).collect())
+                    .collect(),
             }),
         }
     }
 
     fn reset(&mut self) {
-        // The memory card stays; the rest of the console starts over. The
-        // host's sectors are kept too.
+        // The memory card stays; the rest of the console starts over, with
+        // the first disc in. The host's sectors are kept if it was in.
         let card = std::mem::take(&mut self.ps1.machine.sio.card);
-        let disc = self.ps1.machine.disc.take();
+        let disc = self.ps1.machine.disc.take().filter(|d| d.number == 0);
         let misses = self.ps1.trace.take();
         let pages = self.ps1.page_log.take();
         let Ok(mut ps1) = boot(self.pack) else { return };
         ps1.machine.sio.card = card;
-        ps1.machine.disc = disc;
+        if disc.is_some() {
+            ps1.machine.disc = disc;
+        }
         ps1.trace = misses;
         ps1.page_log = pages;
         self.ps1 = ps1;
@@ -135,6 +137,17 @@ impl GameCore for Ps1Core {
     fn media_supply(&mut self, first: u32, data: &[u8]) {
         if let Some(d) = &mut self.ps1.machine.disc {
             d.supply(first, data);
+        }
+    }
+
+    fn media_disc(&self) -> Option<u32> {
+        self.ps1.machine.inserted().map(|n| n as u32)
+    }
+
+    fn media_insert(&mut self, disc: Option<u32>) {
+        let n = disc.map(|n| n as usize);
+        if n.is_none_or(|n| n < self.ps1.machine.discs.infos.len()) {
+            self.ps1.machine.insert(n);
         }
     }
 

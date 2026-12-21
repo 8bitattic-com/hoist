@@ -15,6 +15,7 @@ support is on the [console page](../playstation.md).
 | --- | --- | --- |
 | Crash Bandicoot | ▶️ | 2026-12-20 |
 | Crash Team Racing | ❓ | |
+| Metal Gear Solid (Europe) | ❓ | |
 | Porsche Challenge (Europe) | ❓ | |
 | Rayman | ▶️ | 2026-12-20 |
 | Spyro the Dragon | ▶️ | 2026-12-21 |

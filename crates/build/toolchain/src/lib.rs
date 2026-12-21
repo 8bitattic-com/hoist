@@ -60,11 +60,12 @@ pub trait Console: Sync {
     /// Rust path of the console's [`hoist_core::Runtime`].
     fn runtime(&self) -> &'static str;
     /// Read a game kept in a form of the console's own, such as a disc's
-    /// cue sheet and its files, with `firmware` (such as a BIOS) when the
-    /// console needs one. Returns the image the rest of the build works
-    /// on, and where in it are the game's own bytes, which identify it.
-    /// `None` when `path` is not such a form.
-    fn load(&self, _path: &Path, _firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
+    /// cue sheet and its files, or several for a game on several discs,
+    /// with `firmware` (such as a BIOS) when the console needs one. Returns
+    /// the image the rest of the build works on, and where in it are the
+    /// game's own bytes, which identify it. `None` when `paths` are not
+    /// such a form.
+    fn load(&self, _paths: &[&Path], _firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
         None
     }
     /// What a module embeds in place of the image, when not all of it

@@ -188,6 +188,20 @@ pub extern "C" fn hoist_media_supply(first: u32) {
     })
 }
 
+/// The disc in the drive, or that it is closing on, from 0 as in
+/// `hoist_info`'s `media.discs`; -1 with the lid open or no disc.
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_media_disc() -> i32 {
+    with_core(-1, |c| c.media_disc().map_or(-1, |d| d as i32))
+}
+
+/// Change discs: put disc `disc` in, opening the lid first if it is
+/// closed, or (-1) open the lid and leave it open.
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_media_insert(disc: i32) {
+    with_core((), |c| c.media_insert(u32::try_from(disc).ok()))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn hoist_video() -> *const u8 {
     with_core(std::ptr::null(), |c| c.video().0.as_ptr())

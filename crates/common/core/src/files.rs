@@ -28,12 +28,17 @@ pub fn format_of(doc: &Value) -> &str {
 
 /// A recording from the test host: port 0's buttons from power-on, as
 /// `(frame, button mask)` changes, its axes as `(frame, axis, value)`
-/// changes, the save memory at the start, and how many frames it lasts.
+/// changes, disc changes, the save memory at the start, and how many
+/// frames it lasts.
 #[derive(Debug)]
 pub struct Recording {
     pub inputs: Vec<(u32, u32)>,
     /// Absent from recordings of games without axes; every axis starts at 0.
     pub axes: Vec<(u32, u32, i32)>,
+    /// Disc changes, before the frame: `(frame, disc)` as
+    /// [`crate::GameCore::media_insert`] takes them, with -1 (`None`) for
+    /// the lid left open. Play starts with the first disc in.
+    pub media: Vec<(u32, Option<u32>)>,
     pub save: Option<Vec<u8>>,
     pub frames: u32,
 }
@@ -84,6 +89,25 @@ impl Recording {
                 .collect::<Option<Vec<_>>>()
                 .ok_or("axes must be [frame, axis, value] triples")?,
         };
+        let media = match doc.get("media") {
+            None => Vec::new(),
+            Some(m) => m
+                .as_array()
+                .ok_or("media must be a list")?
+                .iter()
+                .map(|pair| match pair.as_array() {
+                    Some([frame, disc]) => Some((
+                        u32::try_from(frame.as_u64()?).ok()?,
+                        match disc.as_f64()? {
+                            -1.0 => None,
+                            _ => Some(u32::try_from(disc.as_u64()?).ok()?),
+                        },
+                    )),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or("media must be [frame, disc] pairs")?,
+        };
         let save = match doc.get("save").and_then(Value::as_str) {
             Some(s) => Some(base64::decode(s).ok_or("save is not base64")?),
             None => None,
@@ -96,6 +120,7 @@ impl Recording {
         Ok(Recording {
             inputs,
             axes,
+            media,
             save,
             frames,
         })
@@ -125,6 +150,19 @@ impl Recording {
                 next += 1;
             }
             &axes[start..next]
+        }
+    }
+
+    /// The disc changes to make before each frame, asked for in order.
+    pub fn replay_media<'a>(&'a self) -> impl FnMut(u32) -> &'a [(u32, Option<u32>)] + 'a {
+        let media = &self.media;
+        let mut next = 0usize;
+        move |f| {
+            let start = next;
+            while next < media.len() && media[next].0 <= f {
+                next += 1;
+            }
+            &media[start..next]
         }
     }
 }
@@ -233,21 +271,23 @@ mod tests {
         // As the test host writes one: `save` is null without save memory.
         let json = r#"{"format":"hoist-inputs-1","console":"gb","title":"T","frames":300,
             "save":"AAEC/w==","inputs":[[0,0],[120,16],[130,0]],"axes":[[5,1,-32767]],
-            "issues":[{"kind":"ram","detail":"\"inputs\""}]}"#;
+            "media":[[200,1],[250,-1]],"issues":[{"kind":"ram","detail":"\"inputs\""}]}"#;
         let r = Recording::parse(json).unwrap();
         assert_eq!(r.inputs, vec![(0, 0), (120, 16), (130, 0)]);
         assert_eq!(r.axes, vec![(5, 1, -32767)]);
+        assert_eq!(r.media, vec![(200, Some(1)), (250, None)]);
         assert_eq!(r.save.unwrap(), vec![0, 1, 2, 255]);
         assert_eq!(r.frames, 300);
         assert_eq!(game_of(&json::parse(json).unwrap()), ("gb", "T"));
         let r =
             Recording::parse(r#"{"format":"hoist-inputs-1","frames":2,"save":null,"inputs":[]}"#);
         let r = r.unwrap();
-        assert!(r.save.is_none() && r.axes.is_empty());
+        assert!(r.save.is_none() && r.axes.is_empty() && r.media.is_empty());
         for bad in [
             r#"{"format":"hoist-inputs-1","frames":2,"inputs":[[1]]}"#,
             r#"{"format":"hoist-inputs-1","inputs":[]}"#,
             r#"{"format":"hoist-inputs-1","frames":2,"inputs":[],"axes":[[1,0]]}"#,
+            r#"{"format":"hoist-inputs-1","frames":2,"inputs":[],"media":[[1,-2]]}"#,
             r#"{"format":"hoist-misses-1","frames":2,"inputs":[]}"#,
         ] {
             assert!(Recording::parse(bad).is_err(), "{bad}");
@@ -259,6 +299,7 @@ mod tests {
         let r = Recording {
             inputs: vec![(0, 0), (2, 16), (4, 0)],
             axes: vec![(0, 1, 5), (3, 0, -7), (3, 1, 0)],
+            media: vec![(4, Some(1))],
             save: None,
             frames: 6,
         };
@@ -268,6 +309,9 @@ mod tests {
         let mut axes = r.replay_axes();
         let changes: Vec<usize> = (0..6).map(|f| axes(f).len()).collect();
         assert_eq!(changes, vec![1, 0, 0, 2, 0, 0]);
+        let mut media = r.replay_media();
+        let changes: Vec<usize> = (0..6).map(|f| media(f).len()).collect();
+        assert_eq!(changes, vec![0, 0, 0, 0, 1, 0]);
     }
 
     #[test]

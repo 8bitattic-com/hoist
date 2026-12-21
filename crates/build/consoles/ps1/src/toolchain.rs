@@ -1,15 +1,16 @@
 //! The PlayStation's part of the build: [`hoist_toolchain::Console`].
 //!
-//! Its image is a [`BootPack`] with the disc's sectors after it: the BIOS
-//! (which `hoist` takes with `--bios`) and the disc read from its cue sheet.
-//! A module embeds the pack without the sectors, which the host supplies.
+//! Its image is a [`BootPack`] with every disc's sectors after it: the BIOS
+//! (which `hoist` takes with `--bios`) and the discs read from their cue
+//! sheets. A module embeds the pack without the sectors, which the host
+//! supplies.
 
 use crate::{codegen, disc, discovery, trace};
 use hoist_core::files::{CodePage, Recording};
 use hoist_discovery::play::{Play, RamImage, RamRoutine, Trace};
 use hoist_discovery::{CodeMap, Loc, Platform, RAM_SPACE};
 use hoist_ir::Inst;
-use hoist_ps1::disc::BootPack;
+use hoist_ps1::disc::{BootPack, DiscInfo, image_start};
 use hoist_ps1::machine::RAM_SIZE;
 use hoist_toolchain::{Console, Generated, HeaderField, Inspection, Loaded, Plan};
 use std::collections::{BTreeSet, HashSet};
@@ -26,6 +27,8 @@ pub struct Ps1Console;
 struct Boot {
     key: (usize, u64),
     images: Vec<RamImage>,
+    /// Where each disc's boot ends: the index of its last snapshot.
+    ends: Vec<usize>,
     ran: HashSet<Loc>,
 }
 
@@ -50,22 +53,64 @@ fn parts(rom: &[u8]) -> Result<(BootPack, &[u8]), String> {
     Ok((pack, data))
 }
 
-fn entry(data: &[u8]) -> Option<u32> {
-    disc::boot_exe(data).map(|(_, e)| e.pc)
+/// Disc `n`'s image, from every disc's end to end.
+fn disc_image<'a>(discs: &[DiscInfo], data: &'a [u8], n: usize) -> &'a [u8] {
+    let start = image_start(discs, n).min(data.len());
+    let end = image_start(discs, n + 1).min(data.len());
+    &data[start..end]
 }
 
+/// The entry point of each disc's boot program.
+fn entries(discs: &[DiscInfo], data: &[u8]) -> Vec<Option<u32>> {
+    (0..discs.len())
+        .map(|n| disc::boot_exe(disc_image(discs, data, n)).map(|(_, e)| e.pc))
+        .collect()
+}
+
+/// The first disc's boot program's entry point, which discovery starts
+/// from; the other discs' are seeds ([`entry_seeds`]).
+fn entry(discs: &[DiscInfo], data: &[u8]) -> Option<u32> {
+    entries(discs, data).into_iter().next().flatten()
+}
+
+/// The other discs' boot programs' entry points, in RAM.
+fn entry_seeds(discs: &[DiscInfo], data: &[u8]) -> Vec<Loc> {
+    entries(discs, data)
+        .into_iter()
+        .skip(1)
+        .flatten()
+        .map(|addr| Loc {
+            space: RAM_SPACE,
+            addr,
+        })
+        .collect()
+}
+
+/// Boot each disc: a game on several discs can start from any of them
+/// (from a save), and each has its own boot program.
 fn boot(rom: &[u8]) -> Result<Arc<Boot>, String> {
     let k = key(rom);
     let mut cache = BOOT.lock().map_err(|_| "boot cache poisoned")?;
     if let Some(b) = cache.as_ref().filter(|b| b.key == k) {
         return Ok(b.clone());
     }
-    let (_, data) = parts(rom)?;
-    let (images, mut ran) = trace::boot(rom, entry(data), BOOT_FRAMES)?;
-    ran.extend(images.last().map(kernel_functions).unwrap_or_default());
+    let (pack, data) = parts(rom)?;
+    let mut images = Vec::new();
+    let mut ends = Vec::new();
+    let mut ran = HashSet::new();
+    for (n, entry) in entries(&pack.discs, data).into_iter().enumerate() {
+        let (disc_images, disc_ran) = trace::boot(rom, n, entry, BOOT_FRAMES)?;
+        ran.extend(disc_ran);
+        if let Some(last) = disc_images.last() {
+            ran.extend(kernel_functions(last));
+            ends.push(images.len() + disc_images.len() - 1);
+        }
+        images.extend(disc_images);
+    }
     let b = Arc::new(Boot {
         key: k,
         images,
+        ends,
         ran,
     });
     *cache = Some(b.clone());
@@ -161,9 +206,11 @@ fn learnable(
 ) -> Result<Vec<Loc>, String> {
     let (pack, data) = parts(rom)?;
     let b = boot(rom)?;
-    let Some(last) = b.images.last() else {
+    // RAM as each disc's boot leaves it.
+    let lasts: Vec<&RamImage> = b.ends.iter().map(|&i| &b.images[i]).collect();
+    if lasts.is_empty() {
         return Ok(Vec::new());
-    };
+    }
     let mut ran: BTreeSet<u32> = BTreeSet::new();
     let mut imaged: HashSet<u32> = HashSet::new();
     for image in &play.images {
@@ -174,8 +221,8 @@ fn learnable(
             }
         }
     }
-    // Misses from modules come without their bytes: kept where booting
-    // leaves something there (discovery checks it looks like code). They
+    // Misses from modules come without their bytes: kept where a disc's
+    // boot leaves something there (discovery checks it looks like code). They
     // are learned even where discovery finds them, as it may find them in
     // another snapshot than the one RAM matched when they ran: a miss shows
     // the module did not have them.
@@ -183,36 +230,46 @@ fn learnable(
     for l in &play.executed {
         if l.space == RAM_SPACE
             && !imaged.contains(&l.addr)
-            && code_at(last, l.addr).is_some_and(|c| c != [0; 8])
+            && lasts
+                .iter()
+                .any(|last| code_at(last, l.addr).is_some_and(|c| c != [0; 8]))
         {
             ran.insert(l.addr);
             missed.insert(l.addr);
         }
     }
-    let platform = discovery::Ps1Platform {
-        bios: &pack.bios,
-        ram: &last.bytes,
-        space: 1,
-        ran: &last.ran,
-    };
-    // Whether the instruction `len` bytes before `addr` runs on into it.
+    let platforms: Vec<discovery::Ps1Platform> = lasts
+        .iter()
+        .map(|last| discovery::Ps1Platform {
+            bios: &pack.bios,
+            ram: &last.bytes,
+            space: 1,
+            ran: &last.ran,
+        })
+        .collect();
+    // Whether the instruction `len` bytes before `addr` runs on into it,
+    // as every disc's boot leaves RAM: where the discs differ, it is kept a
+    // start of its own.
     let runs_into = |addr: u32, len: u32| {
-        platform
-            .lift(Loc {
+        platforms.iter().all(|p| {
+            p.lift(Loc {
                 space: 1,
                 addr: addr.wrapping_sub(len),
             })
             .is_some_and(|i| i.len == len && i.exit.falls_through())
+        })
     };
     let mut seeds: Vec<Loc> = symbols
         .iter()
         .chain(learned)
         .chain(&b.ran)
         .copied()
+        .chain(entry_seeds(&pack.discs, data))
         .collect();
+    let first = entry(&pack.discs, data);
     let mut new = Vec::new();
     for _ in 0..LEARN_ROUNDS {
-        let map = discovery::discover(&pack.bios, &b.images, &seeds, entry(data));
+        let map = discovery::discover(&pack.bios, &b.images, &seeds, first);
         let found: HashSet<u32> = map
             .insts
             .keys()
@@ -273,20 +330,26 @@ impl Console for Ps1Console {
         };
         let mut header = Vec::new();
         let mut problems = Vec::new();
-        match disc::boot_exe(data) {
-            Some((path, exe)) => {
-                // The boot program is named by the game's serial number.
-                header.push(HeaderField::new("Title", path));
-                header.push(HeaderField::new("Entry", format!("{:#x}", exe.pc)));
+        let several = pack.discs.len() > 1;
+        for (n, info) in pack.discs.iter().enumerate() {
+            if several {
+                header.push(HeaderField::new("Disc", format!("{}", n + 1)));
             }
-            None => problems.push("no boot program found on the disc".into()),
+            match disc::boot_exe(disc_image(&pack.discs, data, n)) {
+                Some((path, exe)) => {
+                    // The boot program is named by the game's serial number.
+                    header.push(HeaderField::new("Title", path));
+                    header.push(HeaderField::new("Entry", format!("{:#x}", exe.pc)));
+                }
+                None => problems.push(format!("no boot program found on disc {}", n + 1)),
+            }
+            header.push(HeaderField::new("Licence", info.licence.clone()));
+            let audio = info.tracks.iter().filter(|t| t.audio).count();
+            header.push(HeaderField::new(
+                "Tracks",
+                format!("{} ({audio} audio)", info.tracks.len()),
+            ));
         }
-        header.push(HeaderField::new("Licence", pack.disc.licence.clone()));
-        let audio = pack.disc.tracks.iter().filter(|t| t.audio).count();
-        header.push(HeaderField::new(
-            "Tracks",
-            format!("{} ({audio} audio)", pack.disc.tracks.len()),
-        ));
         if pack.bios.is_empty() {
             problems.push("no BIOS: give one with --bios <file>".into());
         }
@@ -297,19 +360,22 @@ impl Console for Ps1Console {
         "hoist_ps1::Ps1Runtime"
     }
 
-    fn load(&self, path: &Path, firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
-        if !path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("cue"))
-        {
-            return None;
-        }
+    fn load(&self, paths: &[&Path], firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
+        let cues = disc::cue_sheets(paths)?;
         Some((|| {
-            let (info, data) = disc::read_cue(path)?;
+            let mut discs = Vec::new();
+            let mut images = Vec::new();
+            for cue in cues? {
+                let (info, data) = disc::read_cue(&cue)?;
+                discs.push(info);
+                images.push(data);
+            }
             let bios = firmware.map(<[u8]>::to_vec).unwrap_or_default();
-            let pack = BootPack { bios, disc: info }.write(&data);
-            let start = pack.len() - data.len();
-            Ok((pack, start..start + data.len()))
+            let parts: Vec<&[u8]> = images.iter().map(Vec::as_slice).collect();
+            let pack = BootPack { bios, discs }.write(&parts);
+            let size: usize = parts.iter().map(|p| p.len()).sum();
+            let start = pack.len() - size;
+            Ok((pack, start..start + size))
         })())
     }
 
@@ -338,12 +404,13 @@ impl Console for Ps1Console {
             .chain(&play.executed)
             .chain(&b.ran)
             .copied()
+            .chain(entry_seeds(&pack.discs, data))
             .collect();
         Ok(discovery::discover(
             &pack.bios,
             &images,
             &seeds,
-            entry(data),
+            entry(&pack.discs, data),
         ))
     }
 

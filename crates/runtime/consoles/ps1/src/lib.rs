@@ -2,9 +2,9 @@
 //! the build is `hoist-ps1-build`. The console is NTSC or PAL, by the
 //! disc's region.
 //!
-//! - [`disc`]: the disc: its table of contents, where its sectors come
-//!   from (the host, or an image), and the boot pack a module embeds (the
-//!   BIOS and what it knows of the disc).
+//! - [`disc`]: the game's discs: their tables of contents, where their
+//!   sectors come from (the host, or an image), and the boot pack a module
+//!   embeds (the BIOS and what it knows of the discs).
 //! - [`machine`]: memory map, interrupts, DMA, and lazy catch-up of the
 //!   devices: [`gpu`], [`gte`], [`cdrom`], [`spu`], [`mdec`], [`timers`]
 //!   and [`sio`] (controller and memory card).

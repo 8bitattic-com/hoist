@@ -14,7 +14,8 @@
 //! `HOIST_MISSES=<file.json>` writes the compiled run's misses, as the test
 //! host downloads them. A second argument
 //! skips the comparison and times only that engine. For a game on a disc,
-//! `HOIST_MEDIA=<dir>` is the folder with the disc's files.
+//! `HOIST_MEDIA=<dir>` is the folder with the disc's files (every disc's,
+//! for a game on several).
 
 use hoist_core::GameCore;
 use hoist_core::files::Recording;
@@ -37,15 +38,20 @@ fn main() -> ExitCode {
         let text = std::fs::read_to_string(&p).expect("recording");
         Recording::parse(&text).expect("recording")
     });
-    // Sets each frame's input: the buttons held, and the axes that changed.
+    // Sets each frame's input: the buttons held, the axes that changed,
+    // and the disc changes.
     let play = || -> Box<dyn FnMut(u32, &mut dyn GameCore) + '_> {
         match &recording {
             Some(r) => {
                 let (mut buttons, mut axes) = (r.replay(), r.replay_axes());
+                let mut media = r.replay_media();
                 Box::new(move |f, core| {
                     core.set_buttons(0, buttons(f));
                     for &(_, axis, value) in axes(f) {
                         core.set_axis(0, axis, value);
+                    }
+                    for &(_, disc) in media(f) {
+                        core.media_insert(disc);
                     }
                 })
             }
@@ -186,6 +192,10 @@ fn frame(core: &mut dyn GameCore) -> Result<(), String> {
         };
         let info = core.info();
         let media = info.media.ok_or("the game wants a disc but has none")?;
+        let files = core
+            .media_disc()
+            .and_then(|n| media.discs.get(n as usize))
+            .ok_or("the game wants a disc that is not in the drive")?;
         let dir =
             std::env::var("HOIST_MEDIA").map_err(|_| "set HOIST_MEDIA to the disc's folder")?;
         let size = media.sector_size as u64;
@@ -193,7 +203,7 @@ fn frame(core: &mut dyn GameCore) -> Result<(), String> {
         let mut at = first as u64 * size;
         let mut done = 0usize;
         let mut base = 0u64;
-        for (name, len) in &media.files {
+        for (name, len) in files {
             while done < data.len() && at >= base && at < base + len {
                 let mut f = std::fs::File::open(std::path::Path::new(&dir).join(name))
                     .map_err(|e| format!("{name}: {e}"))?;

@@ -1,27 +1,35 @@
-// A game's disc: the files of its image, which the module names in
-// hoist_info's "media", read a chunk at a time as the game asks, with the
-// next chunk read ahead so that streaming (video, music) seldom waits.
+// A game's discs: the files of each disc's image, which the module names
+// in hoist_info's "media", read a chunk at a time as the game asks, with
+// the next chunk read ahead so that streaming (video, music) seldom waits.
 
 // Sectors read at once (about 600 KB), and chunks kept.
 const DISC_CHUNK = 256;
 const DISC_CHUNKS_KEPT = 8;
 
+// The files of each of a module's discs: "media.discs", or "media.files"
+// from modules made before games could have several discs.
+const mediaDiscs = (media) => (media.discs ?? [{ files: media.files }]).map((d) => d.files);
+
 class Disc {
-  // `files` are the File objects the player opened; throws unless every
-  // file the module names is there, at its size.
-  constructor(media, files) {
+  // Each of the module's discs whose files are all among `files` (the File
+  // objects the player opened), at their sizes; null for the others.
+  static open(media, files) {
     const byName = new Map([...files].map((f) => [f.name, f]));
-    this.sectorSize = media.sector_size;
+    return mediaDiscs(media).map((wanted) =>
+      wanted.every(({ name, size }) => byName.get(name)?.size === size)
+        ? new Disc(media.sector_size, wanted.map(({ name }) => byName.get(name)))
+        : null);
+  }
+
+  // `files` are the disc's files, in order.
+  constructor(sectorSize, files) {
+    this.sectorSize = sectorSize;
     this.parts = [];
     let start = 0;
-    const missing = [];
-    for (const { name, size } of media.files) {
-      const file = byName.get(name);
-      if (!file || file.size !== size) missing.push(name);
-      this.parts.push({ file, start, size });
-      start += size;
+    for (const file of files) {
+      this.parts.push({ file, start, size: file.size });
+      start += file.size;
     }
-    if (missing.length) throw new Error(`open the disc's files: ${missing.join(", ")}`);
     this.sectors = Math.floor(start / this.sectorSize);
     // Chunk number to { bytes (once read), promise }, oldest first.
     this.chunks = new Map();

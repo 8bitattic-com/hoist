@@ -6,8 +6,13 @@
 //! CPU has acknowledged the last. Timing is approximate: a fixed delay
 //! before each command's first response, seeks by distance, and sectors at
 //! the drive's speed.
+//!
+//! The lid opens to change discs ([`Cdrom::insert`]). Opening it stops the
+//! drive and tells the game with an error; the status's lid bit stays up
+//! until the game asks for the status with the lid closed. A disc put in
+//! spins up before it can be read.
 
-use crate::disc::{self, Disc, SECTOR, bcd, from_bcd};
+use crate::disc::{self, Disc, Discs, SECTOR, bcd, from_bcd};
 use crate::machine::CLOCK_HZ;
 use std::collections::VecDeque;
 
@@ -17,6 +22,16 @@ const SECTOR_TIME: u64 = CLOCK_HZ / 75;
 const ACK_DELAY: u64 = 25_000;
 /// Stereo samples of drive audio kept for the SPU (a quarter second).
 const AUDIO_MAX: usize = 44_100 / 4;
+/// How long the lid stays open to change discs: games need to see it open
+/// a while (Metal Gear Solid checks for its next disc only after some
+/// time), as DuckStation found.
+pub const SWAP_TIME: u64 = CLOCK_HZ * 5 / 2;
+/// Cycles a disc takes to spin up once the lid closes on it.
+const SPIN_UP: u64 = CLOCK_HZ;
+
+/// Error codes, after a status with its error bit.
+const LID_OPENED: u8 = 0x08;
+const NOT_READY: u8 = 0x80;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Drive {
@@ -25,6 +40,18 @@ enum Drive {
     Seeking(After),
     Reading,
     Playing,
+}
+
+/// The drive's lid.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lid {
+    Closed,
+    Open,
+    /// Open to change discs: closes on disc `disc` at `at`.
+    Swapping {
+        at: u64,
+        disc: usize,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,6 +96,12 @@ pub struct Cdrom {
     /// When the drive next needs a look (end of seek, next sector).
     drive_at: u64,
     motor: bool,
+    /// When the motor is up to speed, while a disc spins up.
+    spin_up: Option<u64>,
+    pub lid: Lid,
+    /// The status's lid bit: up from when the lid opens until a Getstat
+    /// with it closed.
+    lid_bit: bool,
     error: bool,
     mode: u8,
     setloc: Option<u32>,
@@ -117,6 +150,9 @@ impl Cdrom {
             drive: Drive::Idle,
             drive_at: u64::MAX,
             motor: true,
+            spin_up: None,
+            lid: Lid::Closed,
+            lid_bit: false,
             error: false,
             mode: 0,
             setloc: None,
@@ -145,6 +181,9 @@ impl Cdrom {
         if self.motor {
             s |= 2;
         }
+        if self.lid_bit {
+            s |= 1 << 4;
+        }
         match self.drive {
             Drive::Reading => s |= 1 << 5,
             Drive::Seeking(_) => s |= 1 << 6,
@@ -170,7 +209,82 @@ impl Cdrom {
         } else {
             self.drive_at
         };
-        a.min(b).min(c)
+        let d = match self.lid {
+            Lid::Swapping { at, .. } => at,
+            _ => u64::MAX,
+        };
+        a.min(b).min(c).min(d).min(self.spin_up.unwrap_or(u64::MAX))
+    }
+
+    /// Change the disc at `now`: open the lid and leave it open (`None`),
+    /// or put disc `want` in, opening the lid first if it is closed. With
+    /// the lid already open it closes at once. Returns whether the
+    /// controller interrupts.
+    pub fn insert(
+        &mut self,
+        now: u64,
+        want: Option<usize>,
+        disc: &mut Option<Disc>,
+        discs: &Discs,
+    ) -> bool {
+        match (self.lid, want) {
+            (Lid::Closed, None) => {
+                self.lid = Lid::Open;
+                self.open_lid(disc)
+            }
+            (Lid::Closed, Some(n)) => {
+                self.lid = Lid::Swapping {
+                    at: now + SWAP_TIME,
+                    disc: n,
+                };
+                self.open_lid(disc)
+            }
+            (Lid::Open | Lid::Swapping { .. }, None) => {
+                self.lid = Lid::Open;
+                false
+            }
+            (Lid::Open, Some(n)) => {
+                self.close_lid(now, n, disc, discs);
+                false
+            }
+            (Lid::Swapping { at, .. }, Some(n)) => {
+                self.lid = Lid::Swapping { at, disc: n };
+                false
+            }
+        }
+    }
+
+    /// The lid opens: the disc stops, whatever the drive was doing is
+    /// dropped, and the game hears of it.
+    fn open_lid(&mut self, disc: &mut Option<Disc>) -> bool {
+        *disc = None;
+        self.motor = false;
+        self.spin_up = None;
+        self.lid_bit = true;
+        self.drive = Drive::Idle;
+        self.drive_at = u64::MAX;
+        self.command = None;
+        self.second = None;
+        self.waiting = false;
+        self.queue.retain(|irq| irq.kind == 3);
+        self.raise(5, vec![self.stat() | 1, LID_OPENED], None)
+    }
+
+    /// The lid closes on disc `n`, which spins up.
+    fn close_lid(&mut self, now: u64, n: usize, disc: &mut Option<Disc>, discs: &Discs) {
+        self.lid = Lid::Closed;
+        *disc = discs.disc(n);
+        if disc.is_some() {
+            self.spin_up = Some(now + SPIN_UP);
+        }
+        self.pos = 0;
+        self.setloc = None;
+        self.last_header = [0; 8];
+    }
+
+    /// When a disc put in can be read: now, or once it has spun up.
+    fn ready_at(&self, now: u64) -> u64 {
+        self.spin_up.map_or(now, |at| at.max(now))
     }
 
     /// Queue an interrupt. Returns whether it interrupts now.
@@ -204,7 +318,7 @@ impl Cdrom {
     }
 
     /// Run up to `clock`. Returns whether the controller interrupts.
-    pub fn run(&mut self, clock: u64, disc: &mut Option<Disc>) -> bool {
+    pub fn run(&mut self, clock: u64, disc: &mut Option<Disc>, discs: &Discs) -> bool {
         let mut irq = false;
         self.waiting = false;
         loop {
@@ -218,6 +332,13 @@ impl Cdrom {
             } else if self.second.as_ref().is_some_and(|c| c.0 == next) {
                 let (_, kind, resp) = self.second.take().unwrap_or_default();
                 irq |= self.raise(kind, resp, None);
+            } else if let Lid::Swapping { at, disc: n } = self.lid
+                && at == next
+            {
+                self.close_lid(next, n, disc, discs);
+            } else if self.spin_up == Some(next) {
+                self.spin_up = None;
+                self.motor = true;
             } else {
                 match self.step_drive(next, disc) {
                     Some(i) => irq |= i,
@@ -236,7 +357,7 @@ impl Cdrom {
         let distance = target.abs_diff(self.pos) as u64;
         self.pos = target;
         self.drive = Drive::Seeking(after);
-        self.drive_at = now + (20_000 + distance * 40).min(CLOCK_HZ / 3);
+        self.drive_at = self.ready_at(now) + (20_000 + distance * 40).min(CLOCK_HZ / 3);
     }
 
     /// The drive's next event. `None` when it waits for a sector.
@@ -421,8 +542,22 @@ impl Cdrom {
         let later = |s: &mut Self, delay: u64, kind: u8, resp: Vec<u8>| {
             s.second = Some((now + delay, kind, resp));
         };
+        // Commands that need a disc fail without one (the lid open).
+        let needs_disc = matches!(
+            cmd,
+            0x03 | 0x06 | 0x07 | 0x11 | 0x13 | 0x14 | 0x15 | 0x16 | 0x1A | 0x1B | 0x1E
+        );
+        if needs_disc && disc.is_none() {
+            return self.raise(5, vec![stat | 1, NOT_READY], None);
+        }
         match cmd {
-            0x01 => ack(self, vec![stat]),
+            0x01 => {
+                let r = ack(self, vec![stat]);
+                if self.lid == Lid::Closed && disc.is_some() {
+                    self.lid_bit = false;
+                }
+                r
+            }
             0x02 => {
                 let lba =
                     disc::lba_of_msf(from_bcd(param(0)), from_bcd(param(1)), from_bcd(param(2)));
@@ -454,9 +589,6 @@ impl Cdrom {
                 ack(self, vec![stat])
             }
             0x06 | 0x1B => {
-                if disc.is_none() {
-                    return self.raise(5, vec![stat | 1, 0x80], None);
-                }
                 let r = ack(self, vec![stat]);
                 if self.setloc.is_some() || self.drive != Drive::Reading {
                     self.start_seek(now, After::Read);
@@ -464,9 +596,10 @@ impl Cdrom {
                 r
             }
             0x07 => {
-                self.motor = true;
+                self.motor |= self.spin_up.is_none();
                 let r = ack(self, vec![stat]);
-                later(self, 50_000, 2, vec![self.stat()]);
+                let delay = self.ready_at(now) - now + 50_000;
+                later(self, delay, 2, vec![self.stat() | 2]);
                 r
             }
             0x08 => {
@@ -497,10 +630,14 @@ impl Cdrom {
             0x0A => {
                 self.mode = 0x20;
                 self.drive = Drive::Idle;
-                self.motor = true;
+                self.motor = disc.is_some() && self.spin_up.is_none();
                 self.muted = false;
                 let r = ack(self, vec![stat]);
-                later(self, 80_000, 2, vec![self.stat()]);
+                if disc.is_some() {
+                    later(self, 80_000, 2, vec![self.stat()]);
+                } else {
+                    later(self, 80_000, 5, vec![self.stat() | 1, LID_OPENED]);
+                }
                 r
             }
             0x0F => ack(self, vec![stat, self.mode, 0, self.filter.0, self.filter.1]),
@@ -516,7 +653,7 @@ impl Cdrom {
                     _ => self.pos,
                 };
                 let Some(d) = disc.as_ref() else {
-                    return ack(self, vec![1, 1, 0, 0, 0, 0, 2, 0]);
+                    return false;
                 };
                 let p = d.info.position(pos);
                 let ((rm, rs, rf), (am, asec, af)) = (p.relative, p.absolute);
@@ -569,25 +706,24 @@ impl Cdrom {
             },
             0x1A => {
                 let r = ack(self, vec![stat]);
-                match disc.as_ref() {
-                    Some(d) => {
-                        let mut resp = vec![0x02, 0x00, 0x20, 0x00];
-                        resp.extend(
-                            d.info
-                                .licence
-                                .bytes()
-                                .chain(std::iter::repeat(b' '))
-                                .take(4),
-                        );
-                        later(self, 30_000, 2, resp);
-                    }
-                    None => later(self, 30_000, 5, vec![0x08, 0x40, 0, 0, 0, 0, 0, 0]),
+                if let Some(d) = disc.as_ref() {
+                    let mut resp = vec![0x02, 0x00, 0x20, 0x00];
+                    resp.extend(
+                        d.info
+                            .licence
+                            .bytes()
+                            .chain(std::iter::repeat(b' '))
+                            .take(4),
+                    );
+                    let delay = self.ready_at(now) - now + 30_000;
+                    later(self, delay, 2, resp);
                 }
                 r
             }
             0x1E => {
                 let r = ack(self, vec![stat]);
-                later(self, CLOCK_HZ / 2, 2, vec![self.stat()]);
+                let delay = self.ready_at(now) - now + CLOCK_HZ / 2;
+                later(self, delay, 2, vec![self.stat()]);
                 r
             }
             _ => self.raise(5, vec![stat | 1, 0x40], None),
@@ -721,6 +857,128 @@ impl Cdrom {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disc::{DiscInfo, Track};
+
+    fn two_discs() -> Discs {
+        let info = DiscInfo {
+            tracks: vec![Track {
+                number: 1,
+                audio: false,
+                pregap: 0,
+                start: 0,
+            }],
+            sectors: 100,
+            files: vec![],
+            licence: "SCEE".into(),
+        };
+        Discs::new(vec![info.clone(), info], &[])
+    }
+
+    /// Run the controller to `clock`, acknowledging every interrupt, and
+    /// return their types and responses.
+    fn answers(
+        cd: &mut Cdrom,
+        clock: u64,
+        disc: &mut Option<Disc>,
+        discs: &Discs,
+    ) -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        let take = |cd: &mut Cdrom, out: &mut Vec<(u8, Vec<u8>)>| {
+            while cd.irq_flags & 7 != 0 {
+                out.push((cd.irq_flags & 7, cd.response.drain(..).collect()));
+                cd.index = 1;
+                cd.write(0, 3, 0x1F);
+            }
+        };
+        take(cd, &mut out);
+        let mut now = 0;
+        while now < clock {
+            now = cd.next_event().min(clock);
+            cd.run(now, disc, discs);
+            take(cd, &mut out);
+        }
+        out
+    }
+
+    /// Send command `cmd` at `at` and return the interrupts up to `until`.
+    fn ask(
+        cd: &mut Cdrom,
+        at: u64,
+        cmd: u8,
+        until: u64,
+        disc: &mut Option<Disc>,
+        discs: &Discs,
+    ) -> Vec<(u8, Vec<u8>)> {
+        cd.index = 0;
+        cd.write(at, 1, cmd);
+        answers(cd, until, disc, discs)
+    }
+
+    #[test]
+    fn changing_discs() {
+        let discs = two_discs();
+        let (d, ds) = (&mut discs.disc(0), &discs);
+        let mut cd = Cdrom::new();
+        cd.irq_enable = 0x1F;
+        // Opening the lid stops the disc, with an error.
+        cd.insert(1000, Some(1), d, ds);
+        assert!(d.is_none());
+        let got = answers(&mut cd, 2000, d, ds);
+        assert_eq!(got, vec![(5, vec![0x11, LID_OPENED])]);
+        // While it is open, the status shows it and reads fail.
+        assert_eq!(
+            ask(&mut cd, 2000, 0x01, 100_000, d, ds),
+            vec![(3, vec![0x10])]
+        );
+        let got = ask(&mut cd, 100_000, 0x06, 200_000, d, ds);
+        assert_eq!(got, vec![(5, vec![0x11, NOT_READY])]);
+        let closed = 1000 + SWAP_TIME;
+        assert_eq!(
+            cd.lid,
+            Lid::Swapping {
+                at: closed,
+                disc: 1
+            }
+        );
+        // It closes on the new disc, which spins up; the lid bit stays
+        // until a status is asked for.
+        answers(&mut cd, closed, d, ds);
+        assert_eq!(d.as_ref().map(|d| d.number), Some(1));
+        assert_eq!(
+            ask(&mut cd, closed, 0x01, closed + 100_000, d, ds),
+            vec![(3, vec![0x10])]
+        );
+        let at = closed + 100_000;
+        assert_eq!(
+            ask(&mut cd, at, 0x01, at + 100_000, d, ds),
+            vec![(3, vec![0x00])]
+        );
+        // The ID waits for the disc to spin up.
+        let at = closed + 200_000;
+        let got = ask(&mut cd, at, 0x1A, closed + SPIN_UP, d, ds);
+        assert_eq!(got, vec![(3, vec![0x00])]);
+        let at = closed + SPIN_UP + 60_000;
+        let got = answers(&mut cd, at, d, ds);
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(
+            ask(&mut cd, at, 0x01, at + 100_000, d, ds),
+            vec![(3, vec![0x02])]
+        );
+    }
+
+    #[test]
+    fn lid_left_open() {
+        let discs = two_discs();
+        let mut disc = discs.disc(0);
+        let mut cd = Cdrom::new();
+        cd.insert(1000, None, &mut disc, &discs);
+        assert_eq!(cd.lid, Lid::Open);
+        assert_eq!(cd.next_event(), u64::MAX);
+        // Putting a disc in closes it at once.
+        cd.insert(5000, Some(0), &mut disc, &discs);
+        assert_eq!(cd.lid, Lid::Closed);
+        assert_eq!(disc.as_ref().map(|d| d.number), Some(0));
+    }
 
     #[test]
     fn xa_shift_makes_quieter() {

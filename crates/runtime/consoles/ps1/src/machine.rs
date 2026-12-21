@@ -7,8 +7,8 @@
 //! Both the interpreter and compiled code reach memory through here, and
 //! charge the same cycles for it.
 
-use crate::cdrom::Cdrom;
-use crate::disc::Disc;
+use crate::cdrom::{Cdrom, Lid};
+use crate::disc::{Disc, Discs};
 use crate::gpu::{Gpu, video};
 use crate::gte::Gte;
 use crate::mdec::Mdec;
@@ -122,7 +122,10 @@ pub struct Machine {
     pub mdec: Mdec,
     pub sio: Sio,
     pub gte: Gte,
+    /// The disc in the drive: none with the lid open.
     pub disc: Option<Disc>,
+    /// Every disc of the game.
+    pub discs: Discs,
     memctrl: [u32; 9],
     ram_size: u32,
     cache_control: u32,
@@ -137,13 +140,13 @@ pub struct Machine {
 }
 
 impl Machine {
-    /// A console of the disc's region: PAL for a European disc, NTSC
-    /// otherwise.
-    pub fn new(bios: Vec<u8>, disc: Option<Disc>) -> Machine {
+    /// A console of the game's region (PAL for a European disc, NTSC
+    /// otherwise), with disc `first` in the drive.
+    pub fn new(bios: Vec<u8>, discs: Discs, first: usize) -> Machine {
         let mut b = bios;
         b.resize(BIOS_SIZE, 0);
-        let timing = match &disc {
-            Some(d) if d.info.is_pal() => video::PAL,
+        let timing = match discs.infos.first() {
+            Some(d) if d.is_pal() => video::PAL,
             _ => video::NTSC,
         };
         Machine {
@@ -162,7 +165,8 @@ impl Machine {
             mdec: Mdec::new(),
             sio: Sio::new(),
             gte: Gte::default(),
-            disc,
+            disc: discs.disc(first),
+            discs,
             memctrl: [0; 9],
             ram_size: 0,
             cache_control: 0,
@@ -195,7 +199,7 @@ impl Machine {
         self.timers.dot_div = self.gpu.dot_div();
         let t = self.timers.run(c);
         self.raise(t);
-        if self.cdrom.run(c, &mut self.disc) {
+        if self.cdrom.run(c, &mut self.disc, &self.discs) {
             self.raise(irq::CDROM);
         }
         if self.spu.run(c, &mut self.cdrom.audio) {
@@ -233,6 +237,29 @@ impl Machine {
     /// The drive waits for a sector the host has not supplied.
     pub fn media_wait(&self) -> bool {
         self.cdrom.waiting
+    }
+
+    /// Change discs now: put disc `n` in (opening the lid first if it is
+    /// closed), or open the lid and leave it open (`None`).
+    pub fn insert(&mut self, n: Option<usize>) {
+        self.sync();
+        if self
+            .cdrom
+            .insert(self.clock, n, &mut self.disc, &self.discs)
+        {
+            self.raise(irq::CDROM);
+        }
+        self.replan = true;
+    }
+
+    /// The disc in the drive, or that it is closing on; `None` with the
+    /// lid left open.
+    pub fn inserted(&self) -> Option<usize> {
+        match self.cdrom.lid {
+            Lid::Closed => self.disc.as_ref().map(|d| d.number),
+            Lid::Open => None,
+            Lid::Swapping { disc, .. } => Some(disc),
+        }
     }
 
     // ---- Memory ----

@@ -5,8 +5,9 @@ sidebar:
   order: 4
 ---
 
-NTSC and PAL, with discs as bin/cue. The console is the disc's region:
-a European disc runs on a PAL console, at 50 frames a second.
+NTSC and PAL, with discs as bin/cue, and games on several discs. The
+console is the disc's region: a European disc runs on a PAL console, at 50
+frames a second.
 
 The module runs on the console's own BIOS, which it embeds. The disc stays
 outside the module: the host supplies its sectors as the game reads them,
@@ -22,12 +23,19 @@ Implemented: cue sheets with raw 2352-byte tracks (`MODE1/2352`,
 The drive reports a position in a pregap as the next track's index 0, as
 the subchannel does: Tomb Raider seeks into one to start its music.
 
+A game on several discs is one module, which starts with the first disc
+in. Changing discs opens the lid for 2.5 seconds, then closes it on the
+next disc, which spins up for a second, as DuckStation does: Metal Gear
+Solid checks for its next disc only once the lid has been open a while.
+Opening the lid stops the drive with an error, the status shows it open
+until the game asks with it closed, and commands that need a disc fail
+while it is open. The lid can also be left open.
+
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
 | `PREGAP` and `POSTGAP` lines; indexes after `INDEX 01` | Not done yet. Cue sheets with gaps not in their files are refused |
-| Disc swap and open lid | Not done yet. One disc is fixed at boot, so multi-disc games can't go past disc 1 |
 | Japanese discs on a US BIOS | The drive reports the disc's region from its licence text, so a US BIOS such as SCPH-1001 refuses them. A Japanese BIOS should work; untested |
 | Sub-channel data (LibCrypt) | Not done yet. European games protected by it (from 1998 on) fail its checks |
 | Reading sectors without pausing | While the host reads sectors, a frame pauses part way. Emulated timing is unaffected, but play can stutter |

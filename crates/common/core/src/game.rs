@@ -20,16 +20,17 @@ pub struct GameInfo {
     pub audio: AudioInfo,
     pub ports: Vec<PortInfo>,
     pub saves: Vec<SaveInfo>,
-    /// The disc the host supplies, for consoles whose games are on one.
+    /// The discs the host supplies, for consoles whose games are on them.
     pub media: Option<MediaInfo>,
 }
 
-/// A disc the host supplies sector by sector: the files that make up its
-/// image, in order. Sector `n` is at byte `n * sector_size` of them, end to end.
+/// The discs the host supplies sector by sector: for each, the files that
+/// make up its image, in order. A disc's sector `n` is at byte
+/// `n * sector_size` of its files, end to end.
 #[derive(Debug)]
 pub struct MediaInfo {
     pub sector_size: u32,
-    pub files: Vec<(String, u64)>,
+    pub discs: Vec<Vec<(String, u64)>>,
 }
 
 #[derive(Debug)]
@@ -129,12 +130,10 @@ impl GameInfo {
                 "media",
                 match &self.media {
                     None => Value::Null,
-                    Some(m) => Value::object([
-                        ("sector_size", m.sector_size.into()),
-                        (
-                            "files",
+                    Some(m) => {
+                        let files = |files: &[(String, u64)]| {
                             Value::Array(
-                                m.files
+                                files
                                     .iter()
                                     .map(|(name, size)| {
                                         Value::object([
@@ -143,9 +142,23 @@ impl GameInfo {
                                         ])
                                     })
                                     .collect(),
+                            )
+                        };
+                        Value::object([
+                            ("sector_size", m.sector_size.into()),
+                            // The first disc's, for hosts from before `discs`.
+                            ("files", files(m.discs.first().map_or(&[], |d| d))),
+                            (
+                                "discs",
+                                Value::Array(
+                                    m.discs
+                                        .iter()
+                                        .map(|d| Value::object([("files", files(d))]))
+                                        .collect(),
+                                ),
                             ),
-                        ),
-                    ]),
+                        ])
+                    }
                 },
             ),
         ])
@@ -165,8 +178,17 @@ pub trait GameCore {
     fn media_wanted(&self) -> Option<(u32, u32)> {
         None
     }
-    /// The host supplies whole sectors from `first`.
+    /// The host supplies whole sectors from `first`, of the disc in the
+    /// drive ([`GameCore::media_disc`]).
     fn media_supply(&mut self, _first: u32, _data: &[u8]) {}
+    /// The disc in the drive, or that the drive is closing on, numbered
+    /// from 0 as in [`MediaInfo::discs`]; `None` with the lid left open.
+    fn media_disc(&self) -> Option<u32> {
+        None
+    }
+    /// Change discs: put disc `disc` in, opening the lid first if it is
+    /// closed, or open the lid and leave it open (`None`).
+    fn media_insert(&mut self, _disc: Option<u32>) {}
     /// RGBA8888 pixels of the last frame, with its width and height.
     fn video(&self) -> (&[u8], u32, u32);
     /// Interleaved samples produced by the last frame.

@@ -10,8 +10,9 @@ use std::collections::HashSet;
 /// Most RAM snapshots kept from one recording.
 const IMAGES: usize = 48;
 
-fn start(rom: &[u8]) -> Result<Ps1, String> {
-    let mut ps1 = hoist_ps1::core::boot(rom)?;
+/// Power on with disc `first` in.
+fn start(rom: &[u8], first: usize) -> Result<Ps1, String> {
+    let mut ps1 = hoist_ps1::core::boot_disc(rom, first)?;
     ps1.trace = Some(HashSet::new());
     ps1.code_log = Some(CodeLog {
         limit: IMAGES,
@@ -38,16 +39,23 @@ fn images(ps1: &mut Ps1) -> Vec<RamImage> {
 }
 
 pub fn record(rom: &[u8], recording: &Recording) -> Result<Trace, String> {
-    let mut ps1 = start(rom)?;
+    let mut ps1 = start(rom, 0)?;
     if let Some(save) = &recording.save {
         let card = &mut ps1.machine.sio.card;
         let n = card.len().min(save.len());
         card[..n].copy_from_slice(&save[..n]);
     }
     let mut replay = recording.replay();
+    let mut media = recording.replay_media();
     let mut stopped = None;
     for f in 0..recording.frames {
         ps1.machine.sio.buttons = replay(f) as u16;
+        for &(_, disc) in media(f) {
+            let n = disc.map(|n| n as usize);
+            if n.is_none_or(|n| n < ps1.machine.discs.infos.len()) {
+                ps1.machine.insert(n);
+            }
+        }
         match ps1.run_frame() {
             Ok(Progress::Frame) => {}
             Ok(Progress::Media) => unreachable!("a build reads the disc image itself"),
@@ -71,14 +79,16 @@ pub fn record(rom: &[u8], recording: &Recording) -> Result<Trace, String> {
 /// callbacks, and its hooks in the kernel), which then run in every play.
 const AFTER_ENTRY: u32 = 600;
 
-/// Power on with no buttons pressed until the game's boot program has
-/// run a while (or `limit` frames): what every play starts with.
+/// Power on with disc `disc` in and no buttons pressed, until the disc's
+/// boot program (at `entry`) has run a while (or `limit` frames): what
+/// every play from that disc starts with.
 pub fn boot(
     rom: &[u8],
+    disc: usize,
     entry: Option<u32>,
     limit: u32,
 ) -> Result<(Vec<RamImage>, HashSet<hoist_core::Loc>), String> {
-    let mut ps1 = start(rom)?;
+    let mut ps1 = start(rom, disc)?;
     let mut after = None;
     for f in 0..limit {
         if let Err(e) = ps1.run_frame() {

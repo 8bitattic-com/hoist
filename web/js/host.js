@@ -9,22 +9,31 @@ const SPEEDS = [1, 2, 4, 8, 16, Infinity];
 const speedLabel = (s) => (s === Infinity ? "Max" : `${s}x`);
 const sliderSpeed = () => SPEEDS[+$("speed").value];
 
+// The files of disc `n` (from 0), as the player is asked for them.
+const discFiles = (media, n) => mediaDiscs(media)[n].map((f) => f.name).join(", ");
+
 // One running module.
 class Session {
-  static start(game, disc) {
+  static start(game, discs) {
     const audio = new AudioOut(game.info.audio.sample_rate, game.info.audio.channels);
-    return new Session(game, audio, disc);
+    return new Session(game, audio, discs);
   }
 
-  constructor(game, audio, disc) {
+  constructor(game, audio, discs) {
     const { info } = game;
     this.game = game;
     this.audio = audio;
-    // The game's disc, if it has one; while sectors are read, `loading`
-    // holds the read and the frame waits (`midFrame`) to carry on.
-    this.disc = disc;
+    // The game's discs, if it has any: each a Disc once its files are open,
+    // or null. While sectors are read, `loading` holds the read and the
+    // frame waits (`midFrame`) to carry on; it waits too for the files of a
+    // disc put in before they are open (`discOpened` ends the wait).
+    this.discs = discs;
     this.loading = null;
+    this.discOpened = null;
     this.midFrame = false;
+    // A disc change the player asked for, made before the next frame.
+    this.pendingMedia = undefined;
+    this.showDiscs();
     this.saves = new Saves(game);
     this.saves.restore();
     game.init();
@@ -126,7 +135,8 @@ class Session {
     if (this.midFrame) {
       done = this.game.resume();
     } else {
-      const input = { buttons: this.controls.mask(), axes: this.controls.axes() };
+      const input = { buttons: this.controls.mask(), axes: this.controls.axes(), media: this.pendingMedia };
+      this.pendingMedia = undefined;
       this.recording.push(input);
       done = this.game.runFrame(input);
     }
@@ -168,11 +178,23 @@ class Session {
   waited(done) {
     let supplied = -1;
     while (!done) {
+      const n = this.game.mediaDisc();
+      const disc = this.discs?.[n];
+      if (!disc) {
+        // A disc whose files are not open yet: wait for them.
+        this.midFrame = true;
+        this.loading = new Promise((resolve) => { this.discOpened = resolve; }).then(() => {
+          this.loading = null;
+        });
+        $("discButton").hidden = false;
+        showStatus(`Open disc ${n + 1}'s files to carry on: ${discFiles(this.game.info.media, n)}.`);
+        return false;
+      }
       const { first } = this.game.mediaWanted();
-      const chunk = first === supplied ? null : this.disc.take(first);
+      const chunk = first === supplied ? null : disc.take(first);
       if (!chunk) {
         this.midFrame = true;
-        this.loading = this.disc.ready(first).then(() => {
+        this.loading = disc.ready(first).then(() => {
           this.loading = null;
         }, (err) => {
           this.running = false;
@@ -202,11 +224,53 @@ class Session {
     this.ctx.putImageData(image, 0, 0);
   }
 
+  // Lists the game's discs to put in, when it has several, showing which
+  // is in.
+  showDiscs() {
+    const discs = this.discs ?? [];
+    $("discPick").hidden = discs.length < 2;
+    if (discs.length < 2) return;
+    const select = $("discSelect");
+    if (select.options.length !== discs.length + 1) {
+      select.replaceChildren(...discs.map((_, i) => new Option(`Disc ${i + 1}`, i)), new Option("Lid open", -1));
+    }
+    select.value = this.pendingMedia ?? this.game.mediaDisc();
+  }
+
+  // Puts disc `n` in (from 0), or opens the lid (-1), before the next
+  // frame. The module opens the lid a while first, as a player would.
+  changeDisc(n) {
+    if (n >= 0 && !this.discs[n]) {
+      showStatus(`Open disc ${n + 1}'s files first: ${discFiles(this.game.info.media, n)}.`);
+      $("discButton").hidden = false;
+    } else if (this.replay) {
+      showStatus("Change discs once the replay is done.");
+    } else {
+      this.pendingMedia = n;
+    }
+    this.showDiscs();
+  }
+
+  // The player opened more disc files: keeps the discs they make up.
+  addDiscFiles(files) {
+    const opened = Disc.open(this.game.info.media, files);
+    const added = opened.flatMap((disc, i) => (disc && !this.discs[i] ? [i] : []));
+    if (!added.length) {
+      showStatus("Those are not the files of a disc that isn't open yet.");
+      return;
+    }
+    for (const i of added) this.discs[i] = opened[i];
+    showStatus(`Opened ${added.map((i) => `disc ${i + 1}`).join(", ")}.`);
+    this.discOpened?.();
+    this.discOpened = null;
+  }
+
   // Once a second: show progress, store changed saves and note misses.
   report(now, speed) {
     if (!this.replay && !this.paused) {
       showStatus(`Running at ${this.frames} fps${speed === 1 ? "" : ` (${speedLabel(speed)})`}.`);
     }
+    this.showDiscs();
     this.frames = 0;
     this.reportAt = now;
     this.saves.persist();
@@ -345,6 +409,7 @@ picked("file", async (file) => {
   session = null;
   waitingForDisc = null;
   $("discButton").hidden = true;
+  $("discPick").hidden = true;
   showStatus(`Loading ${file.name}…`);
   try {
     const game = await GameModule.load(await file.arrayBuffer());
@@ -352,7 +417,10 @@ picked("file", async (file) => {
     if (media) {
       waitingForDisc = game;
       $("discButton").hidden = false;
-      showStatus(`${game.info.title} is on a disc: open its files (${media.files.map((f) => f.name).join(", ")}).`);
+      const count = mediaDiscs(media).length;
+      const which = count > 1 ? `${count} discs: open the first's files (${discFiles(media, 0)}), and the others' if you have them`
+        : `a disc: open its files (${discFiles(media, 0)})`;
+      showStatus(`${game.info.title} is on ${which}.`);
       return;
     }
     session = Session.start(game, null);
@@ -365,16 +433,23 @@ $("disc").addEventListener("change", (e) => {
   // Copied first: clearing the input empties its live FileList.
   const files = [...e.target.files];
   e.target.value = "";
-  const game = waitingForDisc;
-  if (!game || !files.length) return;
-  try {
-    const disc = new Disc(game.info.media, files);
-    waitingForDisc = null;
-    session = Session.start(game, disc);
-  } catch (err) {
-    showStatus(`Cannot use those files: ${err.message}.`);
+  if (!files.length) return;
+  if (session?.discs) {
+    session.addDiscFiles(files);
+    return;
   }
+  const game = waitingForDisc;
+  if (!game) return;
+  const discs = Disc.open(game.info.media, files);
+  if (!discs[0]) {
+    showStatus(`Cannot start without the first disc's files: ${discFiles(game.info.media, 0)}.`);
+    return;
+  }
+  waitingForDisc = null;
+  session = Session.start(game, discs);
 });
+
+$("discSelect").addEventListener("change", (e) => session?.changeDisc(+e.target.value));
 
 picked("replay", (file) => {
   if (session) session.openReplay(file);

@@ -1,12 +1,12 @@
-//! The disc: its table of contents, where its sectors come from, and the
-//! boot pack a module embeds.
+//! The discs: their tables of contents, where their sectors come from, and
+//! the boot pack a module embeds.
 //!
 //! A disc is too big to embed in a module, so the host supplies its
 //! sectors as the game asks for them ([`Sectors::Host`]). A build reads them
-//! from the image itself ([`Sectors::Image`]). The image is every track's
-//! file in order, as raw 2352-byte sectors, so a sector's number (its LBA)
-//! is its offset in the image over 2352, and LBA 0 is the disc's
-//! `00:02:00`.
+//! from the image itself ([`Sectors::Image`]). A disc's image is every
+//! track's file in order, as raw 2352-byte sectors, so a sector's number
+//! (its LBA) is its offset in the image over 2352, and LBA 0 is the disc's
+//! `00:02:00`. A game on several discs has every disc's image end to end.
 
 use hoist_util::json::{self, Value};
 use std::collections::{HashMap, VecDeque};
@@ -191,8 +191,8 @@ pub const fn from_bcd(x: u8) -> u8 {
 
 /// Where the disc's sectors come from.
 pub enum Sectors {
-    /// The whole image, in memory (a build).
-    Image(Arc<[u8]>),
+    /// Every disc's image, in memory (a build), and where this disc's starts.
+    Image(Arc<[u8]>, usize),
     /// The host, sector by sector (a module).
     Host(HostSectors),
 }
@@ -207,8 +207,49 @@ pub struct HostSectors {
 
 /// The disc in the drive.
 pub struct Disc {
+    /// Which of the game's discs it is, from 0.
+    pub number: usize,
     pub info: DiscInfo,
     pub sectors: Sectors,
+}
+
+/// Every disc of the game, to put in the drive.
+#[derive(Default)]
+pub struct Discs {
+    pub infos: Vec<DiscInfo>,
+    /// Every disc's image, end to end (a build), or none (the host
+    /// supplies sectors).
+    image: Option<Arc<[u8]>>,
+}
+
+impl Discs {
+    /// The discs of a pack, with what followed it: their images, or nothing.
+    pub fn new(infos: Vec<DiscInfo>, data: &[u8]) -> Discs {
+        let image = (!data.is_empty()).then(|| Arc::from(data));
+        Discs { infos, image }
+    }
+
+    /// Disc `n`, with nothing of it read yet.
+    pub fn disc(&self, n: usize) -> Option<Disc> {
+        let info = self.infos.get(n)?.clone();
+        let sectors = match &self.image {
+            Some(data) => Sectors::Image(data.clone(), image_start(&self.infos, n)),
+            None => Sectors::Host(HostSectors::default()),
+        };
+        Some(Disc {
+            number: n,
+            info,
+            sectors,
+        })
+    }
+}
+
+/// Where disc `n`'s image starts in every disc's, end to end.
+pub fn image_start(infos: &[DiscInfo], n: usize) -> usize {
+    infos[..n.min(infos.len())]
+        .iter()
+        .map(|d| d.sectors as usize * SECTOR)
+        .sum()
 }
 
 static BLANK: [u8; SECTOR] = [0; SECTOR];
@@ -221,8 +262,8 @@ impl Disc {
             return Some(&BLANK);
         }
         match &mut self.sectors {
-            Sectors::Image(data) => {
-                let at = lba as usize * SECTOR;
+            Sectors::Image(data, start) => {
+                let at = *start + lba as usize * SECTOR;
                 Some(data.get(at..at + SECTOR).unwrap_or(&BLANK))
             }
             Sectors::Host(h) => {
@@ -258,36 +299,43 @@ impl Disc {
     pub fn wanted(&self) -> Option<(u32, u32)> {
         match &self.sectors {
             Sectors::Host(h) => h.wanted,
-            Sectors::Image(_) => None,
+            Sectors::Image(..) => None,
         }
     }
 }
 
 /// What a module embeds in place of a ROM: the BIOS, and what it knows of
-/// the disc. A build's image is the same with the disc's sectors after.
+/// the game's discs. A build's image is the same with every disc's sectors
+/// after, end to end.
 pub struct BootPack {
     pub bios: Vec<u8>,
-    pub disc: DiscInfo,
+    pub discs: Vec<DiscInfo>,
 }
 
 const MAGIC: &[u8] = b"hoist-ps1-boot\n";
 
 impl BootPack {
-    /// The pack, followed by `data` (the disc's sectors, or nothing).
-    pub fn write(&self, data: &[u8]) -> Vec<u8> {
-        let meta = self.disc.to_json().to_string();
-        let mut out =
-            Vec::with_capacity(MAGIC.len() + 8 + meta.len() + self.bios.len() + data.len());
+    /// The pack, followed by `data` (each disc's sectors in turn, or nothing).
+    pub fn write(&self, data: &[&[u8]]) -> Vec<u8> {
+        let meta = Value::object([(
+            "discs",
+            Value::Array(self.discs.iter().map(DiscInfo::to_json).collect()),
+        )])
+        .to_string();
+        let size: usize = data.iter().map(|d| d.len()).sum();
+        let mut out = Vec::with_capacity(MAGIC.len() + 8 + meta.len() + self.bios.len() + size);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&(meta.len() as u32).to_le_bytes());
         out.extend_from_slice(meta.as_bytes());
         out.extend_from_slice(&(self.bios.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.bios);
-        out.extend_from_slice(data);
+        for d in data {
+            out.extend_from_slice(d);
+        }
         out
     }
 
-    /// Read a pack. Returns it and what follows (the disc's sectors, if any).
+    /// Read a pack. Returns it and what follows (the discs' sectors, if any).
     pub fn read(bytes: &[u8]) -> Result<(BootPack, &[u8]), String> {
         let rest = bytes
             .strip_prefix(MAGIC)
@@ -299,10 +347,19 @@ impl BootPack {
         let bad = || "damaged PlayStation boot pack".to_string();
         let (n, rest) = take(rest).ok_or_else(bad)?;
         let meta = std::str::from_utf8(rest.get(..n).ok_or_else(bad)?).map_err(|_| bad())?;
-        let disc = DiscInfo::from_json(&json::parse(meta)?).ok_or_else(bad)?;
+        let discs = json::parse(meta)?
+            .get("discs")
+            .and_then(Value::as_array)
+            .and_then(|d| {
+                d.iter()
+                    .map(DiscInfo::from_json)
+                    .collect::<Option<Vec<_>>>()
+            })
+            .filter(|d| !d.is_empty())
+            .ok_or_else(bad)?;
         let (n, rest) = take(&rest[meta.len()..]).ok_or_else(bad)?;
         let bios = rest.get(..n).ok_or_else(bad)?.to_vec();
-        Ok((BootPack { bios, disc }, &rest[n..]))
+        Ok((BootPack { bios, discs }, &rest[n..]))
     }
 
     /// Whether `bytes` start like a pack.
@@ -327,7 +384,7 @@ mod tests {
     fn pack_round_trip() {
         let pack = BootPack {
             bios: vec![1, 2, 3],
-            disc: DiscInfo {
+            discs: vec![DiscInfo {
                 tracks: vec![
                     Track {
                         number: 1,
@@ -348,24 +405,26 @@ mod tests {
                     size: 2000 * SECTOR as u64,
                 }],
                 licence: "SCEA".into(),
-            },
+            }],
         };
-        let bytes = pack.write(&[9, 9]);
+        let bytes = pack.write(&[&[9], &[9]]);
         let (back, rest) = BootPack::read(&bytes).unwrap();
         assert_eq!(back.bios, pack.bios);
-        assert_eq!(back.disc, pack.disc);
+        assert_eq!(back.discs, pack.discs);
         assert_eq!(rest, &[9, 9]);
-        assert_eq!(back.disc.track_at(1500).number, 2);
+        let disc = &back.discs[0];
+        assert_eq!(disc.track_at(1500).number, 2);
         // In track 2's pregap: index 0, counting down to index 1.
-        let p = back.disc.position(925);
+        let p = disc.position(925);
         assert_eq!((p.track, p.index, p.relative), (2, 0, (0, 1, 0)));
-        let p = back.disc.position(1075);
+        let p = disc.position(1075);
         assert_eq!((p.track, p.index, p.relative), (2, 1, (0, 1, 0)));
     }
 
     #[test]
     fn host_supplies_sectors() {
         let mut d = Disc {
+            number: 0,
             info: DiscInfo {
                 tracks: vec![Track {
                     number: 1,
@@ -385,5 +444,32 @@ mod tests {
         assert_eq!(d.wanted(), None);
         assert_eq!(d.sector(6).unwrap()[0], 7);
         assert_eq!(d.sector(500).unwrap()[0], 0);
+    }
+
+    #[test]
+    fn discs_end_to_end() {
+        let info = |sectors| DiscInfo {
+            tracks: vec![Track {
+                number: 1,
+                audio: false,
+                pregap: 0,
+                start: 0,
+            }],
+            sectors,
+            files: vec![],
+            licence: "SCEE".into(),
+        };
+        let mut image = vec![1u8; 2 * SECTOR];
+        image.extend(vec![2u8; 3 * SECTOR]);
+        let discs = Discs::new(vec![info(2), info(3)], &image);
+        let mut second = discs.disc(1).unwrap();
+        assert_eq!(second.number, 1);
+        assert_eq!(second.sector(0).unwrap()[0], 2);
+        assert_eq!(second.sector(2).unwrap()[SECTOR - 1], 2);
+        assert_eq!(second.sector(3).unwrap()[0], 0);
+        assert!(discs.disc(2).is_none());
+        // Without images, the host supplies each disc's sectors.
+        let host = Discs::new(vec![info(2), info(3)], &[]);
+        assert!(host.disc(1).unwrap().sector(0).is_none());
     }
 }

@@ -31,10 +31,12 @@ class GameModule {
 
   reset() { this.w.hoist_reset(); }
 
-  // Runs one frame with port 0's button mask and axis values: true once it
-  // is done, false when the game waits for disc sectors (supply them, then
-  // resume()). Throws if the game stops.
-  runFrame({ buttons, axes }) {
+  // Runs one frame with port 0's button mask and axis values, after
+  // changing discs if `media` says to (a disc's number from 0, or -1 to open
+  // the lid): true once it is done, false when the game waits for disc
+  // sectors (supply them, then resume()). Throws if the game stops.
+  runFrame({ buttons, axes, media }) {
+    if (media !== undefined) this.w.hoist_media_insert?.(media);
     this.w.hoist_input_buttons(0, buttons);
     axes.forEach((v, i) => this.w.hoist_input_axis(0, i, v));
     return this.resume();
@@ -52,7 +54,13 @@ class GameModule {
     return { first: this.w.hoist_media_first(), count: this.w.hoist_media_count() };
   }
 
-  // Hands over whole sectors from `first`.
+  // The disc in the drive, or that it is closing on, from 0; -1 with the
+  // lid open.
+  mediaDisc() {
+    return this.w.hoist_media_disc ? this.w.hoist_media_disc() : 0;
+  }
+
+  // Hands over whole sectors from `first`, of the disc in the drive.
   supplyMedia(first, bytes) {
     const p = this.w.hoist_media_buffer(bytes.length);
     this.bytes(p, bytes.length).set(bytes);

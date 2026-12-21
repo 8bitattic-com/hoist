@@ -22,7 +22,8 @@ usage:
       Identify a ROM and check it against the library.
 
 A PlayStation game is its disc's cue sheet (.cue) and needs the console's
-BIOS (--bios).
+BIOS (--bios). A game on several discs is every disc's cue sheet in
+order, or an .m3u playlist listing them.
 ";
 
 fn main() -> ExitCode {
@@ -60,19 +61,23 @@ fn target_dir() -> PathBuf {
         .unwrap_or_else(|| repo_root().join("target"))
 }
 
-/// Read a ROM, or a game a console reads itself (a disc's cue sheet),
-/// with the firmware (BIOS) at `bios`.
-fn read_rom(path: &str, bios: Option<&str>) -> Result<Rom, String> {
+/// Read a ROM, or a game a console reads itself (a disc's cue sheet, or
+/// several discs'), with the firmware (BIOS) at `bios`.
+fn read_rom(paths: &[String], bios: Option<&str>) -> Result<Rom, String> {
     let firmware = match bios {
         Some(b) => Some(std::fs::read(b).map_err(|e| format!("{b}: {e}"))?),
         None => None,
     };
+    let as_paths: Vec<&Path> = paths.iter().map(Path::new).collect();
     for c in consoles::ALL {
-        if let Some(r) = c.load(Path::new(path), firmware.as_deref()) {
+        if let Some(r) = c.load(&as_paths, firmware.as_deref()) {
             let (bytes, data) = r?;
             return Ok(Rom::with_data(bytes, data));
         }
     }
+    let [path] = paths else {
+        return Err("give one ROM: only a game on several discs is several files".into());
+    };
     Ok(Rom::new(
         std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
     ))
@@ -93,35 +98,46 @@ fn bios_arg(args: &[String]) -> Result<(Option<String>, Vec<String>), String> {
     Ok((bios, rest))
 }
 
-/// The one argument that is not an option: the ROM's path.
-fn rom_arg(rest: impl Iterator<Item = String>) -> Result<String, String> {
-    let mut rom = None;
+/// The arguments that are not options: the ROM's path, or every disc's.
+fn rom_args(rest: impl Iterator<Item = String>) -> Result<Vec<String>, String> {
+    let mut roms = Vec::new();
     for a in rest {
         if a.starts_with('-') {
             return Err(format!("unknown option {a}"));
         }
-        if rom.replace(a).is_some() {
-            return Err("give one ROM".into());
-        }
+        roms.push(a);
     }
-    rom.ok_or_else(|| "missing ROM path".into())
+    if roms.is_empty() {
+        return Err("missing ROM path".into());
+    }
+    Ok(roms)
 }
 
 /// A new library entry's title: the ROM's file name, which for No-Intro
-/// dumps is the game's full name. Header titles are short internal names
-/// (`ZELDA NAYRU`) and stay in the entry's notes.
+/// dumps is the game's full name, without a `(Disc 1)` tag. Header titles
+/// are short internal names (`ZELDA NAYRU`) and stay in the entry's notes.
 fn file_title(path: &str) -> Option<String> {
-    Path::new(path)
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
+    let stem = Path::new(path).file_stem()?.to_string_lossy().into_owned();
+    Some(without_disc_tag(&stem))
+}
+
+/// A name without its `(Disc N)` tag, as one disc of several is named.
+fn without_disc_tag(name: &str) -> String {
+    let Some(at) = name.find(" (Disc ") else {
+        return name.to_string();
+    };
+    match name[at..].find(')') {
+        Some(end) => format!("{}{}", &name[..at], &name[at + end + 1..]),
+        None => name.to_string(),
+    }
 }
 
 fn info(args: &[String]) -> Result<ExitCode, String> {
     let (bios, args) = bios_arg(args)?;
-    let rom_path = rom_arg(args.iter().cloned())?;
-    let rom = read_rom(&rom_path, bios.as_deref())?;
+    let rom_paths = rom_args(args.iter().cloned())?;
+    let rom = read_rom(&rom_paths, bios.as_deref())?;
     let entry = library::find(&rom)?;
-    println!("File      {rom_path}");
+    println!("File      {}", rom_paths.join(", "));
     println!("Size      {} bytes", rom.data_len());
     println!("SHA-1     {}", rom.sha1());
     let Ok(console) = consoles::of(&rom, entry.as_ref()) else {
@@ -158,15 +174,16 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
             _ => rest.push(a.clone()),
         }
     }
-    let rom_path = rom_arg(rest.into_iter())?;
+    let rom_paths = rom_args(rest.into_iter())?;
+    let rom_path = &rom_paths[0];
     let out = out.ok_or("missing -o <out.wasm>")?;
-    let rom = read_rom(&rom_path, bios.as_deref())?;
+    let rom = read_rom(&rom_paths, bios.as_deref())?;
     let found = library::find(&rom)?;
     let console = consoles::of(&rom, found.as_ref())?;
     let entry = match found {
         Some(e) => e,
         None => {
-            let e = library::add(&rom, console, None, file_title(&rom_path))?;
+            let e = library::add(&rom, console, None, file_title(rom_path))?;
             eprintln!("library: added this ROM as {}", e.dir.display());
             e
         }
@@ -191,7 +208,7 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
             std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
             std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?
         }
-        None => std::fs::canonicalize(&rom_path).map_err(|e| format!("{rom_path}: {e}"))?,
+        None => std::fs::canonicalize(rom_path).map_err(|e| format!("{rom_path}: {e}"))?,
     };
     let status =
         std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
@@ -434,11 +451,11 @@ fn add_cmd(args: &[String]) -> Result<ExitCode, String> {
             _ => rest.push(a.clone()),
         }
     }
-    let rom_path = rom_arg(rest.into_iter())?;
-    let rom = read_rom(&rom_path, bios.as_deref())?;
+    let rom_paths = rom_args(rest.into_iter())?;
+    let rom = read_rom(&rom_paths, bios.as_deref())?;
     let existing = library::find(&rom)?;
     let console = consoles::of(&rom, existing.as_ref())?;
-    let entry = library::add(&rom, console, existing, file_title(&rom_path))?;
+    let entry = library::add(&rom, console, existing, file_title(&rom_paths[0]))?;
     eprintln!("library: {} ({})", entry.meta.title, entry.dir.display());
     if let Some(f) = labels_file {
         let new = entry.add_code(&read_code_labels(&f, &rom, console)?, false)?;
@@ -459,4 +476,25 @@ fn read_code_labels(path: &str, rom: &Rom, console: &dyn Console) -> Result<Vec<
         return Err(err(&"labels for another ROM"));
     }
     Ok(f.labels.iter().map(|l| l.loc).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_drop_the_disc() {
+        assert_eq!(
+            file_title("roms/Metal Gear Solid (Europe) (Disc 1).cue").as_deref(),
+            Some("Metal Gear Solid (Europe)")
+        );
+        assert_eq!(
+            file_title("Final Fantasy VII (USA) (Disc 2) (Rev 1).cue").as_deref(),
+            Some("Final Fantasy VII (USA) (Rev 1)")
+        );
+        assert_eq!(
+            file_title("Rayman (USA).cue").as_deref(),
+            Some("Rayman (USA)")
+        );
+    }
 }

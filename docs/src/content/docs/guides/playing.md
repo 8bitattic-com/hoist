@@ -8,6 +8,12 @@ sidebar:
 Open `web/index.html` straight from disk and open a module (for a
 PlayStation game, then the disc's `.bin` files). Saves stay in the browser.
 
+For a game on several discs, open the first disc's files, and the others'
+at the same time or later. *Disc*, beside the speed, changes discs at any
+time: the lid opens for a few seconds, then closes on the disc picked, as
+a player would swap them. Recordings keep the changes, so replays and
+builds follow them.
+
 ## Controls
 
 | Key | Game Boy / NES | Super NES | PlayStation |

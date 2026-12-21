@@ -1,10 +1,52 @@
-//! Reading a disc image for a build: a cue sheet and its bin files, the
-//! ISO 9660 file system on the data track, and what it says about the game
-//! (its boot program, its licence region).
+//! Reading a disc image for a build: a cue sheet and its bin files (or
+//! several, for a game on several discs), the ISO 9660 file system on the
+//! data track, and what it says about the game (its boot program, its
+//! licence region).
 
 use hoist_ps1::cpu::Exe;
 use hoist_ps1::disc::{DiscInfo, MediaFile, SECTOR, Track};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Whether `path` has the extension `ext`, in any case.
+fn has_extension(path: &Path, ext: &str) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+/// The cue sheets of a game: `paths` themselves, or the ones an `.m3u`
+/// playlist lists, in order. `None` unless they are cue sheets or one
+/// playlist.
+pub fn cue_sheets(paths: &[&Path]) -> Option<Result<Vec<PathBuf>, String>> {
+    if let [m3u] = paths
+        && has_extension(m3u, "m3u")
+    {
+        return Some(read_m3u(m3u));
+    }
+    if paths.is_empty() || !paths.iter().all(|p| has_extension(p, "cue")) {
+        return None;
+    }
+    Some(Ok(paths.iter().map(|p| p.to_path_buf()).collect()))
+}
+
+/// The cue sheets an `.m3u` playlist lists, relative to it.
+fn read_m3u(path: &Path) -> Result<Vec<PathBuf>, String> {
+    let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let text = std::fs::read_to_string(path).map_err(|e| err(&e))?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let cues: Vec<PathBuf> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| dir.join(l))
+        .collect();
+    if cues.is_empty() {
+        return Err(err(&"lists no discs"));
+    }
+    if let Some(c) = cues.iter().find(|c| !has_extension(c, "cue")) {
+        return Err(err(&format!("{}: not a cue sheet", c.display())));
+    }
+    Ok(cues)
+}
 
 /// A disc's table of contents and the files making up its image, from a cue sheet.
 pub fn read_cue(path: &Path) -> Result<(DiscInfo, Vec<u8>), String> {
