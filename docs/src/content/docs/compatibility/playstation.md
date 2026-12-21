@@ -13,12 +13,6 @@ outside the module: the host supplies its sectors as the game reads them,
 16 at a time, and the module keeps the last 1024. See
 [Building a game](../guides/building.md#playstation).
 
-The library holds four games: Crash Bandicoot, Rayman and Tomb Raider play,
-with their videos and music, and compiled code matches the interpreter frame
-for frame; Spyro the Dragon hasn't been judged (see
-[games](./games/playstation.md)). Crash Team Racing, not in the library,
-stops on a black screen before its first video.
-
 Each section below lists what is implemented, then what isn't and why.
 
 ## Discs

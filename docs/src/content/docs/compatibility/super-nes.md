@@ -6,10 +6,8 @@ sidebar:
 ---
 
 Runs LoROM, HiROM and ExHiROM cartridges without coprocessors, NTSC and
-PAL. The region comes from the cartridge header.
-
-The library holds two games: A Link to the Past (LoROM) and Super Bomberman
-3 (HiROM, PAL). No ExHiROM game has been tested.
+PAL. The region comes from the cartridge header. No ExHiROM game has been
+tested.
 
 Each section below lists what is implemented, then what isn't and why.
 

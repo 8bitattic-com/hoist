@@ -10,11 +10,6 @@ Game Boy Color, the rest as on a Game Boy; there is no choice of model.
 There is no boot ROM: a game starts at its entry point with the registers
 the boot ROM leaves.
 
-The library holds seven colour games (Link's Awakening DX, Metal Gear Solid,
-Oracle of Ages, Pokémon Crystal, Pokémon Pinball, Pokémon Yellow, Super
-Mario Bros. Deluxe) and one Game Boy game (Tetris). Metal Gear Solid and
-Tetris have no disassembly labels: their code comes from discovery and play.
-
 Each section below lists what is implemented, then what isn't and why.
 
 ## Cartridges

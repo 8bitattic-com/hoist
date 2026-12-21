@@ -7,10 +7,6 @@ sidebar:
 
 Runs NTSC games on NROM, UxROM, MMC1 and MMC3 boards.
 
-The library holds five games: Super Mario Bros. (NROM), Castlevania
-(UxROM), The Legend of Zelda (MMC1), Super Mario Bros. 3 and Kirby's
-Adventure (both MMC3).
-
 Each section below lists what is implemented, then what isn't and why.
 
 ## Cartridges
