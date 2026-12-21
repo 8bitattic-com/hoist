@@ -24,6 +24,7 @@ members = [
     "crates/build/consoles/nes",
     "crates/build/consoles/snes",
     "crates/build/consoles/ps1",
+    "crates/build/consoles/n64",
     "crates/build/cli",
 ]
 
@@ -51,10 +52,12 @@ hoist-gb = { path = "crates/runtime/consoles/gb" }
 hoist-nes = { path = "crates/runtime/consoles/nes" }
 hoist-snes = { path = "crates/runtime/consoles/snes" }
 hoist-ps1 = { path = "crates/runtime/consoles/ps1" }
+hoist-n64 = { path = "crates/runtime/consoles/n64" }
 hoist-gb-build = { path = "crates/build/consoles/gb" }
 hoist-nes-build = { path = "crates/build/consoles/nes" }
 hoist-snes-build = { path = "crates/build/consoles/snes" }
 hoist-ps1-build = { path = "crates/build/consoles/ps1" }
+hoist-n64-build = { path = "crates/build/consoles/n64" }
 
 [profile.release]
 opt-level = 3

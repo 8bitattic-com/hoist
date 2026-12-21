@@ -56,6 +56,7 @@ dependencies = [
  "hoist-core",
  "hoist-discovery",
  "hoist-gb-build",
+ "hoist-n64-build",
  "hoist-nes-build",
  "hoist-ps1-build",
  "hoist-snes-build",
@@ -175,6 +176,7 @@ version = "0.1.0"
 dependencies = [
  "hoist-core",
  "hoist-gb",
+ "hoist-n64",
  "hoist-nes",
  "hoist-ps1",
  "hoist-snes",
@@ -190,6 +192,19 @@ dependencies = [
  "hoist-isa-rsp",
  "hoist-isa-vr4300",
  "png",
+]
+
+[[package]]
+name = "hoist-n64-build"
+version = "0.1.0"
+dependencies = [
+ "hoist-codegen",
+ "hoist-core",
+ "hoist-discovery",
+ "hoist-ir",
+ "hoist-isa-vr4300",
+ "hoist-n64",
+ "hoist-toolchain",
 ]
 
 [[package]]

@@ -8,6 +8,8 @@ const KEYS = {
   KeyX: "a", KeyZ: "b", KeyS: "x", KeyA: "y", KeyQ: "l", KeyW: "r", Digit1: "l2", Digit2: "r2",
   Digit3: "l3", Digit4: "r3", KeyM: "analog",
   Enter: "start", Backspace: "select", ShiftRight: "select",
+  // A Nintendo 64's Z and C buttons.
+  KeyD: "z", KeyI: "c_up", KeyK: "c_down", KeyJ: "c_left", KeyL: "c_right",
 };
 // Standard gamepad mapping (https://w3c.github.io/gamepad/#remapping).
 const PAD = { 0: "a", 1: "b", 8: "select", 9: "start", 12: "up", 13: "down", 14: "left", 15: "right" };
@@ -17,6 +19,10 @@ const PAD = { 0: "a", 1: "b", 8: "select", 9: "start", 12: "up", 13: "down", 14:
 const PAD_FOUR = {
   ...PAD, 0: "b", 1: "a", 2: "y", 3: "x", 4: "l", 5: "r", 6: "l2", 7: "r2", 10: "l3", 11: "r3", 16: "analog",
 };
+// For a Nintendo 64 controller: A at the bottom and B on the left, the
+// other two face buttons C-down and C-left, the triggers Z. The right
+// stick is the four C buttons (in `mask`).
+const PAD_N64 = { ...PAD, 0: "a", 2: "b", 1: "c_down", 3: "c_left", 4: "l", 5: "r", 6: "z", 7: "z" };
 
 // Where each axis a module may declare comes from, by its name: a gamepad
 // axis, a key for each direction (moving the axis `keyed` of the way), and
@@ -40,7 +46,7 @@ class Controls {
   constructor(port, number = 0, ports = 1) {
     this.buttons = port?.buttons ?? [];
     this.axisNames = port?.axes ?? [];
-    this.pad = this.buttons.includes("x") ? PAD_FOUR : PAD;
+    this.pad = this.buttons.includes("x") ? PAD_FOUR : this.buttons.includes("c_up") ? PAD_N64 : PAD;
     this.number = number;
     this.ports = ports;
     this.keys = 0;
@@ -99,6 +105,13 @@ class Controls {
     let m = this.keys;
     for (const pad of this.gamepads()) {
       for (const [i, name] of Object.entries(this.pad)) if (pad.buttons[i]?.pressed) m |= this.bit(name);
+      if (this.pad === PAD_N64) {
+        const [, , cx = 0, cy = 0] = pad.axes;
+        if (cx < -0.5) m |= this.bit("c_left");
+        if (cx > 0.5) m |= this.bit("c_right");
+        if (cy < -0.5) m |= this.bit("c_up");
+        if (cy > 0.5) m |= this.bit("c_down");
+      }
       if (!this.stickPad) continue;
       const [x = 0, y = 0] = pad.axes;
       if (x < -0.5) m |= this.bit("left");

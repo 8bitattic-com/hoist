@@ -135,17 +135,23 @@ impl GameCore for N64Core {
     }
 }
 
-/// The Nintendo 64 runtime, as a game module starts it. Compiled code
-/// comes with the console's build; until then everything is interpreted.
+/// A compiled program's entry point: run from `pc`, returning where it
+/// stopped. A program that returns `pc` itself has no code there, and the
+/// interpreter takes over.
+pub type Program = fn(pc: u32) -> u32;
+
+/// The Nintendo 64 runtime, as a game module starts it. Its "ROM" is the
+/// image in the console's byte order. Nothing is compiled yet, so the
+/// program goes unused and the interpreter runs the game.
 pub struct N64Runtime;
 
 impl Runtime for N64Runtime {
-    type Program = ();
+    type Program = Program;
 
     fn create(
         rom: &'static [u8],
         title: Option<String>,
-        _program: Option<()>,
+        _program: Option<Program>,
     ) -> Result<Box<dyn GameCore>, String> {
         Ok(Box::new(N64Core::new(rom, title)?))
     }

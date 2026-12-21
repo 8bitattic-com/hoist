@@ -21,7 +21,7 @@ may use runtime crates, never the other way round.
 | `crates/build/discovery` | Generic code discovery and play traces |
 | `crates/build/codegen` | Generic code generator: IR to Rust, laid out as region functions |
 | `crates/build/toolchain` | The build pipeline: the `Console` trait each console implements, and build planning |
-| `crates/build/consoles/{gb,nes,snes,ps1}` | Each console's part of the build: discovery, replaying recordings, code generation and its `Console` |
+| `crates/build/consoles/{gb,nes,snes,ps1,n64}` | Each console's part of the build: discovery, replaying recordings, code generation and its `Console` |
 | `crates/build/cli` | The `hoist` command, the game library and its labels format, and the list of supported consoles |
 | `library/` | The game library. No ROM data |
 | `web/` | Test host page, opened from disk (development only) |

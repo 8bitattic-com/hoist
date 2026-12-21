@@ -1,0 +1,11 @@
+# hoist-labels 1
+# platform n64
+title Legend of Zelda, The - Ocarina of Time (USA) (Rev 2)
+game sha1=41b3bdc48d98c48529219919015a1af22f5057c2 size=33554432
+note Title: THE LEGEND OF ZELDA
+note Game code: CZLE
+note Version: 2
+note Region: NTSC
+note Entry: 0x80000400
+note Boot chip: 6105
+note Size: 32 MiB

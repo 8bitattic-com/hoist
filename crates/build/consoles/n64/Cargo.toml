@@ -1,0 +1,16 @@
+[package]
+name = "hoist-n64-build"
+description = "Nintendo 64: the console's part of the build (reading ROMs, replaying recordings, code generation)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hoist-core.workspace = true
+hoist-n64.workspace = true
+hoist-ir.workspace = true
+hoist-isa-vr4300.workspace = true
+hoist-discovery.workspace = true
+hoist-codegen.workspace = true
+hoist-toolchain.workspace = true

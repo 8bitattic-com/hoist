@@ -15,6 +15,8 @@ use std::cell::RefCell;
 // Only the generated program names the console runtimes.
 #[cfg(feature = "gb")]
 use hoist_gb as _;
+#[cfg(feature = "n64")]
+use hoist_n64 as _;
 #[cfg(feature = "nes")]
 use hoist_nes as _;
 #[cfg(feature = "ps1")]

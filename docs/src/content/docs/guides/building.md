@@ -49,3 +49,15 @@ cargo run --release -p hoist-cli -- build --bios SCPH-7502.BIN -o out/game.wasm 
 
 The build boots each disc, and its library entry is named without the
 `(Disc 1)` tag. In the test host, *Disc* changes discs while the game runs.
+
+## Nintendo 64
+
+A Nintendo 64 game is built from its ROM in any byte order (`.z64`,
+`.v64` or `.n64`):
+
+```sh
+cargo run --release -p hoist-cli -- build -o out/game.wasm game.z64
+```
+
+The module holds the ROM in the console's own order. Nothing is compiled
+yet, so the game runs on the interpreter.

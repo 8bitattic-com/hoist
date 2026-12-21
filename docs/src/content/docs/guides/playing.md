@@ -16,20 +16,22 @@ builds follow them.
 
 ## Controls
 
-| Key | Game Boy / NES | Super NES | PlayStation |
-| --- | --- | --- | --- |
-| Arrows | D-pad | D-pad | D-pad |
-| X | A | A | circle |
-| Z | B | B | cross |
-| Enter | Start | Start | Start |
-| Backspace, Right Shift | Select | Select | Select |
-| S | | X | triangle |
-| A | | Y | square |
-| Q | | L | L1 |
-| W | | R | R1 |
-| 1, 2 | | | L2, R2 |
-| 3, 4 | | | L3, R3 |
-| M | | | Analog |
+| Key | Game Boy / NES | Super NES | PlayStation | Nintendo 64 |
+| --- | --- | --- | --- | --- |
+| Arrows | D-pad | D-pad | D-pad | Stick and d-pad |
+| X | A | A | circle | A |
+| Z | B | B | cross | B |
+| Enter | Start | Start | Start | Start |
+| Backspace, Right Shift | Select | Select | Select | |
+| S | | X | triangle | |
+| A | | Y | square | |
+| Q | | L | L1 | L |
+| W | | R | R1 | R |
+| D | | | | Z |
+| I, J, K, L | | | right stick | C buttons |
+| 1, 2 | | | L2, R2 | |
+| 3, 4 | | | L3, R3 | |
+| M | | | Analog | |
 
 A gamepad works too. On consoles with two controller ports, a second
 gamepad plays player 2.
@@ -41,6 +43,10 @@ games switch it themselves. In analog mode the gamepad's sticks are the
 DualShock's, the arrows move the left stick as well as the d-pad, and I,
 J, K and L move the right stick. Its motors shake the gamepad, if the
 browser can.
+
+On a Nintendo 64, a gamepad's A and B are the bottom and left face
+buttons, the other two are C-down and C-left, the triggers are Z, and the
+right stick is the four C buttons.
 
 Games on a cartridge with a tilt sensor (Kirby Tilt 'n' Tumble) are tilted
 with I, J, K and L (halfway), a gamepad's right stick, or by tilting a

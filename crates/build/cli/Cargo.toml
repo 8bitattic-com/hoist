@@ -18,4 +18,5 @@ hoist-gb-build.workspace = true
 hoist-nes-build.workspace = true
 hoist-snes-build.workspace = true
 hoist-ps1-build.workspace = true
+hoist-n64-build.workspace = true
 hoist-util.workspace = true

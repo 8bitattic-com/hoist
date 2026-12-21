@@ -5,7 +5,7 @@ game modules. The game's own code is translated to WASM and runs directly,
 not inside a CPU emulator. The module carries a runtime for the console's
 hardware, and every module, for every console, exposes the same `hoist_*`
 interface. It runs Game Boy, Game Boy Color, NES, Super NES and PlayStation
-games.
+games, and is starting on the Nintendo 64.
 
 **ROMs, built modules and recordings never go in this repository** (they
 contain or derive from the game). `.gitignore` excludes them.

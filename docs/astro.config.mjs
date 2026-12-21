@@ -46,6 +46,7 @@ export default defineConfig({
 								'compatibility/nes',
 								'compatibility/super-nes',
 								'compatibility/playstation',
+								'compatibility/nintendo-64',
 							],
 						},
 						{ label: 'Games', items: [{ autogenerate: { directory: 'compatibility/games' } }] },

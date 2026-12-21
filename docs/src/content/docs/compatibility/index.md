@@ -13,6 +13,7 @@ sidebar:
 | [NES](./nes.md) | 6502 | NROM, UxROM, MMC1 and MMC3; compiled code matches the interpreter on most games tested | [0 of 5](./games/nes.md) |
 | [Super NES](./super-nes.md) | 65816, SPC700 | LoROM and HiROM without coprocessors; code run from RAM is interpreted | [0 of 2](./games/super-nes.md) |
 | [PlayStation](./playstation.md) | R3000 | Plays games with full-motion video and CD and XA audio; compiled code matches the interpreter | [0 of 7](./games/playstation.md) |
+| [Nintendo 64](./nintendo-64.md) | VR4300, RSP | Runs games' graphics and audio microcode and draws in software; nothing compiled yet, so too slow to play | [0 of 1](./games/nintendo-64.md) |
 
 </div>
 
