@@ -106,7 +106,7 @@ fn licence(data: &[u8]) -> Result<String, String> {
     if text.contains("Amer") {
         Ok("SCEA".into())
     } else if text.contains("Euro") {
-        Err("this is a PAL (European) disc: only NTSC discs are supported".into())
+        Ok("SCEE".into())
     } else {
         Ok("SCEI".into())
     }

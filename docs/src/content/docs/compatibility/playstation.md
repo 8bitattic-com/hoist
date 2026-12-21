@@ -5,8 +5,8 @@ sidebar:
   order: 4
 ---
 
-NTSC only, with discs as bin/cue. PAL discs are refused, and only NTSC
-timing exists.
+NTSC and PAL, with discs as bin/cue. The console is the disc's region:
+a European disc runs on a PAL console, at 50 frames a second.
 
 The module runs on the console's own BIOS, which it embeds. The disc stays
 outside the module: the host supplies its sectors as the game reads them,
@@ -29,7 +29,7 @@ Not implemented:
 | `PREGAP` and `POSTGAP` lines; indexes after `INDEX 01` | Not done yet. Cue sheets with gaps not in their files are refused |
 | Disc swap and open lid | Not done yet. One disc is fixed at boot, so multi-disc games can't go past disc 1 |
 | Japanese discs on a US BIOS | The drive reports the disc's region from its licence text, so a US BIOS such as SCPH-1001 refuses them. A Japanese BIOS should work; untested |
-| Sub-channel data (LibCrypt) | A PAL concern, out of scope |
+| Sub-channel data (LibCrypt) | Not done yet. European games protected by it (from 1998 on) fail its checks |
 | Reading sectors without pausing | While the host reads sectors, a frame pauses part way. Emulated timing is unaffected, but play can stutter |
 
 ## CPU
@@ -82,6 +82,7 @@ Not implemented:
 | The texture cache and its clear command | Not done yet |
 | A bit-exact rasteriser | There can be 1-pixel seams and small differences in edges, texture coordinates and shading |
 | Skipping lines while drawing to the display in interlace; alternating 262 and 263 line frames | Not done yet |
+| Switching between NTSC and PAL timing | The timing is the console's region. A game setting the other video mode shows the mode in the status register, but keeps the console's timing |
 
 ## Full-motion video
 
@@ -89,13 +90,15 @@ Implemented: the whole MDEC decoder, with all its commands, run-length
 decoding, the IDCT, the hardware's colour conversion and every output
 depth. It decodes a macroblock at a time as input arrives, and holds one
 decoded macroblock until it is read, so players that drain it slice by
-slice pace against it. Tomb Raider's and Rayman's intro videos play.
+slice pace against it. A macroblock takes 448 cycles per 8x8 block to
+decode, as games that read a picture while the next is decoded over it
+expect (Porsche Challenge's menu video tears without it). Tomb Raider's
+and Rayman's intro videos play.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Decoding taking time | Not done yet. A macroblock is ready as soon as its input is, so a player never waits for the MDEC |
 | The input FIFO filling | Not done yet. It takes any amount of input, so channel 0 never waits |
 
 ## Sound
@@ -146,7 +149,8 @@ Not implemented:
 ## Controllers and memory cards
 
 Implemented: one digital controller in port 1 and one 128 KiB memory card
-in slot 1, which starts formatted.
+in slot 1, which starts formatted. /ACK is a short pulse after each byte,
+as on hardware: the kernel's controller code waits for it to end.
 
 Not implemented:
 

@@ -57,11 +57,16 @@ pub struct DiscInfo {
     pub sectors: u32,
     pub files: Vec<MediaFile>,
     /// Which region's console the disc is licensed for, as the drive reports
-    /// it: `SCEA` (America) or `SCEI` (Japan). Only NTSC discs are supported.
+    /// it: `SCEA` (America), `SCEE` (Europe) or `SCEI` (Japan).
     pub licence: String,
 }
 
 impl DiscInfo {
+    /// A European disc, for a PAL console.
+    pub fn is_pal(&self) -> bool {
+        self.licence == "SCEE"
+    }
+
     /// The track holding `lba`. A track's pregap is its own.
     pub fn track_at(&self, lba: u32) -> &Track {
         self.tracks

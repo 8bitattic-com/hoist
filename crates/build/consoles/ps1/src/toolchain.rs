@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 /// Frames the console runs from power-on, at most, to boot the game.
 const BOOT_FRAMES: u32 = 3000;
 
-/// PlayStation (NTSC).
+/// PlayStation.
 pub struct Ps1Console;
 
 /// What booting shows, once per image (it is the same every time).

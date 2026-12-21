@@ -9,7 +9,7 @@
 
 use crate::cdrom::Cdrom;
 use crate::disc::Disc;
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, video};
 use crate::gte::Gte;
 use crate::mdec::Mdec;
 use crate::sio::Sio;
@@ -137,9 +137,15 @@ pub struct Machine {
 }
 
 impl Machine {
+    /// A console of the disc's region: PAL for a European disc, NTSC
+    /// otherwise.
     pub fn new(bios: Vec<u8>, disc: Option<Disc>) -> Machine {
         let mut b = bios;
         b.resize(BIOS_SIZE, 0);
+        let timing = match &disc {
+            Some(d) if d.info.is_pal() => video::PAL,
+            _ => video::NTSC,
+        };
         Machine {
             clock: 0,
             ram: vec![0; RAM_SIZE],
@@ -149,8 +155,8 @@ impl Machine {
             i_stat: 0,
             i_mask: 0,
             dma: Dma::default(),
-            timers: Timers::new(),
-            gpu: Gpu::new(),
+            timers: Timers::new(timing),
+            gpu: Gpu::new(timing),
             cdrom: Cdrom::new(),
             spu: Spu::new(),
             mdec: Mdec::new(),
@@ -198,6 +204,15 @@ impl Machine {
         if self.sio.run(c) {
             self.raise(irq::SIO);
         }
+        if self.mdec_waiting().is_some_and(|at| c >= at) {
+            self.mdec_dma();
+        }
+    }
+
+    /// When the macroblock DMA channel 1 waits for is decoded, if it waits.
+    fn mdec_waiting(&self) -> Option<u64> {
+        let on = self.dma.chcr[1] & (1 << 24) != 0 && self.dma.dpcr & (8 << 4) != 0;
+        on.then(|| self.mdec.out_pending()).flatten()
     }
 
     /// The next clock at which a device needs a look.
@@ -208,6 +223,11 @@ impl Machine {
             .min(self.cdrom.next_event())
             .min(self.spu.next_event())
             .min(self.sio.next_event())
+            .min(
+                self.mdec_waiting()
+                    .filter(|&at| at > self.clock)
+                    .unwrap_or(u64::MAX),
+            )
     }
 
     /// The drive waits for a sector the host has not supplied.
@@ -376,11 +396,11 @@ impl Machine {
             0x1F80_1810 => self.gpu.read(),
             0x1F80_1814 => self.gpu.status(self.clock),
             0x1F80_1820 => {
-                let v = self.mdec.read();
+                let v = self.mdec.read(self.clock);
                 self.mdec_dma();
                 v
             }
-            0x1F80_1824 => self.mdec.status(),
+            0x1F80_1824 => self.mdec.status(self.clock),
             0x1F80_1C00..=0x1F80_1FFF => {
                 self.spu.read(p) as u32 | (self.spu.read(p + 2) as u32) << 16
             }
@@ -408,7 +428,7 @@ impl Machine {
             }
             0x1F80_1814 => self.gpu.gp1(v),
             0x1F80_1820 => {
-                self.mdec.write(v);
+                self.mdec.write(self.clock, v);
                 self.mdec_dma();
             }
             0x1F80_1824 => {
@@ -497,7 +517,7 @@ impl Machine {
         if from_ram {
             let w = self.ram_word(addr);
             match ch {
-                0 => self.mdec.write(w),
+                0 => self.mdec.write(self.clock, w),
                 2 => self.gp0(w),
                 4 => {
                     self.spu.write_ram(w as u16);
@@ -507,7 +527,7 @@ impl Machine {
             }
         } else {
             let w = match ch {
-                1 => self.mdec.read(),
+                1 => self.mdec.read(self.clock),
                 2 => self.gpu.read(),
                 3 => self.cdrom.read_data_word(),
                 4 => self.spu.read_ram() as u32 | (self.spu.read_ram() as u32) << 16,
@@ -582,7 +602,7 @@ impl Machine {
         if ch == 0 {
             self.mdec.dma_in_request()
         } else {
-            self.mdec.dma_out_request()
+            self.mdec.dma_out_request(self.clock)
         }
     }
 

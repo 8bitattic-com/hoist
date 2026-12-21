@@ -64,12 +64,16 @@ impl GameCore for Ps1Core {
         let disc = self.ps1.machine.disc.as_ref().map(|d| &d.info);
         GameInfo {
             console: "ps1",
-            model: "ntsc",
+            model: if self.ps1.machine.gpu.timing == video::PAL {
+                "pal"
+            } else {
+                "ntsc"
+            },
             title: self.title.clone(),
             video: VideoInfo {
                 width: w,
                 height: h,
-                fps: video::fps(),
+                fps: self.ps1.machine.gpu.timing.fps(),
             },
             audio: AudioInfo {
                 sample_rate: SAMPLE_RATE,

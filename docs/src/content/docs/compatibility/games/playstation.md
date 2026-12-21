@@ -14,8 +14,10 @@ support is on the [console page](../playstation.md).
 | Game | State | Checked |
 | --- | --- | --- |
 | Crash Bandicoot | ▶️ | 2026-12-20 |
+| Crash Team Racing | ❓ | |
+| Porsche Challenge (Europe) | ❓ | |
 | Rayman | ▶️ | 2026-12-20 |
-| Spyro the Dragon | ❓ | |
+| Spyro the Dragon | ▶️ | 2026-12-21 |
 | Tomb Raider | ▶️ | 2026-12-20 |
 
 </div>

@@ -31,7 +31,8 @@ with no arguments lists the commands.
 ## PlayStation
 
 A PlayStation game is built from its disc's cue sheet, with the console's
-BIOS (an NTSC one, such as SCPH-1001):
+BIOS: one of the disc's region, such as SCPH-1001 (America) or SCPH-7502
+(Europe):
 
 ```sh
 cargo run --release -p hoist-cli -- build --bios SCPH1001.BIN -o out/game.wasm game.cue

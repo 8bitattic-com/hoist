@@ -1,6 +1,6 @@
 //! The PlayStation runtime every PS1 module embeds. The console's part of
-//! the build is `hoist-ps1-build`. Only NTSC consoles and discs are
-//! supported.
+//! the build is `hoist-ps1-build`. The console is NTSC or PAL, by the
+//! disc's region.
 //!
 //! - [`disc`]: the disc: its table of contents, where its sectors come
 //!   from (the host, or an image), and the boot pack a module embeds (the

@@ -2,9 +2,9 @@
 //! DCT coefficients) into pixels, for full-motion video.
 //!
 //! The output FIFO holds one macroblock, as on hardware: the next is decoded
-//! once the last is drained, so a game's feed and drain loops (and DMA
-//! channel 1, which waits for data) pace against it. The time a macroblock
-//! takes to decode is not modelled, and the input FIFO never fills.
+//! once the last is drained, and is ready [`BLOCK_CYCLES`] per block later.
+//! A game's feed and drain loops, and DMA channel 1, which waits for data,
+//! pace against it. The input FIFO never fills.
 
 const ZIGZAG: [usize; 64] = [
     0, 1, 5, 6, 14, 15, 27, 28, 2, 4, 7, 13, 16, 26, 29, 42, 3, 8, 12, 17, 25, 30, 41, 43, 9, 11,
@@ -14,6 +14,12 @@ const ZIGZAG: [usize; 64] = [
 
 /// End of a block's codes, and padding between blocks.
 const END: u16 = 0xFE00;
+
+/// Cycles the MDEC takes to decode an 8x8 block: a colour macroblock has
+/// six. Some games read a frame's picture while the MDEC is still writing
+/// the next over it, and count on the old one being there (Porsche
+/// Challenge's menu video).
+pub const BLOCK_CYCLES: u64 = 448;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Command {
@@ -42,6 +48,8 @@ pub struct Mdec {
     /// The decoded macroblock, and how much of it has been read.
     output: Vec<u32>,
     out_pos: usize,
+    /// The clock at which the output's macroblock is decoded.
+    pub ready_at: u64,
     luma_q: [u8; 64],
     chroma_q: [u8; 64],
     /// The IDCT scale table, each entry divided by 8.
@@ -77,6 +85,7 @@ impl Mdec {
             table: Vec::new(),
             output: Vec::new(),
             out_pos: 0,
+            ready_at: 0,
             luma_q: [0; 64],
             chroma_q: [0; 64],
             scale: [0; 64],
@@ -97,9 +106,19 @@ impl Mdec {
         self.out_pos >= self.output.len()
     }
 
-    pub fn status(&self) -> u32 {
+    /// Whether a decoded macroblock is waiting to be read at `clock`.
+    fn output_ready(&self, clock: u64) -> bool {
+        !self.output_empty() && clock >= self.ready_at
+    }
+
+    /// When the macroblock waiting for DMA channel 1 is ready, if one is.
+    pub fn out_pending(&self) -> Option<u64> {
+        (self.enable_out && !self.output_empty()).then_some(self.ready_at)
+    }
+
+    pub fn status(&self, clock: u64) -> u32 {
         let mut s = 0;
-        if self.output_empty() {
+        if !self.output_ready(clock) {
             s |= 1 << 31;
         }
         if self.command != Command::Idle {
@@ -108,13 +127,13 @@ impl Mdec {
         if self.dma_in_request() {
             s |= 1 << 28;
         }
-        if self.dma_out_request() {
+        if self.dma_out_request(clock) {
             s |= 1 << 27;
         }
         // Bits 25-28 of the last command word.
         s |= ((self.last >> 25) & 0xF) << 23;
-        // The current block: Cr, ready for the next macroblock. An instant
-        // decode never shows the others.
+        // The current block: Cr, ready for the next macroblock. The others
+        // are not shown while one decodes.
         s |= 4 << 16;
         // Parameter words remaining, less one: FFFFh once none are; commands
         // without parameters show their low bits.
@@ -147,27 +166,28 @@ impl Mdec {
     }
 
     /// DMA channel 1 wants to receive: decoded data is waiting.
-    pub fn dma_out_request(&self) -> bool {
-        self.enable_out && !self.output_empty()
+    pub fn dma_out_request(&self, clock: u64) -> bool {
+        self.enable_out && self.output_ready(clock)
     }
 
-    /// Read a word of output.
-    pub fn read(&mut self) -> u32 {
+    /// Read a word of output. A read before the macroblock is decoded gets
+    /// it anyway: games wait for it by the status register or DMA.
+    pub fn read(&mut self, clock: u64) -> u32 {
         let Some(&w) = self.output.get(self.out_pos) else {
             return 0;
         };
         self.out_pos += 1;
-        // Decode the next macroblock now, so a status poll sees it.
+        // Start the next macroblock now, so a status poll sees it.
         if self.output_empty() {
-            self.try_decode();
+            self.try_decode(clock.max(self.ready_at));
         }
         w
     }
 
     /// Write a command or parameter word.
-    pub fn write(&mut self, v: u32) {
+    pub fn write(&mut self, clock: u64, v: u32) {
         if self.remaining > 0 {
-            self.parameter(v);
+            self.parameter(clock, v);
             return;
         }
         self.last = v;
@@ -198,12 +218,12 @@ impl Mdec {
         }
     }
 
-    fn parameter(&mut self, v: u32) {
+    fn parameter(&mut self, clock: u64, v: u32) {
         self.remaining -= 1;
         match self.command {
             Command::Decode => {
                 self.input.extend([v as u16, (v >> 16) as u16]);
-                self.try_decode();
+                self.try_decode(clock);
                 // A decode stays busy until its last macroblock is out.
                 return;
             }
@@ -230,14 +250,17 @@ impl Mdec {
         self.command = Command::Idle;
     }
 
-    /// Decode the next macroblock if the output has been drained and a whole
-    /// one has arrived; end the decode once its input is used up.
-    fn try_decode(&mut self) {
+    /// Decode the next macroblock, starting at `clock`, if the output has
+    /// been drained and a whole one has arrived; end the decode once its
+    /// input is used up.
+    fn try_decode(&mut self, clock: u64) {
         if self.command != Command::Decode || !self.output_empty() {
             return;
         }
         if let Some(blocks) = self.macroblock() {
             self.emit(&blocks);
+            let blocks = if self.colour() { 6 } else { 1 };
+            self.ready_at = clock + blocks * BLOCK_CYCLES;
         }
         if self.remaining == 0 {
             let at = self.in_pos;
@@ -415,6 +438,9 @@ impl Mdec {
 mod tests {
     use super::*;
 
+    /// A clock by which any decode is done.
+    const LATER: u64 = 1 << 40;
+
     /// The standard IDCT scale table, natural order.
     const SCALE: [u16; 64] = [
         0x5a82, 0x5a82, 0x5a82, 0x5a82, 0x5a82, 0x5a82, 0x5a82, 0x5a82, 0x7d8a, 0x6a6d, 0x471c,
@@ -428,13 +454,13 @@ mod tests {
     /// An MDEC with the scale table and flat quant tables.
     fn mdec(q: u8) -> Mdec {
         let mut m = Mdec::new();
-        m.write(3 << 29);
+        m.write(0, 3 << 29);
         for p in SCALE.chunks(2) {
-            m.write(p[0] as u32 | (p[1] as u32) << 16);
+            m.write(0, p[0] as u32 | (p[1] as u32) << 16);
         }
-        m.write(2 << 29 | 1);
+        m.write(0, 2 << 29 | 1);
         for _ in 0..32 {
-            m.write(u32::from_le_bytes([q; 4]));
+            m.write(0, u32::from_le_bytes([q; 4]));
         }
         m
     }
@@ -445,14 +471,14 @@ mod tests {
         if h.len() % 2 == 1 {
             h.push(END);
         }
-        m.write(1 << 29 | depth << 27 | (h.len() / 2) as u32);
+        m.write(0, 1 << 29 | depth << 27 | (h.len() / 2) as u32);
         for p in h.chunks(2) {
-            m.write(p[0] as u32 | (p[1] as u32) << 16);
+            m.write(0, p[0] as u32 | (p[1] as u32) << 16);
         }
     }
 
     fn drain(m: &mut Mdec, n: usize) -> Vec<u32> {
-        (0..n).map(|_| m.read()).collect()
+        (0..n).map(|_| m.read(0)).collect()
     }
 
     /// A block of just a DC value, quant scale 1.
@@ -466,7 +492,7 @@ mod tests {
         // DC 40 * 16 = 640, which the IDCT makes a flat 80: 208 unsigned.
         decode(&mut m, 1, &dc(40));
         assert!(drain(&mut m, 16).iter().all(|&w| w == 0xD0D0_D0D0));
-        assert_ne!(m.status() & 1 << 31, 0);
+        assert_ne!(m.status(LATER) & 1 << 31, 0);
     }
 
     #[test]
@@ -503,9 +529,9 @@ mod tests {
         drain(&mut m, 16);
         // The next is decoded as the last is drained, and the command ends
         // with its last macroblock.
-        assert_eq!(m.status() & (1 << 31 | 1 << 29), 0);
+        assert_eq!(m.status(LATER) & (1 << 31 | 1 << 29), 0);
         assert!(drain(&mut m, 16).iter().all(|&w| w == 0x9494_9494));
-        assert_eq!(m.status() & (1 << 31 | 1 << 29), 1 << 31);
+        assert_eq!(m.status(LATER) & (1 << 31 | 1 << 29), 1 << 31);
     }
 
     #[test]
@@ -513,22 +539,40 @@ mod tests {
         let mut m = mdec(16);
         m.control(0x6000_0000);
         assert!(m.dma_in_request());
-        assert!(!m.dma_out_request());
+        assert!(!m.dma_out_request(LATER));
         decode(&mut m, 1, &dc(40));
-        assert!(m.dma_out_request());
+        assert!(m.dma_out_request(LATER));
         drain(&mut m, 16);
-        assert!(!m.dma_out_request());
+        assert!(!m.dma_out_request(LATER));
+    }
+
+    #[test]
+    fn decoding_takes_time() {
+        let mut m = mdec(16);
+        m.control(0x6000_0000);
+        let mut h = dc(40).to_vec();
+        h.extend(dc(10));
+        decode(&mut m, 1, &h);
+        // Sent at clock 0: one block, so ready a block's time later.
+        assert_eq!(m.out_pending(), Some(BLOCK_CYCLES));
+        assert!(!m.dma_out_request(BLOCK_CYCLES - 1));
+        assert_ne!(m.status(BLOCK_CYCLES - 1) & 1 << 31, 0);
+        assert!(m.dma_out_request(BLOCK_CYCLES));
+        // Drained later, the next takes its time from then.
+        let at = 5000;
+        (0..16).for_each(|_| _ = m.read(at));
+        assert_eq!(m.out_pending(), Some(at + BLOCK_CYCLES));
     }
 
     #[test]
     fn status_after_commands_and_reset() {
         let mut m = mdec(16);
         // A finished command leaves FFFFh: no parameters remaining.
-        assert_eq!(m.status() & 0xFFFF, 0xFFFF);
-        m.write(0x1E00_0000 | 0x1234);
-        assert_eq!(m.status() & 0x0780_FFFF, 0x0780_1234);
+        assert_eq!(m.status(LATER) & 0xFFFF, 0xFFFF);
+        m.write(0, 0x1E00_0000 | 0x1234);
+        assert_eq!(m.status(LATER) & 0x0780_FFFF, 0x0780_1234);
         decode(&mut m, 3, &[1 << 10 | 40, END, 1 << 10]);
         m.control(1 << 31);
-        assert_eq!(m.status(), 0x8004_0000);
+        assert_eq!(m.status(LATER), 0x8004_0000);
     }
 }

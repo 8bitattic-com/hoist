@@ -2,7 +2,7 @@
 //! worked out from the clock when it is read, and the next time one can
 //! interrupt is known in advance, so nothing runs between.
 
-use crate::gpu::video;
+use crate::gpu::video::{self, Timing};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Source {
@@ -23,18 +23,21 @@ struct Timer {
     fired: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Timers {
     t: [Timer; 3],
     /// GPU clocks a dot takes, for timer 0's dot clock.
     pub dot_div: u64,
+    /// The video timing, for timer 1's lines.
+    timing: Timing,
 }
 
 impl Timers {
-    pub fn new() -> Timers {
+    pub fn new(timing: Timing) -> Timers {
         let mut t = Timers {
+            t: Default::default(),
             dot_div: 8,
-            ..Default::default()
+            timing,
         };
         for tm in &mut t.t {
             tm.mode = 1 << 10;
@@ -60,7 +63,7 @@ impl Timers {
             Source::Dot => {
                 clock * video::UNITS_PER_CYCLE / (video::UNITS_PER_GPU_CLOCK * self.dot_div)
             }
-            Source::Hblank => video::line_count(clock),
+            Source::Hblank => self.timing.line_count(clock),
         }
     }
 
@@ -71,7 +74,7 @@ impl Timers {
             Source::System => ticks,
             Source::System8 => ticks * 8,
             Source::Dot => per(video::UNITS_PER_GPU_CLOCK * self.dot_div),
-            Source::Hblank => per(video::LINE_UNITS),
+            Source::Hblank => per(self.timing.line_units()),
         }
     }
 
@@ -217,7 +220,7 @@ mod tests {
 
     #[test]
     fn counts_system_clock_and_interrupts_at_target() {
-        let mut t = Timers::new();
+        let mut t = Timers::new(video::NTSC);
         t.write(0, 0x1F80_1120 + 8, 100);
         // System clock, reset at target, interrupt at target, repeat.
         t.write(0, 0x1F80_1120 + 4, 1 << 3 | 1 << 4 | 1 << 6);
@@ -230,9 +233,12 @@ mod tests {
 
     #[test]
     fn counts_lines() {
-        let mut t = Timers::new();
-        t.write(0, 0x1F80_1110 + 4, 1 << 8);
-        let clock = video::LINE_UNITS * 10 / video::UNITS_PER_CYCLE + 1;
-        assert_eq!(t.read(clock, 0x1F80_1110).0, 10);
+        for timing in [video::NTSC, video::PAL] {
+            let mut t = Timers::new(timing);
+            t.write(0, 0x1F80_1110 + 4, 1 << 8);
+            let clock = timing.clock_of_line(10);
+            assert_eq!(t.read(clock - 1, 0x1F80_1110).0, 9);
+            assert_eq!(t.read(clock, 0x1F80_1110).0, 10);
+        }
     }
 }

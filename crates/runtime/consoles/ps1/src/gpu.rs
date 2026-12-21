@@ -1,34 +1,65 @@
 //! The GPU: draws into 1 MiB of VRAM (1024 x 512 16-bit pixels) and shows
 //! part of it. Drawing is done in software, at the console's own
-//! resolution, as each command arrives. Only NTSC timing is modelled.
+//! resolution, as each command arrives.
 
-/// NTSC video timing. The GPU's clock is the CPU's times 11/7; to count
-/// both in whole numbers, time here is in units of a seventh of a GPU
-/// clock (an eleventh of a CPU cycle).
+/// Video timing. The GPU's clock is the CPU's times 11/7; to count both in
+/// whole numbers, time here is in units of a seventh of a GPU clock (an
+/// eleventh of a CPU cycle).
 pub mod video {
     pub const UNITS_PER_CYCLE: u64 = 11;
     pub const UNITS_PER_GPU_CLOCK: u64 = 7;
-    /// GPU clocks in a line, and lines in a frame.
-    pub const LINE_CLOCKS: u64 = 3413;
-    pub const LINES: u64 = 263;
-    pub const LINE_UNITS: u64 = LINE_CLOCKS * UNITS_PER_GPU_CLOCK;
-    pub const FRAME_UNITS: u64 = LINE_UNITS * LINES;
 
-    /// Lines started since power-on, by `clock`.
-    pub const fn line_count(clock: u64) -> u64 {
-        clock * UNITS_PER_CYCLE / LINE_UNITS
+    /// A console's video timing, NTSC or PAL. It is the console's: the
+    /// video mode a game sets (`GP1(08h)` bit 3) shows in the status
+    /// register but doesn't change it.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct Timing {
+        /// GPU clocks in a line.
+        pub line_clocks: u64,
+        /// Lines in a frame.
+        pub lines: u64,
+        /// Most lines shown.
+        pub visible: u32,
     }
 
-    /// The first clock at which `line` lines have started.
-    pub const fn clock_of_line(line: u64) -> u64 {
-        (line * LINE_UNITS).div_ceil(UNITS_PER_CYCLE)
-    }
+    pub const NTSC: Timing = Timing {
+        line_clocks: 3413,
+        lines: 263,
+        visible: 240,
+    };
 
-    /// Frames per second.
-    pub fn fps() -> f64 {
-        crate::machine::CLOCK_HZ as f64 * UNITS_PER_CYCLE as f64 / FRAME_UNITS as f64
+    /// PAL's GPU clock is a little slower than NTSC's (53.20 against
+    /// 53.22 MHz); the CPU's times 11/7 serves for both.
+    pub const PAL: Timing = Timing {
+        line_clocks: 3406,
+        lines: 314,
+        visible: 288,
+    };
+
+    impl Timing {
+        pub const fn line_units(self) -> u64 {
+            self.line_clocks * UNITS_PER_GPU_CLOCK
+        }
+
+        /// Lines started since power-on, by `clock`.
+        pub const fn line_count(self, clock: u64) -> u64 {
+            clock * UNITS_PER_CYCLE / self.line_units()
+        }
+
+        /// The first clock at which `line` lines have started.
+        pub const fn clock_of_line(self, line: u64) -> u64 {
+            (line * self.line_units()).div_ceil(UNITS_PER_CYCLE)
+        }
+
+        /// Frames per second.
+        pub fn fps(self) -> f64 {
+            crate::machine::CLOCK_HZ as f64 * UNITS_PER_CYCLE as f64
+                / (self.line_units() * self.lines) as f64
+        }
     }
 }
+
+use video::Timing;
 
 pub const VRAM_W: usize = 1024;
 pub const VRAM_H: usize = 512;
@@ -78,6 +109,7 @@ enum Transfer {
 }
 
 pub struct Gpu {
+    pub timing: Timing,
     pub vram: Vec<u16>,
     // Drawing state.
     texpage: u32,
@@ -114,15 +146,10 @@ pub struct Gpu {
     frame_h: u32,
 }
 
-impl Default for Gpu {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Gpu {
-    pub fn new() -> Gpu {
+    pub fn new(timing: Timing) -> Gpu {
         let mut g = Gpu {
+            timing,
             vram: vec![0; VRAM_W * VRAM_H],
             texpage: 0,
             window: 0,
@@ -178,7 +205,7 @@ impl Gpu {
 
     /// The line within the frame at `clock`, and whether it is in vertical blank.
     fn scanline(&self, clock: u64) -> (u64, bool) {
-        let line = video::line_count(clock) % video::LINES;
+        let line = self.timing.line_count(clock) % self.timing.lines;
         let (top, bottom) = self.vblank_lines();
         (line, line < top || line >= bottom)
     }
@@ -186,14 +213,16 @@ impl Gpu {
     /// The visible lines: from the vertical display range.
     fn vblank_lines(&self) -> (u64, u64) {
         let (y1, y2) = self.v_range;
-        let top = (y1 as u64).min(video::LINES - 2);
-        let bottom = (y2 as u64).clamp(top + 1, video::LINES - 1);
+        let lines = self.timing.lines;
+        let top = (y1 as u64).min(lines - 2);
+        let bottom = (y2 as u64).clamp(top + 1, lines - 1);
         (top, bottom)
     }
 
     /// The clock at which frame `n`'s vertical blank starts.
     fn vblank_clock(&self, n: u64) -> u64 {
-        video::clock_of_line(n * video::LINES + self.vblank_lines().1)
+        self.timing
+            .clock_of_line(n * self.timing.lines + self.vblank_lines().1)
     }
 
     /// The next clock at which the GPU needs a look (a vertical blank).
@@ -267,7 +296,7 @@ impl Gpu {
             [256, 320, 512, 640][(self.mode & 3) as usize]
         };
         let (y1, y2) = self.v_range;
-        let lines = y2.saturating_sub(y1).clamp(1, 240);
+        let lines = y2.saturating_sub(y1).clamp(1, self.timing.visible);
         let h = if self.mode & (1 << 5) != 0 && self.mode & (1 << 2) != 0 {
             lines * 2
         } else {
@@ -868,7 +897,7 @@ mod tests {
 
     #[test]
     fn fills_and_draws_a_flat_triangle() {
-        let mut g = Gpu::new();
+        let mut g = Gpu::new(video::NTSC);
         g.gp0(0xE300_0000);
         g.gp0(0xE400_0000 | 1023 | 511 << 10);
         g.gp0(0x0200_00FF);
@@ -886,7 +915,7 @@ mod tests {
 
     #[test]
     fn uploads_and_downloads() {
-        let mut g = Gpu::new();
+        let mut g = Gpu::new(video::NTSC);
         g.gp0(0xA000_0000);
         g.gp0(5 | 6 << 16);
         g.gp0(2 | 1 << 16);
@@ -900,11 +929,16 @@ mod tests {
 
     #[test]
     fn vblank_once_a_frame() {
-        let mut g = Gpu::new();
-        let first = g.next_event();
-        assert!(!g.run(first - 1));
-        assert!(g.run(first));
-        assert!(g.next_event() > first);
-        assert!((video::fps() - 59.29).abs() < 0.01);
+        for timing in [video::NTSC, video::PAL] {
+            let mut g = Gpu::new(timing);
+            let first = g.next_event();
+            assert_eq!(first, timing.clock_of_line(timing.lines + 0x100));
+            assert!(!g.run(first - 1));
+            assert!(g.run(first));
+            let second = timing.clock_of_line(timing.lines * 2 + 0x100);
+            assert_eq!(g.next_event(), second);
+        }
+        assert!((video::NTSC.fps() - 59.29).abs() < 0.01);
+        assert!((video::PAL.fps() - 49.76).abs() < 0.01);
     }
 }

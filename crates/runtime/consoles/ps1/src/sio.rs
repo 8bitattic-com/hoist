@@ -2,8 +2,8 @@
 //! card in slot 1, nothing in slot 2.
 //!
 //! A byte the CPU sends is answered after the time the serial transfer
-//! takes, and a device that wants the next byte pulls /ACK a little later,
-//! which interrupts.
+//! takes, and a device that wants the next byte pulses /ACK low a little
+//! later, which interrupts.
 
 use std::collections::VecDeque;
 
@@ -20,6 +20,9 @@ pub const CARD_SIZE: usize = 128 * 1024;
 
 /// Cycles between a byte's transfer and its /ACK.
 const ACK_DELAY: u64 = 338;
+/// Cycles /ACK stays low: the kernel's pad code waits for it to go high
+/// again (Crash Team Racing hangs if it never does).
+const ACK_PULSE: u64 = 100;
 
 /// Which device a transfer talks to.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,7 +54,8 @@ pub struct Sio {
     pending: Option<(u64, u8, bool)>,
     /// When /ACK interrupts.
     ack_at: Option<u64>,
-    ack_level: bool,
+    /// /ACK is low until this clock.
+    ack_until: Option<u64>,
     irq_flag: bool,
 }
 
@@ -79,7 +83,7 @@ impl Sio {
             card_sum: 0,
             pending: None,
             ack_at: None,
-            ack_level: false,
+            ack_until: None,
             irq_flag: false,
         }
     }
@@ -106,11 +110,14 @@ impl Sio {
             && clock >= at
         {
             self.ack_at = None;
-            self.ack_level = true;
+            self.ack_until = Some(at + ACK_PULSE);
             if self.ctrl & (1 << 12) != 0 && !self.irq_flag {
                 self.irq_flag = true;
                 irq = true;
             }
+        }
+        if self.ack_until.is_some_and(|until| clock >= until) {
+            self.ack_until = None;
         }
         irq
     }
@@ -123,7 +130,7 @@ impl Sio {
                 if !self.rx.is_empty() {
                     s |= 2;
                 }
-                if self.ack_level {
+                if self.ack_until.is_some() {
                     s |= 1 << 7;
                 }
                 if self.irq_flag {
@@ -168,11 +175,11 @@ impl Sio {
     fn end_transfer(&mut self) {
         self.step = 0;
         self.device = Device::None;
-        self.ack_level = false;
+        self.ack_until = None;
     }
 
     fn send(&mut self, clock: u64, byte: u8) {
-        self.ack_level = false;
+        self.ack_until = None;
         let port2 = self.ctrl & (1 << 13) != 0;
         let selected = self.ctrl & 2 != 0;
         let (reply, ack) = if !selected || port2 {
@@ -342,6 +349,21 @@ mod tests {
         s.buttons = 1 << 14; // cross
         let r = talk(&mut s, &[0x01, 0x42, 0, 0, 0]);
         assert_eq!(r, vec![0xFF, 0x41, 0x5A, 0xFF, 0xBF]);
+    }
+
+    #[test]
+    fn ack_is_a_pulse() {
+        let mut s = Sio::new();
+        s.write(0, 0x1F80_104A, 0x1003);
+        s.write(0, 0x1F80_1040, 0x01);
+        let ack = s.pending.unwrap().0 + ACK_DELAY;
+        let low = |s: &mut Sio, clock| {
+            s.run(clock);
+            s.read(0x1F80_1044) & 1 << 7 != 0
+        };
+        assert!(!low(&mut s, ack - 1));
+        assert!(low(&mut s, ack));
+        assert!(!low(&mut s, ack + ACK_PULSE));
     }
 
     #[test]
