@@ -501,10 +501,15 @@ impl Gpu {
                 }
             }
             0xE1 => {
-                self.texpage = (self.texpage & !0x7FF) | (c[0] & 0x7FF);
-                if self.texture_disable_allowed {
-                    self.texpage = (self.texpage & !(1 << 11)) | (c[0] & (1 << 11));
-                }
+                // Texture disable is written only where it is allowed, and
+                // cleared where it isn't.
+                let disable = if self.texture_disable_allowed {
+                    c[0] & (1 << 11)
+                } else {
+                    0
+                };
+                // Bits 12 and 13 flip textured rectangles (on later GPUs).
+                self.texpage = (self.texpage & !0x3FFF) | (c[0] & 0x37FF) | disable;
             }
             0xE2 => self.window = c[0] & 0xF_FFFF,
             0xE3 => {
@@ -629,8 +634,15 @@ impl Gpu {
             }
         }
         if textured {
-            // A textured polygon sets the drawing mode's texture page.
-            self.texpage = (self.texpage & !0x9FF) | (page & 0x9FF);
+            // A textured polygon sets the drawing mode's texture page, and
+            // its texture disable where that is allowed; not dithering or
+            // drawing to the display.
+            let bits = if self.texture_disable_allowed {
+                0x9FF
+            } else {
+                0x1FF
+            };
+            self.texpage = (self.texpage & !bits) | (page & bits);
         }
         let shade = Shade {
             textured: textured && self.texpage & (1 << 11) == 0,
@@ -678,10 +690,19 @@ impl Gpu {
             (v.x + w - 1).min(self.area.2),
             (v.y + h - 1).min(self.area.3),
         );
+        // E1 bits 12 and 13 run the texture backwards across and down.
+        // Flipped across, it starts one texel to the right (ps1-tests'
+        // texture-flip, against a console).
+        let (du, u0) = if self.texpage & (1 << 12) != 0 {
+            (-1, v.u + 1)
+        } else {
+            (1, v.u)
+        };
+        let dv = if self.texpage & (1 << 13) != 0 { -1 } else { 1 };
         for y in y0..=y1 {
             for x in x0..=x1 {
-                let tu = (v.u + (x - v.x)) & 0xFF;
-                let tv = (v.v + (y - v.y)) & 0xFF;
+                let tu = (u0 + (x - v.x) * du) & 0xFF;
+                let tv = (v.v + (y - v.y) * dv) & 0xFF;
                 self.pixel(x, y, (v.r, v.g, v.b), (tu, tv), shade);
             }
         }

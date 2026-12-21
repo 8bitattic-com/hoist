@@ -64,3 +64,12 @@ get $snes/snes-tests.zip "https://github.com/gilyon/snes-tests/releases/download
 unzip -q -o -j $snes/snes-tests.zip cputest/cputest-full.sfc spctest/spctest.sfc -d $snes
 rm $snes/snes-tests.zip
 echo "Super NES test ROMs in $snes"
+
+# PlayStation: JaCzekanski's ps1-tests, each with a real console's log. They
+# run on a BIOS, which can't be fetched: point HOIST_PS1_BIOS at one.
+ps1=test-roms/ps1
+rm -rf $ps1
+get $ps1/tests.zip "https://github.com/JaCzekanski/ps1-tests/releases/download/build-158/tests.zip"
+unzip -q -o $ps1/tests.zip -d $ps1
+rm $ps1/tests.zip
+echo "PlayStation tests in $ps1 (set HOIST_PS1_BIOS to run them)"

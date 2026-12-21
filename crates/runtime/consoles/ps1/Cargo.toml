@@ -12,3 +12,6 @@ hoist-util.workspace = true
 hoist-ir.workspace = true
 hoist-interp.workspace = true
 hoist-isa-r3000.workspace = true
+
+[dev-dependencies]
+png = "0.18"

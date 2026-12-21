@@ -196,6 +196,7 @@ dependencies = [
  "hoist-ir",
  "hoist-isa-r3000",
  "hoist-util",
+ "png",
 ]
 
 [[package]]

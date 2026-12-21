@@ -334,10 +334,15 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
                         b.call(f, &[n, v]);
                         Flow::Next
                     }
-                    _ => Flow::Illegal,
+                    // The rest do nothing (a console raises no exception).
+                    _ => Flow::Next,
                 }
             }
         }
+        // COP1 and COP3 aren't there, and their instructions, and loads and
+        // stores of COP0, COP1 and COP3, do nothing on a console (with the
+        // coprocessor enabled).
+        0x11 | 0x13 | 0x30 | 0x31 | 0x33 | 0x38 | 0x39 | 0x3B => Flow::Next,
         0x20 | 0x21 | 0x23 | 0x24 | 0x25 => {
             let a = address(b, rs, imm);
             let size = match op {
@@ -446,8 +451,10 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
 
 fn cop0(b: &mut Builder, w: u32, rs: u32, rt: u32, rd: u32) -> Flow {
     if w & (1 << 25) != 0 {
+        // Only RFE does anything: the TLB's commands, and the other
+        // numbers, raise no exception on a console.
         if w & 63 != 0x10 {
-            return Flow::Illegal;
+            return Flow::Next;
         }
         // RFE: back to the modes before the exception.
         let s = b.get(SR);
@@ -490,7 +497,8 @@ fn cop0(b: &mut Builder, w: u32, rs: u32, rt: u32, rd: u32) -> Flow {
             }
             Flow::Next
         }
-        _ => Flow::Illegal,
+        // CFC0, CTC0 and the other numbers do nothing.
+        _ => Flow::Next,
     }
 }
 

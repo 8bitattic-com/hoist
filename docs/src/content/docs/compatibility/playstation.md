@@ -46,7 +46,9 @@ Not implemented:
 
 Implemented: every R3000A instruction games use, including the unaligned
 loads and stores, with the branch delay slot. Interrupt, syscall and break
-exceptions work, and so does the 1 KiB scratchpad. Instructions cost one
+exceptions work, and so does the 1 KiB scratchpad. Instructions for the
+missing COP1 and COP3, loads and stores of COP0, and COP0 and COP2
+operations that don't exist do nothing, as on a console. Instructions cost one
 cycle, with extra for multiply, divide, and loads by region. Code in RAM
 that changes is caught word by word, so compiled code never runs stale.
 
@@ -55,11 +57,11 @@ Not implemented:
 | Gap | Why not |
 | --- | --- |
 | Load delay slots | Not done yet. An instruction right after a load sees the new value, not the old one. Rare in compiled C; hand-written assembly may break |
-| The reserved instruction exception | Not done yet. Illegal instructions stop the game with an error, as do `SYSCALL`, `BREAK` and illegal words in a delay slot; a jump in a delay slot is ignored |
+| The reserved instruction exception | Not done yet. Instructions that don't exist stop the game with an error, as do `SYSCALL`, `BREAK` and illegal words in a delay slot; a jump in a delay slot is ignored |
 | Overflow traps on `ADD`, `ADDI` and `SUB`; address errors | Not done yet. Unaligned accesses are silently aligned |
 | The instruction cache | Not done yet. Code always runs as if cached, so CPU-bound scenes may run faster than on hardware |
 | Multiply and divide stalling only when read; wait states from the memory control registers | Multiply and divide stall up front for their full time, and wait states are fixed |
-| COP0 breakpoints and the coprocessor-usable bits | Not done yet |
+| COP0 breakpoints and the coprocessor-usable bits | Not done yet. A coprocessor works with its bit clear, with no coprocessor-unusable exception; games keep the ones they use on |
 
 ## GTE
 
@@ -79,7 +81,9 @@ Implemented: a software rasteriser at native resolution, with flat,
 Gouraud, textured and semi-transparent triangles, quads, lines and
 rectangles; 4-, 8- and 15-bit textures with the texture window; all four
 semi-transparency modes; dithering; the mask bit; the drawing area and
-offset; VRAM fills, copies, uploads and downloads. The display has every
+offset; flipped textured rectangles (the later GPU's E1 bits 12 and 13,
+which is the GPU the console reports); VRAM fills, copies, uploads and
+downloads. The display has every
 width, 480i, and 24-bit colour, and shows as much of each line and as many
 lines as the game's display ranges cover.
 
@@ -89,7 +93,6 @@ Not implemented:
 | --- | --- |
 | Drawing and DMA taking time | They are instant, and the GPU always reports ready, so scenes that would overload the hardware run smoother than on it |
 | Where the display ranges sit on the screen | Not done yet. The ranges set how much of VRAM shows, not where the picture sits on a TV: a game that moves its picture to centre it shows it in the same place, and a picture narrower than the mode's full line is stretched to fill the frame, not bordered |
-| Rectangle texture flipping | Not done yet. Flipped sprites show unflipped |
 | The texture cache and its clear command | Not done yet |
 | A bit-exact rasteriser | There can be 1-pixel seams and small differences in edges, texture coordinates and shading |
 | Skipping lines while drawing to the display in interlace; alternating 262 and 263 line frames | Not done yet |
@@ -205,10 +208,27 @@ game starts), and fewer than
 
 ## Testing
 
-No PlayStation test programs are fetched. Unit tests cover the R3000
-instructions, including delay slots, unaligned access and exceptions, plus a
-few for the GTE, GPU, disc, timers, controllers, SPU and MDEC.
+`scripts/fetch-test-roms.sh` fetches JaCzekanski's ps1-tests, which run on
+a BIOS from `HOIST_PS1_BIOS`. Tests that print a pass or fail for each case
+are checked against the log of a real console that comes with them, with
+the cases known to fail listed: GTE commands (all 1150 pass), the mask bit,
+DMA priorities and the ordering table clear, the GPU's texture page
+register, coprocessor access, code in I/O regions and SPU transfers. The
+known failures are the coprocessor-unusable exception, DMA timing, and
+code run from I/O regions. Nine drawing tests (triangles, quads,
+rectangles, clipping, texture overflow, UV interpolation, VRAM copies,
+texture flipping and semi-transparency) are compared with the console's
+VRAM, and match it pixel for pixel. Not run: the line and CLUT cache
+drawing tests (within a few hundred pixels: the rasteriser and the texture
+cache), MDEC output (a quarter of 15-bit values one step off, where the
+hardware's IDCT rounding is unknown), the timer and drive tests (timing
+that varies, or a modified console or a particular disc), and the pad and
+benchmark tests.
 
-Not tested: the CD-ROM drive, DMA, the memory map, interrupt entry,
-the compiled-code dispatcher and the build. Compiled code is compared with
-the interpreter per game with `crates/runtime/module/examples/diff.rs`.
+Unit tests cover the R3000 instructions, including delay slots, unaligned
+access and exceptions, plus some for the GTE, GPU, disc and cue sheets,
+drive, timers and their sync modes, controllers, SPU and MDEC.
+
+Not tested: the memory map, interrupt entry, the compiled-code dispatcher
+and the build. Compiled code is compared with the interpreter per game with
+`crates/runtime/module/examples/diff.rs`.

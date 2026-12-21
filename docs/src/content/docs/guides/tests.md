@@ -10,4 +10,6 @@ scripts/fetch-test-roms.sh      # downloads free test ROMs into test-roms/<conso
 cargo test --release
 ```
 
-Tests that need the test ROMs are skipped when they are missing.
+Tests that need the test ROMs are skipped when they are missing. The
+PlayStation tests also need a BIOS, which can't be fetched: set
+`HOIST_PS1_BIOS` to a BIOS file to run them.

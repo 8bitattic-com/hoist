@@ -501,6 +501,16 @@ impl Machine {
                 self.dma.chcr[c] = v;
                 self.mdec_dma();
             }
+            (6, 8) => {
+                // The ordering table clear: only its start, trigger and bit
+                // 30 are kept, and it always runs backwards, as one block,
+                // whatever the other bits say.
+                self.dma.chcr[6] = v & (1 << 30 | 1 << 28 | 1 << 24) | 2;
+                let start = v & (1 << 24) != 0 && v & (1 << 28) != 0;
+                if start && self.dma.dpcr & (8 << 24) != 0 {
+                    self.run_dma(6);
+                }
+            }
             (c, 8) => {
                 self.dma.chcr[c] = v;
                 let mode = (v >> 9) & 3;
