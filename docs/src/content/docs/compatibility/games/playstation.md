@@ -13,6 +13,9 @@ support is on the [console page](../playstation.md).
 
 | Game | State | Checked |
 | --- | --- | --- |
-| Crash Bandicoot | ⛔ | |
+| Crash Bandicoot | ▶️ | 2026-12-20 |
+| Rayman | ▶️ | 2026-12-20 |
+| Spyro the Dragon | ❓ | |
+| Tomb Raider | ▶️ | 2026-12-20 |
 
 </div>

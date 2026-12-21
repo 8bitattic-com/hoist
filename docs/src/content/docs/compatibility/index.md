@@ -12,7 +12,7 @@ sidebar:
 | [Game Boy Color](./game-boy-color.md) | SM83 | Also runs Game Boy games; all common cartridges, including the tilt sensor; compiled code matches the interpreter | [0 of 8](./games/game-boy-color.md) |
 | [NES](./nes.md) | 6502 | NROM, UxROM, MMC1 and MMC3; compiled code matches the interpreter on most games tested | [0 of 5](./games/nes.md) |
 | [Super NES](./super-nes.md) | 65816, SPC700 | LoROM and HiROM without coprocessors; code run from RAM is interpreted | [0 of 2](./games/super-nes.md) |
-| [PlayStation](./playstation.md) | R3000 | Boots games to their title screens and intros; no full-motion video yet | [0 of 1](./games/playstation.md) |
+| [PlayStation](./playstation.md) | R3000 | Plays games with full-motion video and CD and XA audio; compiled code matches the interpreter | [0 of 4](./games/playstation.md) |
 
 </div>
 
