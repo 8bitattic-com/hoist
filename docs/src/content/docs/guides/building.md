@@ -15,7 +15,7 @@ cargo run --release -p hoist-cli -- build -o out/game.wasm game.gbc
 
 `build` finds the game in the library by hash, or adds it, named from the
 file name. It compiles the game's code into one `.wasm` in a minute or two,
-learning from every `.json` in `recordings/<library id>/` (see
+learning from every `.json` in `recordings/<console>/<library id>/` (see
 [recordings](./playing.md#recordings-and-misses)). Colour games run
 as on a Game Boy Color, the rest as on a Game Boy.
 

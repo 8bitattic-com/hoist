@@ -33,7 +33,7 @@ phone or tablet with a motion sensor.
 
 Play is recorded from power-on. When code that was not compiled runs, or
 the game stops with an error, the page lists the misses and the recording.
-*Download* saves them: put them in `recordings/<library id>/` and [build](./building.md)
+*Download* saves them: put them in `recordings/<console>/<library id>/` and [build](./building.md)
 again.
 
 A PlayStation module also keeps the 4 KiB pages of RAM its missed code ran

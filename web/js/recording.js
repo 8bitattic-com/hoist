@@ -1,6 +1,6 @@
 // Input recordings: the button mask at each frame where it changes, and each
 // axis value where it changes, from power-on, plus the save the game started
-// with. `hoist build` replays every recording in recordings/<library id>/.
+// with. `hoist build` replays every recording in recordings/<console>/<library id>/.
 
 const RECORDING_FORMAT = "hoist-inputs-1";
 

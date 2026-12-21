@@ -385,7 +385,7 @@ $("issuesDownload").addEventListener("click", () => {
   if (!session) return;
   session.issues.download();
   session.handOver();
-  showStatus("Downloaded, and the list is cleared. Put the files in recordings/<library id>/; the next hoist build learns from them.");
+  showStatus(`Downloaded, and the list is cleared. Put the files in recordings/${session.game.info.console}/<library id>/; the next hoist build learns from them.`);
 });
 $("issuesClear").addEventListener("click", () => session?.handOver());
 

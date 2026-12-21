@@ -1,7 +1,7 @@
 //! The files the test host, game modules and builds pass between them:
 //! recordings of play, and misses (code a module ran through its
-//! interpreter). The host saves both into `recordings/<library id>/`, and
-//! `hoist build` learns from them.
+//! interpreter). The host saves both into
+//! `recordings/<console>/<library id>/`, and `hoist build` learns from them.
 
 use crate::Loc;
 use hoist_util::base64;

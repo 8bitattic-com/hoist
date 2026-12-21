@@ -1,5 +1,5 @@
 // What the next build should learn from, per game, kept in local storage
-// until it is downloaded into recordings/<library id>/:
+// until it is downloaded into recordings/<console>/<library id>/:
 //
 // - the misses: every instruction a module ran through its interpreter
 //   because the build did not compile it. The build adds them to the

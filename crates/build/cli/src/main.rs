@@ -14,7 +14,7 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage:
   hoist build [--bios <file>] -o <out.wasm> <rom>
-      Build a game module, learning from recordings/<library id>/.
+      Build a game module, learning from recordings/<console>/<library id>/.
   hoist add [--bios <file>] [--labels <file>] <rom>
       Add a ROM to the library, merging in the code locations of a
       hoist-labels file.
@@ -359,10 +359,13 @@ struct SavedPlay {
     pages: Vec<CodePage>,
 }
 
-/// Every `.json` in `recordings/<library id>/`: recordings and misses files
-/// from the test host, each checked to be for this game.
+/// Every `.json` in `recordings/<console>/<library id>/`: recordings and
+/// misses files from the test host, each checked to be for this game.
 fn load_play(entry: &library::Entry, console: &dyn Console) -> Result<SavedPlay, String> {
-    let dir = repo_root().join("recordings").join(&entry.meta.id);
+    let dir = repo_root()
+        .join("recordings")
+        .join(&entry.meta.console)
+        .join(&entry.meta.id);
     let mut paths: Vec<PathBuf> = match std::fs::read_dir(&dir) {
         Ok(files) => files
             .filter_map(Result::ok)
