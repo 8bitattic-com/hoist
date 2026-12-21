@@ -74,15 +74,10 @@ impl DiscInfo {
     /// The subchannel Q position at `lba`.
     pub fn position(&self, lba: u32) -> Position {
         let t = self.track_at(lba);
-        let relative = lba.abs_diff(t.start);
         Position {
             track: t.number,
             index: (lba >= t.start) as u8,
-            relative: (
-                (relative / 4500) as u8,
-                (relative / 75 % 60) as u8,
-                (relative % 75) as u8,
-            ),
+            relative: minutes(lba.abs_diff(t.start)),
             absolute: msf(lba),
         }
     }
@@ -165,8 +160,16 @@ impl DiscInfo {
 
 /// An absolute disc position as minutes, seconds and frames (sectors).
 pub fn msf(lba: u32) -> (u8, u8, u8) {
-    let a = lba + LEAD_IN;
-    ((a / 4500) as u8, (a / 75 % 60) as u8, (a % 75) as u8)
+    minutes(lba + LEAD_IN)
+}
+
+/// A count of sectors as minutes, seconds and frames.
+fn minutes(sectors: u32) -> (u8, u8, u8) {
+    (
+        (sectors / 4500) as u8,
+        (sectors / 75 % 60) as u8,
+        (sectors % 75) as u8,
+    )
 }
 
 pub fn lba_of_msf(m: u8, s: u8, f: u8) -> u32 {

@@ -1,5 +1,10 @@
 //! SHA-1 (FIPS 180-4), for naming ROM images. Not for security.
 
+/// The SHA-1 digest of `data`, as lowercase hex.
+pub fn hex_digest(data: &[u8]) -> String {
+    digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The SHA-1 digest of `data`.
 pub fn digest(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [
@@ -65,28 +70,22 @@ fn compress(h: &mut [u32; 5], block: &[u8; 64]) {
 
 #[cfg(test)]
 mod tests {
-    use super::digest;
-
-    fn hex(d: [u8; 20]) -> String {
-        d.iter().map(|b| format!("{b:02x}")).collect()
-    }
+    use super::hex_digest;
 
     #[test]
     fn known_digests() {
-        assert_eq!(hex(digest(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(hex_digest(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
         assert_eq!(
-            hex(digest(b"abc")),
+            hex_digest(b"abc"),
             "a9993e364706816aba3e25717850c26c9cd0d89d"
         );
         // 56 bytes: the length no longer fits in the tail's block.
         assert_eq!(
-            hex(digest(
-                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
-            )),
+            hex_digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
         );
         assert_eq!(
-            hex(digest(&vec![b'a'; 1_000_000])),
+            hex_digest(&vec![b'a'; 1_000_000]),
             "34aa973cd4c4daa4f61eeb2bdbad27316534016f"
         );
     }

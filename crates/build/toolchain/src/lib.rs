@@ -158,7 +158,7 @@ pub struct SavedPlay<'a> {
     /// Recordings, replayed through the interpreter (a build tool only)
     /// unless `cache` kept their traces.
     pub recordings: &'a [Recording],
-    pub cache: Option<&'a ReplayCache>,
+    pub cache: &'a ReplayCache,
     /// Instructions modules ran through their interpreter fallback.
     pub ran: &'a [Loc],
     /// The pages of RAM those ran from.
@@ -190,15 +190,13 @@ pub fn plan(
     let mut replay_only = Vec::new();
     let mut cached = Vec::new();
     for (i, recording) in recordings.iter().enumerate() {
-        let kept = cache.and_then(|c| c.load(i));
+        let kept = cache.load(i);
         cached.push(kept.is_some());
         let t = match kept {
             Some(t) => t,
             None => {
                 let t = console.record(rom, recording)?;
-                if let Some(c) = cache
-                    && let Err(e) = c.store(i, &t)
-                {
+                if let Err(e) = cache.store(i, &t) {
                     eprintln!("warning: keeping the replay: {e}");
                 }
                 t
@@ -217,9 +215,7 @@ pub fn plan(
             }
         }
     }
-    if let Some(c) = cache {
-        c.prune();
-    }
+    cache.prune();
     seen.images.extend(page_images);
     // What analysis finds from what is already known; then where play went
     // beyond it. Discovery is not monotonic: new seeds can change what its

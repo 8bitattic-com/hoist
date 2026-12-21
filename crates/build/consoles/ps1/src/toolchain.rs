@@ -61,7 +61,8 @@ fn boot(rom: &[u8]) -> Result<Arc<Boot>, String> {
         return Ok(b.clone());
     }
     let (_, data) = parts(rom)?;
-    let (images, ran) = trace::boot(rom, entry(data), BOOT_FRAMES)?;
+    let (images, mut ran) = trace::boot(rom, entry(data), BOOT_FRAMES)?;
+    ran.extend(images.last().map(kernel_functions).unwrap_or_default());
     let b = Arc::new(Boot {
         key: k,
         images,
@@ -207,7 +208,6 @@ fn learnable(
         .iter()
         .chain(learned)
         .chain(&b.ran)
-        .chain(&kernel_functions(last))
         .copied()
         .collect();
     let mut new = Vec::new();
@@ -332,13 +332,11 @@ impl Console for Ps1Console {
         let (pack, data) = parts(rom)?;
         let b = boot(rom)?;
         let images: Vec<RamImage> = b.images.iter().chain(&play.images).cloned().collect();
-        let kernel = b.images.last().map(kernel_functions).unwrap_or_default();
         let seeds: Vec<Loc> = symbols
             .iter()
             .chain(learned)
             .chain(&play.executed)
             .chain(&b.ran)
-            .chain(&kernel)
             .copied()
             .collect();
         Ok(discovery::discover(

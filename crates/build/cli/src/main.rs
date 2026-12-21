@@ -222,7 +222,6 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Discover, check and generate the program.
 /// Where replays are kept between builds ([`ReplayCache`]), each keyed by
 /// what it depends on: the recording, the whole image (a BIOS included) and
 /// this build tool, whose interpreter replays it. Any change to the tool
@@ -232,29 +231,23 @@ fn replay_cache(
     entry: &library::Entry,
     play: &SavedPlay,
 ) -> Result<ReplayCache, String> {
+    let dir = target_dir().join("hoist-replays").join(&entry.meta.id);
+    if play.recording_digests.is_empty() {
+        return Ok(ReplayCache::new(dir, Vec::new()));
+    }
     let exe = std::env::current_exe()
         .and_then(std::fs::read)
         .map_err(|e| format!("reading the build tool: {e}"))?;
-    let salt = format!(
-        "{}{}",
-        rom::hex(&hoist_util::sha1::digest(&exe)),
-        rom.identity()
-    );
+    let salt = hoist_util::sha1::hex_digest(&exe) + &rom.identity();
     let keys = play
-        .recording_texts
+        .recording_digests
         .iter()
-        .map(|text| {
-            let mut key = salt.clone().into_bytes();
-            key.extend_from_slice(text.as_bytes());
-            rom::hex(&hoist_util::sha1::digest(&key))
-        })
+        .map(|d| hoist_util::sha1::hex_digest(format!("{salt}{d}").as_bytes()))
         .collect();
-    Ok(ReplayCache::new(
-        target_dir().join("hoist-replays").join(&entry.meta.id),
-        keys,
-    ))
+    Ok(ReplayCache::new(dir, keys))
 }
 
+/// Discover, check and generate the program.
 fn generate_program(
     console: &dyn Console,
     bytes: &[u8],
@@ -277,7 +270,7 @@ fn generate_program(
         learned,
         &hoist_toolchain::SavedPlay {
             recordings: &play.recordings,
-            cache: Some(cache),
+            cache,
             ran: &play.ran,
             pages: &play.pages,
         },
@@ -360,7 +353,8 @@ fn generate_program(
 struct SavedPlay {
     recordings: Vec<Recording>,
     recording_paths: Vec<PathBuf>,
-    recording_texts: Vec<String>,
+    /// SHA-1 of each recording's file, which names its kept replay.
+    recording_digests: Vec<String>,
     ran: Vec<Loc>,
     pages: Vec<CodePage>,
 }
@@ -381,7 +375,7 @@ fn load_play(entry: &library::Entry, console: &dyn Console) -> Result<SavedPlay,
     let mut play = SavedPlay {
         recordings: Vec::new(),
         recording_paths: Vec::new(),
-        recording_texts: Vec::new(),
+        recording_digests: Vec::new(),
         ran: Vec::new(),
         pages: Vec::new(),
     };
@@ -402,7 +396,8 @@ fn load_play(entry: &library::Entry, console: &dyn Console) -> Result<SavedPlay,
                 play.recordings
                     .push(Recording::from_json(&doc).map_err(|e| err(&e))?);
                 play.recording_paths.push(p.clone());
-                play.recording_texts.push(text.clone());
+                play.recording_digests
+                    .push(hoist_util::sha1::hex_digest(text.as_bytes()));
                 eprintln!("recording: {}", p.display());
             }
             MISSES_FORMAT => {

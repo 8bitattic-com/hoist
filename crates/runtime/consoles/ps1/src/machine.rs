@@ -25,6 +25,8 @@ pub const RAM_SIZE: usize = 2 * 1024 * 1024;
 pub const BIOS_SIZE: usize = 512 * 1024;
 /// Code is watched for changes in pages of this many bytes.
 pub const PAGE_BITS: u32 = 12;
+/// Bytes in a page.
+pub const PAGE: u32 = 1 << PAGE_BITS;
 pub const PAGES: usize = RAM_SIZE >> PAGE_BITS;
 
 /// Extra cycles a load costs, by where it reads.
@@ -91,9 +93,15 @@ struct Dma {
     chcr: [u32; 7],
     dpcr: u32,
     dicr: u32,
-    /// Blocks still to move of a sliced MDEC transfer that is waiting for
-    /// the MDEC part way.
-    blocks_left: [u32; 7],
+}
+
+/// How a DMA channel's address moves after each word: back with CHCR bit 1.
+fn dma_step(chcr: u32) -> u32 {
+    if chcr & 2 != 0 {
+        4u32.wrapping_neg()
+    } else {
+        4
+    }
 }
 
 pub struct Machine {
@@ -443,9 +451,6 @@ impl Machine {
             (c, 4) => self.dma.bcr[c] = v,
             (c @ (0 | 1), 8) => {
                 self.dma.chcr[c] = v;
-                if v & (1 << 24) == 0 {
-                    self.dma.blocks_left[c] = 0;
-                }
                 self.mdec_dma();
             }
             (c, 8) => {
@@ -478,20 +483,45 @@ impl Machine {
         self.ram_store(addr & 0x1F_FFFC, Size::Word, v);
     }
 
-    fn run_dma(&mut self, ch: usize) {
-        let chcr = self.dma.chcr[ch];
+    fn dma_log(&self, ch: usize) {
         if self.cdrom.debug && ch != 2 && ch != 6 {
             eprintln!(
-                "dma{ch}: madr {:#x} bcr {:#x} chcr {chcr:#x}",
-                self.dma.madr[ch], self.dma.bcr[ch]
+                "dma{ch}: madr {:#x} bcr {:#x} chcr {:#x}",
+                self.dma.madr[ch], self.dma.bcr[ch], self.dma.chcr[ch]
             );
         }
-        let from_ram = chcr & 1 != 0;
-        let step: u32 = if chcr & 2 != 0 {
-            4u32.wrapping_neg()
+    }
+
+    /// Move one word of channel `ch` between RAM at `addr` and its device.
+    fn dma_word(&mut self, ch: usize, from_ram: bool, addr: u32) {
+        if from_ram {
+            let w = self.ram_word(addr);
+            match ch {
+                0 => self.mdec.write(w),
+                2 => self.gp0(w),
+                4 => {
+                    self.spu.write_ram(w as u16);
+                    self.spu.write_ram((w >> 16) as u16);
+                }
+                _ => {}
+            }
         } else {
-            4
-        };
+            let w = match ch {
+                1 => self.mdec.read(),
+                2 => self.gpu.read(),
+                3 => self.cdrom.read_data_word(),
+                4 => self.spu.read_ram() as u32 | (self.spu.read_ram() as u32) << 16,
+                _ => 0,
+            };
+            self.dma_ram_write(addr, w);
+        }
+    }
+
+    fn run_dma(&mut self, ch: usize) {
+        self.dma_log(ch);
+        let chcr = self.dma.chcr[ch];
+        let from_ram = chcr & 1 != 0;
+        let step = dma_step(chcr);
         let mode = (chcr >> 9) & 3;
         let mut addr = self.dma.madr[ch] & 0x1F_FFFC;
         let bcr = self.dma.bcr[ch];
@@ -531,26 +561,8 @@ impl Machine {
                         addr.wrapping_sub(4) & 0x1F_FFFF
                     };
                     self.dma_ram_write(addr, v);
-                } else if from_ram {
-                    let w = self.ram_word(addr);
-                    match ch {
-                        0 => self.mdec.write(w),
-                        2 => self.gp0(w),
-                        4 => {
-                            self.spu.write_ram(w as u16);
-                            self.spu.write_ram((w >> 16) as u16);
-                        }
-                        _ => {}
-                    }
                 } else {
-                    let w = match ch {
-                        1 => self.mdec.read(),
-                        2 => self.gpu.read(),
-                        3 => self.cdrom.read_data_word(),
-                        4 => self.spu.read_ram() as u32 | (self.spu.read_ram() as u32) << 16,
-                        _ => 0,
-                    };
-                    self.dma_ram_write(addr, w);
+                    self.dma_word(ch, from_ram, addr);
                 }
                 addr = addr.wrapping_add(step) & 0x1F_FFFC;
             }
@@ -581,9 +593,10 @@ impl Machine {
         while self.mdec_channel(0) | self.mdec_channel(1) {}
     }
 
-    /// Run MDEC channel `ch` while the MDEC asks for it. A sliced transfer
-    /// moves a block at a time and waits, part way, when the MDEC stops
-    /// asking. Returns whether it moved anything.
+    /// Run MDEC channel `ch` while the MDEC asks for it, a block at a time:
+    /// a sliced transfer (sync mode 1) waits part way when the MDEC stops
+    /// asking, with its progress in MADR and BCR; any other moves its words
+    /// as one block. Returns whether it moved anything.
     fn mdec_channel(&mut self, ch: usize) -> bool {
         let chcr = self.dma.chcr[ch];
         if chcr & (1 << 24) == 0 || self.dma.dpcr & (8 << (ch * 4)) == 0 {
@@ -591,60 +604,32 @@ impl Machine {
         }
         // The trigger bit starts a transfer without the device asking.
         let mut forced = chcr & (1 << 28) != 0;
-        if (chcr >> 9) & 3 != 1 {
-            if !forced && !self.mdec_wants(ch) {
-                return false;
-            }
-            self.run_dma(ch);
-            return true;
-        }
         if !forced && !self.mdec_wants(ch) {
             return false;
         }
+        self.dma_log(ch);
         self.dma.chcr[ch] &= !(1 << 28);
+        let sliced = (chcr >> 9) & 3 == 1;
         let bcr = self.dma.bcr[ch];
-        let size = match bcr & 0xFFFF {
-            0 => 0x1_0000,
-            n => n,
-        };
-        let mut left = self.dma.blocks_left[ch];
-        if left == 0 {
-            if self.cdrom.debug {
-                eprintln!(
-                    "dma{ch}: madr {:#x} bcr {bcr:#x} chcr {chcr:#x}",
-                    self.dma.madr[ch]
-                );
-            }
-            left = match bcr >> 16 {
-                0 => 0x1_0000,
-                n => n,
-            };
-        }
-        let step: u32 = if chcr & 2 != 0 {
-            4u32.wrapping_neg()
-        } else {
-            4
-        };
+        let whole = |n: u32| if n == 0 { 0x1_0000 } else { n };
+        let size = whole(bcr & 0xFFFF);
+        let mut left = if sliced { whole(bcr >> 16) } else { 1 };
+        let step = dma_step(chcr);
         let mut addr = self.dma.madr[ch] & 0x1F_FFFC;
         let mut words = 0u64;
         while left > 0 && (forced || self.mdec_wants(ch)) {
             forced = false;
             for _ in 0..size {
-                if ch == 0 {
-                    let w = self.ram_word(addr);
-                    self.mdec.write(w);
-                } else {
-                    let w = self.mdec.read();
-                    self.dma_ram_write(addr, w);
-                }
+                self.dma_word(ch, ch == 0, addr);
                 addr = addr.wrapping_add(step) & 0x1F_FFFC;
             }
             words += size as u64;
             left -= 1;
         }
-        self.dma.madr[ch] = addr;
-        self.dma.bcr[ch] = (bcr & 0xFFFF) | (left & 0xFFFF) << 16;
-        self.dma.blocks_left[ch] = left;
+        if sliced {
+            self.dma.madr[ch] = addr;
+            self.dma.bcr[ch] = (bcr & 0xFFFF) | (left & 0xFFFF) << 16;
+        }
         self.clock += words;
         if left == 0 {
             self.dma_done(ch);

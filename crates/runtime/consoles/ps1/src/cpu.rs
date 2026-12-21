@@ -2,7 +2,7 @@
 //! fetching costs, interrupts, the interpreter, and loading a program
 //! (`PS-X EXE`) straight into RAM for tests.
 
-use crate::machine::{Machine, PAGE_BITS, RAM_SIZE};
+use crate::machine::{Machine, PAGE, PAGE_BITS, PAGES, RAM_SIZE};
 use hoist_core::files::CodePage;
 use hoist_core::{Loc, RAM_SPACE};
 use hoist_interp::{Event, Registers, Scratch, execute};
@@ -197,8 +197,12 @@ impl CodeLog {
 #[derive(Default)]
 pub struct PageLog {
     pub pages: Vec<CodePage>,
-    /// The latest copy of each page, by physical page number.
-    latest: HashMap<u32, usize>,
+    /// Which words of each kept page ran, a bit each, so `ran` lists each once.
+    seen: Vec<[u64; 16]>,
+    /// The latest copy of each page plus one (0: none), by physical page.
+    latest: Vec<u32>,
+    /// Pages kept and instructions noted so far: a cheap sign of change.
+    pub changes: u64,
 }
 
 impl PageLog {
@@ -206,46 +210,49 @@ impl PageLog {
     const LIMIT: usize = 1024;
 
     fn note(&mut self, m: &Machine, pc: u32, len: u32) {
-        // The instruction's page, and the next one too when its delay slot
-        // is there.
-        let mut kept = None;
-        for a in [pc, pc.wrapping_add(len - 4)] {
-            let Some(i) = self.keep(m, a) else { return };
-            kept.get_or_insert(i);
+        let Some(i) = self.keep(m, pc) else { return };
+        // A delay slot on the next page: keep that page too.
+        let last = pc.wrapping_add(len - 4);
+        if (last ^ pc) & !(PAGE - 1) != 0 && self.keep(m, last).is_none() {
+            return;
         }
-        let ran = &mut self.pages[kept.unwrap_or_default()].ran;
-        if !ran.contains(&pc) {
-            ran.push(pc);
+        let w = ((pc & (PAGE - 1)) >> 2) as usize;
+        let bits = &mut self.seen[i][w >> 6];
+        if *bits >> (w & 63) & 1 == 0 {
+            *bits |= 1 << (w & 63);
+            self.pages[i].ran.push(pc);
+            self.changes += 1;
         }
     }
 
     /// The latest copy of the page holding the word at `addr`, taken again
     /// if that word has changed since. `None` once full.
     fn keep(&mut self, m: &Machine, addr: u32) -> Option<usize> {
-        let base = addr & 0x1F_F000;
-        let page = base >> PAGE_BITS;
-        let off = (addr & 0xFFC) as usize;
-        let now = &m.ram[base as usize + off..base as usize + off + 4];
-        if let Some(&i) = self.latest.get(&page)
-            && self.pages[i].bytes[off..off + 4] == *now
+        let phys = (addr as usize & (RAM_SIZE - 1)) & !3;
+        let page = phys >> PAGE_BITS;
+        let base = page << PAGE_BITS;
+        if self.latest.is_empty() {
+            self.latest = vec![0; PAGES];
+        }
+        if let Some(i) = (self.latest[page] as usize).checked_sub(1)
+            && self.pages[i].bytes[phys - base..phys - base + 4] == m.ram[phys..phys + 4]
         {
             return Some(i);
         }
         if self.pages.len() >= Self::LIMIT {
             return None;
         }
-        self.latest.insert(page, self.pages.len());
         self.pages.push(CodePage {
-            addr: addr & !0xFFF,
-            bytes: m.ram[base as usize..base as usize + PAGE].to_vec(),
+            addr: addr & !(PAGE - 1),
+            bytes: m.ram[base..base + PAGE as usize].to_vec(),
             ran: Vec::new(),
         });
+        self.seen.push([0; 16]);
+        self.latest[page] = self.pages.len() as u32;
+        self.changes += 1;
         Some(self.pages.len() - 1)
     }
 }
-
-/// Bytes in a [`PageLog`] page.
-const PAGE: usize = 1 << PAGE_BITS;
 
 /// The console with an interpreting CPU.
 pub struct Ps1 {

@@ -106,7 +106,7 @@ fn main() -> ExitCode {
                 info.console,
                 &info.title,
                 &misses,
-                comp.miss_pages().as_deref(),
+                comp.miss_pages(),
             );
             std::fs::write(&path, doc).expect("writing the misses");
         }

@@ -89,6 +89,12 @@ class GameModule {
   // Code that was not compiled and ran through the interpreter instead: the
   // module's misses document (builds learn from it), or null for modules
   // built before the export existed.
+  // A number that changes whenever the misses do, or null for modules
+  // built before the export existed.
+  missesVersion() {
+    return this.w.hoist_misses_version ? this.w.hoist_misses_version() : null;
+  }
+
   misses() {
     if (!this.w.hoist_misses) return null;
     const p = this.w.hoist_misses(), n = this.w.hoist_misses_len();

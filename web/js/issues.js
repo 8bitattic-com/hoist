@@ -28,7 +28,8 @@ class Issues {
     } catch { /* start afresh */ }
     this.misses = new Set(stored?.misses ?? []);
     // Pages of RAM code, by pageKey: { addr, bytes, ran: Set }.
-    this.pages = new Map((stored?.pages ?? []).map((p) => [pageKey(p), { ...p, ran: new Set(p.ran) }]));
+    this.pages = new Map();
+    this.notePages(stored?.pages ?? []);
     // When the first miss in the list was noted, which names the file.
     this.stamp = stored?.stamp ?? null;
     // { name, doc } for each recording file.
@@ -38,7 +39,7 @@ class Issues {
   get empty() { return this.misses.size === 0 && this.pages.size === 0 && this.recordings.length === 0; }
 
   missesName() {
-    this.stamp ??= new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
+    this.stamp ??= fileStamp();
     return `${slug(this.info.title)}-misses-${this.stamp}`;
   }
 

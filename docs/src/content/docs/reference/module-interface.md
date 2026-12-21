@@ -29,6 +29,7 @@ again.
 | `hoist_set_time(unix_seconds)` | Wall-clock time for real-time clocks: call after filling save slots, before `hoist_init` |
 | `hoist_rumble(port) -> f32` | Controller vibration over the last frame, 0 to 1 |
 | `hoist_misses() -> ptr`, `hoist_misses_len()` | JSON: every instruction that was not compiled and ran through the interpreter, which builds learn from, and on the PlayStation (`pages`) the 4 KiB pages of RAM they ran from, in base64. Call `hoist_misses` first |
+| `hoist_misses_version() -> u32` | Changes whenever the misses do, so a host need only call `hoist_misses` then |
 | `hoist_error() -> ptr`, `hoist_error_len()` | Last error text |
 
 :::caution

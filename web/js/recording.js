@@ -15,6 +15,9 @@ const downloadJson = (doc, name) => {
 // A file name made from a game's title.
 const slug = (title) => title.replace(/[^\w.-]+/g, "_");
 
+// The time now, for naming files: 20261220T210931.
+const fileStamp = () => new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
+
 class Recording {
   constructor(info, save, frames = 0, inputs = [], last = -1, axes = [], lastAxes = []) {
     this.info = info;
@@ -26,8 +29,7 @@ class Recording {
     this.axes = axes;
     this.lastAxes = lastAxes.slice();
     // Named by when it started, so each play session has its own file.
-    const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
-    this.name = `${slug(info.title)}-${stamp}`;
+    this.name = `${slug(info.title)}-${fileStamp()}`;
     // What went wrong during it: { frame, kind, detail }.
     this.issues = [];
   }

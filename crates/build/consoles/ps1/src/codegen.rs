@@ -20,13 +20,11 @@ use hoist_discovery::play::RamImage;
 use hoist_discovery::{CodeMap, Loc, Platform};
 use hoist_ir::{Inst, Op, Reg, RegInfo, Size};
 use hoist_isa_r3000 as isa;
-use hoist_ps1::machine::PAGE_BITS;
+use hoist_ps1::machine::PAGE;
 use hoist_ps1::rec::SLOTS;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
-
-const PAGE: u32 = 1 << PAGE_BITS;
 
 struct Bus;
 

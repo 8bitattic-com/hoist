@@ -30,14 +30,8 @@ pub struct Mdec {
     command: Command,
     /// Parameter words the current command still takes.
     remaining: usize,
-    /// The decode's output: 0 4-bit, 1 8-bit, 2 24-bit, 3 15-bit.
-    depth: u32,
-    signed: bool,
-    bit15: bool,
-    /// Status bits 23-26, from bits 25-28 of the last command word.
-    status_bits: u32,
-    /// Status bits 0-15 when no command is taking parameters.
-    idle_low: u32,
+    /// The last command word: a decode's format, and what status shows.
+    last: u32,
     enable_in: bool,
     enable_out: bool,
     /// Compressed halfwords of the current decode, and how far it has got.
@@ -56,6 +50,10 @@ pub struct Mdec {
     zagzig: [usize; 64],
 }
 
+/// A macroblock's blocks, dequantised: Cr, Cb and four Y in colour, one Y
+/// in mono.
+type Blocks = [[i32; 64]; 6];
+
 impl Default for Mdec {
     fn default() -> Self {
         Self::new()
@@ -71,11 +69,7 @@ impl Mdec {
         Mdec {
             command: Command::Idle,
             remaining: 0,
-            depth: 0,
-            signed: false,
-            bit15: false,
-            status_bits: 0,
-            idle_low: 0,
+            last: 0,
             enable_in: false,
             enable_out: false,
             input: Vec::new(),
@@ -90,8 +84,13 @@ impl Mdec {
         }
     }
 
+    /// The decode's output: 0 4-bit, 1 8-bit, 2 24-bit, 3 15-bit.
+    fn depth(&self) -> u32 {
+        (self.last >> 27) & 3
+    }
+
     fn colour(&self) -> bool {
-        self.depth >= 2
+        self.depth() >= 2
     }
 
     fn output_empty(&self) -> bool {
@@ -112,14 +111,19 @@ impl Mdec {
         if self.dma_out_request() {
             s |= 1 << 27;
         }
-        s |= self.status_bits << 23;
+        // Bits 25-28 of the last command word.
+        s |= ((self.last >> 25) & 0xF) << 23;
         // The current block: Cr, ready for the next macroblock. An instant
         // decode never shows the others.
         s |= 4 << 16;
+        // Parameter words remaining, less one: FFFFh once none are; commands
+        // without parameters show their low bits.
         s | if self.command != Command::Idle {
             (self.remaining as u32).wrapping_sub(1) & 0xFFFF
+        } else if (1..=3).contains(&(self.last >> 29)) {
+            0xFFFF
         } else {
-            self.idle_low
+            self.last & 0xFFFF
         }
     }
 
@@ -149,13 +153,9 @@ impl Mdec {
 
     /// Read a word of output.
     pub fn read(&mut self) -> u32 {
-        if self.output_empty() {
-            self.try_decode();
-            if self.output_empty() {
-                return 0;
-            }
-        }
-        let w = self.output[self.out_pos];
+        let Some(&w) = self.output.get(self.out_pos) else {
+            return 0;
+        };
         self.out_pos += 1;
         // Decode the next macroblock now, so a status poll sees it.
         if self.output_empty() {
@@ -170,18 +170,9 @@ impl Mdec {
             self.parameter(v);
             return;
         }
-        let c = v >> 29;
-        self.status_bits = (v >> 25) & 0xF;
-        self.idle_low = if (1..=3).contains(&c) {
-            0xFFFF
-        } else {
-            v & 0xFFFF
-        };
-        match c {
+        self.last = v;
+        match v >> 29 {
             1 => {
-                self.depth = (v >> 27) & 3;
-                self.signed = v & (1 << 26) != 0;
-                self.bit15 = v & (1 << 25) != 0;
                 self.remaining = (v & 0xFFFF) as usize;
                 self.command = if self.remaining > 0 {
                     Command::Decode
@@ -245,48 +236,47 @@ impl Mdec {
         if self.command != Command::Decode || !self.output_empty() {
             return;
         }
-        if self.macroblock_buffered() {
-            self.decode_macroblock();
+        if let Some(blocks) = self.macroblock() {
+            self.emit(&blocks);
         }
-        if self.remaining == 0 && !self.macroblock_buffered() {
-            self.command = Command::Idle;
-            self.input.clear();
-            self.in_pos = 0;
+        if self.remaining == 0 {
+            let at = self.in_pos;
+            if self.macroblock().is_none() {
+                self.command = Command::Idle;
+                self.input.clear();
+                self.in_pos = 0;
+            } else {
+                self.in_pos = at;
+            }
         }
     }
 
-    /// Whether a whole macroblock (six blocks in colour, one in mono) has
-    /// arrived. Follows [`Mdec::block`]'s reading.
-    fn macroblock_buffered(&self) -> bool {
-        let mut pos = self.in_pos;
-        let next = |pos: &mut usize| {
-            let n = self.input.get(*pos).copied();
-            *pos += 1;
-            n
-        };
-        for _ in 0..if self.colour() { 6 } else { 1 } {
-            loop {
-                match next(&mut pos) {
-                    None => return false,
-                    Some(END) => {}
-                    Some(_) => break,
-                }
-            }
-            let mut k = 0;
-            while k < 63 {
-                match next(&mut pos) {
-                    None => return false,
-                    Some(END) => break,
-                    Some(n) => k += (n >> 10) as usize + 1,
+    /// The next macroblock's blocks, if all its input has arrived; else
+    /// `None`, with nothing taken.
+    fn macroblock(&mut self) -> Option<Blocks> {
+        let at = self.in_pos;
+        let colour = self.colour();
+        let mut blocks = [[0; 64]; 6];
+        for (i, b) in blocks
+            .iter_mut()
+            .take(if colour { 6 } else { 1 })
+            .enumerate()
+        {
+            match self.coefficients(colour && i < 2) {
+                Some(c) => *b = c,
+                None => {
+                    self.in_pos = at;
+                    return None;
                 }
             }
         }
-        true
+        Some(blocks)
     }
 
-    /// Run-length decode and dequantise one block, in natural order.
-    fn block(&mut self, colour: bool) -> [i32; 64] {
-        let q = if colour { &self.chroma_q } else { &self.luma_q };
+    /// Run-length decode and dequantise one block, in natural order; `None`
+    /// if its input runs out first.
+    fn coefficients(&mut self, chroma: bool) -> Option<[i32; 64]> {
+        let q = if chroma { &self.chroma_q } else { &self.luma_q };
         let sext = |v: u16| ((v as i32) << 22) >> 22;
         let mut blk = [0i32; 64];
         let mut next = || {
@@ -295,10 +285,9 @@ impl Mdec {
             n
         };
         let mut n = loop {
-            match next() {
-                None => return blk,
-                Some(END) => {}
-                Some(n) => break n,
+            match next()? {
+                END => {}
+                n => break n,
             }
         };
         let q_scale = (n >> 10) as i32;
@@ -318,9 +307,9 @@ impl Mdec {
             if k >= 63 {
                 break;
             }
-            n = match next() {
-                None | Some(END) => break,
-                Some(n) => n,
+            n = match next()? {
+                END => break,
+                n => n,
             };
             k += (n >> 10) as usize + 1;
             if k > 63 {
@@ -328,11 +317,11 @@ impl Mdec {
             }
             val = (sext(n) * q[k] as i32 * q_scale + 4) / 8;
         }
-        self.idct(blk)
+        Some(blk)
     }
 
-    fn idct(&self, blk: [i32; 64]) -> [i32; 64] {
-        let mut src = blk;
+    fn idct(&self, blk: &[i32; 64]) -> [i32; 64] {
+        let mut src = *blk;
         let mut dst = [0i32; 64];
         for _ in 0..2 {
             for x in 0..8 {
@@ -349,19 +338,29 @@ impl Mdec {
         src
     }
 
-    /// Decode a macroblock into the output.
-    fn decode_macroblock(&mut self) {
-        self.output.clear();
-        self.out_pos = 0;
-        let bias = if self.signed { 0 } else { 128 };
-        let mut bytes: Vec<u8> = Vec::with_capacity(768);
+    /// Turn a macroblock into pixels, in the output.
+    fn emit(&mut self, blocks: &Blocks) {
+        let bias = if self.last & (1 << 26) != 0 { 0 } else { 128 };
+        let bit15 = if self.last & (1 << 25) != 0 {
+            0x8000
+        } else {
+            0
+        };
+        let depth = self.depth();
+        // At most 16x16 pixels of 3 bytes.
+        let mut bytes = [0u8; 768];
+        let mut len = 0;
+        let mut put = |b: &[u8]| {
+            bytes[len..len + b.len()].copy_from_slice(b);
+            len += b.len();
+        };
         if self.colour() {
-            let cr = self.block(true);
-            let cb = self.block(true);
+            let cr = self.idct(&blocks[0]);
+            let cb = self.idct(&blocks[1]);
             // A 16x16 macroblock, row by row.
             let mut pixels = [[0i32; 3]; 256];
             for bi in 0..4 {
-                let yb = self.block(false);
+                let yb = self.idct(&blocks[2 + bi]);
                 let (xx, yy) = ((bi & 1) * 8, (bi >> 1) * 8);
                 for y in 0..8 {
                     for x in 0..8 {
@@ -380,30 +379,31 @@ impl Mdec {
                 }
             }
             for p in pixels {
-                if self.depth == 2 {
-                    bytes.extend(p.map(|c| c as u8));
+                if depth == 2 {
+                    put(&p.map(|c| c as u8));
                 } else {
                     let c5 = |c: i32| ((c as u8 as u32 + 4) >> 3).min(0x1F);
-                    let px = c5(p[0])
-                        | c5(p[1]) << 5
-                        | c5(p[2]) << 10
-                        | if self.bit15 { 0x8000 } else { 0 };
-                    bytes.extend((px as u16).to_le_bytes());
+                    let px = c5(p[0]) | c5(p[1]) << 5 | c5(p[2]) << 10 | bit15;
+                    put(&(px as u16).to_le_bytes());
                 }
             }
         } else {
-            let lum = self.block(false).map(|l| {
+            let lum = self.idct(&blocks[0]).map(|l| {
                 // The IDCT's output is 9 bits.
                 let l = ((l & 0x1FF) << 23) >> 23;
                 (l.clamp(-128, 127) + bias) as u8
             });
-            if self.depth == 1 {
-                bytes.extend(lum);
+            if depth == 1 {
+                put(&lum);
             } else {
-                bytes.extend(lum.chunks(2).map(|p| (p[0] >> 4) | (p[1] >> 4) << 4));
+                for p in lum.chunks(2) {
+                    put(&[(p[0] >> 4) | (p[1] >> 4) << 4]);
+                }
             }
         }
-        self.output.extend(bytes.chunks(4).map(|w| {
+        self.output.clear();
+        self.out_pos = 0;
+        self.output.extend(bytes[..len].chunks(4).map(|w| {
             let mut b = [0u8; 4];
             b[..w.len()].copy_from_slice(w);
             u32::from_le_bytes(b)

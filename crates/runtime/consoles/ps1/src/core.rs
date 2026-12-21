@@ -164,14 +164,13 @@ impl GameCore for Ps1Core {
         hoist_core::loc::sorted(self.ps1.trace.as_ref())
     }
 
-    fn miss_pages(&self) -> Option<Vec<CodePage>> {
-        Some(
-            self.ps1
-                .page_log
-                .as_ref()
-                .map(|l| l.pages.clone())
-                .unwrap_or_default(),
-        )
+    fn miss_pages(&self) -> Option<&[CodePage]> {
+        Some(self.ps1.page_log.as_ref().map_or(&[], |l| &l.pages))
+    }
+
+    fn misses_version(&self) -> u64 {
+        let misses = self.ps1.trace.as_ref().map_or(0, |t| t.len() as u64);
+        misses + self.ps1.page_log.as_ref().map_or(0, |l| l.changes)
     }
 
     fn cpu_state(&self) -> CpuState {

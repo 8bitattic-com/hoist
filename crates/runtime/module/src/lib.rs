@@ -266,7 +266,7 @@ pub extern "C" fn hoist_misses() -> *const u8 {
                     info.console,
                     &info.title,
                     &c.misses(),
-                    c.miss_pages().as_deref(),
+                    c.miss_pages(),
                 )
                 .into_bytes()
             }
@@ -279,6 +279,12 @@ pub extern "C" fn hoist_misses() -> *const u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn hoist_misses_len() -> u32 {
     with(|s| s.misses.len() as u32)
+}
+
+/// Changes whenever the misses do, so a host need only fetch them then.
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_misses_version() -> u32 {
+    with_core(0, |c| c.misses_version() as u32)
 }
 
 #[unsafe(no_mangle)]

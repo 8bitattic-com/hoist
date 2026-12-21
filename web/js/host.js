@@ -50,6 +50,8 @@ class Session {
     this.showIssues();
     this.paused = false;
     this.turbo = false;
+    // Whether the last frame made sound, so the sound card can set the pace.
+    this.sounding = true;
     this.rumbling = false;
 
     // Frame pacing: run frames at the module's rate, independent of the
@@ -82,11 +84,10 @@ class Session {
     this.last = now;
     // At normal speed with sound playing, the sound card's clock sets the
     // pace: run frames while less than AUDIO_TARGET of sound is queued.
-    // Otherwise the display's clock does, through the time owed.
-    // (At most 4 frames a display frame, in case a game makes no sound.)
-    const byAudio = speed === 1 && this.audio.running;
-    let ranNow = 0;
-    const due = () => (byAudio ? this.audio.queued < AUDIO_TARGET && ranNow < 4 : this.owed >= this.frameMs);
+    // Otherwise (or while the game makes no sound) the display's clock
+    // does, through the time owed.
+    const byAudio = speed === 1 && this.audio.running && this.sounding;
+    const due = () => (byAudio ? this.audio.queued < AUDIO_TARGET : this.owed >= this.frameMs);
     // Leave some of each display frame for drawing and the browser.
     const deadline = now + 12;
     let ran = false;
@@ -101,7 +102,6 @@ class Session {
         }
         if (!this.step(speed === 1)) break;
         this.owed = Math.max(0, this.owed - this.frameMs);
-        ranNow++;
         ran = true;
         this.frames++;
       }
@@ -134,7 +134,8 @@ class Session {
     if (sound) {
       // Sound is muted when running faster than normal.
       const pcm = this.game.audio();
-      if (pcm) this.audio.play(pcm);
+      this.sounding = pcm?.length > 0;
+      if (this.sounding) this.audio.play(pcm);
     }
     return true;
   }
@@ -223,6 +224,10 @@ class Session {
   // needs its address. Code in RAM needs its bytes: from the pages of it the
   // module gives, or else from a replay, so the session's recording is kept.
   checkMisses() {
+    // Only fetch the misses (with their pages) when they have changed.
+    const version = this.game.missesVersion();
+    if (version !== null && version === this.missesSeen) return;
+    this.missesSeen = version;
     const doc = this.game.misses();
     if (!doc) return;
     const added = this.issues.noteMisses(doc.locations.filter((l) => !this.handedOver.has(l)));

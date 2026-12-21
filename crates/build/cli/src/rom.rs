@@ -19,11 +19,6 @@ fn game_data(bytes: &[u8]) -> &[u8] {
     }
 }
 
-/// Bytes as lowercase hex.
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 pub struct Rom {
     bytes: Vec<u8>,
     sha1: String,
@@ -40,7 +35,7 @@ impl Rom {
 
     /// An image a console made, such as a disc with its BIOS, whose game is `data`.
     pub fn with_data(bytes: Vec<u8>, data: std::ops::Range<usize>) -> Self {
-        let sha1 = hex(&hoist_util::sha1::digest(&bytes[data.clone()]));
+        let sha1 = hoist_util::sha1::hex_digest(&bytes[data.clone()]);
         Rom { bytes, sha1, data }
     }
 
@@ -60,7 +55,7 @@ impl Rom {
     pub fn identity(&self) -> String {
         let mut rest = self.bytes[..self.data.start].to_vec();
         rest.extend_from_slice(&self.bytes[self.data.end..]);
-        format!("{}{}", self.sha1, hex(&hoist_util::sha1::digest(&rest)))
+        format!("{}{}", self.sha1, hoist_util::sha1::hex_digest(&rest))
     }
 
     /// Size of the game's own bytes (without a dump's header).

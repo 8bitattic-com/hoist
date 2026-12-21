@@ -191,8 +191,13 @@ pub trait GameCore {
     /// The pages of RAM the misses there ran from, as they were then, so a
     /// build can compile them without replaying play; `None` for consoles
     /// that do not keep them.
-    fn miss_pages(&self) -> Option<Vec<crate::files::CodePage>> {
+    fn miss_pages(&self) -> Option<&[crate::files::CodePage]> {
         None
+    }
+    /// A number that changes whenever the misses or their pages do, so a
+    /// host can skip fetching them when it has not.
+    fn misses_version(&self) -> u64 {
+        self.misses().len() as u64
     }
     /// The CPU's state after the last frame, for development tools that
     /// compare compiled code with the interpreter.
