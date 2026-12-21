@@ -195,6 +195,10 @@ pub trait GameCore {
     fn audio(&self) -> &[f32];
     fn set_buttons(&mut self, port: u32, mask: u32);
     fn set_axis(&mut self, port: u32, axis: u32, value: i32);
+    /// Plug a controller into `port`, or unplug it, leaving the port empty
+    /// as the console sees it. Every port starts with one plugged in.
+    /// Consoles whose controls are built in ignore it.
+    fn connect(&mut self, _port: u32, _connected: bool) {}
     /// Save slot memory, readable and writable by the host.
     fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]>;
     /// Whether the slot changed since the last call (the flag is cleared by reading it).

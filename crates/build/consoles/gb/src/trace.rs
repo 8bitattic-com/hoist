@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 pub fn record(rom: &[u8], recording: &Recording) -> Result<Trace, String> {
     let mut gb = GameBoy::new(rom).map_err(|e| e.to_string())?;
-    if let Some(save) = &recording.save {
+    if let Some(save) = recording.save(0) {
         let ram = &mut gb.machine.cart.ram;
         let n = ram.len().min(save.len());
         ram[..n].copy_from_slice(&save[..n]);
@@ -22,9 +22,11 @@ pub fn record(rom: &[u8], recording: &Recording) -> Result<Trace, String> {
     // A game that stops (a recording of a crash) keeps what ran until then.
     let mut stopped = None;
     for f in 0..frames {
-        gb.set_buttons(replay(f) as u8);
-        for &(_, axis, value) in axes(f) {
-            gb.machine.cart.set_tilt(axis as usize, value);
+        gb.set_buttons(replay(f)[0] as u8);
+        for &(_, axis, value, port) in axes(f) {
+            if port == 0 {
+                gb.machine.cart.set_tilt(axis as usize, value);
+            }
         }
         if let Err(e) = gb.run_frame() {
             stopped = Some(format!("frame {f}: {e}"));

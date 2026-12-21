@@ -45,10 +45,16 @@ fn main() -> ExitCode {
             Some(r) => {
                 let (mut buttons, mut axes) = (r.replay(), r.replay_axes());
                 let mut media = r.replay_media();
+                let mut plugs = r.replay_plugs();
                 Box::new(move |f, core| {
-                    core.set_buttons(0, buttons(f));
-                    for &(_, axis, value) in axes(f) {
-                        core.set_axis(0, axis, value);
+                    for &(_, port, on) in plugs(f) {
+                        core.connect(port, on);
+                    }
+                    for (port, mask) in buttons(f).into_iter().enumerate() {
+                        core.set_buttons(port as u32, mask);
+                    }
+                    for &(_, axis, value, port) in axes(f) {
+                        core.set_axis(port, axis, value);
                     }
                     for &(_, disc) in media(f) {
                         core.media_insert(disc);
@@ -63,9 +69,10 @@ fn main() -> ExitCode {
     let mut comp = start(true);
     if let Some(r) = &recording {
         frames = frames.min(r.frames);
-        if let Some(save) = &r.save {
+        for (slot, save) in r.saves.iter().enumerate() {
+            let Some(save) = save else { continue };
             for core in [&mut interp, &mut comp] {
-                if let Some(ram) = core.save_mut(0) {
+                if let Some(ram) = core.save_mut(slot as u32) {
                     let n = ram.len().min(save.len());
                     ram[..n].copy_from_slice(&save[..n]);
                 }

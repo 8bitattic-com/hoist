@@ -40,16 +40,29 @@ fn images(ps1: &mut Ps1) -> Vec<RamImage> {
 
 pub fn record(rom: &[u8], recording: &Recording) -> Result<Trace, String> {
     let mut ps1 = start(rom, 0)?;
-    if let Some(save) = &recording.save {
-        let card = &mut ps1.machine.sio.card;
-        let n = card.len().min(save.len());
-        card[..n].copy_from_slice(&save[..n]);
+    for (slot, card) in ps1.machine.sio.cards.iter_mut().enumerate() {
+        if let Some(save) = recording.save(slot) {
+            let n = card.data.len().min(save.len());
+            card.data[..n].copy_from_slice(&save[..n]);
+        }
     }
     let mut replay = recording.replay();
+    let mut axes = recording.replay_axes();
+    let mut plugs = recording.replay_plugs();
     let mut media = recording.replay_media();
     let mut stopped = None;
     for f in 0..recording.frames {
-        ps1.machine.sio.buttons = replay(f) as u16;
+        for &(_, port, on) in plugs(f) {
+            ps1.machine.sio.connect(port as usize, on);
+        }
+        for (pad, &mask) in ps1.machine.sio.pads.iter_mut().zip(&replay(f)) {
+            pad.set_buttons(mask);
+        }
+        for &(_, axis, value, port) in axes(f) {
+            if let Some(pad) = ps1.machine.sio.pads.get_mut(port as usize) {
+                pad.set_axis(axis as usize, value);
+            }
+        }
         for &(_, disc) in media(f) {
             let n = disc.map(|n| n as usize);
             if n.is_none_or(|n| n < ps1.machine.discs.infos.len()) {

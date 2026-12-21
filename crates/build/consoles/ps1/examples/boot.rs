@@ -78,7 +78,7 @@ fn main() {
             ps1.machine.insert(disc.checked_sub(1).map(|d| d as usize));
         }
         if let Some(&(_, mask)) = presses.iter().rev().find(|e| e.0 <= f) {
-            ps1.machine.sio.buttons = mask as u16;
+            ps1.machine.sio.pads[0].set_buttons(mask);
         }
         match ps1.run_frame() {
             Ok(Progress::Frame) => {

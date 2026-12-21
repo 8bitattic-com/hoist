@@ -46,10 +46,10 @@ class Session {
     this.canvas.style.aspectRatio = `${info.video.width} / ${info.video.height}`;
     this.ctx = this.canvas.getContext("2d");
 
-    this.controls = new Controls(info.ports[0]);
+    this.players = info.ports.map((port, i) => new Controls(port, i, info.ports.length));
     // Play is always recorded, from power-on, so a problem can be replayed
     // by the next build. The recording is only kept if one happens.
-    this.recording = new Recording(info, this.startingSave());
+    this.recording = new Recording(info, this.startingSaves());
     this.replay = null;
     this.issues = new Issues(info);
     // This session's misses (and pages, by pageKey) that were already
@@ -135,7 +135,9 @@ class Session {
     if (this.midFrame) {
       done = this.game.resume();
     } else {
-      const input = { buttons: this.controls.mask(), axes: this.controls.axes(), media: this.pendingMedia };
+      const input = {
+        buttons: this.players.map((c) => c.mask()), axes: this.players.map((c) => c.axes()), media: this.pendingMedia,
+      };
       this.pendingMedia = undefined;
       this.recording.push(input);
       done = this.game.runFrame(input);
@@ -211,10 +213,11 @@ class Session {
   }
 
   draw() {
-    const strength = this.game.rumble();
-    if (strength > 0 || this.rumbling) {
-      this.rumbling = strength > 0;
-      rumble(strength);
+    const strengths = this.game.rumble();
+    const on = strengths.some((s) => s > 0);
+    if (on || this.rumbling) {
+      this.rumbling = on;
+      rumble(this.players, strengths);
     }
     const image = this.game.video();
     if (this.canvas.width !== image.width || this.canvas.height !== image.height) {
@@ -277,11 +280,14 @@ class Session {
     if (!this.replay) this.checkMisses();
   }
 
-  // Save slot 0 as the game starts, for the recording.
-  startingSave() {
-    const slot = this.saves.slots[0];
-    const save = slot === undefined ? null : this.game.save(slot);
-    return save && base64.encode(save);
+  // Each save slot as the game starts, for the recording.
+  startingSaves() {
+    const saves = [];
+    for (const slot of this.saves.slots) {
+      const save = this.game.save(slot);
+      saves[slot] = save && base64.encode(save);
+    }
+    return Array.from(saves, (s) => s ?? null);
   }
 
   // Notes code the module ran through its interpreter. Code in ROM only
@@ -363,7 +369,7 @@ class Session {
       if (e.repeat) return;
       this.paused = !this.paused;
       showStatus(this.paused ? "Paused." : "");
-    } else if (this.controls.key(e.code, down)) {
+    } else if (this.players[0]?.key(e.code, down)) {
       e.preventDefault();
     }
   }
@@ -382,8 +388,9 @@ class Session {
       showStatus(`Cannot replay ${file.name}: ${err.message}.`);
       return;
     }
-    const slot = this.saves.slots[0];
-    if (replay.doc.save && slot !== undefined) this.game.loadSave(slot, base64.decode(replay.doc.save));
+    replay.saves.forEach((save, slot) => {
+      if (save && this.saves.slots.includes(slot)) this.game.loadSave(slot, base64.decode(save));
+    });
     this.game.reset();
     this.midFrame = false;
     this.recording = null;

@@ -160,16 +160,20 @@ Not implemented:
 
 ## Controllers and memory cards
 
-Implemented: one digital controller in port 1 and one 128 KiB memory card
-in slot 1, which starts formatted. /ACK is a short pulse after each byte,
-as on hardware: the kernel's controller code waits for it to end.
+Implemented: a DualShock (SCPH-1200) in each port and a 128 KiB memory
+card in each slot, which start formatted. The DualShock starts in digital
+mode; its Analog button or the game switches it to analog mode, and the
+game can lock the mode. Its config mode answers every query, and maps its
+two motors to the bytes each read sends; before that the small motor works
+the older way. /ACK is a short pulse after each byte, as on hardware: the
+kernel's controller code waits for it to end.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Port 2: a second player and memory card | Not done yet |
-| Analog controller, DualShock, vibration | Not done yet. Analog-only games such as Ape Escape find no compatible controller |
+| A plain digital pad, or an empty card slot | Not done yet. Every card slot has a card, so a game asking which card to save to always finds two. A port can be left empty through the module interface, though the test host has no control for it |
+| The DualShock's watchdog, and the 5Ah byte changing after the Analog button | Not done yet. A pad left unread doesn't reset |
 | Mouse, GunCon, NeGcon, wheels, multitap, link cable | Not done yet |
 
 ## Compiled code

@@ -111,6 +111,12 @@ impl GameCore for NesCore {
 
     fn set_axis(&mut self, _port: u32, _axis: u32, _value: i32) {}
 
+    fn connect(&mut self, port: u32, connected: bool) {
+        if let Some(c) = self.nes.machine.connected.get_mut(port as usize) {
+            *c = connected;
+        }
+    }
+
     fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
         let cart = &mut self.nes.machine.cart;
         (slot == 0 && cart.has_battery()).then_some(cart.prg_ram.as_mut_slice())

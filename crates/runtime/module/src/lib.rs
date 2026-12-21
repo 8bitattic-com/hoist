@@ -242,6 +242,12 @@ pub extern "C" fn hoist_input_axis(port: u32, axis: u32, value: i32) {
     with_core((), |c| c.set_axis(port, axis, value))
 }
 
+/// Plug a controller into `port` (`connected` 1) or unplug it (0).
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_input_connect(port: u32, connected: i32) {
+    with_core((), |c| c.connect(port, connected != 0))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn hoist_save(slot: u32) -> *mut u8 {
     with_core(std::ptr::null_mut(), |c| {

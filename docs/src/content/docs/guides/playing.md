@@ -28,8 +28,19 @@ builds follow them.
 | Q | | L | L1 |
 | W | | R | R1 |
 | 1, 2 | | | L2, R2 |
+| 3, 4 | | | L3, R3 |
+| M | | | Analog |
 
-A gamepad works too.
+A gamepad works too. On consoles with two controller ports, a second
+gamepad plays player 2.
+
+A PlayStation has a DualShock in each port. It starts in digital mode, as
+the hardware does; the Analog button (M, or a gamepad's centre button)
+switches it to analog mode, unless the game has locked the mode. Many
+games switch it themselves. In analog mode the gamepad's sticks are the
+DualShock's, the arrows move the left stick as well as the d-pad, and I,
+J, K and L move the right stick. Its motors shake the gamepad, if the
+browser can.
 
 Games on a cartridge with a tilt sensor (Kirby Tilt 'n' Tumble) are tilted
 with I, J, K and L (halfway), a gamepad's right stick, or by tilting a

@@ -1,39 +1,52 @@
 // Player input: keyboard, gamepads and the motion sensor, as a button mask
-// in the bit order of the module's port 0 buttons, and a value for each of
-// its axes.
+// in the bit order of a module's port's buttons, and a value for each of
+// its axes. The keyboard and the first gamepad play port 0; with two ports,
+// the second gamepad plays port 1 (with one, every gamepad plays port 0).
 
 const KEYS = {
   ArrowRight: "right", ArrowLeft: "left", ArrowUp: "up", ArrowDown: "down",
   KeyX: "a", KeyZ: "b", KeyS: "x", KeyA: "y", KeyQ: "l", KeyW: "r", Digit1: "l2", Digit2: "r2",
+  Digit3: "l3", Digit4: "r3", KeyM: "analog",
   Enter: "start", Backspace: "select", ShiftRight: "select",
 };
 // Standard gamepad mapping (https://w3c.github.io/gamepad/#remapping).
 const PAD = { 0: "a", 1: "b", 8: "select", 9: "start", 12: "up", 13: "down", 14: "left", 15: "right" };
 // For a pad with four face buttons, by where each is: B at the bottom, A on
-// the right, Y on the left and X at the top, with the shoulder buttons.
-const PAD_FOUR = { ...PAD, 0: "b", 1: "a", 2: "y", 3: "x", 4: "l", 5: "r", 6: "l2", 7: "r2" };
+// the right, Y on the left and X at the top, with the shoulder buttons, the
+// sticks' buttons and the centre button (a DualShock's Analog button).
+const PAD_FOUR = {
+  ...PAD, 0: "b", 1: "a", 2: "y", 3: "x", 4: "l", 5: "r", 6: "l2", 7: "r2", 10: "l3", 11: "r3", 16: "analog",
+};
 
 // Where each axis a module may declare comes from, by its name: a gamepad
-// axis (the right stick), a key for each direction, and the device's
-// motion sensor (acceleration in g, with x towards the screen's right and y
-// towards its top).
+// axis, a key for each direction (moving the axis `keyed` of the way), and
+// the device's motion sensor (acceleration in g, with x towards the
+// screen's right and y towards its top). Sticks' y is down.
 const AXES = {
-  tilt_x: { pad: 2, keys: ["KeyJ", "KeyL"], motion: (g) => -g.x },
-  tilt_y: { pad: 3, keys: ["KeyI", "KeyK"], motion: (g) => g.y },
+  tilt_x: { pad: 2, keys: ["KeyJ", "KeyL"], keyed: 0.5, motion: (g) => -g.x },
+  tilt_y: { pad: 3, keys: ["KeyI", "KeyK"], keyed: 0.5, motion: (g) => g.y },
+  lx: { pad: 0, keys: ["ArrowLeft", "ArrowRight"], keyed: 1 },
+  ly: { pad: 1, keys: ["ArrowUp", "ArrowDown"], keyed: 1 },
+  rx: { pad: 2, keys: ["KeyJ", "KeyL"], keyed: 1 },
+  ry: { pad: 3, keys: ["KeyI", "KeyK"], keyed: 1 },
 };
 // An axis value of AXIS_FULL is full deflection (for a tilt, on its side).
 const AXIS_FULL = 32767;
-// Keys tilt halfway; a stick within DEAD_ZONE of centre counts as centred.
-const KEY_DEFLECTION = 0.5;
+// A stick within DEAD_ZONE of centre counts as centred.
 const DEAD_ZONE = 0.15;
 
 class Controls {
-  constructor(port) {
+  // `port` as hoist_info describes it, its number, and how many there are.
+  constructor(port, number = 0, ports = 1) {
     this.buttons = port?.buttons ?? [];
     this.axisNames = port?.axes ?? [];
     this.pad = this.buttons.includes("x") ? PAD_FOUR : PAD;
+    this.number = number;
+    this.ports = ports;
     this.keys = 0;
-    this.axisKeys = new Set();
+    this.held = new Set();
+    // The left stick moves the d-pad, unless the port has a stick of its own.
+    this.stickPad = !this.axisNames.includes("lx");
     // The latest motion sensor reading, once the device has sent one.
     this.motion = null;
     if (this.axisNames.some((n) => AXES[n]?.motion)) this.listenForMotion();
@@ -62,22 +75,31 @@ class Controls {
   }
 
   // Updates the held keys; returns false if the key is not a game input.
+  // Only port 0 has the keyboard.
   key(code, down) {
-    if (this.axisNames.some((n) => AXES[n]?.keys.includes(code))) {
-      if (down) this.axisKeys.add(code);
-      else this.axisKeys.delete(code);
-      return true;
+    if (this.number !== 0) return false;
+    const axis = this.axisNames.some((n) => AXES[n]?.keys.includes(code));
+    if (axis) {
+      if (down) this.held.add(code);
+      else this.held.delete(code);
     }
     const name = KEYS[code];
-    if (!name) return false;
-    this.keys = down ? this.keys | this.bit(name) : this.keys & ~this.bit(name);
-    return true;
+    const bit = name ? this.bit(name) : 0;
+    if (bit) this.keys = down ? this.keys | bit : this.keys & ~bit;
+    return axis || bit !== 0;
+  }
+
+  // The gamepads playing this port.
+  gamepads() {
+    const pads = gamepads();
+    return this.ports > 1 ? pads.slice(this.number, this.number + 1) : pads;
   }
 
   mask() {
     let m = this.keys;
-    for (const pad of gamepads()) {
+    for (const pad of this.gamepads()) {
       for (const [i, name] of Object.entries(this.pad)) if (pad.buttons[i]?.pressed) m |= this.bit(name);
+      if (!this.stickPad) continue;
       const [x = 0, y = 0] = pad.axes;
       if (x < -0.5) m |= this.bit("left");
       if (x > 0.5) m |= this.bit("right");
@@ -94,8 +116,8 @@ class Controls {
       const src = AXES[name];
       if (!src) return 0;
       const [neg, pos] = src.keys;
-      let v = ((this.axisKeys.has(pos) ? 1 : 0) - (this.axisKeys.has(neg) ? 1 : 0)) * KEY_DEFLECTION;
-      for (const pad of gamepads()) {
+      let v = ((this.held.has(pos) ? 1 : 0) - (this.held.has(neg) ? 1 : 0)) * src.keyed;
+      for (const pad of this.gamepads()) {
         const x = pad.axes[src.pad] ?? 0;
         if (Math.abs(x) > DEAD_ZONE && Math.abs(x) > Math.abs(v)) v = x;
       }
@@ -109,11 +131,13 @@ function gamepads() {
   return (navigator.getGamepads?.() ?? []).filter(Boolean);
 }
 
-// Plays port 0's rumble strength on every gamepad that can vibrate.
-function rumble(strength) {
-  for (const pad of gamepads()) {
-    pad.vibrationActuator?.playEffect?.("dual-rumble", {
-      duration: 50, strongMagnitude: strength, weakMagnitude: strength,
-    }).catch(() => {});
-  }
+// Plays each port's rumble strength on its gamepads, if they can vibrate.
+function rumble(players, strengths) {
+  players.forEach((controls, port) => {
+    for (const pad of controls.gamepads()) {
+      pad.vibrationActuator?.playEffect?.("dual-rumble", {
+        duration: 50, strongMagnitude: strengths[port], weakMagnitude: strengths[port],
+      }).catch(() => {});
+    }
+  });
 }

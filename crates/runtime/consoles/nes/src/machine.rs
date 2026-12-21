@@ -27,6 +27,8 @@ pub struct Machine {
     pub apu: Apu,
     pub ram: [u8; 0x800],
     pads: [u8; 2],
+    /// A controller is plugged into each port.
+    pub connected: [bool; 2],
     shift: [u8; 2],
     strobe: bool,
     /// CPU cycles since power-on, including the instruction being run.
@@ -45,6 +47,7 @@ impl Machine {
             apu: Apu::new(),
             ram: [0; 0x800],
             pads: [0; 2],
+            connected: [true; 2],
             shift: [0; 2],
             strobe: false,
             cycles: 0,
@@ -82,6 +85,10 @@ impl Machine {
     }
 
     fn read_pad(&mut self, port: usize) -> u8 {
+        if !self.connected[port] {
+            // Nothing drives the data line.
+            return 0x40;
+        }
         if self.strobe {
             self.shift[port] = self.pads[port];
         }
@@ -404,4 +411,27 @@ pub fn flags_p(get: &dyn Fn(hoist_ir::Reg) -> u32) -> u8 {
 /// reads RAM or cartridge memory).
 fn lift_at(m: &Machine, pc: u16) -> Inst {
     Mos6502.lift(pc as u32, &mut |a| m.peek(a as u16))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_port_reads_zeros() {
+        let mut rom = b"NES\x1a\x01\x01".to_vec();
+        rom.resize(16 + 0x4000 + 0x2000, 0);
+        let mut m = Nes::new(&rom).unwrap().machine;
+        m.set_buttons(0, 1); // A
+        m.set_buttons(1, 1);
+        m.connected[1] = false;
+        m.write8(0x4016, 1);
+        m.write8(0x4016, 0);
+        assert_eq!(m.read8(0x4016) & 1, 1);
+        assert_eq!(m.read8(0x4017) & 1, 0);
+        // An official pad sends 1s after its eight buttons; an empty port
+        // goes on sending 0s.
+        let rest: Vec<u8> = (0..9).map(|_| m.read8(0x4017) & 1).collect();
+        assert_eq!(rest, [0; 9]);
+    }
 }

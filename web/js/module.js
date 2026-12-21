@@ -31,14 +31,16 @@ class GameModule {
 
   reset() { this.w.hoist_reset(); }
 
-  // Runs one frame with port 0's button mask and axis values, after
-  // changing discs if `media` says to (a disc's number from 0, or -1 to open
-  // the lid): true once it is done, false when the game waits for disc
+  // Runs one frame with each port's button mask and axis values, after
+  // plugging controllers in or out as `plugs` says ([port, 1 or 0] pairs)
+  // and changing discs if `media` says to (a disc's number from 0, or -1 to
+  // open the lid): true once it is done, false when the game waits for disc
   // sectors (supply them, then resume()). Throws if the game stops.
-  runFrame({ buttons, axes, media }) {
+  runFrame({ buttons, axes, media, plugs }) {
+    for (const [port, on] of plugs ?? []) this.w.hoist_input_connect?.(port, on);
     if (media !== undefined) this.w.hoist_media_insert?.(media);
-    this.w.hoist_input_buttons(0, buttons);
-    axes.forEach((v, i) => this.w.hoist_input_axis(0, i, v));
+    buttons.forEach((mask, port) => this.w.hoist_input_buttons(port, mask));
+    axes.forEach((values, port) => values.forEach((v, i) => this.w.hoist_input_axis(port, i, v)));
     return this.resume();
   }
 
@@ -78,8 +80,8 @@ class GameModule {
     return n ? new Float32Array(this.w.memory.buffer, p, n).slice() : null;
   }
 
-  // Strength of port 0's rumble motor, 0 to 1.
-  rumble() { return this.w.hoist_rumble?.(0) ?? 0; }
+  // Strength of each port's rumble, 0 to 1.
+  rumble() { return this.info.ports.map((_, port) => this.w.hoist_rumble?.(port) ?? 0); }
 
   // A copy of a save slot, or null if the slot is empty.
   save(slot) {

@@ -5,7 +5,7 @@ use crate::disc::{BootPack, Discs, SECTOR};
 use crate::gpu::video;
 use crate::machine::Machine;
 use crate::rec::{Compiled, Program};
-use crate::sio::{BUTTONS, CARD_SIZE};
+use crate::sio::{AXES, BUTTONS, CARD_SIZE, PORTS};
 use crate::spu::SAMPLE_RATE;
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, MediaInfo, PortInfo, SaveInfo, VideoInfo};
@@ -76,17 +76,21 @@ impl GameCore for Ps1Core {
                 sample_rate: SAMPLE_RATE,
                 channels: 2,
             },
-            ports: vec![PortInfo {
-                device: "ps1-pad",
-                buttons: BUTTONS.to_vec(),
-                axes: vec![],
-            }],
-            saves: vec![SaveInfo {
-                slot: 0,
-                kind: "memory_card",
-                size: CARD_SIZE as u32,
-                battery: true,
-            }],
+            ports: (0..PORTS)
+                .map(|_| PortInfo {
+                    device: "ps1-dualshock",
+                    buttons: BUTTONS.to_vec(),
+                    axes: AXES.to_vec(),
+                })
+                .collect(),
+            saves: (0..PORTS as u32)
+                .map(|slot| SaveInfo {
+                    slot,
+                    kind: "memory_card",
+                    size: CARD_SIZE as u32,
+                    battery: true,
+                })
+                .collect(),
             media: (!discs.is_empty()).then(|| MediaInfo {
                 sector_size: SECTOR as u32,
                 discs: discs
@@ -98,14 +102,14 @@ impl GameCore for Ps1Core {
     }
 
     fn reset(&mut self) {
-        // The memory card stays; the rest of the console starts over, with
+        // The memory cards stay; the rest of the console starts over, with
         // the first disc in. The host's sectors are kept if it was in.
-        let card = std::mem::take(&mut self.ps1.machine.sio.card);
+        let cards = std::mem::take(&mut self.ps1.machine.sio.cards);
         let disc = self.ps1.machine.disc.take().filter(|d| d.number == 0);
         let misses = self.ps1.trace.take();
         let pages = self.ps1.page_log.take();
         let Ok(mut ps1) = boot(self.pack) else { return };
-        ps1.machine.sio.card = card;
+        ps1.machine.sio.cards = cards;
         if disc.is_some() {
             ps1.machine.disc = disc;
         }
@@ -160,19 +164,38 @@ impl GameCore for Ps1Core {
     }
 
     fn set_buttons(&mut self, port: u32, mask: u32) {
-        if port == 0 {
-            self.ps1.machine.sio.buttons = mask as u16;
+        if let Some(pad) = self.ps1.machine.sio.pads.get_mut(port as usize) {
+            pad.set_buttons(mask);
         }
     }
 
-    fn set_axis(&mut self, _port: u32, _axis: u32, _value: i32) {}
+    fn set_axis(&mut self, port: u32, axis: u32, value: i32) {
+        if let Some(pad) = self.ps1.machine.sio.pads.get_mut(port as usize) {
+            pad.set_axis(axis as usize, value);
+        }
+    }
+
+    fn connect(&mut self, port: u32, connected: bool) {
+        self.ps1.machine.sio.connect(port as usize, connected);
+    }
+
+    fn rumble(&self, port: u32) -> f32 {
+        self.ps1
+            .machine
+            .sio
+            .pads
+            .get(port as usize)
+            .map_or(0.0, |p| p.rumble())
+    }
 
     fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
-        (slot == 0).then_some(self.ps1.machine.sio.card.as_mut_slice())
+        let card = self.ps1.machine.sio.cards.get_mut(slot as usize)?;
+        Some(card.data.as_mut_slice())
     }
 
     fn take_save_dirty(&mut self, slot: u32) -> bool {
-        slot == 0 && std::mem::take(&mut self.ps1.machine.sio.card_dirty)
+        let card = self.ps1.machine.sio.cards.get_mut(slot as usize);
+        card.is_some_and(|c| std::mem::take(&mut c.dirty))
     }
 
     fn set_time(&mut self, _unix_seconds: f64) {}

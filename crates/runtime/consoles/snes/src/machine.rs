@@ -155,6 +155,9 @@ pub struct Machine {
 
     // Controllers.
     pads: [u16; 2],
+    /// A controller is plugged into each port: an empty one reads 0s, so
+    /// not even the standard pad's signature.
+    pub connected: [bool; 2],
     shift: [u32; 2],
     strobe: bool,
     joy: [u16; 4],
@@ -208,6 +211,7 @@ impl Machine {
             rddiv: 0,
             rdmpy: 0,
             pads: [0; 2],
+            connected: [true; 2],
             shift: [!0; 2],
             strobe: false,
             joy: [0; 4],
@@ -364,7 +368,19 @@ impl Machine {
         }
     }
 
+    /// The buttons held in `port`, none when it is empty.
+    fn plugged(&self, port: usize) -> u16 {
+        if self.connected[port] {
+            self.pads[port]
+        } else {
+            0
+        }
+    }
+
     fn read_pad(&mut self, port: usize) -> u8 {
+        if !self.connected[port] {
+            return 0;
+        }
         if self.strobe {
             return self.pads[port] as u8 & 1;
         }
@@ -753,8 +769,8 @@ impl Machine {
                 // The automatic controller read: the buttons arrive
                 // first-out in the top bit.
                 self.joy = [
-                    self.pads[0].reverse_bits(),
-                    self.pads[1].reverse_bits(),
+                    self.plugged(0).reverse_bits(),
+                    self.plugged(1).reverse_bits(),
                     0,
                     0,
                 ];

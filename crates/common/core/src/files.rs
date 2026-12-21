@@ -26,20 +26,29 @@ pub fn format_of(doc: &Value) -> &str {
         .unwrap_or_default()
 }
 
-/// A recording from the test host: port 0's buttons from power-on, as
-/// `(frame, button mask)` changes, its axes as `(frame, axis, value)`
-/// changes, disc changes, the save memory at the start, and how many
-/// frames it lasts.
+/// Ports a recording holds input for, at most.
+pub const PORTS: usize = 4;
+
+/// A recording from the test host: each port's buttons from power-on, as
+/// `(frame, button mask, port)` changes, the axes as `(frame, axis, value,
+/// port)` changes, controllers plugged in and out, disc changes, the save
+/// memory at the start, and how many frames it lasts. In the file, port
+/// 0's changes leave the port out.
 #[derive(Debug)]
 pub struct Recording {
-    pub inputs: Vec<(u32, u32)>,
+    pub inputs: Vec<(u32, u32, u32)>,
     /// Absent from recordings of games without axes; every axis starts at 0.
-    pub axes: Vec<(u32, u32, i32)>,
+    pub axes: Vec<(u32, u32, i32, u32)>,
     /// Disc changes, before the frame: `(frame, disc)` as
     /// [`crate::GameCore::media_insert`] takes them, with -1 (`None`) for
     /// the lid left open. Play starts with the first disc in.
     pub media: Vec<(u32, Option<u32>)>,
-    pub save: Option<Vec<u8>>,
+    /// Controllers plugged in (`true`) or unplugged, before the frame:
+    /// `(frame, port, connected)`. Every port starts with one in.
+    pub plugs: Vec<(u32, u32, bool)>,
+    /// Each save slot's memory at the start, by slot number; `None` for a
+    /// slot left as the game makes it.
+    pub saves: Vec<Option<Vec<u8>>>,
     pub frames: u32,
 }
 
@@ -55,39 +64,44 @@ impl Recording {
             RECORDING_FORMAT => {}
             f => return Err(format!("not a recording (format {f:?})")),
         }
+        let num = |v: &Value| u32::try_from(v.as_u64()?).ok();
+        let port = |v: Option<&Value>| match v {
+            None => Some(0),
+            Some(p) => num(p).filter(|&p| (p as usize) < PORTS),
+        };
         let inputs = doc
             .get("inputs")
             .and_then(Value::as_array)
             .ok_or("no inputs")?
             .iter()
-            .map(|pair| match pair.as_array() {
-                Some([frame, mask]) => Some((
-                    u32::try_from(frame.as_u64()?).ok()?,
-                    u32::try_from(mask.as_u64()?).ok()?,
-                )),
+            .map(|e| match e.as_array()? {
+                [frame, mask, rest @ ..] if rest.len() <= 1 => {
+                    Some((num(frame)?, num(mask)?, port(rest.first())?))
+                }
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()
-            .ok_or("inputs must be [frame, buttons] pairs")?;
+            .ok_or("inputs must be [frame, buttons] or [frame, buttons, port]")?;
         let axes = match doc.get("axes") {
             None => Vec::new(),
             Some(a) => a
                 .as_array()
                 .ok_or("axes must be a list")?
                 .iter()
-                .map(|t| match t.as_array() {
-                    Some([frame, axis, value]) => Some((
-                        u32::try_from(frame.as_u64()?).ok()?,
-                        u32::try_from(axis.as_u64()?).ok()?,
+                .map(|e| match e.as_array()? {
+                    [frame, axis, value, rest @ ..] if rest.len() <= 1 => Some((
+                        num(frame)?,
+                        num(axis)?,
                         value
                             .as_f64()
                             .filter(|v| v.fract() == 0.0 && v.abs() <= i32::MAX as f64)?
                             as i32,
+                        port(rest.first())?,
                     )),
                     _ => None,
                 })
                 .collect::<Option<Vec<_>>>()
-                .ok_or("axes must be [frame, axis, value] triples")?,
+                .ok_or("axes must be [frame, axis, value] or [frame, axis, value, port]")?,
         };
         let media = match doc.get("media") {
             None => Vec::new(),
@@ -97,10 +111,10 @@ impl Recording {
                 .iter()
                 .map(|pair| match pair.as_array() {
                     Some([frame, disc]) => Some((
-                        u32::try_from(frame.as_u64()?).ok()?,
+                        num(frame)?,
                         match disc.as_f64()? {
                             -1.0 => None,
-                            _ => Some(u32::try_from(disc.as_u64()?).ok()?),
+                            _ => Some(num(disc)?),
                         },
                     )),
                     _ => None,
@@ -108,9 +122,41 @@ impl Recording {
                 .collect::<Option<Vec<_>>>()
                 .ok_or("media must be [frame, disc] pairs")?,
         };
-        let save = match doc.get("save").and_then(Value::as_str) {
-            Some(s) => Some(base64::decode(s).ok_or("save is not base64")?),
-            None => None,
+        let plugs = match doc.get("plugs") {
+            None => Vec::new(),
+            Some(p) => p
+                .as_array()
+                .ok_or("plugs must be a list")?
+                .iter()
+                .map(|e| match e.as_array()? {
+                    [frame, port, on] => Some((
+                        num(frame)?,
+                        num(port).filter(|&p| (p as usize) < PORTS)?,
+                        match num(on)? {
+                            0 => false,
+                            1 => true,
+                            _ => return None,
+                        },
+                    )),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or("plugs must be [frame, port, 0 or 1]")?,
+        };
+        let save = |v: &Value| match v.as_str() {
+            Some(s) => base64::decode(s).map(Some).ok_or("a save is not base64"),
+            None => Ok(None),
+        };
+        // `saves` has every slot's; older recordings have only slot 0's,
+        // as `save`.
+        let saves = match doc.get("saves") {
+            Some(all) => all
+                .as_array()
+                .ok_or("saves must be a list")?
+                .iter()
+                .map(save)
+                .collect::<Result<Vec<_>, _>>()?,
+            None => vec![doc.get("save").map_or(Ok(None), save)?],
         };
         let frames = doc
             .get("frames")
@@ -121,18 +167,25 @@ impl Recording {
             inputs,
             axes,
             media,
-            save,
+            plugs,
+            saves,
             frames,
         })
     }
 
-    /// The buttons held on each frame, asked for in order.
-    pub fn replay(&self) -> impl FnMut(u32) -> u32 + '_ {
+    /// Slot `slot`'s save memory at the start, if the recording has it.
+    pub fn save(&self, slot: usize) -> Option<&[u8]> {
+        self.saves.get(slot)?.as_deref()
+    }
+
+    /// The buttons held on each frame, by port, asked for in order.
+    pub fn replay(&self) -> impl FnMut(u32) -> [u32; PORTS] + '_ {
         let inputs = &self.inputs;
-        let (mut held, mut next) = (0u32, 0usize);
+        let (mut held, mut next) = ([0u32; PORTS], 0usize);
         move |f| {
             while next < inputs.len() && inputs[next].0 <= f {
-                held = inputs[next].1;
+                let (_, mask, port) = inputs[next];
+                held[port as usize] = mask;
                 next += 1;
             }
             held
@@ -140,8 +193,8 @@ impl Recording {
     }
 
     /// The axis changes to apply before each frame, asked for in order, as
-    /// `(frame, axis, value)`.
-    pub fn replay_axes<'a>(&'a self) -> impl FnMut(u32) -> &'a [(u32, u32, i32)] + 'a {
+    /// `(frame, axis, value, port)`.
+    pub fn replay_axes<'a>(&'a self) -> impl FnMut(u32) -> &'a [(u32, u32, i32, u32)] + 'a {
         let axes = &self.axes;
         let mut next = 0usize;
         move |f| {
@@ -150,6 +203,20 @@ impl Recording {
                 next += 1;
             }
             &axes[start..next]
+        }
+    }
+
+    /// The controllers to plug in or out before each frame, asked for in
+    /// order, as `(frame, port, connected)`.
+    pub fn replay_plugs<'a>(&'a self) -> impl FnMut(u32) -> &'a [(u32, u32, bool)] + 'a {
+        let plugs = &self.plugs;
+        let mut next = 0usize;
+        move |f| {
+            let start = next;
+            while next < plugs.len() && plugs[next].0 <= f {
+                next += 1;
+            }
+            &plugs[start..next]
         }
     }
 
@@ -270,23 +337,36 @@ mod tests {
     fn parses_recording() {
         // As the test host writes one: `save` is null without save memory.
         let json = r#"{"format":"hoist-inputs-1","console":"gb","title":"T","frames":300,
-            "save":"AAEC/w==","inputs":[[0,0],[120,16],[130,0]],"axes":[[5,1,-32767]],
-            "media":[[200,1],[250,-1]],"issues":[{"kind":"ram","detail":"\"inputs\""}]}"#;
+            "save":"AAEC/w==","inputs":[[0,0],[120,16],[125,4,1],[130,0]],
+            "axes":[[5,1,-32767],[6,0,9,1]],"media":[[200,1],[250,-1]],"plugs":[[7,0,0],[9,0,1]],
+            "issues":[{"kind":"ram","detail":"\"inputs\""}]}"#;
         let r = Recording::parse(json).unwrap();
-        assert_eq!(r.inputs, vec![(0, 0), (120, 16), (130, 0)]);
-        assert_eq!(r.axes, vec![(5, 1, -32767)]);
+        assert_eq!(
+            r.inputs,
+            vec![(0, 0, 0), (120, 16, 0), (125, 4, 1), (130, 0, 0)]
+        );
+        assert_eq!(r.axes, vec![(5, 1, -32767, 0), (6, 0, 9, 1)]);
         assert_eq!(r.media, vec![(200, Some(1)), (250, None)]);
-        assert_eq!(r.save.unwrap(), vec![0, 1, 2, 255]);
+        assert_eq!(r.plugs, vec![(7, 0, false), (9, 0, true)]);
+        assert_eq!(r.save(0).unwrap(), [0, 1, 2, 255]);
+        let both = Recording::parse(
+            r#"{"format":"hoist-inputs-1","frames":2,"inputs":[],"save":"AA==","saves":[null,"AAEC/w=="]}"#,
+        )
+        .unwrap();
+        assert!(both.save(0).is_none(), "saves wins over save");
+        assert_eq!(both.save(1).unwrap(), [0, 1, 2, 255]);
         assert_eq!(r.frames, 300);
         assert_eq!(game_of(&json::parse(json).unwrap()), ("gb", "T"));
         let r =
             Recording::parse(r#"{"format":"hoist-inputs-1","frames":2,"save":null,"inputs":[]}"#);
         let r = r.unwrap();
-        assert!(r.save.is_none() && r.axes.is_empty() && r.media.is_empty());
+        assert!(r.save(0).is_none() && r.axes.is_empty() && r.media.is_empty());
         for bad in [
             r#"{"format":"hoist-inputs-1","frames":2,"inputs":[[1]]}"#,
             r#"{"format":"hoist-inputs-1","inputs":[]}"#,
             r#"{"format":"hoist-inputs-1","frames":2,"inputs":[],"axes":[[1,0]]}"#,
+            r#"{"format":"hoist-inputs-1","frames":2,"inputs":[[1,0,9]]}"#,
+            r#"{"format":"hoist-inputs-1","frames":2,"inputs":[],"plugs":[[1,0,2]]}"#,
             r#"{"format":"hoist-inputs-1","frames":2,"inputs":[],"media":[[1,-2]]}"#,
             r#"{"format":"hoist-misses-1","frames":2,"inputs":[]}"#,
         ] {
@@ -297,15 +377,16 @@ mod tests {
     #[test]
     fn replays_button_changes() {
         let r = Recording {
-            inputs: vec![(0, 0), (2, 16), (4, 0)],
-            axes: vec![(0, 1, 5), (3, 0, -7), (3, 1, 0)],
+            inputs: vec![(0, 0, 0), (2, 16, 0), (3, 8, 1), (4, 0, 0)],
+            axes: vec![(0, 1, 5, 0), (3, 0, -7, 0), (3, 1, 0, 0)],
             media: vec![(4, Some(1))],
-            save: None,
+            plugs: vec![],
+            saves: vec![],
             frames: 6,
         };
         let mut at = r.replay();
-        let held: Vec<u32> = (0..6).map(&mut at).collect();
-        assert_eq!(held, vec![0, 0, 16, 16, 0, 0]);
+        let held: Vec<[u32; 2]> = (0..6).map(&mut at).map(|h| [h[0], h[1]]).collect();
+        assert_eq!(held, [[0, 0], [0, 0], [16, 0], [16, 8], [0, 8], [0, 8]]);
         let mut axes = r.replay_axes();
         let changes: Vec<usize> = (0..6).map(|f| axes(f).len()).collect();
         assert_eq!(changes, vec![1, 0, 0, 2, 0, 0]);

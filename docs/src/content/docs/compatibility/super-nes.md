@@ -115,13 +115,15 @@ Not implemented:
 
 ## Input
 
-Implemented: two standard controllers, with the automatic read at V-blank.
+Implemented: two standard controllers, with the automatic read at V-blank,
+either of which can be unplugged through the module interface (an empty
+port reads 0s, without a pad's signature). In the test host a second
+gamepad plays player 2, and recordings hold both.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Player 2 | The test host drives one controller, and recordings hold one |
 | Multitap (Super Bomberman 3's 3 to 5 player modes) | Not done yet |
 | Mouse, Super Scope, Justifier (Mario Paint, Super Scope 6, Yoshi's Safari) | Not done yet |
 | The automatic read's timing and the serial shift | It fills its registers at once and doesn't empty the shift, so games that mix automatic and manual reads can misread |

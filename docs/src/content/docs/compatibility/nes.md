@@ -109,13 +109,14 @@ Not implemented:
 
 ## Input and accessories
 
-Implemented: two standard controllers in the runtime.
+Implemented: two standard controllers, either of which can be unplugged
+through the module interface (an empty port reads 0s). In the test host a
+second gamepad plays player 2, and recordings hold both.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Player 2 | The test host drives one controller, and recordings hold one |
 | Zapper (Duck Hunt, Hogan's Alley), Four Score, Power Pad, Arkanoid controller, R.O.B., Famicom microphone | Not done yet |
 | Famicom Disk System, VS System, PlayChoice-10 | Not done yet. VS dumps on supported boards boot, but with wrong colours and no coin input |
 
