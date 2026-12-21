@@ -70,14 +70,15 @@ Gouraud, textured and semi-transparent triangles, quads, lines and
 rectangles; 4-, 8- and 15-bit textures with the texture window; all four
 semi-transparency modes; dithering; the mask bit; the drawing area and
 offset; VRAM fills, copies, uploads and downloads. The display has every
-width, 480i, and 24-bit colour.
+width, 480i, and 24-bit colour, and shows as much of each line and as many
+lines as the game's display ranges cover.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
 | Drawing and DMA taking time | They are instant, and the GPU always reports ready, so scenes that would overload the hardware run smoother than on it |
-| The horizontal display range | Not done yet. The width comes only from the mode, so games with unusual screen widths or centring show extra columns or the wrong framing. The vertical range sets the height, not the position |
+| Where the display ranges sit on the screen | Not done yet. The ranges set how much of VRAM shows, not where the picture sits on a TV: a game that moves its picture to centre it shows it in the same place, and a picture narrower than the mode's full line is stretched to fill the frame, not bordered |
 | Rectangle texture flipping | Not done yet. Flipped sprites show unflipped |
 | The texture cache and its clear command | Not done yet |
 | A bit-exact rasteriser | There can be 1-pixel seams and small differences in edges, texture coordinates and shading |

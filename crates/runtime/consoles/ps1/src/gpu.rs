@@ -20,12 +20,15 @@ pub mod video {
         pub lines: u64,
         /// Most lines shown.
         pub visible: u32,
+        /// The GPU clocks of a line that can show picture, from and to.
+        pub active: (u32, u32),
     }
 
     pub const NTSC: Timing = Timing {
         line_clocks: 3413,
         lines: 263,
         visible: 240,
+        active: (488, 3288),
     };
 
     /// PAL's GPU clock is a little slower than NTSC's (53.20 against
@@ -34,6 +37,7 @@ pub mod video {
         line_clocks: 3406,
         lines: 314,
         visible: 288,
+        active: (488, 3300),
     };
 
     impl Timing {
@@ -289,12 +293,17 @@ impl Gpu {
 
     // ---- Output ----
 
+    /// The dots across and lines down shown: as many as the display
+    /// ranges (`GP1(06h)`, `GP1(07h)`) cover. A line shows the dots
+    /// between X1 and X2, rounded as the GPU rounds them (to a multiple of
+    /// 4, nearest), however wide the dot mode: Metal Gear Solid's codec
+    /// screen sets the 368-dot mode with a range of 318 dots.
     fn display_size(&self) -> (u32, u32) {
-        let w = if self.mode & (1 << 6) != 0 {
-            368
-        } else {
-            [256, 320, 512, 640][(self.mode & 3) as usize]
-        };
+        let div = self.dot_div() as u32;
+        let (start, end) = self.timing.active;
+        let x1 = self.h_range.0.clamp(start, end) / div * div;
+        let x2 = self.h_range.1.clamp(x1, end) / div * div;
+        let w = (((x2 - x1) / div + 2) & !3).max(4);
         let (y1, y2) = self.v_range;
         let lines = y2.saturating_sub(y1).clamp(1, self.timing.visible);
         let h = if self.mode & (1 << 5) != 0 && self.mode & (1 << 2) != 0 {
@@ -940,5 +949,22 @@ mod tests {
         }
         assert!((video::NTSC.fps() - 59.29).abs() < 0.01);
         assert!((video::PAL.fps() - 49.76).abs() < 0.01);
+    }
+
+    #[test]
+    fn shows_the_display_range() {
+        let mut g = Gpu::new(video::PAL);
+        // The range after a reset, 320 dots wide, at 320 dots.
+        g.gp1(0x0800_0009);
+        assert_eq!(g.display_size(), (320, 0xF0));
+        // Metal Gear Solid's codec: 368 dots, a range of 742 to 2968.
+        g.gp1(0x0800_0048);
+        g.gp1(0x06B9_82E6);
+        g.gp1(0x0704_8C23);
+        assert_eq!(g.display_size(), (320, 256));
+        // 640 dots across the whole active line.
+        g.gp1(0x0800_000B);
+        g.gp1(0x06C7_E27E);
+        assert_eq!(g.display_size(), (640, 256));
     }
 }
