@@ -379,7 +379,7 @@ impl Machine {
             },
             0x0408_0000 => self.sp.pc = v & 0xFFC,
             0x0410_0000..=0x0410_001F => {
-                if self.dp.write(p & 0x1F, v, &self.rdram, &self.sp.dmem) {
+                if self.dp.write(p & 0x1F, v, &mut self.rdram, &self.sp.dmem) {
                     self.raise(mi::DP);
                 }
             }

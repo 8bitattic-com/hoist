@@ -85,6 +85,55 @@ fn check(rom: &Path, png: &Path, frames: u32) -> Result<(), String> {
     }
 }
 
+/// Run `rom` for `frames` frames, and compare its picture with `png`'s:
+/// `Ok` when under 1% of pixels are more than 32 off in any channel, else
+/// the share that is.
+fn check_picture(rom: &Path, png: &Path, frames: u32) -> Result<(), String> {
+    let bytes = std::fs::read(rom).map_err(|e| e.to_string())?;
+    let rom: &'static [u8] = normalize(&bytes).ok_or("not an N64 image")?.leak();
+    let mut n64 = N64::new(Machine::new(rom)?);
+    for f in 0..frames {
+        n64.run_frame().map_err(|e| format!("frame {f}: {e}"))?;
+    }
+    let vi = &n64.machine.vi;
+    let (want, w, h) = read_png(png);
+    if vi.width != w {
+        return Err(format!(
+            "{}x{} frame, {w}x{h} screenshot",
+            vi.width, vi.height
+        ));
+    }
+    // Some screenshots show our lines as they are, others stretched (or
+    // doubled) to their height: compare both ways and keep the closer.
+    let lines = (vi.height as usize).min(h as usize);
+    let count = |row: &dyn Fn(usize) -> usize| {
+        let mut bad = 0;
+        for y in 0..vi.height as usize {
+            for x in 0..w as usize {
+                let got = &vi.pixels[(y * w as usize + x) * 4..][..3];
+                let exp = want[row(y).min(h as usize - 1) * w as usize + x];
+                if (0..3).any(|i| got[i].abs_diff(exp[i]) > 32) {
+                    bad += 1;
+                }
+            }
+        }
+        bad
+    };
+    let stretched = |y: usize| ((y as f64 + 0.5) * h as f64 / vi.height as f64) as usize;
+    let bad = count(&stretched).min(if lines == vi.height as usize {
+        count(&|y| y)
+    } else {
+        usize::MAX
+    });
+    let lines = vi.height as usize;
+    let share = bad as f64 / (lines * w as usize) as f64;
+    if share < 0.01 {
+        Ok(())
+    } else {
+        Err(format!("{:.1}% of pixels differ", share * 100.0))
+    }
+}
+
 /// Every test ROM under `sub` that has a screenshot beside it, by its path from `sub`.
 fn tests(sub: &str) -> Vec<(String, PathBuf, PathBuf)> {
     fn walk(d: &Path, out: &mut Vec<PathBuf>) {
@@ -116,6 +165,20 @@ fn tests(sub: &str) -> Vec<(String, PathBuf, PathBuf)> {
 /// Run every test under `sub` for `frames` frames; those in `known` must
 /// differ from their screenshots, and the rest must match.
 fn suite(sub: &str, frames: u32, known: &[&str]) {
+    suite_with(sub, frames, known, check);
+}
+
+/// [`suite`] for tests that draw a picture rather than results.
+fn picture_suite(sub: &str, frames: u32, known: &[&str]) {
+    suite_with(sub, frames, known, check_picture);
+}
+
+fn suite_with(
+    sub: &str,
+    frames: u32,
+    known: &[&str],
+    check: fn(&Path, &Path, u32) -> Result<(), String>,
+) {
     let all = tests(sub);
     if all.is_empty() {
         eprintln!(
@@ -226,4 +289,102 @@ fn rsp() {
             "XBUS/RSPXBUSRDP.N64",
         ],
     );
+}
+
+#[test]
+fn rdp() {
+    picture_suite(
+        "RDP",
+        30,
+        &[
+            // The test moves its picture, so the frame differs.
+            "16BPP/Triangle/Cube/FillTriangle320x240/CubeFillTriangle16BPP320X240.N64",
+            "16BPP/Triangle/Rotate/FillTriangle/LeftMajorTriangle320x240/RotateLeftMajorTriangle16BPP320X240.N64",
+            "16BPP/Triangle/Rotate/FillTriangle/RightMajorTriangle320x240/RotateRightMajorTriangle16BPP320X240.N64",
+            "32BPP/Triangle/Cube/FillTriangle320x240/CubeFillTriangle32BPP320X240.N64",
+            "32BPP/Triangle/Rotate/FillTriangle/LeftMajorTriangle320x240/RotateLeftMajorTriangle32BPP320X240.N64",
+            "32BPP/Triangle/Rotate/FillTriangle/RightMajorTriangle320x240/RotateRightMajorTriangle32BPP320X240.N64",
+            // YUV textures aren't converted.
+            "16BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleYUV16B320x240/Cycle1TextureRectangle16BPPYUV16B320X240.N64",
+            "16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleYUV16B320x240/Cycle1TextureTriangle16BPPYUV16B320X240.N64",
+            "32BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleYUV16B320x240/Cycle1TextureRectangle32BPPYUV16B320X240.N64",
+            "32BPP/Triangle/TextureTriangle/Cycle1TextureTriangleYUV16B320x240/Cycle1TextureTriangle32BPPYUV16B320X240.N64",
+            // Coverage and dither aren't modelled, and the combiner and blender
+            // round differently: edges and gradients differ a little.
+            "16BPP/Triangle/FillZBufferTriangle320x240/Cycle1FillZBufferTriangle16BPP320X240.N64",
+            "32BPP/SetPrimColor/SetPrimColor32BPP.N64",
+            "32BPP/Triangle/FillZBufferTriangle320x240/Cycle1FillZBufferTriangle32BPP320X240.N64",
+            "AlphaCompare/AlphaCompare.N64",
+            "AlphaCoverage/AlphaCoverage.N64",
+            "CombinerLongTailConstants/CombinerLongTailConstants.N64",
+            "CombinerOverflow/CombinerOverflow.N64",
+            "RDPModeInput/RDPModeInput.N64",
+            "RDPTex0And1/RDPTex0And1.N64",
+            // Texture edges and filtering: sampling at pixel centres puts some
+            // texels a pixel apart.
+            "16BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleI4B320x240/Cycle1TextureRectangle16BPPI4B320X240.N64",
+            "16BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleI8B320x240/Cycle1TextureRectangle16BPPI8B320X240.N64",
+            "16BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleIA4B320x240/Cycle1TextureRectangle16BPPIA4B320X240.N64",
+            "16BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleRGBA32B320x240/Cycle1TextureRectangle16BPPRGBA32B320X240.N64",
+            "16BPP/Rectangle/TextureRectangle/TLUT/Cycle1TextureRectangleTLUTIA4B320x240/Cycle1TextureRectangle16BPPTLUTIA4B320X240.N64",
+            "16BPP/Rectangle/TextureRectangle/TLUT/Cycle1TextureRectangleTLUTRGBA4B320x240/Cycle1TextureRectangle16BPPTLUTRGBA4B320X240.N64",
+            "16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleI4B320x240/Cycle1TextureTriangle16BPPI4B320X240.N64",
+            "16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleI8B320x240/Cycle1TextureTriangle16BPPI8B320X240.N64",
+            "16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleIA16B320x240/Cycle1TextureTriangle16BPPIA16B320X240.N64",
+            "16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleIA4B320x240/Cycle1TextureTriangle16BPPIA4B320X240.N64",
+            "16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleIA8B320x240/Cycle1TextureTriangle16BPPIA8B320X240.N64",
+            "16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleRGBA16B320x240/Cycle1TextureTriangle16BPPRGBA16B320X240.N64",
+            "16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleRGBA32B320x240/Cycle1TextureTriangle16BPPRGBA32B320X240.N64",
+            "16BPP/Triangle/TextureTriangle/TLUT/CopyTextureTriangleTLUTRGBA4B320x240/CopyTextureTriangle16BPPTLUTRGBA4B320X240.N64",
+            "16BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTIA4B320x240/Cycle1TextureTriangle16BPPTLUTIA4B320X240.N64",
+            "16BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTIA8B320x240/Cycle1TextureTriangle16BPPTLUTIA8B320X240.N64",
+            "16BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTRGBA4B320x240/Cycle1TextureTriangle16BPPTLUTRGBA4B320X240.N64",
+            "16BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTRGBA8B320x240/Cycle1TextureTriangle16BPPTLUTRGBA8B320X240.N64",
+            "32BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleI4B320x240/Cycle1TextureRectangle32BPPI4B320X240.N64",
+            "32BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleIA4B320x240/Cycle1TextureRectangle32BPPIA4B320X240.N64",
+            "32BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleRGBA32B320x240/Cycle1TextureRectangle32BPPRGBA32B320X240.N64",
+            "32BPP/Rectangle/TextureRectangle/TLUT/Cycle1TextureRectangleTLUTIA4B320x240/Cycle1TextureRectangle32BPPTLUTIA4B320X240.N64",
+            "32BPP/Rectangle/TextureRectangle/TLUT/Cycle1TextureRectangleTLUTRGBA4B320x240/Cycle1TextureRectangle32BPPTLUTRGBA4B320X240.N64",
+            "32BPP/Triangle/TextureTriangle/Cycle1TextureTriangleI4B320x240/Cycle1TextureTriangle32BPPI4B320X240.N64",
+            "32BPP/Triangle/TextureTriangle/Cycle1TextureTriangleI8B320x240/Cycle1TextureTriangle32BPPI8B320X240.N64",
+            "32BPP/Triangle/TextureTriangle/Cycle1TextureTriangleIA16B320x240/Cycle1TextureTriangle32BPPIA16B320X240.N64",
+            "32BPP/Triangle/TextureTriangle/Cycle1TextureTriangleIA4B320x240/Cycle1TextureTriangle32BPPIA4B320X240.N64",
+            "32BPP/Triangle/TextureTriangle/Cycle1TextureTriangleIA8B320x240/Cycle1TextureTriangle32BPPIA8B320X240.N64",
+            "32BPP/Triangle/TextureTriangle/Cycle1TextureTriangleRGBA16B320x240/Cycle1TextureTriangle32BPPRGBA16B320X240.N64",
+            "32BPP/Triangle/TextureTriangle/Cycle1TextureTriangleRGBA32B320x240/Cycle1TextureTriangle32BPPRGBA32B320X240.N64",
+            "32BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTIA4B320x240/Cycle1TextureTriangle32BPPTLUTIA4B320X240.N64",
+            "32BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTIA8B320x240/Cycle1TextureTriangle32BPPTLUTIA8B320X240.N64",
+            "32BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTRGBA4B320x240/Cycle1TextureTriangle32BPPTLUTRGBA4B320X240.N64",
+            "32BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTRGBA8B320x240/Cycle1TextureTriangle32BPPTLUTRGBA8B320X240.N64",
+            "8BPP/Rectangle/TextureRectangle/TLUT/InternalPalette/InternalPalette.N64",
+            "TEXRECT_Palette/TEXRECT_Palette.N64",
+            "TextureCoordinates1/TextureCoordinates1.N64",
+            // Palettes loaded from unusual image sizes, clamping in some mask and
+            // shift cases, and 8-bit framebuffers.
+            "LoadTLUT/LoadTLUT_b16_b16.N64",
+            "LoadTLUT/LoadTLUT_b16_b32.N64",
+            "LoadTLUT/LoadTLUT_b16_b8.N64",
+            "LoadTLUT/LoadTLUT_b16_b8_uls16.N64",
+            "LoadTLUT/LoadTLUT_b16_overflow.N64",
+            "LoadTLUT/LoadTLUT_b32_b16.N64",
+            "LoadTLUT/LoadTLUT_b32_b32.N64",
+            "LoadTLUT/LoadTLUT_b32_b4.N64",
+            "LoadTLUT/LoadTLUT_b32_b8.N64",
+            "LoadTLUT/LoadTLUT_b8_b16.N64",
+            "LoadTLUT/LoadTLUT_b8_b32.N64",
+            "LoadTLUT/LoadTLUT_b8_b4.N64",
+            "LoadTLUT/LoadTLUT_b8_b8.N64",
+            "TexturesMaskShiftMirror/TexturesMaskCMShiftT0_3.N64",
+            "TexturesMaskShiftMirror/TexturesMaskCMShiftT0_4.N64",
+            "TexturesMaskShiftMirror/TexturesMaskCMShiftT15_3.N64",
+            "TexturesMaskShiftMirror/TexturesMaskCMShiftT15_4.N64",
+            "TexturesMaskShiftMirror/TexturesMaskCMShiftT1_3.N64",
+            "TexturesMaskShiftMirror/TexturesMaskCMShiftT1_4.N64",
+        ],
+    );
+}
+
+#[test]
+fn rdp_test() {
+    suite("RDPTest", 60, &[]);
 }
