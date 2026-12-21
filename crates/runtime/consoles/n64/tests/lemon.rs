@@ -201,3 +201,29 @@ fn hello_world() {
 fn interrupt() {
     suite("Interrupt", 60, &[]);
 }
+
+#[test]
+fn rsp() {
+    suite(
+        "RSPTest",
+        60,
+        &[
+            // LWV, and the reserved vector opcodes, which accumulate on a
+            // console: microcode doesn't use them.
+            "CP2/LOADSTORE/LWV/RSPCP2LWV.N64",
+            "CP2/RESERVED/V073/RSPCP2V073.N64",
+            "CP2/RESERVED/VACC/RSPCP2VACC.N64",
+            "CP2/RESERVED/VEXTN/RSPCP2VEXTN.N64",
+            "CP2/RESERVED/VEXTQ/RSPCP2VEXTQ.N64",
+            "CP2/RESERVED/VEXTT/RSPCP2VEXTT.N64",
+            "CP2/RESERVED/VMULQ/RSPCP2VMULQ.N64",
+            "CP2/RESERVED/VSAC/RSPCP2VSAC.N64",
+            // DMA rows with skips that aren't whole doublewords, and the
+            // registers after a DMA.
+            "DMAAlignment-SP/DMAAlignment-SP-FROM.N64",
+            "DMAAlignment-SP/DMAAlignment-SP-TO.N64",
+            // The RDP doesn't draw yet.
+            "XBUS/RSPXBUSRDP.N64",
+        ],
+    );
+}

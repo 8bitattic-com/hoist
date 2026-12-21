@@ -41,6 +41,24 @@ fn main() -> Result<(), String> {
         m.vi.regs[1],
         m.vi.regs[2]
     );
+    eprintln!(
+        "sp status {:#x} pc {:#x}; dp {} commands, current {:#x} end {:#x}; ai out {} samples",
+        m.sp.status,
+        m.sp.pc,
+        m.dp.commands,
+        m.dp.current,
+        m.dp.end,
+        m.ai.out.len()
+    );
+    if std::env::var_os("RSP_DIS").is_some() {
+        // The RSP's code around its PC.
+        let pc = m.sp.pc;
+        for a in (pc.saturating_sub(0x40)..pc + 0x40).step_by(4) {
+            let w = u32::from_be_bytes(m.sp.imem[a as usize..a as usize + 4].try_into().unwrap());
+            eprintln!("  {a:03x}: {w:08x} {}", hoist_isa_rsp::decode_asm(a, w));
+        }
+        eprintln!("  regs {:x?}", m.rsp.regs.values());
+    }
     if !m.tty.is_empty() {
         eprintln!("tty: {}", String::from_utf8_lossy(&m.tty));
     }

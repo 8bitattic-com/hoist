@@ -11,7 +11,8 @@ use crate::cart::{Cic, Header, Region};
 use crate::cop0::{Cop0, status};
 use crate::fpu::Fpu;
 use crate::pi::Pi;
-use crate::rsp::{Dp, Irq, Sp};
+use crate::rdp::Dp;
+use crate::rsp::{Events, Irq, RspCore, Sp, status as sp_status};
 use crate::si::{self, Si};
 use crate::vi::{self, Vi};
 use hoist_interp::Bus;
@@ -20,6 +21,9 @@ use hoist_isa_vr4300 as isa;
 
 /// The CPU's clock.
 pub const CPU_HZ: u64 = 93_750_000;
+/// CPU cycles the RSP runs at most before the CPU looks again.
+const RSP_SLICE: u64 = 1500;
+
 /// RDRAM, with the Expansion Pak.
 pub const RDRAM_SIZE: usize = 8 * 1024 * 1024;
 
@@ -47,6 +51,9 @@ pub struct Machine {
     pub cop0: Cop0,
     pub fpu: Fpu,
     pub sp: Sp,
+    pub rsp: RspCore,
+    /// RCP cycles the RSP has run (or sat halted) for.
+    rsp_cycles: u64,
     pub dp: Dp,
     pub vi: Vi,
     pub ai: Ai,
@@ -90,6 +97,8 @@ impl Machine {
             cop0: Cop0::new(),
             fpu: Fpu::default(),
             sp: Sp::new(),
+            rsp: RspCore::new(),
+            rsp_cycles: 0,
             dp: Dp::default(),
             vi: Vi::new(region),
             ai: Ai::new(),
@@ -227,6 +236,9 @@ impl Machine {
         if let Some(b) = self.si.busy_until {
             t = t.min(b);
         }
+        if self.sp.status & sp_status::HALT == 0 {
+            t = t.min(self.clock + RSP_SLICE);
+        }
         if let Some(v) = self.ai.until_end() {
             t = t.min(self.clock + (v * CPU_HZ).div_ceil(self.vi_hz()));
         }
@@ -240,8 +252,39 @@ impl Machine {
         }
     }
 
+    /// Run the RSP up to the clock (two thirds of the CPU's).
+    fn run_rsp(&mut self) {
+        let target = self.clock * 2 / 3;
+        if self.sp.status & sp_status::HALT != 0 || target <= self.rsp_cycles {
+            self.rsp_cycles = self.rsp_cycles.max(target);
+            return;
+        }
+        let mut events = Events::default();
+        let ran = self.rsp.run(
+            &mut self.sp,
+            &mut self.dp,
+            &mut self.rdram,
+            target - self.rsp_cycles,
+            &mut events,
+        );
+        self.rsp_cycles = if self.sp.status & sp_status::HALT != 0 {
+            target
+        } else {
+            self.rsp_cycles + ran
+        };
+        match events.sp_irq {
+            Some(true) => self.raise(mi::SP),
+            Some(false) => self.lower(mi::SP),
+            None => {}
+        }
+        if events.dp_irq {
+            self.raise(mi::DP);
+        }
+    }
+
     /// Catch every device up to the clock.
     pub fn sync(&mut self) {
+        self.run_rsp();
         let clock = self.clock;
         // Audio, in the VI's clock.
         let vi_now = clock as u128 * self.vi_hz() as u128 / CPU_HZ as u128;
@@ -335,7 +378,11 @@ impl Machine {
                 Irq::None => {}
             },
             0x0408_0000 => self.sp.pc = v & 0xFFC,
-            0x0410_0000..=0x0410_001F => self.dp.write(p & 0x1F, v),
+            0x0410_0000..=0x0410_001F => {
+                if self.dp.write(p & 0x1F, v, &self.rdram, &self.sp.dmem) {
+                    self.raise(mi::DP);
+                }
+            }
             0x0430_0000 => {
                 let mut m = self.mi_mode & !0x7F | v & 0x7F;
                 for (bit, clear) in [(7, 7), (8, 9), (9, 12)] {

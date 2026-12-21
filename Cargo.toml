@@ -10,6 +10,7 @@ members = [
     "crates/common/isa/65816",
     "crates/common/isa/r3000",
     "crates/common/isa/vr4300",
+    "crates/common/isa/rsp",
     "crates/runtime/consoles/gb",
     "crates/runtime/consoles/nes",
     "crates/runtime/consoles/snes",
@@ -45,6 +46,7 @@ hoist-isa-6502 = { path = "crates/common/isa/6502" }
 hoist-isa-65816 = { path = "crates/common/isa/65816" }
 hoist-isa-r3000 = { path = "crates/common/isa/r3000" }
 hoist-isa-vr4300 = { path = "crates/common/isa/vr4300" }
+hoist-isa-rsp = { path = "crates/common/isa/rsp" }
 hoist-gb = { path = "crates/runtime/consoles/gb" }
 hoist-nes = { path = "crates/runtime/consoles/nes" }
 hoist-snes = { path = "crates/runtime/consoles/snes" }

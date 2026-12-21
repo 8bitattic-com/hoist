@@ -15,7 +15,7 @@ may use runtime crates, never the other way round.
 | `crates/common/core` | What modules, runtimes and builds share: `GameCore` and `Runtime` (what every console's runtime implements), code locations, and the recording and misses files |
 | `crates/common/ir` | The shared IR: ops, exits, register descriptions |
 | `crates/common/interp` | Generic IR interpreter: the fallback in every module, and the reference compiled code is tested against |
-| `crates/common/isa/{sm83,6502,65816,r3000,vr4300}` | CPUs described in IR |
+| `crates/common/isa/{sm83,6502,65816,r3000,vr4300,rsp}` | CPUs described in IR |
 | `crates/runtime/consoles/{gb,nes,snes,ps1,n64}` | Each console's hardware runtime |
 | `crates/runtime/module` | The game module: one game and its runtime behind the `hoist_*` exports |
 | `crates/build/discovery` | Generic code discovery and play traces |

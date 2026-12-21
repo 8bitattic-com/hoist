@@ -4,8 +4,8 @@
 //!
 //! - [`cart`]: the image's byte order, its header and its boot chip.
 //! - [`machine`]: the memory map, the MI's interrupts, lazy catch-up of the
-//!   devices ([`vi`], [`ai`], [`pi`], [`si`] with the PIF, and [`rsp`]),
-//!   and the boot.
+//!   devices ([`vi`], [`ai`], [`pi`], [`si`] with the PIF, [`rsp`] with its
+//!   vector unit [`vu`], and [`rdp`]), and the boot.
 //! - [`cop0`] and [`fpu`]: the CPU's coprocessors, which lifted code calls.
 //! - [`cpu`]: the VR4300 (lifted by `hoist-isa-vr4300`), interrupts, and
 //!   [`N64`], the interpreter.
@@ -20,9 +20,11 @@ pub mod cpu;
 pub mod fpu;
 pub mod machine;
 pub mod pi;
+pub mod rdp;
 pub mod rsp;
 pub mod si;
 pub mod vi;
+pub mod vu;
 
 pub use crate::core::N64Runtime;
 pub use cpu::N64;

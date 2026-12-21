@@ -146,6 +146,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hoist-isa-rsp"
+version = "0.1.0"
+dependencies = [
+ "hoist-interp",
+ "hoist-ir",
+]
+
+[[package]]
 name = "hoist-isa-sm83"
 version = "0.1.0"
 dependencies = [
@@ -179,6 +187,7 @@ dependencies = [
  "hoist-core",
  "hoist-interp",
  "hoist-ir",
+ "hoist-isa-rsp",
  "hoist-isa-vr4300",
  "png",
 ]
