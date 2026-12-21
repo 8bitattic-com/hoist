@@ -22,36 +22,64 @@ pub trait Bus {
             self.write8(addr.wrapping_add(i), (value >> (8 * i)) as u8);
         }
     }
+    /// Read 8 bytes ([`Size::Dword`]). By default, two words, low first.
+    fn read64(&mut self, addr: u32) -> u64 {
+        let lo = self.read(addr, Size::Word) as u64;
+        lo | (self.read(addr.wrapping_add(4), Size::Word) as u64) << 32
+    }
+    /// Write 8 bytes ([`Size::Dword`]). By default, two words, low first.
+    fn write64(&mut self, addr: u32, value: u64) {
+        self.write(addr, Size::Word, value as u32);
+        self.write(addr.wrapping_add(4), Size::Word, (value >> 32) as u32);
+    }
     /// The console's function `func` ([`Op::Call`]). CPUs without any never call it.
     fn call(&mut self, func: u16, _args: &[u32]) -> u32 {
         panic!("this console has no function {func}")
     }
 }
 
-/// Register values plus their masks.
+/// Register values plus their masks. The low 32 bits of every register
+/// are [`Registers::values`]; registers wider than that keep their upper
+/// bits apart, read with [`Registers::get64`].
 #[derive(Debug)]
 pub struct Registers {
     values: Vec<u32>,
-    masks: Vec<u32>,
+    high: Vec<u32>,
+    masks: Vec<u64>,
 }
 
 impl Registers {
     pub fn new(info: &[RegInfo]) -> Self {
         Registers {
             values: vec![0; info.len()],
-            masks: info.iter().map(RegInfo::mask).collect(),
+            high: vec![0; info.len()],
+            masks: info.iter().map(RegInfo::mask64).collect(),
         }
     }
 
+    /// The register's low 32 bits.
     pub fn get(&self, reg: hoist_ir::Reg) -> u32 {
         self.values[reg.0 as usize]
     }
 
+    /// Set the register's low 32 bits, and clear any above them.
     pub fn set(&mut self, reg: hoist_ir::Reg, value: u32) {
-        let i = reg.0 as usize;
-        self.values[i] = value & self.masks[i];
+        self.set64(reg, value as u64);
     }
 
+    pub fn get64(&self, reg: hoist_ir::Reg) -> u64 {
+        let i = reg.0 as usize;
+        self.values[i] as u64 | (self.high[i] as u64) << 32
+    }
+
+    pub fn set64(&mut self, reg: hoist_ir::Reg, value: u64) {
+        let i = reg.0 as usize;
+        let v = value & self.masks[i];
+        self.values[i] = v as u32;
+        self.high[i] = (v >> 32) as u32;
+    }
+
+    /// Every register's low 32 bits.
     pub fn values(&self) -> &[u32] {
         &self.values
     }
@@ -73,10 +101,11 @@ pub enum Event {
     Illegal,
 }
 
-/// Scratch space reused across calls to avoid allocation.
+/// Scratch space reused across calls to avoid allocation. Temporaries are
+/// held as `u64`; a 32-bit one has its upper half clear.
 #[derive(Debug, Default)]
 pub struct Scratch {
-    temps: Vec<u32>,
+    temps: Vec<u64>,
 }
 
 /// Execute one lifted instruction.
@@ -94,7 +123,7 @@ pub fn execute(
     let fall = inst.next_addr();
     let (next_pc, cycles, event) = match &inst.exit {
         Exit::Next => (fall, inst.cycles, Event::None),
-        Exit::Jump { target, .. } => (t[target.0 as usize], inst.cycles, Event::None),
+        Exit::Jump { target, .. } => (t[target.0 as usize] as u32, inst.cycles, Event::None),
         Exit::Branch {
             cond,
             target,
@@ -103,7 +132,7 @@ pub fn execute(
         } => {
             if t[cond.0 as usize] != 0 {
                 (
-                    t[target.0 as usize],
+                    t[target.0 as usize] as u32,
                     inst.cycles + taken_cycles,
                     Event::None,
                 )
@@ -122,24 +151,37 @@ pub fn execute(
     }
 }
 
-fn run_ops(ops: &[Op], regs: &mut Registers, bus: &mut dyn Bus, t: &mut [u32]) {
+fn run_ops(ops: &[Op], regs: &mut Registers, bus: &mut dyn Bus, t: &mut [u64]) {
+    // A 32-bit temporary's value.
+    let w = |t: &[u64], x: hoist_ir::Temp| t[x.0 as usize] as u32;
     for op in ops {
         match *op {
-            Op::Const { dst, value } => t[dst.0 as usize] = value,
-            Op::Get { dst, reg } => t[dst.0 as usize] = regs.get(reg),
-            Op::Set { reg, src } => regs.set(reg, t[src.0 as usize]),
+            Op::Const { dst, value } => t[dst.0 as usize] = value as u64,
+            Op::Const64 { dst, value } => t[dst.0 as usize] = value,
+            Op::Get { dst, reg } => t[dst.0 as usize] = regs.get64(reg),
+            Op::Set { reg, src } => regs.set64(reg, t[src.0 as usize]),
             Op::Load {
                 dst,
                 addr,
                 size: Size::Byte,
-            } => t[dst.0 as usize] = bus.read8(t[addr.0 as usize]) as u32,
-            Op::Load { dst, addr, size } => t[dst.0 as usize] = bus.read(t[addr.0 as usize], size),
+            } => t[dst.0 as usize] = bus.read8(w(t, addr)) as u64,
+            Op::Load {
+                dst,
+                addr,
+                size: Size::Dword,
+            } => t[dst.0 as usize] = bus.read64(w(t, addr)),
+            Op::Load { dst, addr, size } => t[dst.0 as usize] = bus.read(w(t, addr), size) as u64,
             Op::Store {
                 addr,
                 src,
                 size: Size::Byte,
-            } => bus.write8(t[addr.0 as usize], t[src.0 as usize] as u8),
-            Op::Store { addr, src, size } => bus.write(t[addr.0 as usize], size, t[src.0 as usize]),
+            } => bus.write8(w(t, addr), t[src.0 as usize] as u8),
+            Op::Store {
+                addr,
+                src,
+                size: Size::Dword,
+            } => bus.write64(w(t, addr), t[src.0 as usize]),
+            Op::Store { addr, src, size } => bus.write(w(t, addr), size, w(t, src)),
             Op::Call {
                 dst,
                 func,
@@ -147,13 +189,19 @@ fn run_ops(ops: &[Op], regs: &mut Registers, bus: &mut dyn Bus, t: &mut [u32]) {
             } => {
                 let mut v = [0u32; 8];
                 for (slot, a) in v.iter_mut().zip(args) {
-                    *slot = t[a.0 as usize];
+                    *slot = w(t, *a);
                 }
-                t[dst.0 as usize] = bus.call(func, &v[..args.len()]);
+                t[dst.0 as usize] = bus.call(func, &v[..args.len()]) as u64;
             }
-            Op::Bin { dst, op, a, b } => {
-                t[dst.0 as usize] = op.eval(t[a.0 as usize], t[b.0 as usize])
+            Op::Bin { dst, op, a, b } => t[dst.0 as usize] = op.eval(w(t, a), w(t, b)) as u64,
+            Op::Bin64 { dst, op, a, b } => {
+                t[dst.0 as usize] = op.eval64(t[a.0 as usize], t[b.0 as usize])
             }
+            Op::Ext { dst, src, signed } => {
+                let v = w(t, src);
+                t[dst.0 as usize] = if signed { v as i32 as u64 } else { v as u64 }
+            }
+            Op::Trunc { dst, src } => t[dst.0 as usize] = w(t, src) as u64,
             Op::Select { dst, cond, a, b } => {
                 t[dst.0 as usize] = if t[cond.0 as usize] != 0 {
                     t[a.0 as usize]
@@ -212,6 +260,35 @@ mod tests {
                 event: Event::None
             }
         );
+    }
+
+    #[test]
+    fn wide_values() {
+        use hoist_ir::BinOp;
+        const WIDE: &[RegInfo] = &[RegInfo { bits: 64 }, RegInfo { bits: 32 }];
+        let mut b = Builder::new();
+        let a = b.get(Reg(0));
+        let k = b.konst(0xFFFF_FFFE);
+        let e = b.ext(k, true);
+        let s = b.bin64(BinOp::Add, a, e);
+        b.set(Reg(0), s);
+        let lo = b.trunc(s);
+        b.set(Reg(1), lo);
+        let addr = b.konst(0);
+        let d = b.load_sized(addr, Size::Dword);
+        let one = b.konst64(1);
+        let d1 = b.bin64(BinOp::Add, d, one);
+        let at = b.konst(8);
+        b.store_sized(at, d1, Size::Dword);
+        let inst = b.finish(0, 4, 1, "test".into(), Exit::Next);
+
+        let mut regs = Registers::new(WIDE);
+        regs.set64(Reg(0), 0x1_0000_0001);
+        let mut ram = Ram((1..=16).collect());
+        execute(&inst, &mut regs, &mut ram, &mut Scratch::default());
+        assert_eq!(regs.get64(Reg(0)), 0xFFFF_FFFF);
+        assert_eq!(regs.get(Reg(1)), 0xFFFF_FFFF);
+        assert_eq!(ram.0[8..], [2, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]

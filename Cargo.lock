@@ -154,6 +154,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hoist-isa-vr4300"
+version = "0.1.0"
+dependencies = [
+ "hoist-interp",
+ "hoist-ir",
+]
+
+[[package]]
 name = "hoist-module"
 version = "0.1.0"
 dependencies = [

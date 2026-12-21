@@ -9,6 +9,7 @@ members = [
     "crates/common/isa/6502",
     "crates/common/isa/65816",
     "crates/common/isa/r3000",
+    "crates/common/isa/vr4300",
     "crates/runtime/consoles/gb",
     "crates/runtime/consoles/nes",
     "crates/runtime/consoles/snes",

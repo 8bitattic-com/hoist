@@ -111,7 +111,7 @@ impl<'a> GbPlatform<'a> {
         }
         let probe = |a: u32| -> bool {
             let mut consts = Consts::unknown(REGISTERS);
-            consts.regs[A.0 as usize] = Some(a);
+            consts.regs[A.0 as usize] = Some(a as u64);
             let mut at = loc;
             let mut set = false;
             for _ in 0..8 {

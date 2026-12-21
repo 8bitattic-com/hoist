@@ -1,0 +1,13 @@
+[package]
+name = "hoist-isa-vr4300"
+description = "NEC VR4300 (the Nintendo 64's CPU) described in hoist IR."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hoist-ir.workspace = true
+
+[dev-dependencies]
+hoist-interp.workspace = true

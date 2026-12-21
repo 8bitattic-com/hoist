@@ -46,7 +46,7 @@ impl SnesState {
     fn in_mode(mode: Mode) -> SnesState {
         let mut consts = Consts::unknown(isa::REGISTERS);
         for (reg, v) in [(isa::FM, mode.m), (isa::FX, mode.x), (isa::FE, mode.e)] {
-            consts.regs[reg.0 as usize] = Some(v as u32);
+            consts.regs[reg.0 as usize] = Some(v as u64);
         }
         SnesState {
             consts,
@@ -587,8 +587,8 @@ impl Platform for SnesPlatform<'_> {
             // its widths whatever is pulled.)
             Some(0x28) if !mode.e => {
                 if let Some((m, x)) = state.pushed.pop() {
-                    state.consts.regs[isa::FM.0 as usize] = Some(m);
-                    state.consts.regs[isa::FX.0 as usize] = Some(x);
+                    state.consts.regs[isa::FM.0 as usize] = Some(m as u64);
+                    state.consts.regs[isa::FX.0 as usize] = Some(x as u64);
                 }
             }
             _ => {}

@@ -34,6 +34,7 @@ impl Target for Bus {
             Size::Byte => format!("cx.load8({addr})"),
             Size::Half => format!("cx.load16({addr})"),
             Size::Word => format!("cx.load32({addr})"),
+            Size::Dword => unreachable!("the R3000 has no 64-bit accesses"),
         }
     }
     fn store(&self, addr: &Val, value: &Val, size: Size) -> String {
@@ -41,6 +42,7 @@ impl Target for Bus {
             Size::Byte => format!("cx.store8({addr}, {value})"),
             Size::Half => format!("cx.store16({addr}, {value})"),
             Size::Word => format!("cx.store32({addr}, {value})"),
+            Size::Dword => unreachable!("the R3000 has no 64-bit accesses"),
         }
     }
     fn call(&self, func: u16, args: &[Val]) -> String {

@@ -276,6 +276,7 @@ impl Machine {
             Size::Byte => self.ram[a] = v as u8,
             Size::Half => self.ram[a & !1..(a & !1) + 2].copy_from_slice(&(v as u16).to_le_bytes()),
             Size::Word => self.ram[a & !3..(a & !3) + 4].copy_from_slice(&v.to_le_bytes()),
+            Size::Dword => unreachable!("the R3000 has no 64-bit accesses"),
         }
         self.code.written(phys);
     }
@@ -299,6 +300,7 @@ impl Machine {
             Size::Word => {
                 u32::from_le_bytes(slice[a & !3..(a & !3) + 4].try_into().unwrap_or_default())
             }
+            Size::Dword => unreachable!("the R3000 has no 64-bit accesses"),
         }
     }
 
@@ -376,6 +378,7 @@ impl Machine {
                     self.scratch[a & !1..(a & !1) + 2].copy_from_slice(&(v as u16).to_le_bytes())
                 }
                 Size::Word => self.scratch[a & !3..(a & !3) + 4].copy_from_slice(&v.to_le_bytes()),
+                Size::Dword => unreachable!("the R3000 has no 64-bit accesses"),
             }
             return;
         }

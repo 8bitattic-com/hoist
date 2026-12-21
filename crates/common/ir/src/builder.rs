@@ -40,6 +40,33 @@ impl Builder {
         dst
     }
 
+    pub fn konst64(&mut self, value: u64) -> Temp {
+        let dst = self.temp();
+        self.push(Op::Const64 { dst, value });
+        dst
+    }
+
+    /// `op` on 64-bit values; see [`Op::Bin64`].
+    pub fn bin64(&mut self, op: BinOp, a: Temp, b: Temp) -> Temp {
+        let dst = self.temp();
+        self.push(Op::Bin64 { dst, op, a, b });
+        dst
+    }
+
+    /// Widen a 32-bit value to 64 bits, sign-extending when `signed`.
+    pub fn ext(&mut self, src: Temp, signed: bool) -> Temp {
+        let dst = self.temp();
+        self.push(Op::Ext { dst, src, signed });
+        dst
+    }
+
+    /// The low 32 bits of a 64-bit value.
+    pub fn trunc(&mut self, src: Temp) -> Temp {
+        let dst = self.temp();
+        self.push(Op::Trunc { dst, src });
+        dst
+    }
+
     pub fn get(&mut self, reg: Reg) -> Temp {
         let dst = self.temp();
         self.push(Op::Get { dst, reg });

@@ -12,9 +12,15 @@
 //! Conventions:
 //! - Temporaries and register values are `u32`. Arithmetic wraps at 32 bits;
 //!   lifters mask explicitly where the guest is narrower.
+//! - CPUs with 64-bit registers also have 64-bit values: a register wider
+//!   than 32 bits, a [`Size::Dword`] load, [`Op::Const64`], [`Op::Bin64`]
+//!   and [`Op::Ext`] give a `u64`, and [`Op::Trunc`] goes back. Every other
+//!   op takes and gives `u32`; [`Inst::wide`] says which temporaries are
+//!   which. Consoles with no register over 32 bits never see a `u64`.
 //! - Writing a register masks the value to that register's declared width.
 //! - Comparison ops produce 0 or 1.
-//! - Memory is little-endian. Loads of a [`Size`] zero-extend.
+//! - Loads of a [`Size`] zero-extend. The console's bus decides the byte
+//!   order; the interpreter's default accessors are little-endian.
 
 mod builder;
 
@@ -66,6 +72,40 @@ pub enum BinOp {
 }
 
 impl BinOp {
+    /// The op on 64-bit values ([`Op::Bin64`]): shifts saturate at 64 rather
+    /// than 32, `MulHiU` and `MulHiS` give the high 64 bits of the 128-bit
+    /// product, and the signed ops treat their operands as `i64`.
+    pub fn eval64(self, a: u64, b: u64) -> u64 {
+        match self {
+            BinOp::Add => a.wrapping_add(b),
+            BinOp::Sub => a.wrapping_sub(b),
+            BinOp::And => a & b,
+            BinOp::Or => a | b,
+            BinOp::Xor => a ^ b,
+            BinOp::Shl => a.checked_shl(b.min(64) as u32).unwrap_or(0),
+            BinOp::Shr => a.checked_shr(b.min(64) as u32).unwrap_or(0),
+            BinOp::Eq => (a == b) as u64,
+            BinOp::LtU => (a < b) as u64,
+            BinOp::GtU => (a > b) as u64,
+            BinOp::LtS => ((a as i64) < (b as i64)) as u64,
+            BinOp::Sar => ((a as i64) >> b.min(63)) as u64,
+            BinOp::Mul => a.wrapping_mul(b),
+            BinOp::MulHiU => ((a as u128 * b as u128) >> 64) as u64,
+            BinOp::MulHiS => ((a as i64 as i128 * b as i64 as i128) >> 64) as u64,
+            BinOp::DivU => a.checked_div(b).unwrap_or(u64::MAX),
+            BinOp::RemU => a.checked_rem(b).unwrap_or(a),
+            BinOp::DivS => match b {
+                0 if (a as i64) < 0 => 1,
+                0 => u64::MAX,
+                _ => (a as i64).wrapping_div(b as i64) as u64,
+            },
+            BinOp::RemS => match b {
+                0 => a,
+                _ => (a as i64).wrapping_rem(b as i64) as u64,
+            },
+        }
+    }
+
     pub fn eval(self, a: u32, b: u32) -> u32 {
         match self {
             BinOp::Add => a.wrapping_add(b),
@@ -104,6 +144,8 @@ pub enum Size {
     Byte,
     Half,
     Word,
+    /// Eight bytes, loaded and stored as a `u64`.
+    Dword,
 }
 
 impl Size {
@@ -112,6 +154,7 @@ impl Size {
             Size::Byte => 1,
             Size::Half => 2,
             Size::Word => 4,
+            Size::Dword => 8,
         }
     }
 }
@@ -121,6 +164,11 @@ pub enum Op {
     Const {
         dst: Temp,
         value: u32,
+    },
+    /// A 64-bit constant.
+    Const64 {
+        dst: Temp,
+        value: u64,
     },
     Get {
         dst: Temp,
@@ -148,7 +196,26 @@ pub enum Op {
         a: Temp,
         b: Temp,
     },
-    /// `dst = if cond != 0 { a } else { b }`
+    /// `op` on two 64-bit values, giving a 64-bit value (comparisons too);
+    /// see [`BinOp::eval64`].
+    Bin64 {
+        dst: Temp,
+        op: BinOp,
+        a: Temp,
+        b: Temp,
+    },
+    /// Widen a 32-bit value to 64 bits, copying its sign bit up when `signed`.
+    Ext {
+        dst: Temp,
+        src: Temp,
+        signed: bool,
+    },
+    /// The low 32 bits of a 64-bit value.
+    Trunc {
+        dst: Temp,
+        src: Temp,
+    },
+    /// `dst = if cond != 0 { a } else { b }`, as wide as `a` and `b`.
     Select {
         dst: Temp,
         cond: Temp,
@@ -238,6 +305,32 @@ impl Inst {
     pub fn next_addr(&self) -> u32 {
         self.addr.wrapping_add(self.len)
     }
+
+    /// Which temporaries hold 64-bit values, given the CPU's `registers`.
+    pub fn wide(&self, registers: &[RegInfo]) -> Vec<bool> {
+        fn walk(ops: &[Op], registers: &[RegInfo], w: &mut [bool]) {
+            for op in ops {
+                match *op {
+                    Op::Const64 { dst, .. } | Op::Bin64 { dst, .. } | Op::Ext { dst, .. } => {
+                        w[dst.0 as usize] = true
+                    }
+                    Op::Get { dst, reg } => w[dst.0 as usize] = registers[reg.0 as usize].wide(),
+                    Op::Load { dst, size, .. } => w[dst.0 as usize] = size == Size::Dword,
+                    Op::Select { dst, a, .. } => w[dst.0 as usize] = w[a.0 as usize],
+                    Op::If { ref ops, .. } => walk(ops, registers, w),
+                    Op::Const { .. }
+                    | Op::Set { .. }
+                    | Op::Store { .. }
+                    | Op::Bin { .. }
+                    | Op::Trunc { .. }
+                    | Op::Call { .. } => {}
+                }
+            }
+        }
+        let mut w = vec![false; self.temps as usize];
+        walk(&self.ops, registers, &mut w);
+        w
+    }
 }
 
 /// Static description of a guest register.
@@ -247,12 +340,27 @@ pub struct RegInfo {
 }
 
 impl RegInfo {
+    /// The mask of the register's low 32 bits.
     pub const fn mask(&self) -> u32 {
         if self.bits >= 32 {
             u32::MAX
         } else {
             (1u32 << self.bits) - 1
         }
+    }
+
+    /// The mask of the whole register.
+    pub const fn mask64(&self) -> u64 {
+        if self.bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << self.bits) - 1
+        }
+    }
+
+    /// Whether the register holds more than 32 bits, so reads give a `u64`.
+    pub const fn wide(&self) -> bool {
+        self.bits > 32
     }
 }
 
@@ -293,9 +401,44 @@ mod tests {
     }
 
     #[test]
+    fn arithmetic_64() {
+        let m = (-3i64) as u64;
+        assert_eq!(BinOp::Shl.eval64(1, 40), 1 << 40);
+        assert_eq!(BinOp::Shl.eval64(1, 64), 0);
+        assert_eq!(BinOp::Sar.eval64(1 << 63, 70), u64::MAX);
+        assert_eq!(BinOp::LtS.eval64(m, 2), 1);
+        assert_eq!(BinOp::MulHiS.eval64(m, 2), u64::MAX);
+        assert_eq!(BinOp::MulHiU.eval64(u64::MAX, 2), 1);
+        assert_eq!(BinOp::DivS.eval64(1 << 63, u64::MAX), 1 << 63);
+        assert_eq!(BinOp::RemS.eval64(1 << 63, u64::MAX), 0);
+        assert_eq!(BinOp::DivU.eval64(7, 0), u64::MAX);
+    }
+
+    #[test]
+    fn widths() {
+        let regs = [RegInfo { bits: 64 }, RegInfo { bits: 32 }];
+        let mut b = Builder::new();
+        let a = b.get(Reg(0));
+        let n = b.get(Reg(1));
+        let t = b.trunc(a);
+        let e = b.ext(n, true);
+        let s = b.bin64(BinOp::Add, a, e);
+        let addr = b.konst(0);
+        let d = b.load_sized(addr, Size::Dword);
+        let inst = b.finish(0, 4, 1, "t".into(), Exit::Next);
+        let w = inst.wide(&regs);
+        assert!(w[a.0 as usize] && !w[n.0 as usize] && !w[t.0 as usize]);
+        assert!(w[e.0 as usize] && w[s.0 as usize] && w[d.0 as usize]);
+        assert!(!w[addr.0 as usize]);
+    }
+
+    #[test]
     fn reg_masks() {
         assert_eq!(RegInfo { bits: 8 }.mask(), 0xFF);
         assert_eq!(RegInfo { bits: 32 }.mask(), u32::MAX);
         assert_eq!(RegInfo { bits: 1 }.mask(), 1);
+        assert_eq!(RegInfo { bits: 64 }.mask(), u32::MAX);
+        assert_eq!(RegInfo { bits: 64 }.mask64(), u64::MAX);
+        assert_eq!(RegInfo { bits: 40 }.mask64(), (1 << 40) - 1);
     }
 }

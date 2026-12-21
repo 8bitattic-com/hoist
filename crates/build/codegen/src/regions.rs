@@ -4,8 +4,9 @@
 //! compiles in. Each file holds the code of one space (a ROM bank, or code
 //! copied to RAM) as region functions: a run of consecutive instructions
 //! compiled as `loop { match pc { ... } }`, of the shape
-//! `fn(&mut Ctx, &mut [u32; N], pc) -> pc` ([`Space::reg_slots`]). Jumps inside a region stay
-//! inside; anything else returns to the console's dispatcher.
+//! `fn(&mut Ctx, &mut [u32; N], pc) -> pc` ([`Space::reg_slots`]), or
+//! `[u64; N]` for a CPU with registers wider than 32 bits. Jumps inside a
+//! region stay inside; anything else returns to the console's dispatcher.
 //!
 //! - Guest registers live in locals while a region runs and are written back
 //!   on the way out, so values nothing reads (most flags) are never stored.
@@ -104,6 +105,16 @@ pub trait Space {
     /// Offsets of a RAM routine's bytes checked on entry. By default all of them.
     fn guarded(&self, routine: &RamRoutine, _items: &[Inst]) -> Vec<usize> {
         (0..routine.bytes.len()).collect()
+    }
+}
+
+/// The element type of the register array: `u64` when any register is
+/// wider than 32 bits.
+fn reg_array(registers: &[RegInfo]) -> &'static str {
+    if registers.iter().any(RegInfo::wide) {
+        "u64"
+    } else {
+        "u32"
     }
 }
 
@@ -275,7 +286,8 @@ impl<S: Space> Emitter<'_, S> {
     fn region(&mut self, name: &str, items: &[Inst], shadows: &BTreeSet<u32>) {
         let _ = writeln!(
             self.out,
-            "#[inline(never)]\nfn {name}(cx: &mut Ctx, r: &mut [u32; {}], mut pc: u32) -> u32 {{",
+            "#[inline(never)]\nfn {name}(cx: &mut Ctx, r: &mut [{}; {}], mut pc: u32) -> u32 {{",
+            reg_array(self.space.registers()),
             self.space.reg_slots()
         );
         if let Some(g) = self.ram {
@@ -293,9 +305,13 @@ impl<S: Space> Emitter<'_, S> {
             .map(|i| i.addr)
             .filter(|a| shadows.contains(a))
             .collect();
-        let n = self.space.registers().len();
+        let registers = self.space.registers();
+        let n = registers.len();
+        // In a `u64` array, registers of 32 bits or fewer are `u32` locals.
+        let narrow = |i: usize| reg_array(registers) == "u64" && !registers[i].wide();
         for i in 0..n {
-            let _ = writeln!(self.out, "    let mut r{i} = r[{i}];");
+            let cast = if narrow(i) { " as u32" } else { "" };
+            let _ = writeln!(self.out, "    let mut r{i} = r[{i}]{cast};");
         }
         self.out
             .push_str("    let pc = 'run: loop {\n        match pc {\n");
@@ -325,7 +341,8 @@ impl<S: Space> Emitter<'_, S> {
         self.out
             .push_str("            _ => break 'run pc,\n        }\n    };\n");
         for i in 0..n {
-            let _ = writeln!(self.out, "    r[{i}] = r{i};");
+            let cast = if narrow(i) { " as u64" } else { "" };
+            let _ = writeln!(self.out, "    r[{i}] = r{i}{cast};");
         }
         self.out.push_str("    pc\n}\n\n");
     }
@@ -353,7 +370,8 @@ fn emit_space<S: Space>(space: &S, items: &[Inst]) -> (String, usize) {
     }
     let _ = writeln!(
         out,
-        "pub fn run(cx: &mut Ctx, r: &mut [u32; {}], pc: u32) -> u32 {{\n    match pc & {:#x} {{",
+        "pub fn run(cx: &mut Ctx, r: &mut [{}; {}], pc: u32) -> u32 {{\n    match pc & {:#x} {{",
+        reg_array(space.registers()),
         space.reg_slots(),
         space.pc_mask()
     );
@@ -386,7 +404,8 @@ fn emit_ram<S: Space>(space: &S, routines: &[(RamRoutine, Vec<Inst>)]) -> (Strin
     }
     let _ = write!(
         text,
-        "pub fn run(cx: &mut Ctx, r: &mut [u32; {}], pc: u32) -> u32 {{\n    match pc & {:#x} {{\n{arms}        _ => pc,\n    }}\n}}\n",
+        "pub fn run(cx: &mut Ctx, r: &mut [{}; {}], pc: u32) -> u32 {{\n    match pc & {:#x} {{\n{arms}        _ => pc,\n    }}\n}}\n",
+        reg_array(space.registers()),
         space.reg_slots(),
         space.pc_mask()
     );
