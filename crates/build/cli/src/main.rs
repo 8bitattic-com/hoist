@@ -3,9 +3,9 @@ mod labels;
 mod library;
 mod rom;
 
-use hoist_core::files::{self, MISSES_FORMAT, RECORDING_FORMAT, Recording};
+use hoist_core::files::{self, CodePage, MISSES_FORMAT, RECORDING_FORMAT, Recording};
 use hoist_discovery::Loc;
-use hoist_toolchain::Console;
+use hoist_toolchain::{Console, ReplayCache};
 use hoist_util::json;
 use rom::Rom;
 use std::path::{Path, PathBuf};
@@ -180,7 +180,8 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
         std::fs::remove_dir_all(&gen_dir).map_err(|e| format!("{}: {e}", gen_dir.display()))?;
     }
     let play = load_play(&entry, console)?;
-    generate_program(console, rom.bytes(), &entry, &play, &gen_dir)?;
+    let cache = replay_cache(&rom, &entry, &play)?;
+    generate_program(console, rom.bytes(), &entry, &play, &cache, &gen_dir)?;
     hoist_toolchain::write_runtime(console, &gen_dir)?;
     // What the module embeds: the ROM, or what the console says (a disc's
     // boot pack, without the sectors the host supplies).
@@ -222,11 +223,44 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
 }
 
 /// Discover, check and generate the program.
+/// Where replays are kept between builds ([`ReplayCache`]), each keyed by
+/// what it depends on: the recording, the whole image (a BIOS included) and
+/// this build tool, whose interpreter replays it. Any change to the tool
+/// replays everything again.
+fn replay_cache(
+    rom: &Rom,
+    entry: &library::Entry,
+    play: &SavedPlay,
+) -> Result<ReplayCache, String> {
+    let exe = std::env::current_exe()
+        .and_then(std::fs::read)
+        .map_err(|e| format!("reading the build tool: {e}"))?;
+    let salt = format!(
+        "{}{}",
+        rom::hex(&hoist_util::sha1::digest(&exe)),
+        rom.identity()
+    );
+    let keys = play
+        .recording_texts
+        .iter()
+        .map(|text| {
+            let mut key = salt.clone().into_bytes();
+            key.extend_from_slice(text.as_bytes());
+            rom::hex(&hoist_util::sha1::digest(&key))
+        })
+        .collect();
+    Ok(ReplayCache::new(
+        target_dir().join("hoist-replays").join(&entry.meta.id),
+        keys,
+    ))
+}
+
 fn generate_program(
     console: &dyn Console,
     bytes: &[u8],
     entry: &library::Entry,
     play: &SavedPlay,
+    cache: &ReplayCache,
     dir: &Path,
 ) -> Result<(), String> {
     let (symbols, learned) = entry.code()?;
@@ -241,10 +275,25 @@ fn generate_program(
         bytes,
         symbols,
         learned,
-        &play.recordings,
-        &play.ran,
+        &hoist_toolchain::SavedPlay {
+            recordings: &play.recordings,
+            cache: Some(cache),
+            ran: &play.ran,
+            pages: &play.pages,
+        },
     )?;
-    for (path, &n) in play.recording_paths.iter().zip(&plan.replay_only) {
+    for ((path, &n), &cached) in play
+        .recording_paths
+        .iter()
+        .zip(&plan.replay_only)
+        .zip(&plan.cached)
+    {
+        if cached {
+            eprintln!(
+                "recording: {} replay kept from an earlier build",
+                path.display()
+            );
+        }
         if n == 0 {
             eprintln!(
                 "recording: {} adds nothing the labels do not: it can be deleted",
@@ -252,7 +301,7 @@ fn generate_program(
             );
         } else {
             eprintln!(
-                "recording: {} still needed: it ran {n} instructions that only a replay brings back",
+                "recording: {} still needed: it ran {n} instructions in RAM that only a replay brings back",
                 path.display()
             );
         }
@@ -306,12 +355,14 @@ fn generate_program(
 }
 
 /// What the test host saved about play: recordings to replay (and their
-/// files), and the instructions modules ran through their interpreter
-/// (misses files).
+/// files), and the instructions modules ran through their interpreter, with
+/// the pages of RAM they ran from (misses files).
 struct SavedPlay {
     recordings: Vec<Recording>,
     recording_paths: Vec<PathBuf>,
+    recording_texts: Vec<String>,
     ran: Vec<Loc>,
+    pages: Vec<CodePage>,
 }
 
 /// Every `.json` in `recordings/<library id>/`: recordings and misses files
@@ -330,7 +381,9 @@ fn load_play(entry: &library::Entry, console: &dyn Console) -> Result<SavedPlay,
     let mut play = SavedPlay {
         recordings: Vec::new(),
         recording_paths: Vec::new(),
+        recording_texts: Vec::new(),
         ran: Vec::new(),
+        pages: Vec::new(),
     };
     for p in paths {
         let err = |e: &dyn std::fmt::Display| format!("{}: {e}", p.display());
@@ -349,13 +402,21 @@ fn load_play(entry: &library::Entry, console: &dyn Console) -> Result<SavedPlay,
                 play.recordings
                     .push(Recording::from_json(&doc).map_err(|e| err(&e))?);
                 play.recording_paths.push(p.clone());
+                play.recording_texts.push(text.clone());
                 eprintln!("recording: {}", p.display());
             }
             MISSES_FORMAT => {
                 // What a module ran through its interpreter fallback.
                 let locations = files::read_misses(&doc).map_err(|e| err(&e))?;
-                eprintln!("misses: {} ({} instructions)", p.display(), locations.len());
+                let pages = files::read_miss_pages(&doc).map_err(|e| err(&e))?;
+                eprintln!(
+                    "misses: {} ({} instructions, {} pages of RAM code)",
+                    p.display(),
+                    locations.len(),
+                    pages.len()
+                );
                 play.ran.extend(locations);
+                play.pages.extend(pages);
             }
             other => return Err(err(&format!("unknown format {other:?}"))),
         }

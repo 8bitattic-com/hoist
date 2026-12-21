@@ -10,7 +10,9 @@
 //! ```
 //!
 //! `HOIST_RECORDING=<recording.json>` replays a test-host recording (for at
-//! most its length); without one no buttons are pressed. A second argument
+//! most its length); without one no buttons are pressed.
+//! `HOIST_MISSES=<file.json>` writes the compiled run's misses, as the test
+//! host downloads them. A second argument
 //! skips the comparison and times only that engine. For a game on a disc,
 //! `HOIST_MEDIA=<dir>` is the folder with the disc's files.
 
@@ -98,6 +100,16 @@ fn main() -> ExitCode {
             "{frames} frames identical (picture, sound, save memory, registers, cycles); checksum {sum:016x}"
         );
         let misses = comp.misses();
+        if let Some(path) = std::env::var_os("HOIST_MISSES") {
+            let info = comp.info();
+            let doc = hoist_core::files::write_misses(
+                info.console,
+                &info.title,
+                &misses,
+                comp.miss_pages().as_deref(),
+            );
+            std::fs::write(&path, doc).expect("writing the misses");
+        }
         if !misses.is_empty() {
             // Timings below include these running through the interpreter.
             println!(

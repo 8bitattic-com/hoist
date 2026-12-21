@@ -43,8 +43,10 @@ class Session {
     this.recording = new Recording(info, this.startingSave());
     this.replay = null;
     this.issues = new Issues(info);
-    // This session's misses that were already downloaded or cleared.
+    // This session's misses (and pages, by pageKey) that were already
+    // downloaded or cleared.
     this.handedOver = new Set();
+    this.handedOverPages = new Set();
     this.showIssues();
     this.paused = false;
     this.turbo = false;
@@ -78,15 +80,28 @@ class Session {
     const speed = this.turbo ? Infinity : sliderSpeed();
     this.owed += Math.min(now - this.last, 100) * (speed === Infinity ? 1e6 : speed);
     this.last = now;
+    // At normal speed with sound playing, the sound card's clock sets the
+    // pace: run frames while less than AUDIO_TARGET of sound is queued.
+    // Otherwise the display's clock does, through the time owed.
+    // (At most 4 frames a display frame, in case a game makes no sound.)
+    const byAudio = speed === 1 && this.audio.running;
+    let ranNow = 0;
+    const due = () => (byAudio ? this.audio.queued < AUDIO_TARGET && ranNow < 4 : this.owed >= this.frameMs);
     // Leave some of each display frame for drawing and the browser.
     const deadline = now + 12;
     let ran = false;
     try {
       if (this.replay) ran = this.runReplay(deadline);
-      while (!this.replay && !this.paused && !this.loading && this.owed >= this.frameMs) {
-        if (ran && performance.now() > deadline) { this.owed = 0; break; }
+      while (!this.replay && !this.paused && !this.loading && due()) {
+        if (ran && performance.now() > deadline) {
+          // Behind: carry the time owed over, unless too far behind to
+          // catch up (a slow machine, or a long stall).
+          if (this.owed > 4 * this.frameMs) this.owed = 0;
+          break;
+        }
         if (!this.step(speed === 1)) break;
-        this.owed -= this.frameMs;
+        this.owed = Math.max(0, this.owed - this.frameMs);
+        ranNow++;
         ran = true;
         this.frames++;
       }
@@ -146,20 +161,30 @@ class Session {
     return ran;
   }
 
-  // After running (part of) a frame: whether it is done. If it waits for
-  // the disc, starts reading the sectors it wants.
+  // After running (part of) a frame: whether it is done. While it waits for
+  // disc sectors that are already read, supplies them and carries on; else
+  // starts reading them, and the frame waits.
   waited(done) {
-    this.midFrame = !done;
-    if (done) return true;
-    const { first, count } = this.game.mediaWanted();
-    this.loading = this.disc.read(first, count).then((bytes) => {
-      this.game.supplyMedia(first, bytes);
-      this.loading = null;
-    }, (err) => {
-      this.running = false;
-      showStatus(`Cannot read the disc: ${err.message}.`);
-    });
-    return false;
+    let supplied = -1;
+    while (!done) {
+      const { first } = this.game.mediaWanted();
+      const chunk = first === supplied ? null : this.disc.take(first);
+      if (!chunk) {
+        this.midFrame = true;
+        this.loading = this.disc.ready(first).then(() => {
+          this.loading = null;
+        }, (err) => {
+          this.running = false;
+          showStatus(`Cannot read the disc: ${err.message}.`);
+        });
+        return false;
+      }
+      this.game.supplyMedia(chunk.first, chunk.bytes);
+      supplied = first;
+      done = this.game.resume();
+    }
+    this.midFrame = false;
+    return true;
   }
 
   draw() {
@@ -195,14 +220,16 @@ class Session {
   }
 
   // Notes code the module ran through its interpreter. Code in ROM only
-  // needs its address; code in RAM needs a replay for the build to compile
-  // it, so the session's recording is kept.
+  // needs its address. Code in RAM needs its bytes: from the pages of it the
+  // module gives, or else from a replay, so the session's recording is kept.
   checkMisses() {
     const doc = this.game.misses();
     if (!doc) return;
     const added = this.issues.noteMisses(doc.locations.filter((l) => !this.handedOver.has(l)));
+    const pages = doc.pages?.filter((p) => !this.handedOverPages.has(pageKey(p)));
+    if (pages) this.issues.notePages(pages);
     const ram = added.filter((l) => l.startsWith(RAM_SPACE)).map((l) => l.slice(RAM_SPACE.length));
-    if (ram.length) this.keepRecording("ram", `code in RAM at ${ram.join(" ")} was not compiled`);
+    if (ram.length && !pages) this.keepRecording("ram", `code in RAM at ${ram.join(" ")} was not compiled`);
     else if (added.length) this.showIssues();
   }
 
@@ -211,7 +238,9 @@ class Session {
   // out, so only new ones come back.
   handOver() {
     this.issues.clear();
-    this.handedOver = new Set(this.game.misses()?.locations ?? []);
+    const doc = this.game.misses();
+    this.handedOver = new Set(doc?.locations ?? []);
+    this.handedOverPages = new Set((doc?.pages ?? []).map(pageKey));
     this.showIssues();
   }
 
@@ -237,9 +266,10 @@ class Session {
     }
     $("issues").hidden = issues.empty;
     const files = [];
-    if (issues.misses.size) {
+    if (issues.misses.size || issues.pages.size) {
       const ram = [...issues.misses].filter((l) => l.startsWith(RAM_SPACE)).length;
-      files.push(`${issues.missesName()}.json: ${issues.misses.size} instructions not compiled (${ram} in RAM)`);
+      const pages = issues.pages.size ? `, with ${issues.pages.size} pages of RAM code` : "";
+      files.push(`${issues.missesName()}.json: ${issues.misses.size} instructions not compiled (${ram} in RAM)${pages}`);
     }
     for (const { name, doc } of issues.recordings) {
       const what = doc.issues.map((x) => x.kind === "error" ? "error" : "code in RAM").join(", ");

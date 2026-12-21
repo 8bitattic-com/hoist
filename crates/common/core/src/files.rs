@@ -129,17 +129,81 @@ impl Recording {
     }
 }
 
-/// A misses document: which game, and every location the module ran
-/// through its interpreter.
-pub fn write_misses(console: &str, title: &str, locations: &[Loc]) -> String {
+/// A page of RAM that held code a module ran through its interpreter, as it
+/// was then: a build compiles the code from these bytes without replaying
+/// play to get them back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodePage {
+    /// The page's first address, as the CPU ran it.
+    pub addr: u32,
+    pub bytes: Vec<u8>,
+    /// The instructions run from it while it held these bytes.
+    pub ran: Vec<u32>,
+}
+
+/// A misses document: which game, every location the module ran through
+/// its interpreter, and the pages of RAM code it ran from, for consoles
+/// that keep them (`None` for the others).
+pub fn write_misses(
+    console: &str,
+    title: &str,
+    locations: &[Loc],
+    pages: Option<&[CodePage]>,
+) -> String {
+    let hex = |a: &u32| format!("{a:08x}");
     let locations: Vec<String> = locations.iter().map(Loc::to_string).collect();
-    Value::object([
+    let mut fields = vec![
         ("format", MISSES_FORMAT.into()),
         ("console", console.into()),
         ("title", title.into()),
         ("locations", locations.into()),
-    ])
-    .to_string()
+    ];
+    if let Some(pages) = pages {
+        let pages = pages.iter().map(|p| {
+            Value::object([
+                ("addr", hex(&p.addr).into()),
+                ("bytes", base64::encode(&p.bytes).into()),
+                ("ran", p.ran.iter().map(hex).collect::<Vec<String>>().into()),
+            ])
+        });
+        fields.push(("pages", Value::Array(pages.collect())));
+    }
+    Value::object(fields).to_string()
+}
+
+/// The pages of RAM code in a parsed misses document; none in one written
+/// without them.
+pub fn read_miss_pages(doc: &Value) -> Result<Vec<CodePage>, String> {
+    let Some(pages) = doc.get("pages") else {
+        return Ok(Vec::new());
+    };
+    let hex = |v: &Value| {
+        v.as_str()
+            .and_then(|s| u32::from_str_radix(s, 16).ok())
+            .ok_or_else(|| format!("bad address {v}"))
+    };
+    pages
+        .as_array()
+        .ok_or("pages is not a list")?
+        .iter()
+        .map(|p| {
+            Ok(CodePage {
+                addr: hex(p.get("addr").ok_or("a page without addr")?)?,
+                bytes: p
+                    .get("bytes")
+                    .and_then(Value::as_str)
+                    .and_then(base64::decode)
+                    .ok_or("a page without bytes")?,
+                ran: p
+                    .get("ran")
+                    .and_then(Value::as_array)
+                    .ok_or("a page without ran")?
+                    .iter()
+                    .map(hex)
+                    .collect::<Result<_, _>>()?,
+            })
+        })
+        .collect()
 }
 
 /// The locations in a parsed misses document.
@@ -218,9 +282,18 @@ mod tests {
                 addr: 0xff80,
             },
         ];
-        let doc = json::parse(&write_misses("gb", "T", &locs)).unwrap();
+        let doc = json::parse(&write_misses("gb", "T", &locs, None)).unwrap();
         assert_eq!(game_of(&doc), ("gb", "T"));
         assert_eq!(read_misses(&doc).unwrap(), locs);
+        assert_eq!(read_miss_pages(&doc).unwrap(), []);
+        let pages = [CodePage {
+            addr: 0x8002_9000,
+            bytes: vec![1, 2, 3, 4, 5],
+            ran: vec![0x8002_9dc8],
+        }];
+        let doc = json::parse(&write_misses("ps1", "T", &locs, Some(&pages))).unwrap();
+        assert_eq!(read_misses(&doc).unwrap(), locs);
+        assert_eq!(read_miss_pages(&doc).unwrap(), pages);
         assert!(read_misses(&json::parse(r#"{"format":"x"}"#).unwrap()).is_err());
     }
 }

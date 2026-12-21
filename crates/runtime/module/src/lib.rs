@@ -262,7 +262,13 @@ pub extern "C" fn hoist_misses() -> *const u8 {
         s.misses = match s.core.as_deref() {
             Some(c) => {
                 let info = c.info();
-                hoist_core::files::write_misses(info.console, &info.title, &c.misses()).into_bytes()
+                hoist_core::files::write_misses(
+                    info.console,
+                    &info.title,
+                    &c.misses(),
+                    c.miss_pages().as_deref(),
+                )
+                .into_bytes()
             }
             None => Vec::new(),
         };

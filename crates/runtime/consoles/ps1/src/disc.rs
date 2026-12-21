@@ -25,8 +25,21 @@ const CACHED: usize = 1024;
 pub struct Track {
     pub number: u8,
     pub audio: bool,
+    /// LBA of the track's index 0, its pregap: `start` if it has none.
+    pub pregap: u32,
     /// LBA of the track's index 1.
     pub start: u32,
+}
+
+/// Where the drive's head is, as the disc's subchannel Q says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Position {
+    pub track: u8,
+    /// 0 in a track's pregap, 1 after.
+    pub index: u8,
+    /// Time from index 1, counting down to it in the pregap.
+    pub relative: (u8, u8, u8),
+    pub absolute: (u8, u8, u8),
 }
 
 /// One of the files the image is made of, as a host opens them.
@@ -49,13 +62,29 @@ pub struct DiscInfo {
 }
 
 impl DiscInfo {
-    /// The track holding `lba`.
+    /// The track holding `lba`. A track's pregap is its own.
     pub fn track_at(&self, lba: u32) -> &Track {
         self.tracks
             .iter()
             .rev()
-            .find(|t| t.start <= lba)
+            .find(|t| t.pregap <= lba)
             .unwrap_or(&self.tracks[0])
+    }
+
+    /// The subchannel Q position at `lba`.
+    pub fn position(&self, lba: u32) -> Position {
+        let t = self.track_at(lba);
+        let relative = lba.abs_diff(t.start);
+        Position {
+            track: t.number,
+            index: (lba >= t.start) as u8,
+            relative: (
+                (relative / 4500) as u8,
+                (relative / 75 % 60) as u8,
+                (relative % 75) as u8,
+            ),
+            absolute: msf(lba),
+        }
     }
 
     fn to_json(&self) -> Value {
@@ -71,6 +100,7 @@ impl DiscInfo {
                             Value::object([
                                 ("number", (t.number as u32).into()),
                                 ("audio", t.audio.into()),
+                                ("pregap", t.pregap.into()),
                                 ("start", t.start.into()),
                             ])
                         })
@@ -101,10 +131,12 @@ impl DiscInfo {
             .as_array()?
             .iter()
             .map(|t| {
+                let start = num(t, "start")? as u32;
                 Some(Track {
                     number: num(t, "number")? as u8,
                     audio: t.get("audio") == Some(&Value::Bool(true)),
-                    start: num(t, "start")? as u32,
+                    pregap: num(t, "pregap").map_or(start, |p| p as u32),
+                    start,
                 })
             })
             .collect::<Option<Vec<_>>>()?;
@@ -292,11 +324,13 @@ mod tests {
                     Track {
                         number: 1,
                         audio: false,
+                        pregap: 0,
                         start: 0,
                     },
                     Track {
                         number: 2,
                         audio: true,
+                        pregap: 850,
                         start: 1000,
                     },
                 ],
@@ -314,6 +348,11 @@ mod tests {
         assert_eq!(back.disc, pack.disc);
         assert_eq!(rest, &[9, 9]);
         assert_eq!(back.disc.track_at(1500).number, 2);
+        // In track 2's pregap: index 0, counting down to index 1.
+        let p = back.disc.position(925);
+        assert_eq!((p.track, p.index, p.relative), (2, 0, (0, 1, 0)));
+        let p = back.disc.position(1075);
+        assert_eq!((p.track, p.index, p.relative), (2, 1, (0, 1, 0)));
     }
 
     #[test]
@@ -323,6 +362,7 @@ mod tests {
                 tracks: vec![Track {
                     number: 1,
                     audio: false,
+                    pregap: 0,
                     start: 0,
                 }],
                 sectors: 100,

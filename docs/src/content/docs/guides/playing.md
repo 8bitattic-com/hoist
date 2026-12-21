@@ -35,3 +35,10 @@ Play is recorded from power-on. When code that was not compiled runs, or
 the game stops with an error, the page lists the misses and the recording.
 *Download* saves them: put them in `recordings/<library id>/` and [build](./building.md)
 again.
+
+A PlayStation module also keeps the 4 KiB pages of RAM its missed code ran
+from, in the misses file, so the build compiles that code from them
+without a recording; a recording is only kept for an error. Each download
+is its own misses file, named by when its first miss happened. Keep them
+all, as you would recordings: a file's pages are the only copy of that
+code.

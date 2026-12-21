@@ -2,7 +2,8 @@
 //! fetching costs, interrupts, the interpreter, and loading a program
 //! (`PS-X EXE`) straight into RAM for tests.
 
-use crate::machine::{Machine, RAM_SIZE};
+use crate::machine::{Machine, PAGE_BITS, RAM_SIZE};
+use hoist_core::files::CodePage;
 use hoist_core::{Loc, RAM_SPACE};
 use hoist_interp::{Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa, Reg};
@@ -189,6 +190,63 @@ impl CodeLog {
     }
 }
 
+/// Pages of RAM that code ran from, as they were then: a module keeps them
+/// for the code its interpreter runs, so a build can compile that code
+/// without replaying play. A page is kept again when code runs from it
+/// whose bytes differ from the last copy (another overlay).
+#[derive(Default)]
+pub struct PageLog {
+    pub pages: Vec<CodePage>,
+    /// The latest copy of each page, by physical page number.
+    latest: HashMap<u32, usize>,
+}
+
+impl PageLog {
+    /// Most pages kept: 4 MiB, twice RAM.
+    const LIMIT: usize = 1024;
+
+    fn note(&mut self, m: &Machine, pc: u32, len: u32) {
+        // The instruction's page, and the next one too when its delay slot
+        // is there.
+        let mut kept = None;
+        for a in [pc, pc.wrapping_add(len - 4)] {
+            let Some(i) = self.keep(m, a) else { return };
+            kept.get_or_insert(i);
+        }
+        let ran = &mut self.pages[kept.unwrap_or_default()].ran;
+        if !ran.contains(&pc) {
+            ran.push(pc);
+        }
+    }
+
+    /// The latest copy of the page holding the word at `addr`, taken again
+    /// if that word has changed since. `None` once full.
+    fn keep(&mut self, m: &Machine, addr: u32) -> Option<usize> {
+        let base = addr & 0x1F_F000;
+        let page = base >> PAGE_BITS;
+        let off = (addr & 0xFFC) as usize;
+        let now = &m.ram[base as usize + off..base as usize + off + 4];
+        if let Some(&i) = self.latest.get(&page)
+            && self.pages[i].bytes[off..off + 4] == *now
+        {
+            return Some(i);
+        }
+        if self.pages.len() >= Self::LIMIT {
+            return None;
+        }
+        self.latest.insert(page, self.pages.len());
+        self.pages.push(CodePage {
+            addr: addr & !0xFFF,
+            bytes: m.ram[base as usize..base as usize + PAGE].to_vec(),
+            ran: Vec::new(),
+        });
+        Some(self.pages.len() - 1)
+    }
+}
+
+/// Bytes in a [`PageLog`] page.
+const PAGE: usize = 1 << PAGE_BITS;
+
 /// The console with an interpreting CPU.
 pub struct Ps1 {
     pub machine: Machine,
@@ -200,6 +258,8 @@ pub struct Ps1 {
     pub trace: Option<HashSet<Loc>>,
     /// RAM snapshots for a build, when set.
     pub code_log: Option<CodeLog>,
+    /// Pages of the RAM code the interpreter ran, when set.
+    pub page_log: Option<PageLog>,
     /// A program to start in place of the BIOS's shell.
     pub exe: Option<Exe>,
     /// Copy what the game prints through the BIOS to `machine.tty`.
@@ -218,6 +278,7 @@ impl Ps1 {
             scratch: Scratch::default(),
             trace: None,
             code_log: None,
+            page_log: None,
             exe: None,
             tty: false,
         }
@@ -286,6 +347,11 @@ impl Ps1 {
             t.insert(loc(pc));
         }
         if let Some(log) = &mut self.code_log
+            && is_ram(pc)
+        {
+            log.note(&self.machine, pc, inst.len);
+        }
+        if let Some(log) = &mut self.page_log
             && is_ram(pc)
         {
             log.note(&self.machine, pc, inst.len);

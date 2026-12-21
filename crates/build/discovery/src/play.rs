@@ -27,7 +27,8 @@ pub struct Trace {
 }
 
 /// RAM as it was while code ran from it: its bytes from `base`, and the
-/// addresses (as the CPU ran them) of the instructions run while it held them.
+/// addresses (as the CPU ran them) of the instructions run while it held them,
+/// sorted.
 #[derive(Debug, Clone)]
 pub struct RamImage {
     pub base: u32,

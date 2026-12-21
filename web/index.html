@@ -62,7 +62,9 @@
       <p>A PlayStation game is on a disc: after opening its module, open the disc's .bin files (all of them, for a disc with
          several). They are read as the game asks, and never copied.</p>
       <p>Play is recorded from power-on. When the game stops with an error, or runs code in RAM the build did not compile,
-         the recording up to that point is kept for the next build. <em>Replay recording</em> runs a recording from
+         the recording up to that point is kept for the next build. A PlayStation module keeps the pages of RAM that code
+         ran from instead, in the misses file, so the build needs no recording for it. Keep every misses file you
+         download: each one's pages are the only copy of that code. <em>Replay recording</em> runs a recording from
          power-on as fast as possible, then hands control back.
          Saves, and the files for the next build until they are downloaded, are kept in this browser's local storage.</p>
     </details>

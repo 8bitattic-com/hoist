@@ -66,6 +66,11 @@ pub fn record(rom: &[u8], recording: &Recording) -> Result<Trace, String> {
     Ok(trace)
 }
 
+/// Frames booting runs on after the game's boot program starts: long
+/// enough for the game to set itself up (its interrupt handlers and
+/// callbacks, and its hooks in the kernel), which then run in every play.
+const AFTER_ENTRY: u32 = 600;
+
 /// Power on with no buttons pressed until the game's boot program has
 /// run a while (or `limit` frames): what every play starts with.
 pub fn boot(
@@ -85,7 +90,7 @@ pub fn boot(
                 .is_some_and(|l| l.ran.iter().any(|r| r.contains(&e)))
         });
         if started && after.is_none() {
-            after = Some(f + 60);
+            after = Some(f + AFTER_ENTRY);
         }
         if after.is_some_and(|a| f >= a) {
             break;

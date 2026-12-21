@@ -5,11 +5,12 @@
 //! A module embeds the pack without the sectors, which the host supplies.
 
 use crate::{codegen, disc, discovery, trace};
-use hoist_core::files::Recording;
+use hoist_core::files::{CodePage, Recording};
 use hoist_discovery::play::{Play, RamImage, RamRoutine, Trace};
 use hoist_discovery::{CodeMap, Loc, Platform, RAM_SPACE};
 use hoist_ir::Inst;
 use hoist_ps1::disc::BootPack;
+use hoist_ps1::machine::RAM_SIZE;
 use hoist_toolchain::{Console, Generated, HeaderField, Inspection, Loaded, Plan};
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
@@ -70,6 +71,31 @@ fn boot(rom: &[u8]) -> Result<Arc<Boot>, String> {
     Ok(b)
 }
 
+/// The kernel's function tables, as the BIOS sets them up in RAM: A, B and
+/// C, where they are and how many functions each has.
+const KERNEL_TABLES: [(u32, u32); 3] = [(0x200, 0xB5), (0x874, 0x5E), (0x674, 0x1E)];
+
+/// Every function in the kernel's tables in `image` (in ROM or RAM). Games
+/// call them through the tables, so discovery cannot follow the calls.
+fn kernel_functions(image: &RamImage) -> Vec<Loc> {
+    KERNEL_TABLES
+        .iter()
+        .flat_map(|&(base, n)| (0..n).map(move |i| base + i * 4))
+        .filter_map(|a| {
+            let b = image.bytes.get(a as usize..a as usize + 4)?;
+            let f = u32::from_le_bytes(b.try_into().ok()?);
+            let space = if hoist_ps1::cpu::is_bios(f) {
+                0
+            } else if hoist_ps1::cpu::is_ram(f) && f & 0x1F_FFFF != 0 {
+                RAM_SPACE
+            } else {
+                return None;
+            };
+            (f & 3 == 0).then_some(Loc { space, addr: f })
+        })
+        .collect()
+}
+
 /// The instruction at `addr` (with its delay slot) as `image` held it.
 fn code_at(image: &RamImage, addr: u32) -> Option<&[u8]> {
     let a = (addr & 0x1F_FFFC) as usize;
@@ -81,6 +107,47 @@ fn code_at(image: &RamImage, addr: u32) -> Option<&[u8]> {
 fn booted(b: &Boot, image: &RamImage, addr: u32) -> bool {
     let code = code_at(image, addr);
     b.images.iter().any(|i| code_at(i, addr) == code)
+}
+
+/// Snapshots of RAM holding the pages modules ran code from: as few as
+/// hold them all, each page in the first snapshot where its place is free
+/// or already holds it. Pages that were in RAM at different times can share
+/// a snapshot: what is compiled from them only runs where RAM holds it.
+fn page_images(pages: &[CodePage]) -> Vec<RamImage> {
+    let mut images: Vec<(RamImage, HashSet<usize>)> = Vec::new();
+    for page in pages {
+        let at = (page.addr & 0x1F_FFFF) as usize;
+        let Some(end) = at.checked_add(page.bytes.len()).filter(|&e| e <= RAM_SIZE) else {
+            continue;
+        };
+        let fits = |(image, used): &(RamImage, HashSet<usize>)| {
+            !used.contains(&at) || image.bytes[at..end] == page.bytes[..]
+        };
+        let i = match images.iter().position(fits) {
+            Some(i) => i,
+            None => {
+                let image = RamImage {
+                    base: 0,
+                    bytes: vec![0; RAM_SIZE],
+                    ran: Vec::new(),
+                };
+                images.push((image, HashSet::new()));
+                images.len() - 1
+            }
+        };
+        let (image, used) = &mut images[i];
+        image.bytes[at..end].copy_from_slice(&page.bytes);
+        image.ran.extend(&page.ran);
+        used.insert(at);
+    }
+    images
+        .into_iter()
+        .map(|(mut image, _)| {
+            image.ran.sort_unstable();
+            image.ran.dedup();
+            image
+        })
+        .collect()
 }
 
 /// RAM code play ran that booting puts in RAM but discovery from the
@@ -107,19 +174,25 @@ fn learnable(
         }
     }
     // Misses from modules come without their bytes: kept where booting
-    // leaves something there (discovery checks it looks like code).
+    // leaves something there (discovery checks it looks like code). They
+    // are learned even where discovery finds them, as it may find them in
+    // another snapshot than the one RAM matched when they ran: a miss shows
+    // the module did not have them.
+    let mut missed: BTreeSet<u32> = BTreeSet::new();
     for l in &play.executed {
         if l.space == RAM_SPACE
             && !imaged.contains(&l.addr)
             && code_at(last, l.addr).is_some_and(|c| c != [0; 8])
         {
             ran.insert(l.addr);
+            missed.insert(l.addr);
         }
     }
     let platform = discovery::Ps1Platform {
         bios: &pack.bios,
         ram: &last.bytes,
         space: 1,
+        ran: &last.ran,
     };
     // Whether the instruction `len` bytes before `addr` runs on into it.
     let runs_into = |addr: u32, len: u32| {
@@ -134,6 +207,7 @@ fn learnable(
         .iter()
         .chain(learned)
         .chain(&b.ran)
+        .chain(&kernel_functions(last))
         .copied()
         .collect();
     let mut new = Vec::new();
@@ -145,7 +219,11 @@ fn learnable(
             .filter(|l| l.space != 0)
             .map(|l| l.addr)
             .collect();
-        let missing: BTreeSet<u32> = ran.iter().copied().filter(|a| !found.contains(a)).collect();
+        let missing: BTreeSet<u32> = ran
+            .iter()
+            .copied()
+            .filter(|a| !found.contains(a) || missed.contains(a))
+            .collect();
         let starts: Vec<Loc> = missing
             .iter()
             .filter(|&&a| {
@@ -254,11 +332,13 @@ impl Console for Ps1Console {
         let (pack, data) = parts(rom)?;
         let b = boot(rom)?;
         let images: Vec<RamImage> = b.images.iter().chain(&play.images).cloned().collect();
+        let kernel = b.images.last().map(kernel_functions).unwrap_or_default();
         let seeds: Vec<Loc> = symbols
             .iter()
             .chain(learned)
             .chain(&play.executed)
             .chain(&b.ran)
+            .chain(&kernel)
             .copied()
             .collect();
         Ok(discovery::discover(
@@ -279,14 +359,29 @@ impl Console for Ps1Console {
         learnable(rom, symbols, learned, play)
     }
 
-    fn replay_only(&self, rom: &[u8], trace: &Trace) -> usize {
+    fn page_images(&self, pages: &[CodePage]) -> Vec<RamImage> {
+        page_images(pages)
+    }
+
+    fn replay_only(&self, rom: &[u8], trace: &Trace, pages: &[RamImage]) -> usize {
         let Ok(b) = boot(rom) else {
             return trace.executed.len();
+        };
+        // Pages are RAM only where they were kept: zeros elsewhere.
+        let paged = |image: &RamImage, a: u32| {
+            let code = code_at(image, a);
+            code.is_some_and(|c| c != [0; 8]) && pages.iter().any(|p| code_at(p, a) == code)
         };
         let only: HashSet<u32> = trace
             .images
             .iter()
-            .flat_map(|image| image.ran.iter().copied().filter(|&a| !booted(&b, image, a)))
+            .flat_map(|image| {
+                image
+                    .ran
+                    .iter()
+                    .copied()
+                    .filter(|&a| !booted(&b, image, a) && !paged(image, a))
+            })
             .collect();
         only.len()
     }

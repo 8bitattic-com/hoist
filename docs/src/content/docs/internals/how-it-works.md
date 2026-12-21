@@ -32,13 +32,18 @@ A PlayStation game runs almost all of its code from RAM, where it loads it
 from the disc. The build boots the console (and replays recordings),
 snapshotting RAM whenever code runs whose bytes have changed, finds the code
 in each snapshot, and compiles it a 4 KiB page at a time. A page that held
-different code at different times (overlays) gets a version for each.
+different code at different times (overlays) gets a version for each. A
+branch in a page's last word takes the next page's first word, its delay
+slot, into the page's version.
 
 Before a page's compiled code runs, the module checks that RAM holds the
 words it was compiled from, and trusts that until a store hits one of them.
 
 Code play reached in RAM that booting already puts there (the game's boot
 program) is saved to the library as labels, so later builds find it without
-the recordings. Code loaded later (overlays) can only come from replays. A
-build says of each recording whether it still adds anything; one that adds
-nothing can be deleted.
+the recordings. Code loaded later (overlays) needs its bytes: from a
+replay's snapshots, or from the pages a module keeps of the RAM its missed
+code ran from. The build puts those pages into as few snapshots as hold
+them, and finds the code there like any other. A build says of each
+recording whether it still adds anything; one that adds nothing can be
+deleted.

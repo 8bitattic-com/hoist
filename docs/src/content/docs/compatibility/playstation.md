@@ -14,21 +14,24 @@ outside the module: the host supplies its sectors as the game reads them,
 [Building a game](../guides/building.md#playstation).
 
 The library holds one game, Crash Bandicoot, which boots to its title screen
-and intro, with compiled code matching the interpreter frame for frame. Spyro the Dragon and Rayman, not in the library, get as far; Tomb
-Raider and Crash Team Racing stop at their full-motion video.
+and intro, with compiled code matching the interpreter frame for frame. Spyro the Dragon and Rayman, not in the library, get as far. Tomb
+Raider plays its videos and menu music and reaches its first level. Crash Team Racing stops on a black screen
+before its first video.
 
 Each section below lists what is implemented, then what isn't and why.
 
 ## Discs
 
 Implemented: cue sheets with raw 2352-byte tracks (`MODE1/2352`,
-`MODE2/2352`, `AUDIO`).
+`MODE2/2352`, `AUDIO`), and pregaps held in the track's file (`INDEX 00`).
+The drive reports a position in a pregap as the next track's index 0, as
+the subchannel does: Tomb Raider seeks into one to start its music.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| `PREGAP` and `POSTGAP` lines; indexes other than `INDEX 01` | Not done yet. Such cue sheets are refused, and times inside a track's gap are wrong |
+| `PREGAP` and `POSTGAP` lines; indexes after `INDEX 01` | Not done yet. Cue sheets with gaps not in their files are refused |
 | Disc swap and open lid | Not done yet. One disc is fixed at boot, so multi-disc games can't go past disc 1 |
 | Japanese discs on a US BIOS | The drive reports the disc's region from its licence text, so a US BIOS such as SCPH-1001 refuses them. A Japanese BIOS should work; untested |
 | Sub-channel data (LibCrypt) | A PAL concern, out of scope |
@@ -88,15 +91,17 @@ Not implemented:
 ## Full-motion video
 
 Implemented: the whole MDEC decoder, with all its commands, run-length
-decoding, the IDCT, and every output depth.
+decoding, the IDCT, the hardware's colour conversion and every output
+depth. It decodes a macroblock at a time as input arrives, and holds one
+decoded macroblock until it is read, so players that drain it slice by
+slice pace against it. Tomb Raider's and Rayman's intro videos play.
 
-Full-motion video still doesn't play, and the cause isn't confirmed. The
-likely ones:
+Not implemented:
 
-| Gap | Why it may matter |
+| Gap | Why not |
 | --- | --- |
-| Decoding block by block as input streams in | The MDEC decodes only once a command's whole input has arrived. A player that feeds input in pieces, or slightly short, never gets output, and the MDEC stays busy |
-| DMA waiting for the device | A transfer runs to completion the moment it starts, so reading the MDEC's output before it exists gets zeros |
+| Decoding taking time | Not done yet. A macroblock is ready as soon as its input is, so a player never waits for the MDEC |
+| The input FIFO filling | Not done yet. It takes any amount of input, so channel 0 never waits |
 
 ## Sound
 
@@ -139,7 +144,7 @@ Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| DMA chopping, priorities and waiting for the device | Not done yet. Every transfer completes at once. A likely cause of the full-motion video problem |
+| DMA chopping, priorities and waiting for the device | Not done yet, except that the MDEC's channels wait for it and move a block at a time. Every other transfer completes at once |
 | Timer 0 and 1 sync modes (pausing or resetting in H-blank or V-blank) | Not done yet. Raster timing and V-blank measurement get wrong counts |
 | Timer 0 counting dot clocks across a resolution change | Not done yet. It jumps |
 
@@ -159,8 +164,12 @@ Not implemented:
 ## Compiled code
 
 Almost all of a game's code runs from RAM. The build boots the console on
-the interpreter, and replays recordings, snapshotting RAM whenever code runs
-whose bytes have changed. It finds the code in each snapshot and compiles it
+the interpreter until ten seconds after the game starts (long enough for it
+to set up its interrupt handlers and its hooks in the kernel), and replays
+recordings, snapshotting RAM whenever code runs whose bytes have changed;
+modules keep the pages of RAM their missed code ran from, which serve as
+snapshots too. Every function in the kernel's A, B and C tables is
+compiled, as games call them through the tables. It finds the code in each snapshot and compiles it
 a 4 KiB page at a time, one version per set of bytes, so overlays get a
 version each. Before a page's code runs, the module checks that RAM holds
 what it was compiled from. The BIOS is compiled as ROM. Anything the build
@@ -171,20 +180,20 @@ Not compiled, so run on the interpreter:
 - Code no snapshot saw, especially overlays and video players when no
   recording reached them.
 - Code reached only through jumps the build couldn't resolve.
-- Instructions whose delay slot crosses into the next 4 KiB page.
 - Code in the scratchpad, or run through a different address mirror than
   the build saw.
 
 Limits: 48 snapshots per recording (code after that is checked against the
-last one, and usually interpreted), 3000 frames of boot, and fewer than
+last one, and usually interpreted), 3000 frames of boot (600 after the
+game starts), and fewer than
 65,534 page versions.
 
 ## Testing
 
 No PlayStation test programs are fetched. Unit tests cover the R3000
 instructions, including delay slots, unaligned access and exceptions, plus a
-few for the GTE, GPU, disc, timers, controllers and SPU.
+few for the GTE, GPU, disc, timers, controllers, SPU and MDEC.
 
-Not tested: the CD-ROM drive, MDEC, DMA, the memory map, interrupt entry,
+Not tested: the CD-ROM drive, DMA, the memory map, interrupt entry,
 the compiled-code dispatcher and the build. Compiled code is compared with
 the interpreter per game with `crates/runtime/module/examples/diff.rs`.

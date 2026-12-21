@@ -109,8 +109,9 @@ struct Variant {
     insts: BTreeMap<u32, Inst>,
 }
 
+/// The word at `index` in `page` (1024 is the next page's first word).
 fn image_word(image: &RamImage, page: u32, index: u16) -> u32 {
-    let a = ((page & 0x1F_FFFF) + index as u32 * 4) as usize;
+    let a = (((page & 0x1F_FFFF) + index as u32 * 4) & 0x1F_FFFC) as usize;
     u32::from_le_bytes(image.bytes[a..a + 4].try_into().unwrap_or_default())
 }
 
@@ -128,6 +129,7 @@ fn variants(bios: &[u8], images: &[RamImage], map: &CodeMap) -> Vec<Variant> {
             bios,
             ram: &image.bytes,
             space: k + 1,
+            ran: &image.ran,
         };
         let mut per: BTreeMap<u32, (BTreeMap<u16, u32>, Vec<Inst>)> = BTreeMap::new();
         for addr in addrs {
@@ -135,13 +137,12 @@ fn variants(bios: &[u8], images: &[RamImage], map: &CodeMap) -> Vec<Variant> {
                 continue;
             };
             let page = addr & !(PAGE - 1);
-            if (addr & (PAGE - 1)) + inst.len > PAGE {
-                // Its delay slot is on the next page: leave it to the interpreter.
-                continue;
-            }
             let e = per.entry(page).or_default();
+            // A branch in the page's last word has its delay slot on the
+            // next page: that word is the page's word 1024, checked with
+            // the rest.
             for o in (0..inst.len).step_by(4) {
-                let index = ((addr + o) & (PAGE - 1)) as u16 / 4;
+                let index = ((addr + o - page) / 4) as u16;
                 e.0.insert(index, image_word(image, page, index));
             }
             e.1.push(inst);
@@ -258,6 +259,7 @@ pub fn generate(
         bios,
         ram: &empty,
         space: u16::MAX,
+        ran: &[],
     };
     let bios_code: Vec<Inst> = map
         .insts

@@ -311,11 +311,12 @@ impl Cdrom {
                 self.report_count += 1;
                 if self.mode & 0x04 != 0 && self.report_count >= 10 {
                     self.report_count = 0;
-                    let (m, sec, f) = disc::msf(self.pos);
+                    let p = d.info.position(self.pos);
+                    let (m, sec, f) = p.absolute;
                     let resp = vec![
                         self.stat(),
-                        bcd(track.number),
-                        1,
+                        bcd(p.track),
+                        bcd(p.index),
                         bcd(m),
                         bcd(sec) | 0x80,
                         bcd(f),
@@ -355,17 +356,22 @@ impl Cdrom {
             for u in 0..units {
                 let param = p[4 + u];
                 let filter = ((param >> 4) & 3) as usize;
-                let shift = (if eight { 8 } else { 12 }) - (param & 0xF).min(12) as i32;
+                // As the SPU's ADPCM: a sample as the top bits of 16, shifted
+                // down by the block's shift (13 to 15 act as 9).
+                let shift = match param & 0xF {
+                    s @ 0..=12 => s as i32,
+                    _ => 9,
+                };
                 let ch = if stereo { u & 1 } else { 0 };
                 let st = &mut self.xa[ch];
                 for i in 0..28 {
                     let raw = if eight {
-                        ((p[16 + i * 4 + u] as i8 as i32) << 8) >> shift.max(0)
+                        ((p[16 + i * 4 + u] as i8 as i32) << 8) >> shift
                     } else {
                         let nib = (p[16 + i * 4 + u / 2] >> ((u & 1) * 4)) & 0xF;
-                        (((nib as i32) << 28) >> 16) >> shift.max(0)
+                        (((nib as i32) << 28) >> 16) >> shift
                     };
-                    let v = (raw + (st.old * K0[filter] + st.older * K1[filter] + 32) / 64)
+                    let v = (raw + ((st.old * K0[filter] + st.older * K1[filter] + 32) >> 6))
                         .clamp(-32768, 32767);
                     st.older = st.old;
                     st.old = v;
@@ -503,22 +509,22 @@ impl Cdrom {
                 ack(self, h)
             }
             0x11 => {
-                let pos = self.pos.saturating_sub(1);
-                let (track, start) = disc
-                    .as_ref()
-                    .map(|d| {
-                        let t = d.info.track_at(pos);
-                        (t.number, t.start)
-                    })
-                    .unwrap_or((1, 0));
-                let rel = pos.saturating_sub(start);
-                let (am, asec, af) = disc::msf(pos);
-                let (rm, rs, rf) = ((rel / 4500) as u8, (rel / 75 % 60) as u8, (rel % 75) as u8);
+                // Where the head is: on the sector last read while reading
+                // or playing, or where a seek put it.
+                let pos = match self.drive {
+                    Drive::Reading | Drive::Playing => self.pos.saturating_sub(1),
+                    _ => self.pos,
+                };
+                let Some(d) = disc.as_ref() else {
+                    return ack(self, vec![1, 1, 0, 0, 0, 0, 2, 0]);
+                };
+                let p = d.info.position(pos);
+                let ((rm, rs, rf), (am, asec, af)) = (p.relative, p.absolute);
                 ack(
                     self,
                     vec![
-                        bcd(track),
-                        1,
+                        bcd(p.track),
+                        bcd(p.index),
                         bcd(rm),
                         bcd(rs),
                         bcd(rf),
@@ -709,5 +715,30 @@ impl Cdrom {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xa_shift_makes_quieter() {
+        // A mono 4-bit sector, filter 0: in the first sound group, block 0
+        // has shift 12 and block 1 shift 0, every sample 1. A block's sample
+        // is its nibble shifted down from the top of 16 bits: 1 and 4096.
+        let mut s = vec![0u8; SECTOR];
+        s[24 + 4] = 12;
+        s[24 + 5] = 0;
+        for i in 0..28 {
+            s[24 + 16 + i * 4] = 0x11;
+        }
+        let mut cd = Cdrom::new();
+        cd.decode_xa(&s);
+        let out: Vec<i16> = cd.audio.iter().map(|&(l, _)| l).collect();
+        // 28 samples at 37.8 kHz are about 33 at 44.1 kHz, after the two
+        // that rise from silence.
+        assert!(out[2..33].iter().all(|&v| v == 1));
+        assert!(out[34..66].iter().all(|&v| v == 4096));
     }
 }

@@ -33,6 +33,8 @@ pub struct Ps1Platform<'a> {
     pub ram: &'a [u8],
     /// The space RAM code is in.
     pub space: u16,
+    /// Instructions run while RAM held `ram`, sorted ([`RamImage::ran`]).
+    pub ran: &'a [u32],
 }
 
 impl Ps1Platform<'_> {
@@ -77,8 +79,10 @@ impl Platform for Ps1Platform<'_> {
             return None;
         }
         // A run of zero words in RAM is cleared memory, not code (which
-        // would decode as `nop`s to the end of RAM). In ROM it is code.
+        // would decode as `nop`s to the end of RAM), unless it ran: a kernel
+        // hook is `nop`s until a game fills it in. In ROM it is code.
         let zeros = !is_bios(loc.addr)
+            && self.ran.binary_search(&loc.addr).is_err()
             && (0..16).all(|i| {
                 self.word(Loc {
                     space: loc.space,
@@ -175,6 +179,7 @@ pub fn discover(bios: &[u8], images: &[RamImage], seeds: &[Loc], entry: Option<u
             bios,
             ram: &empty,
             space: u16::MAX - 1,
+            ran: &[],
         };
         let mut d = Discovery::new(&p);
         d.seed(
@@ -196,6 +201,7 @@ pub fn discover(bios: &[u8], images: &[RamImage], seeds: &[Loc], entry: Option<u
             bios,
             ram: &image.bytes,
             space,
+            ran: &image.ran,
         };
         let mut d = Discovery::new(&p);
         let at = |addr| Loc { space, addr };

@@ -28,7 +28,7 @@ again.
 | `hoist_save(slot) -> ptr`, `hoist_save_size(slot)`, `hoist_save_dirty(slot)` | Save memory; `dirty` returns 1 once per change |
 | `hoist_set_time(unix_seconds)` | Wall-clock time for real-time clocks: call after filling save slots, before `hoist_init` |
 | `hoist_rumble(port) -> f32` | Controller vibration over the last frame, 0 to 1 |
-| `hoist_misses() -> ptr`, `hoist_misses_len()` | JSON: every instruction that was not compiled and ran through the interpreter, which builds learn from. Call `hoist_misses` first |
+| `hoist_misses() -> ptr`, `hoist_misses_len()` | JSON: every instruction that was not compiled and ran through the interpreter, which builds learn from, and on the PlayStation (`pages`) the 4 KiB pages of RAM they ran from, in base64. Call `hoist_misses` first |
 | `hoist_error() -> ptr`, `hoist_error_len()` | Last error text |
 
 :::caution

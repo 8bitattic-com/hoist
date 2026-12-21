@@ -1,12 +1,13 @@
 //! [`GameCore`] for the PlayStation.
 
-use crate::cpu::{Progress, Ps1};
+use crate::cpu::{PageLog, Progress, Ps1};
 use crate::disc::{BootPack, Disc, HostSectors, SECTOR, Sectors};
 use crate::gpu::video;
 use crate::machine::Machine;
 use crate::rec::{Compiled, Program};
 use crate::sio::{BUTTONS, CARD_SIZE};
 use crate::spu::SAMPLE_RATE;
+use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, MediaInfo, PortInfo, SaveInfo, VideoInfo};
 use hoist_core::{CpuState, GameCore, Loc, Runtime};
 use std::collections::HashSet;
@@ -52,6 +53,7 @@ impl Ps1Core {
     pub fn with_program(mut self, program: Program) -> Self {
         self.compiled = Some(Compiled::new(program, &mut self.ps1));
         self.ps1.trace = Some(HashSet::new());
+        self.ps1.page_log = Some(PageLog::default());
         self
     }
 }
@@ -97,10 +99,12 @@ impl GameCore for Ps1Core {
         let card = std::mem::take(&mut self.ps1.machine.sio.card);
         let disc = self.ps1.machine.disc.take();
         let misses = self.ps1.trace.take();
+        let pages = self.ps1.page_log.take();
         let Ok(mut ps1) = boot(self.pack) else { return };
         ps1.machine.sio.card = card;
         ps1.machine.disc = disc;
         ps1.trace = misses;
+        ps1.page_log = pages;
         self.ps1 = ps1;
         self.compiled = self.compiled.take().map(|c| c.restart(&mut self.ps1));
     }
@@ -158,6 +162,16 @@ impl GameCore for Ps1Core {
 
     fn misses(&self) -> Vec<Loc> {
         hoist_core::loc::sorted(self.ps1.trace.as_ref())
+    }
+
+    fn miss_pages(&self) -> Option<Vec<CodePage>> {
+        Some(
+            self.ps1
+                .page_log
+                .as_ref()
+                .map(|l| l.pages.clone())
+                .unwrap_or_default(),
+        )
     }
 
     fn cpu_state(&self) -> CpuState {

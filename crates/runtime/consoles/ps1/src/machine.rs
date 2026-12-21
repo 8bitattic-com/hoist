@@ -72,7 +72,13 @@ impl CodeWatch {
     fn written(&mut self, phys: u32) {
         let w = (phys as usize & (RAM_SIZE - 1)) >> 2;
         if self.bits[w >> 6] >> (w & 63) & 1 != 0 {
-            self.generation[w >> (PAGE_BITS - 2)] += 1;
+            let page = w >> (PAGE_BITS - 2);
+            self.generation[page] += 1;
+            // A page's first word can be the delay slot of a branch that
+            // ends the page before, whose code checked it too.
+            if w & ((1 << (PAGE_BITS - 2)) - 1) == 0 {
+                self.generation[page.wrapping_sub(1) & (PAGES - 1)] += 1;
+            }
             self.hit = true;
         }
     }
@@ -85,6 +91,9 @@ struct Dma {
     chcr: [u32; 7],
     dpcr: u32,
     dicr: u32,
+    /// Blocks still to move of a sliced MDEC transfer that is waiting for
+    /// the MDEC part way.
+    blocks_left: [u32; 7],
 }
 
 pub struct Machine {
@@ -358,7 +367,11 @@ impl Machine {
             0x1F80_1800 => u32::from_le_bytes([0, 1, 2, 3].map(|i| self.cdrom.read(p + i))),
             0x1F80_1810 => self.gpu.read(),
             0x1F80_1814 => self.gpu.status(self.clock),
-            0x1F80_1820 => self.mdec.read(),
+            0x1F80_1820 => {
+                let v = self.mdec.read();
+                self.mdec_dma();
+                v
+            }
             0x1F80_1824 => self.mdec.status(),
             0x1F80_1C00..=0x1F80_1FFF => {
                 self.spu.read(p) as u32 | (self.spu.read(p + 2) as u32) << 16
@@ -386,8 +399,14 @@ impl Machine {
                 }
             }
             0x1F80_1814 => self.gpu.gp1(v),
-            0x1F80_1820 => self.mdec.write(v),
-            0x1F80_1824 => self.mdec.control(v),
+            0x1F80_1820 => {
+                self.mdec.write(v);
+                self.mdec_dma();
+            }
+            0x1F80_1824 => {
+                self.mdec.control(v);
+                self.mdec_dma();
+            }
             _ => {}
         }
     }
@@ -410,7 +429,10 @@ impl Machine {
     fn dma_write(&mut self, p: u32, v: u32) {
         let ch = ((p >> 4) & 7) as usize;
         match (ch, p & 0xF) {
-            (7, 0) => self.dma.dpcr = v,
+            (7, 0) => {
+                self.dma.dpcr = v;
+                self.mdec_dma();
+            }
             (7, 4) => {
                 let keep = self.dma.dicr & (0x7F00_0000 & !(v & 0x7F00_0000) | 1 << 31);
                 self.dma.dicr = (v & 0x00FF_803F) | keep;
@@ -419,6 +441,13 @@ impl Machine {
             (7, _) => {}
             (c, 0) => self.dma.madr[c] = v & 0xFF_FFFF,
             (c, 4) => self.dma.bcr[c] = v,
+            (c @ (0 | 1), 8) => {
+                self.dma.chcr[c] = v;
+                if v & (1 << 24) == 0 {
+                    self.dma.blocks_left[c] = 0;
+                }
+                self.mdec_dma();
+            }
             (c, 8) => {
                 self.dma.chcr[c] = v;
                 let mode = (v >> 9) & 3;
@@ -433,8 +462,11 @@ impl Machine {
 
     fn dma_irq(&mut self) {
         let d = self.dma.dicr;
-        let master =
-            d & (1 << 15) != 0 || (d & (1 << 23) != 0 && (d >> 16) & (d >> 24) & 0x7F != 0);
+        // Any latched flag holds the master flag up, even once its channel's
+        // enable is turned off, so the handler acknowledges it. Otherwise a
+        // stale flag fires the moment a game re-enables the channel (Tomb
+        // Raider's FMV streaming takes it for a finished frame).
+        let master = d & (1 << 15) != 0 || (d & (1 << 23) != 0 && (d >> 24) & 0x7F != 0);
         // The interrupt is raised as the master flag goes up.
         if master && d & (1 << 31) == 0 {
             self.raise(irq::DMA);
@@ -530,8 +562,100 @@ impl Machine {
         }
         // The CPU waits while DMA has the bus.
         self.clock += words;
+        self.dma_done(ch);
+    }
+
+    /// Whether the MDEC asks for its DMA channel `ch` (0 in, 1 out).
+    fn mdec_wants(&self, ch: usize) -> bool {
+        if ch == 0 {
+            self.mdec.dma_in_request()
+        } else {
+            self.mdec.dma_out_request()
+        }
+    }
+
+    /// Run the MDEC's DMA channels as far as the MDEC asks for them. Sending
+    /// it data makes output to receive, and receiving that makes room for
+    /// the next macroblock.
+    fn mdec_dma(&mut self) {
+        while self.mdec_channel(0) | self.mdec_channel(1) {}
+    }
+
+    /// Run MDEC channel `ch` while the MDEC asks for it. A sliced transfer
+    /// moves a block at a time and waits, part way, when the MDEC stops
+    /// asking. Returns whether it moved anything.
+    fn mdec_channel(&mut self, ch: usize) -> bool {
+        let chcr = self.dma.chcr[ch];
+        if chcr & (1 << 24) == 0 || self.dma.dpcr & (8 << (ch * 4)) == 0 {
+            return false;
+        }
+        // The trigger bit starts a transfer without the device asking.
+        let mut forced = chcr & (1 << 28) != 0;
+        if (chcr >> 9) & 3 != 1 {
+            if !forced && !self.mdec_wants(ch) {
+                return false;
+            }
+            self.run_dma(ch);
+            return true;
+        }
+        if !forced && !self.mdec_wants(ch) {
+            return false;
+        }
+        self.dma.chcr[ch] &= !(1 << 28);
+        let bcr = self.dma.bcr[ch];
+        let size = match bcr & 0xFFFF {
+            0 => 0x1_0000,
+            n => n,
+        };
+        let mut left = self.dma.blocks_left[ch];
+        if left == 0 {
+            if self.cdrom.debug {
+                eprintln!(
+                    "dma{ch}: madr {:#x} bcr {bcr:#x} chcr {chcr:#x}",
+                    self.dma.madr[ch]
+                );
+            }
+            left = match bcr >> 16 {
+                0 => 0x1_0000,
+                n => n,
+            };
+        }
+        let step: u32 = if chcr & 2 != 0 {
+            4u32.wrapping_neg()
+        } else {
+            4
+        };
+        let mut addr = self.dma.madr[ch] & 0x1F_FFFC;
+        let mut words = 0u64;
+        while left > 0 && (forced || self.mdec_wants(ch)) {
+            forced = false;
+            for _ in 0..size {
+                if ch == 0 {
+                    let w = self.ram_word(addr);
+                    self.mdec.write(w);
+                } else {
+                    let w = self.mdec.read();
+                    self.dma_ram_write(addr, w);
+                }
+                addr = addr.wrapping_add(step) & 0x1F_FFFC;
+            }
+            words += size as u64;
+            left -= 1;
+        }
+        self.dma.madr[ch] = addr;
+        self.dma.bcr[ch] = (bcr & 0xFFFF) | (left & 0xFFFF) << 16;
+        self.dma.blocks_left[ch] = left;
+        self.clock += words;
+        if left == 0 {
+            self.dma_done(ch);
+        }
+        true
+    }
+
+    /// A transfer is over: the channel stops, and interrupts if enabled.
+    fn dma_done(&mut self, ch: usize) {
         self.dma.chcr[ch] &= !(1 << 24 | 1 << 28);
-        if self.dma.dicr & (1 << (16 + ch)) != 0 {
+        if self.dma.dicr & (1 << 23) != 0 && self.dma.dicr & (1 << (16 + ch)) != 0 {
             self.dma.dicr |= 1 << (24 + ch);
         }
         self.dma_irq();

@@ -19,6 +19,11 @@ learning from every `.json` in `recordings/<library id>/` (see
 [recordings](./playing.md#recordings-and-misses)). Colour games run
 as on a Game Boy Color, the rest as on a Game Boy.
 
+Replaying recordings is most of a build's time, about as long as the play
+took. A build keeps what each replay found in `target/hoist-replays/`, and
+replays only recordings that are new or changed, or every one when `hoist`
+itself has changed (its interpreter is what replays them).
+
 `hoist add --labels <file>` merges a hoist-labels file (such as a converted
 disassembly) into the library, and `hoist info` identifies a ROM; `hoist`
 with no arguments lists the commands.

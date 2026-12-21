@@ -7,8 +7,11 @@
 //! generated program to the console's runtime for `hoist-module`. Nothing
 //! here knows about a specific console.
 
+mod cache;
+
+pub use cache::ReplayCache;
 pub use hoist_codegen::regions::Generated;
-use hoist_core::files::Recording;
+use hoist_core::files::{CodePage, Recording};
 use hoist_discovery::play::{self, Play, RamImage, RamRoutine, Trace};
 use hoist_discovery::{CodeMap, Loc, RAM_SPACE};
 use hoist_ir::{Exit, Inst};
@@ -93,10 +96,16 @@ pub trait Console: Sync {
     ) -> Result<Vec<Loc>, String> {
         Ok(Vec::new())
     }
+    /// RAM snapshots made from the pages of code modules ran through their
+    /// interpreter, for consoles that compile code in RAM from snapshots.
+    fn page_images(&self, _pages: &[CodePage]) -> Vec<RamImage> {
+        Vec::new()
+    }
     /// How many instructions a recording ran that only replaying it can
-    /// bring back (code in RAM that labels cannot). Once its labels are
-    /// saved, a recording with none adds nothing to a build.
-    fn replay_only(&self, _rom: &[u8], trace: &Trace) -> usize {
+    /// bring back (code in RAM that labels and `pages`, the
+    /// [`Console::page_images`], cannot). Once its labels are saved, a
+    /// recording with none adds nothing to a build.
+    fn replay_only(&self, _rom: &[u8], trace: &Trace, _pages: &[RamImage]) -> usize {
         trace
             .executed
             .iter()
@@ -134,6 +143,9 @@ pub struct Plan {
     /// For each recording, how many instructions it ran that only replaying
     /// it brings back ([`Console::replay_only`]).
     pub replay_only: Vec<usize>,
+    /// For each recording, whether its trace came from the [`ReplayCache`]
+    /// rather than a replay.
+    pub cached: Vec<bool>,
     /// RAM as code ran from it in play ([`Trace::images`]).
     pub images: Vec<RamImage>,
 }
@@ -141,27 +153,58 @@ pub struct Plan {
 /// Most rounds of learning from play in one build; see [`plan`].
 const LEARN_ROUNDS: usize = 8;
 
+/// What the test host saved about play, for [`plan`].
+pub struct SavedPlay<'a> {
+    /// Recordings, replayed through the interpreter (a build tool only)
+    /// unless `cache` kept their traces.
+    pub recordings: &'a [Recording],
+    pub cache: Option<&'a ReplayCache>,
+    /// Instructions modules ran through their interpreter fallback.
+    pub ran: &'a [Loc],
+    /// The pages of RAM those ran from.
+    pub pages: &'a [CodePage],
+}
+
 /// Discover the game's code from the library's labels, plus what play
-/// showed: every recording, replayed through the interpreter (a build tool
-/// only), and `ran`, the instructions modules ran through their interpreter
-/// fallback. Play finds code reached only through computed jumps or
-/// switched banks, and code copied to RAM, which only a replay can capture.
+/// showed ([`SavedPlay`]). Play finds code reached only through computed
+/// jumps or switched banks, and code copied to RAM, which only a replay or
+/// a page can capture.
 pub fn plan(
     console: &dyn Console,
     rom: &[u8],
     symbols: Vec<Loc>,
     learned: Vec<Loc>,
-    recordings: &[Recording],
-    ran: &[Loc],
+    saved: &SavedPlay,
 ) -> Result<Plan, String> {
+    let SavedPlay {
+        recordings,
+        cache,
+        ran,
+        pages,
+    } = *saved;
     let mut seen = Play::default();
     seen.executed.extend(ran.iter().copied());
+    let page_images = console.page_images(pages);
     let mut ram_code: Vec<RamRoutine> = Vec::new();
     let mut stopped = Vec::new();
     let mut replay_only = Vec::new();
+    let mut cached = Vec::new();
     for (i, recording) in recordings.iter().enumerate() {
-        let t = console.record(rom, recording)?;
-        replay_only.push(console.replay_only(rom, &t));
+        let kept = cache.and_then(|c| c.load(i));
+        cached.push(kept.is_some());
+        let t = match kept {
+            Some(t) => t,
+            None => {
+                let t = console.record(rom, recording)?;
+                if let Some(c) = cache
+                    && let Err(e) = c.store(i, &t)
+                {
+                    eprintln!("warning: keeping the replay: {e}");
+                }
+                t
+            }
+        };
+        replay_only.push(console.replay_only(rom, &t, &page_images));
         if let Some(why) = t.stopped {
             stopped.push((i, why));
         }
@@ -174,6 +217,10 @@ pub fn plan(
             }
         }
     }
+    if let Some(c) = cache {
+        c.prune();
+    }
+    seen.images.extend(page_images);
     // What analysis finds from what is already known; then where play went
     // beyond it. Discovery is not monotonic: new seeds can change what its
     // heuristics (table reads, rejecting data) decide, and lose code an
@@ -229,6 +276,7 @@ pub fn plan(
         learned_new,
         stopped,
         replay_only,
+        cached,
         images: seen.images,
     })
 }

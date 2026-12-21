@@ -17,6 +17,7 @@ pub fn read_cue(path: &Path) -> Result<(DiscInfo, Vec<u8>), String> {
     // LBA where the current file starts, and the current track.
     let mut file_start = 0u32;
     let mut current: Option<(u8, bool)> = None;
+    let mut pregap: Option<u32> = None;
     for line in text.lines() {
         let line = line.trim();
         let word = line.split_whitespace().next().unwrap_or("");
@@ -51,6 +52,7 @@ pub fn read_cue(path: &Path) -> Result<(DiscInfo, Vec<u8>), String> {
                     )));
                 }
                 current = Some((n, kind == "AUDIO"));
+                pregap = None;
             }
             "INDEX" => {
                 let mut parts = line.split_whitespace().skip(1);
@@ -60,13 +62,17 @@ pub fn read_cue(path: &Path) -> Result<(DiscInfo, Vec<u8>), String> {
                 if f.len() != 3 {
                     return Err(err(&format!("bad INDEX line: {line}")));
                 }
-                if index == 1
+                let lba = file_start + (f[0] * 60 + f[1]) * 75 + f[2];
+                if index == 0 {
+                    pregap = Some(lba);
+                } else if index == 1
                     && let Some((number, audio)) = current.take()
                 {
                     tracks.push(Track {
                         number,
                         audio,
-                        start: file_start + (f[0] * 60 + f[1]) * 75 + f[2],
+                        pregap: pregap.unwrap_or(lba),
+                        start: lba,
                     });
                 }
             }
