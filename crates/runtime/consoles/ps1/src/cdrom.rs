@@ -120,8 +120,9 @@ pub struct Cdrom {
     volume: [u8; 4],
     pending_volume: [u8; 4],
     xa: [XaChannel; 2],
-    /// Sectors since the last play report.
-    report_count: u32,
+    /// The audio's peak, for play reports: from the right channel when
+    /// bit 15 is set, which flips every sector.
+    peak: u16,
     pub audio: VecDeque<(i16, i16)>,
     /// The drive needs a sector the host has not supplied yet.
     pub waiting: bool,
@@ -166,7 +167,7 @@ impl Cdrom {
             volume: [0x80, 0, 0x80, 0],
             pending_volume: [0x80, 0, 0x80, 0],
             xa: [XaChannel::default(); 2],
-            report_count: 0,
+            peak: 0,
             audio: VecDeque::new(),
             waiting: false,
             debug: false,
@@ -417,32 +418,43 @@ impl Cdrom {
                 let next_track = d.info.track_at(self.pos + 1).number != track.number;
                 self.pos += 1;
                 self.drive_at = now + self.sector_time();
-                if track.audio && !self.muted {
+                let right = self.peak & 0x8000 == 0;
+                let mut peak = 0u16;
+                if track.audio {
                     for f in s.as_chunks::<4>().0 {
                         let l = i16::from_le_bytes([f[0], f[1]]);
                         let r = i16::from_le_bytes([f[2], f[3]]);
-                        self.push_audio(l as i32, r as i32);
+                        peak = peak.max(if right { r } else { l }.unsigned_abs().min(0x7FFF));
+                        if !self.muted {
+                            self.push_audio(l as i32, r as i32);
+                        }
                     }
                 }
+                self.peak = peak | (right as u16) << 15;
                 if self.mode & 0x02 != 0 && next_track {
                     // Auto-pause at the end of the track.
                     self.drive = Drive::Idle;
                     return Some(self.raise(4, vec![self.stat()], None));
                 }
-                self.report_count += 1;
-                if self.mode & 0x04 != 0 && self.report_count >= 10 {
-                    self.report_count = 0;
-                    let p = d.info.position(self.pos);
-                    let (m, sec, f) = p.absolute;
+                // Every tenth sector, the sector's subchannel: its absolute
+                // time on frames 0, 20, 40 and 60, its time in the track
+                // (seconds flagged with bit 7) on 10, 30, 50 and 70.
+                let p = d.info.position(self.pos - 1);
+                if self.mode & 0x04 != 0 && p.absolute.2 % 10 == 0 {
+                    let (m, sec, f) = if p.absolute.2 % 20 == 0 {
+                        (p.absolute.0, bcd(p.absolute.1), p.absolute.2)
+                    } else {
+                        (p.relative.0, bcd(p.relative.1) | 0x80, p.relative.2)
+                    };
                     let resp = vec![
                         self.stat(),
                         bcd(p.track),
                         bcd(p.index),
                         bcd(m),
-                        bcd(sec) | 0x80,
+                        sec,
                         bcd(f),
-                        0,
-                        0,
+                        self.peak as u8,
+                        (self.peak >> 8) as u8,
                     ];
                     return Some(self.raise(1, resp, None));
                 }
@@ -573,7 +585,6 @@ impl Cdrom {
                 {
                     self.setloc = Some(t.start);
                 }
-                self.report_count = 0;
                 let r = ack(self, vec![stat]);
                 self.start_seek(now, After::Play);
                 r
@@ -868,6 +879,7 @@ mod tests {
                 start: 0,
             }],
             sectors: 100,
+            gaps: vec![],
             files: vec![],
             licence: "SCEE".into(),
         };
@@ -998,5 +1010,45 @@ mod tests {
         // that rise from silence.
         assert!(out[2..33].iter().all(|&v| v == 1));
         assert!(out[34..66].iter().all(|&v| v == 4096));
+    }
+
+    #[test]
+    fn play_reports_alternate_times() {
+        let info = DiscInfo {
+            tracks: vec![Track {
+                number: 1,
+                audio: true,
+                pregap: 0,
+                start: 0,
+            }],
+            sectors: 100,
+            gaps: vec![],
+            files: vec![],
+            licence: String::new(),
+        };
+        // Every frame: left 100, right -300.
+        let frame = [100i16.to_le_bytes(), (-300i16).to_le_bytes()].concat();
+        let data: Vec<u8> = frame.iter().copied().cycle().take(100 * SECTOR).collect();
+        let discs = Discs::new(vec![info], &data);
+        let (d, ds) = (&mut discs.disc(0), &discs);
+        let mut cd = Cdrom::new();
+        cd.irq_enable = 0x1F;
+        cd.write(0, 2, 0x04);
+        ask(&mut cd, 0, 0x0E, 100_000, d, ds);
+        let got = ask(&mut cd, 100_000, 0x03, 100_000 + 25 * SECTOR_TIME, d, ds);
+        let reports: Vec<Vec<u8>> = got
+            .into_iter()
+            .filter(|g| g.0 == 1)
+            .map(|g| g.1[1..].to_vec())
+            .collect();
+        assert_eq!(
+            reports,
+            vec![
+                // 00:02:00 absolute, 00:00:10 in the track, 00:02:20.
+                vec![0x01, 0x01, 0x00, 0x02, 0x00, 0x2C, 0x81],
+                vec![0x01, 0x01, 0x00, 0x80, 0x10, 0x2C, 0x81],
+                vec![0x01, 0x01, 0x00, 0x02, 0x20, 0x2C, 0x81],
+            ]
+        );
     }
 }

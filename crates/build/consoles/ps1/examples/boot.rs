@@ -11,7 +11,7 @@
 //! DMA other than the GPU's. For a game on several discs (an `.m3u`),
 //! `SWAP=<frame>:<disc>,…` changes discs before those frames (discs from
 //! 1; 0 opens the lid and leaves it open), and `PRESS=<frame>:<mask>,…`
-//! holds buttons from those frames.
+//! holds buttons from those frames. `AUDIO=<file.wav>` saves the sound.
 
 use hoist_ps1::cpu::{Exe, Progress};
 use hoist_ps1::disc::BootPack;
@@ -69,6 +69,8 @@ fn main() {
     ps1.exe = exe;
     ps1.tty = true;
     ps1.machine.cdrom.debug = std::env::var_os("CDROM_DEBUG").is_some();
+    let audio = std::env::var_os("AUDIO");
+    let mut samples: Vec<f32> = Vec::new();
     let t = Instant::now();
     for f in 0..frames {
         for &(_, disc) in swaps.iter().filter(|e| e.0 == f) {
@@ -79,7 +81,11 @@ fn main() {
             ps1.machine.sio.buttons = mask as u16;
         }
         match ps1.run_frame() {
-            Ok(Progress::Frame) => {}
+            Ok(Progress::Frame) => {
+                if audio.is_some() {
+                    samples.extend(ps1.machine.spu.take_samples());
+                }
+            }
             Ok(Progress::Media) => unreachable!("an image never waits"),
             Err(e) => {
                 eprintln!("frame {f}: {e}");
@@ -102,6 +108,9 @@ fn main() {
             .collect();
         write_png(&out.join("vram.png"), &rgba, 1024, 512);
     }
+    if let Some(path) = &audio {
+        write_wav(Path::new(path), &samples);
+    }
     let secs = t.elapsed().as_secs_f64();
     eprintln!(
         "{frames} frames in {secs:.1}s ({:.1} fps), pc {:#010x}, {} cycles",
@@ -110,6 +119,29 @@ fn main() {
         ps1.machine.clock
     );
     print!("{}", String::from_utf8_lossy(&ps1.machine.tty));
+}
+
+/// 16-bit stereo PCM at the SPU's rate.
+fn write_wav(path: &Path, samples: &[f32]) {
+    let data: Vec<u8> = samples
+        .iter()
+        .flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes())
+        .collect();
+    let rate = hoist_ps1::spu::SAMPLE_RATE;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&data);
+    std::fs::write(path, wav).expect("wav");
 }
 
 /// An uncompressed PNG.

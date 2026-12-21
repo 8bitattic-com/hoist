@@ -197,6 +197,7 @@ impl Machine {
             self.frame_done = true;
         }
         self.timers.dot_div = self.gpu.dot_div();
+        self.timers.vblank = self.gpu.vblank_lines();
         let t = self.timers.run(c);
         self.raise(t);
         if self.cdrom.run(c, &mut self.disc, &self.discs) {

@@ -1,6 +1,11 @@
 //! The three root counters (timers), counted lazily: a counter's value is
 //! worked out from the clock when it is read, and the next time one can
 //! interrupt is known in advance, so nothing runs between.
+//!
+//! Timers 0 and 1 can synchronise with the hblank and the vblank: pausing
+//! in them, resetting at their start, counting only in them, or waiting for
+//! the first. A timer in a sync mode also looks at each blank's start and
+//! end.
 
 use crate::gpu::video::{self, Timing};
 
@@ -21,6 +26,12 @@ struct Timer {
     ticks: u64,
     /// One-shot interrupt already given.
     fired: bool,
+    /// Held by its sync mode.
+    paused: bool,
+    /// Sync mode 3 has seen its blank, and runs free.
+    free: bool,
+    /// Blank edges are looked at after this clock.
+    edge_at: u64,
 }
 
 #[derive(Clone)]
@@ -30,6 +41,8 @@ pub struct Timers {
     pub dot_div: u64,
     /// The video timing, for timer 1's lines.
     timing: Timing,
+    /// The lines out of vertical blank, from and to (the GPU's).
+    pub vblank: (u64, u64),
 }
 
 impl Timers {
@@ -38,6 +51,7 @@ impl Timers {
             t: Default::default(),
             dot_div: 8,
             timing,
+            vblank: (0x10, 0x100),
         };
         for tm in &mut t.t {
             tm.mode = 1 << 10;
@@ -80,7 +94,106 @@ impl Timers {
 
     fn stopped(&self, i: usize) -> bool {
         // Timer 2 in sync modes 0 and 3 is stopped.
-        i == 2 && self.t[2].mode & 1 != 0 && matches!((self.t[2].mode >> 1) & 3, 0 | 3)
+        self.t[i].paused
+            || i == 2 && self.t[2].mode & 1 != 0 && matches!((self.t[2].mode >> 1) & 3, 0 | 3)
+    }
+
+    /// Whether timer `i` follows its blank: timer 0 the hblank, timer 1
+    /// the vblank.
+    fn gated(&self, i: usize) -> bool {
+        i < 2 && self.t[i].mode & 1 != 0 && !self.t[i].free
+    }
+
+    /// Whether timer `i`'s blank is on at `clock`.
+    fn in_blank(&self, i: usize, clock: u64) -> bool {
+        if i == 0 {
+            let at = clock * video::UNITS_PER_CYCLE % self.timing.line_units();
+            let dot = at / video::UNITS_PER_GPU_CLOCK;
+            let (start, end) = self.timing.active;
+            dot < start as u64 || dot >= end as u64
+        } else {
+            let line = self.timing.line_count(clock) % self.timing.lines;
+            line < self.vblank.0 || line >= self.vblank.1
+        }
+    }
+
+    /// The first clock after `after` at which timer `i`'s blank starts or
+    /// ends.
+    fn next_edge(&self, i: usize, after: u64) -> u64 {
+        let edges: [u64; 4] = if i == 0 {
+            let units = self.timing.line_units();
+            let line = after * video::UNITS_PER_CYCLE / units;
+            let (start, end) = self.timing.active;
+            let at = |l: u64, dot: u32| {
+                (l * units + dot as u64 * video::UNITS_PER_GPU_CLOCK)
+                    .div_ceil(video::UNITS_PER_CYCLE)
+            };
+            [
+                at(line, start),
+                at(line, end),
+                at(line + 1, start),
+                at(line + 1, end),
+            ]
+        } else {
+            let lines = self.timing.lines;
+            let frame = self.timing.line_count(after) / lines;
+            let (top, bottom) = self.vblank;
+            let at = |f: u64, l: u64| self.timing.clock_of_line(f * lines + l);
+            [
+                at(frame, top),
+                at(frame, bottom),
+                at(frame + 1, top),
+                at(frame + 1, bottom),
+            ]
+        };
+        edges
+            .into_iter()
+            .filter(|&c| c > after)
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Timer `i`'s blank starts (`starts`) or ends: its sync mode acts.
+    fn blank_edge(&mut self, i: usize, starts: bool) {
+        let t = &mut self.t[i];
+        match (t.mode >> 1) & 3 {
+            0 => t.paused = starts,
+            1 => {
+                if starts {
+                    t.counter = 0;
+                }
+            }
+            2 => {
+                t.paused = !starts;
+                if starts {
+                    t.counter = 0;
+                }
+            }
+            _ => {
+                if starts {
+                    t.paused = false;
+                    t.free = true;
+                }
+            }
+        }
+    }
+
+    /// Count timer `i` up to `clock`, through its blank's edges on the way.
+    /// Returns whether it interrupts.
+    fn catch_up(&mut self, i: usize, clock: u64) -> bool {
+        let mut irq = false;
+        while self.gated(i) {
+            let edge = self.next_edge(i, self.t[i].edge_at);
+            if edge > clock {
+                break;
+            }
+            irq |= self.advance(i, edge);
+            self.t[i].edge_at = edge;
+            let starts = self.in_blank(i, edge);
+            self.blank_edge(i, starts);
+        }
+        self.t[i].edge_at = clock;
+        irq | self.advance(i, clock)
     }
 
     /// Where timer `i` wraps: after its target, or after 0xFFFF.
@@ -138,7 +251,7 @@ impl Timers {
     pub fn run(&mut self, clock: u64) -> u32 {
         let mut irq = 0;
         for i in 0..3 {
-            if self.advance(i, clock) {
+            if self.catch_up(i, clock) {
                 irq |= 1 << (4 + i);
             }
         }
@@ -150,6 +263,9 @@ impl Timers {
         let mut next = u64::MAX;
         for i in 0..3 {
             let t = &self.t[i];
+            if self.gated(i) {
+                next = next.min(self.next_edge(i, t.edge_at));
+            }
             if t.mode & (3 << 4) == 0 || self.stopped(i) {
                 continue;
             }
@@ -176,7 +292,7 @@ impl Timers {
         if i > 2 {
             return (0, 0);
         }
-        let irq = self.advance(i, clock);
+        let irq = self.catch_up(i, clock);
         let t = &mut self.t[i];
         let v = match addr & 0xF {
             0 => t.counter,
@@ -196,7 +312,7 @@ impl Timers {
         if i > 2 {
             return 0;
         }
-        let irq = self.advance(i, clock);
+        let irq = self.catch_up(i, clock);
         let t = &mut self.t[i];
         match addr & 0xF {
             0 => t.counter = v & 0xFFFF,
@@ -204,6 +320,17 @@ impl Timers {
                 t.mode = (v & 0x3FF) | (1 << 10);
                 t.counter = 0;
                 t.fired = false;
+                t.free = false;
+                t.paused = false;
+                if self.gated(i) {
+                    let blank = self.in_blank(i, clock);
+                    self.t[i].paused = match (v >> 1) & 3 {
+                        0 => blank,
+                        1 => false,
+                        2 => !blank,
+                        _ => true,
+                    };
+                }
             }
             8 => t.target = v & 0xFFFF,
             _ => {}
@@ -240,5 +367,57 @@ mod tests {
             assert_eq!(t.read(clock - 1, 0x1F80_1110).0, 9);
             assert_eq!(t.read(clock, 0x1F80_1110).0, 10);
         }
+    }
+
+    #[test]
+    fn timer_1_syncs_with_vblank() {
+        let timing = video::NTSC;
+        let line = |l: u64| timing.clock_of_line(l);
+        let mode = |t: &mut Timers, sync: u32| t.write(0, 0x1F80_1114, 1 | sync << 1 | 1 << 8);
+        let count = |t: &mut Timers, clock: u64| t.read(clock, 0x1F80_1110).0;
+        // Mode 0, counting lines: paused in vblank (lines 256 to 16).
+        let mut t = Timers::new(timing);
+        mode(&mut t, 0);
+        assert_eq!(count(&mut t, line(10)), 0, "starts in vblank");
+        assert_eq!(count(&mut t, line(20)), 4);
+        assert_eq!(count(&mut t, line(timing.lines + 5)), 240);
+        // Mode 1: reset at vblank's start.
+        let mut t = Timers::new(timing);
+        mode(&mut t, 1);
+        assert_eq!(count(&mut t, line(255)), 255);
+        assert_eq!(count(&mut t, line(260)), 4);
+        // Mode 2: only in vblank, from 0 at its start.
+        let mut t = Timers::new(timing);
+        mode(&mut t, 2);
+        assert_eq!(
+            count(&mut t, line(200)),
+            16,
+            "counts the vblank it started in"
+        );
+        assert_eq!(count(&mut t, line(258)), 2);
+        assert_eq!(count(&mut t, line(timing.lines + 100)), 23);
+        // Mode 3: waits for the vblank, then runs free.
+        let mut t = Timers::new(timing);
+        mode(&mut t, 3);
+        assert_eq!(count(&mut t, line(250)), 0);
+        assert_eq!(
+            count(&mut t, line(timing.lines + 20)),
+            timing.lines as u32 + 20 - 256
+        );
+    }
+
+    #[test]
+    fn timer_0_resets_at_hblank() {
+        let timing = video::NTSC;
+        let mut t = Timers::new(timing);
+        t.write(0, 0x1F80_1104, 1 | 1 << 1);
+        // The hblank starts at the active line's end: the counter restarts
+        // there each line.
+        let end = |l: u64| {
+            (l * timing.line_units() + timing.active.1 as u64 * video::UNITS_PER_GPU_CLOCK)
+                .div_ceil(video::UNITS_PER_CYCLE)
+        };
+        assert_eq!(t.read(end(5) + 100, 0x1F80_1100).0, 100);
+        assert_eq!(t.read(end(6) + 7, 0x1F80_1100).0, 7);
     }
 }

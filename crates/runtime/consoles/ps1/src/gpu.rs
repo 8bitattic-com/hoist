@@ -215,7 +215,7 @@ impl Gpu {
     }
 
     /// The visible lines: from the vertical display range.
-    fn vblank_lines(&self) -> (u64, u64) {
+    pub fn vblank_lines(&self) -> (u64, u64) {
         let (y1, y2) = self.v_range;
         let lines = self.timing.lines;
         let top = (y1 as u64).min(lines - 2);

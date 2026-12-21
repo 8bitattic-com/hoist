@@ -19,7 +19,8 @@ Each section below lists what is implemented, then what isn't and why.
 ## Discs
 
 Implemented: cue sheets with raw 2352-byte tracks (`MODE1/2352`,
-`MODE2/2352`, `AUDIO`), and pregaps held in the track's file (`INDEX 00`).
+`MODE2/2352`, `AUDIO`), with pregaps held in the track's file (`INDEX 00`)
+or added by `PREGAP` and `POSTGAP` lines. Added gaps read as silence.
 The drive reports a position in a pregap as the next track's index 0, as
 the subchannel does: Tomb Raider seeks into one to start its music.
 
@@ -35,7 +36,8 @@ Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| `PREGAP` and `POSTGAP` lines; indexes after `INDEX 01` | Not done yet. Cue sheets with gaps not in their files are refused |
+| Indexes after `INDEX 01` | Not done yet. The subchannel reports index 1 to the end of the track |
+| A `PREGAP` on the first track other than the 2-second lead-in | It would move the file system: the cue sheet is refused |
 | Japanese discs on a US BIOS | The drive reports the disc's region from its licence text, so a US BIOS such as SCPH-1001 refuses them. A Japanese BIOS should work; untested |
 | Sub-channel data (LibCrypt) | Not done yet. European games protected by it (from 1998 on) fail its checks |
 | Reading sectors without pausing | While the host reads sectors, a frame pauses part way. Emulated timing is unaffected, but play can stutter |
@@ -112,16 +114,16 @@ Not implemented:
 
 ## Sound
 
-Implemented: 24 voices with ADPCM, loops, ADSR envelopes, pitch
+Implemented: 24 voices with ADPCM, the hardware's 4-point interpolation
+table, loops, ADSR envelopes, volume sweeps (with negative phase), pitch
 modulation, noise and reverb, the CD audio input, capture buffers and the
-SPU interrupt. Output is 44.1 kHz.
+SPU interrupt. Envelopes and sweeps step as the hardware's envelope unit
+does, as psx-spx documents it. Output is 44.1 kHz.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| The Gaussian interpolation filter | Not done yet. Linear interpolation makes the sound brighter and slightly aliased |
-| Volume sweeps | Not done yet. A sweeping volume jumps to full volume, so fades come out as sudden loud sounds |
 | The SPU interrupt on key-on at its address, and on reverb or DMA reads | Not done yet. Games that pace streamed audio by it may glitch |
 | Reverb's resampling filter | Not done yet. Its tail sounds slightly different |
 | Key on and off timing; reading back the hardware's state | Key on and off take effect at once, and some registers read back what was written |
@@ -130,29 +132,30 @@ Not implemented:
 
 Implemented: most commands, including reading at single and double speed,
 seeking, `GetID`, the table of contents, CD audio playback with its
-reports, and XA-ADPCM audio with its file and channel filter.
+reports (absolute and track time in turn, with the peak level), and
+XA-ADPCM audio with its file and channel filter.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
 | `Sync`, `SetClock`, `GetClock`, `GetQ`, `VideoCD` | Not done yet. They return a drive error. Fast-forward, rewind and multisession do nothing |
-| Correct CD audio position reports | Not done yet. Absolute time is flagged as relative, so games showing track time show it wrong |
 | Exact drive timing | A fixed acknowledgement delay and a simple seek time. Games sensitive to drive timing may desync streaming or loading |
 | XA audio's resampling filter, and a deeper drive audio buffer | XA audio is resampled linearly, and at most a quarter second of drive audio is held, so audio can drop out if the drive gets ahead |
 
 ## DMA, timers and interrupts
 
 Implemented: DMA channels 0–4 and 6, in block and linked-list modes. All
-three timers, with every clock source, their targets and interrupts. Every
-interrupt source games use is raised.
+three timers, with every clock source, their targets and interrupts, and
+timers 0 and 1's sync modes with the hblank and vblank. Every interrupt
+source games use is raised.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
 | DMA chopping, priorities and waiting for the device | Not done yet, except that the MDEC's channels wait for it and move a block at a time. Every other transfer completes at once |
-| Timer 0 and 1 sync modes (pausing or resetting in H-blank or V-blank) | Not done yet. Raster timing and V-blank measurement get wrong counts |
+| The hblank's exact position | Timer 0's hblank is fixed to outside the line's active part (clocks 488 to 3288, or 3300 on PAL), not where the display range puts it |
 | Timer 0 counting dot clocks across a resolution change | Not done yet. It jumps |
 
 ## Controllers and memory cards

@@ -7,6 +7,10 @@
 //! track's file in order, as raw 2352-byte sectors, so a sector's number
 //! (its LBA) is its offset in the image over 2352, and LBA 0 is the disc's
 //! `00:02:00`. A game on several discs has every disc's image end to end.
+//!
+//! Gaps a cue sheet adds with `PREGAP` and `POSTGAP` are not in the files:
+//! they read as silence, and sectors after them are that much further into
+//! the disc than into its image.
 
 use hoist_util::json::{self, Value};
 use std::collections::{HashMap, VecDeque};
@@ -49,12 +53,22 @@ pub struct MediaFile {
     pub size: u64,
 }
 
+/// Silent sectors on the disc that its image doesn't hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gap {
+    /// LBA of the first.
+    pub at: u32,
+    pub len: u32,
+}
+
 /// What a module knows about its disc, besides its sectors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscInfo {
     pub tracks: Vec<Track>,
-    /// Sectors in the whole image.
+    /// Sectors on the disc: its image's, and its gaps'.
     pub sectors: u32,
+    /// Gaps not in the image, in order.
+    pub gaps: Vec<Gap>,
     pub files: Vec<MediaFile>,
     /// Which region's console the disc is licensed for, as the drive reports
     /// it: `SCEA` (America), `SCEE` (Europe) or `SCEI` (Japan).
@@ -65,6 +79,27 @@ impl DiscInfo {
     /// A European disc, for a PAL console.
     pub fn is_pal(&self) -> bool {
         self.licence == "SCEE"
+    }
+
+    /// Sectors in the image: the disc's, less its gaps.
+    pub fn image_sectors(&self) -> u32 {
+        self.sectors - self.gaps.iter().map(|g| g.len).sum::<u32>()
+    }
+
+    /// Which of the image's sectors is the disc's sector `lba`, or `None`
+    /// in a gap.
+    pub fn image_sector(&self, lba: u32) -> Option<u32> {
+        let mut before = 0;
+        for g in &self.gaps {
+            if lba < g.at {
+                break;
+            }
+            if lba < g.at + g.len {
+                return None;
+            }
+            before += g.len;
+        }
+        Some(lba - before)
     }
 
     /// The track holding `lba`. A track's pregap is its own.
@@ -90,6 +125,15 @@ impl DiscInfo {
     fn to_json(&self) -> Value {
         Value::object([
             ("sectors", self.sectors.into()),
+            (
+                "gaps",
+                Value::Array(
+                    self.gaps
+                        .iter()
+                        .map(|g| Value::Array(vec![g.at.into(), g.len.into()]))
+                        .collect(),
+                ),
+            ),
             ("licence", self.licence.as_str().into()),
             (
                 "tracks",
@@ -154,9 +198,24 @@ impl DiscInfo {
         if tracks.is_empty() {
             return None;
         }
+        let gaps = match v.get("gaps") {
+            None => Vec::new(),
+            Some(g) => g
+                .as_array()?
+                .iter()
+                .map(|g| match g.as_array()? {
+                    [at, len] => Some(Gap {
+                        at: at.as_u64()? as u32,
+                        len: len.as_u64()? as u32,
+                    }),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?,
+        };
         Some(DiscInfo {
             tracks,
             sectors: num(v, "sectors")? as u32,
+            gaps,
             files,
             licence: v.get("licence")?.as_str()?.to_string(),
         })
@@ -248,7 +307,7 @@ impl Discs {
 pub fn image_start(infos: &[DiscInfo], n: usize) -> usize {
     infos[..n.min(infos.len())]
         .iter()
-        .map(|d| d.sectors as usize * SECTOR)
+        .map(|d| d.image_sectors() as usize * SECTOR)
         .sum()
 }
 
@@ -256,27 +315,33 @@ static BLANK: [u8; SECTOR] = [0; SECTOR];
 
 impl Disc {
     /// The raw sector at `lba`, or `None` when the host has not supplied it
-    /// yet (it is then asked for). Past the end of the disc reads as zeros.
+    /// yet (it is then asked for). Gaps, and past the end of the disc, read
+    /// as zeros.
     pub fn sector(&mut self, lba: u32) -> Option<&[u8]> {
-        if lba >= self.info.sectors {
+        let Some(n) = self
+            .info
+            .image_sector(lba)
+            .filter(|_| lba < self.info.sectors)
+        else {
             return Some(&BLANK);
-        }
+        };
+        let image = self.info.image_sectors();
         match &mut self.sectors {
             Sectors::Image(data, start) => {
-                let at = *start + lba as usize * SECTOR;
+                let at = *start + n as usize * SECTOR;
                 Some(data.get(at..at + SECTOR).unwrap_or(&BLANK))
             }
             Sectors::Host(h) => {
-                if !h.cache.contains_key(&lba) {
-                    h.wanted = Some((lba, BATCH.min(self.info.sectors - lba)));
+                if !h.cache.contains_key(&n) {
+                    h.wanted = Some((n, BATCH.min(image.saturating_sub(n)).max(1)));
                     return None;
                 }
-                h.cache.get(&lba).map(|s| &s[..])
+                h.cache.get(&n).map(|s| &s[..])
             }
         }
     }
 
-    /// The host supplies sectors from `first`.
+    /// The host supplies the image's sectors from `first`.
     pub fn supply(&mut self, first: u32, data: &[u8]) {
         if let Sectors::Host(h) = &mut self.sectors {
             for (i, s) in data.as_chunks::<SECTOR>().0.iter().enumerate() {
@@ -296,6 +361,7 @@ impl Disc {
         }
     }
 
+    /// The image's sectors the game waits for, `(first, count)`.
     pub fn wanted(&self) -> Option<(u32, u32)> {
         match &self.sectors {
             Sectors::Host(h) => h.wanted,
@@ -400,6 +466,7 @@ mod tests {
                     },
                 ],
                 sectors: 2000,
+                gaps: vec![],
                 files: vec![MediaFile {
                     name: "a.bin".into(),
                     size: 2000 * SECTOR as u64,
@@ -433,6 +500,7 @@ mod tests {
                     start: 0,
                 }],
                 sectors: 100,
+                gaps: vec![],
                 files: vec![],
                 licence: "SCEA".into(),
             },
@@ -456,6 +524,7 @@ mod tests {
                 start: 0,
             }],
             sectors,
+            gaps: vec![],
             files: vec![],
             licence: "SCEE".into(),
         };

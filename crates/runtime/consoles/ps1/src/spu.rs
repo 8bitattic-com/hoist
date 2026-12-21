@@ -4,8 +4,9 @@
 //!
 //! Samples are made lazily, when the SPU is touched or a frame ends. Only
 //! while its interrupt is enabled does it need a look at every sample.
-//! Simplifications: linear interpolation between samples (the hardware's
-//! is Gaussian), and volume sweeps hold their level.
+//! Voices interpolate between their last four samples with the hardware's
+//! table, and ADSR envelopes and volume sweeps step as the hardware's
+//! envelope unit does (psx-spx).
 
 use std::collections::VecDeque;
 
@@ -24,9 +25,97 @@ enum Phase {
     Off,
 }
 
+/// How an envelope moves: an ADSR phase's, or a volume sweep's.
+#[derive(Clone, Copy, Default)]
+struct Rate {
+    shift: u32,
+    step: u32,
+    decreasing: bool,
+    exponential: bool,
+    /// Towards -8000h, not +7FFFh (a sweep's negative phase).
+    negative: bool,
+    /// Every rate bit set: the level never moves.
+    never: bool,
+}
+
+impl Rate {
+    /// One 44.1 kHz tick of the envelope unit, on `level` with its step
+    /// `counter` (psx-spx, "Envelope Operation").
+    fn tick(self, level: &mut i32, counter: &mut u32) {
+        let mut step = 7 - self.step as i32;
+        if self.decreasing != self.negative {
+            step = !step;
+        }
+        step <<= 11u32.saturating_sub(self.shift);
+        let mut inc = 0x8000u32 >> self.shift.saturating_sub(11).min(31);
+        if self.exponential && !self.decreasing && *level > 0x6000 {
+            match self.shift {
+                0..10 => step >>= 2,
+                10 => {
+                    step >>= 1;
+                    inc >>= 1;
+                }
+                _ => inc >>= 2,
+            }
+        } else if self.exponential && self.decreasing {
+            step = (step * *level) >> 15;
+        }
+        if !self.never {
+            inc = inc.max(1);
+        }
+        *counter += inc;
+        if *counter & 0x8000 == 0 {
+            return;
+        }
+        *counter = 0;
+        *level += step;
+        *level = if !self.decreasing {
+            (*level).clamp(-0x8000, 0x7FFF)
+        } else if self.negative {
+            (*level).clamp(-0x8000, 0)
+        } else {
+            (*level).max(0)
+        };
+    }
+}
+
+/// A volume register: fixed, or sweeping from where it is.
+#[derive(Clone, Copy, Default)]
+struct Volume {
+    reg: u16,
+    level: i32,
+    counter: u32,
+}
+
+impl Volume {
+    fn write(&mut self, v: u16) {
+        self.reg = v;
+        self.counter = 0;
+        if v & 0x8000 == 0 {
+            self.level = (v << 1) as i16 as i32;
+        }
+    }
+
+    fn tick(&mut self) {
+        let v = self.reg;
+        if v & 0x8000 == 0 {
+            return;
+        }
+        Rate {
+            shift: (v as u32 >> 2) & 0x1F,
+            step: v as u32 & 3,
+            decreasing: v & (1 << 13) != 0,
+            exponential: v & (1 << 14) != 0,
+            negative: v & (1 << 12) != 0,
+            never: v & 0x7F == 0x7F,
+        }
+        .tick(&mut self.level, &mut self.counter);
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Voice {
-    vol: [i16; 2],
+    vol: [Volume; 2],
     pitch: u16,
     start: u32,
     repeat: u32,
@@ -40,7 +129,8 @@ struct Voice {
     counter: u32,
     buf: [i16; 28],
     idx: usize,
-    prev: i16,
+    /// The three samples before `buf[idx]`, oldest first.
+    hist: [i16; 3],
     old: i32,
     older: i32,
     flags: u8,
@@ -52,7 +142,7 @@ pub struct Spu {
     pub ram: Vec<u8>,
     regs: [u16; 0x200],
     voices: [Voice; 24],
-    main_vol: [i16; 2],
+    main_vol: [Volume; 2],
     cnt: u16,
     stat_irq: bool,
     transfer_addr: u32,
@@ -80,7 +170,7 @@ impl Spu {
             ram: vec![0; RAM],
             regs: [0; 0x200],
             voices: [Voice::default(); 24],
-            main_vol: [0; 2],
+            main_vol: [Volume::default(); 2],
             cnt: 0,
             stat_irq: false,
             transfer_addr: 0,
@@ -155,9 +245,11 @@ impl Spu {
             if let Some(a) = touched {
                 irq |= self.touch(a, 16);
             }
-            let vo = &self.voices[v];
-            let l = (s * vo.vol[0] as i32) >> 15;
-            let r = (s * vo.vol[1] as i32) >> 15;
+            let vo = &mut self.voices[v];
+            let l = (s * vo.vol[0].level) >> 15;
+            let r = (s * vo.vol[1].level) >> 15;
+            vo.vol[0].tick();
+            vo.vol[1].tick();
             mix[0] += l;
             mix[1] += r;
             if eon & (1 << v) != 0 {
@@ -189,8 +281,9 @@ impl Spu {
         }
         let mut out = [0f32; 2];
         for c in 0..2 {
-            let v = ((mix[c] + self.reverb_out[c]).clamp(-32768, 32767) * self.main_vol[c] as i32)
-                >> 15;
+            let v =
+                ((mix[c] + self.reverb_out[c]).clamp(-32768, 32767) * self.main_vol[c].level) >> 15;
+            self.main_vol[c].tick();
             out[c] = if self.cnt & (1 << 14) != 0 {
                 v.clamp(-32768, 32767) as f32 / 32768.0
             } else {
@@ -239,12 +332,13 @@ impl Spu {
         }
         let noise_level = self.noise_level as i16 as i32;
         let vo = &mut self.voices[v];
-        let frac = (vo.counter & 0xFFF) as i32;
-        let cur = vo.buf[vo.idx] as i32;
         let raw = if noise {
             noise_level
         } else {
-            vo.prev as i32 + (((cur - vo.prev as i32) * frac) >> 12)
+            let i = ((vo.counter >> 4) & 0xFF) as usize;
+            let g = |k: usize, s: i16| (GAUSS[k] as i32 * s as i32) >> 15;
+            let [oldest, older, old] = vo.hist;
+            g(0xFF - i, oldest) + g(0x1FF - i, older) + g(0x100 + i, old) + g(i, vo.buf[vo.idx])
         };
         let s = (raw * vo.level) >> 15;
         vo.out = s;
@@ -255,7 +349,7 @@ impl Spu {
         vo.counter += step as u32;
         while vo.counter >= 0x1000 {
             vo.counter -= 0x1000;
-            vo.prev = vo.buf[vo.idx];
+            vo.hist = [vo.hist[1], vo.hist[2], vo.buf[vo.idx]];
             vo.idx += 1;
             if vo.idx == 28 {
                 vo.idx = 0;
@@ -307,45 +401,48 @@ impl Spu {
     fn envelope(vo: &mut Voice) {
         let lo = vo.adsr & 0xFFFF;
         let hi = vo.adsr >> 16;
-        let (exp, decrease, shift, step): (bool, bool, u32, i32) = match vo.phase {
-            Phase::Attack => (
-                lo & 0x8000 != 0,
-                false,
-                (lo >> 10) & 0x1F,
-                7 - ((lo >> 8) & 3) as i32,
-            ),
-            Phase::Decay => (true, true, (lo >> 4) & 0xF, -8),
-            Phase::Sustain => {
-                let dec = hi & (1 << 14) != 0;
-                let st = ((hi >> 6) & 3) as i32;
-                (
-                    hi & 0x8000 != 0,
-                    dec,
-                    (hi >> 8) & 0x1F,
-                    if dec { -8 + st } else { 7 - st },
-                )
-            }
-            Phase::Release => (hi & (1 << 5) != 0, true, hi & 0x1F, -8),
+        let rate = match vo.phase {
+            Phase::Attack => Rate {
+                shift: (lo >> 10) & 0x1F,
+                step: (lo >> 8) & 3,
+                exponential: lo & 0x8000 != 0,
+                never: (lo >> 8) & 0x7F == 0x7F,
+                ..Rate::default()
+            },
+            Phase::Decay => Rate {
+                shift: (lo >> 4) & 0xF,
+                decreasing: true,
+                exponential: true,
+                ..Rate::default()
+            },
+            Phase::Sustain => Rate {
+                shift: (hi >> 8) & 0x1F,
+                step: (hi >> 6) & 3,
+                decreasing: hi & (1 << 14) != 0,
+                exponential: hi & 0x8000 != 0,
+                never: (hi >> 6) & 0x7F == 0x7F,
+                ..Rate::default()
+            },
+            Phase::Release => Rate {
+                shift: hi & 0x1F,
+                decreasing: true,
+                exponential: hi & (1 << 5) != 0,
+                never: hi & 0x1F == 0x1F,
+                ..Rate::default()
+            },
             Phase::Off => return,
         };
-        let mut cycles = 1u32 << shift.saturating_sub(11);
-        let mut add = step << 11u32.saturating_sub(shift);
-        if exp && !decrease && vo.level > 0x6000 {
-            cycles *= 4;
-        }
-        if exp && decrease {
-            add = (add * vo.level) >> 15;
-        }
-        vo.env_counter += 1;
-        if vo.env_counter < cycles {
-            return;
-        }
-        vo.env_counter = 0;
-        vo.level = (vo.level + add).clamp(0, 0x7FFF);
+        rate.tick(&mut vo.level, &mut vo.env_counter);
         let sustain = (((lo & 0xF) + 1) * 0x800) as i32;
         match vo.phase {
-            Phase::Attack if vo.level >= 0x7FFF => vo.phase = Phase::Decay,
-            Phase::Decay if vo.level <= sustain => vo.phase = Phase::Sustain,
+            Phase::Attack if vo.level >= 0x7FFF => {
+                vo.phase = Phase::Decay;
+                vo.env_counter = 0;
+            }
+            Phase::Decay if vo.level <= sustain => {
+                vo.phase = Phase::Sustain;
+                vo.env_counter = 0;
+            }
             Phase::Release if vo.level == 0 => vo.phase = Phase::Off,
             _ => {}
         }
@@ -437,7 +534,7 @@ impl Spu {
                 vo.env_counter = 0;
                 vo.counter = 0;
                 vo.idx = 0;
-                vo.prev = 0;
+                vo.hist = [0; 3];
                 vo.old = 0;
                 vo.older = 0;
                 Self::decode(&self.ram, vo);
@@ -455,19 +552,14 @@ impl Spu {
         }
     }
 
-    fn volume(v: u16) -> i16 {
-        if v & 0x8000 == 0 {
-            (v << 1) as i16
-        } else {
-            0x7FFF
-        }
-    }
-
     pub fn read(&mut self, addr: u32) -> u16 {
         let i = ((addr - 0x1F80_1C00) / 2) as usize;
         match i {
             0..=0xBF if i & 7 == 6 => self.voices[i / 8].level as u16,
             0xCE => self.endx as u16,
+            0xDC => self.main_vol[0].level as u16,
+            0xDD => self.main_vol[1].level as u16,
+            0x100..0x130 => self.voices[(i - 0x100) / 2].vol[i & 1].level as u16,
             0xCF => (self.endx >> 16) as u16,
             0xD5 => self.cnt,
             0xD7 => {
@@ -481,7 +573,7 @@ impl Spu {
                 }
                 s
             }
-            0x100.. => 0,
+            0x130.. => 0,
             _ => self.regs[i],
         }
     }
@@ -496,8 +588,8 @@ impl Spu {
         if i < 0xC0 {
             let vo = &mut self.voices[i / 8];
             match i & 7 {
-                0 => vo.vol[0] = Self::volume(v),
-                1 => vo.vol[1] = Self::volume(v),
+                0 => vo.vol[0].write(v),
+                1 => vo.vol[1].write(v),
                 2 => vo.pitch = v,
                 3 => vo.start = (v as u32) * 8,
                 4 => vo.adsr = (vo.adsr & 0xFFFF_0000) | v as u32,
@@ -511,8 +603,8 @@ impl Spu {
             return false;
         }
         match i {
-            0xC0 => self.main_vol[0] = Self::volume(v),
-            0xC1 => self.main_vol[1] = Self::volume(v),
+            0xC0 => self.main_vol[0].write(v),
+            0xC1 => self.main_vol[1].write(v),
             0xC4 => self.key_on(v as u32),
             0xC5 => self.key_on((v as u32) << 16),
             0xC6 => self.key_off(v as u32),
@@ -551,6 +643,75 @@ impl Spu {
     }
 }
 
+/// The interpolation table, from psx-spx ("4-Point Gaussian Interpolation").
+#[rustfmt::skip]
+const GAUSS: [i16; 512] = [
+    -0x001, -0x001, -0x001, -0x001, -0x001, -0x001, -0x001, -0x001,
+    -0x001, -0x001, -0x001, -0x001, -0x001, -0x001, -0x001, -0x001,
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0001,
+    0x0001, 0x0001, 0x0001, 0x0002, 0x0002, 0x0002, 0x0003, 0x0003,
+    0x0003, 0x0004, 0x0004, 0x0005, 0x0005, 0x0006, 0x0007, 0x0007,
+    0x0008, 0x0009, 0x0009, 0x000a, 0x000b, 0x000c, 0x000d, 0x000e,
+    0x000f, 0x0010, 0x0011, 0x0012, 0x0013, 0x0015, 0x0016, 0x0018,
+    0x0019, 0x001b, 0x001c, 0x001e, 0x0020, 0x0021, 0x0023, 0x0025,
+    0x0027, 0x0029, 0x002c, 0x002e, 0x0030, 0x0033, 0x0035, 0x0038,
+    0x003a, 0x003d, 0x0040, 0x0043, 0x0046, 0x0049, 0x004d, 0x0050,
+    0x0054, 0x0057, 0x005b, 0x005f, 0x0063, 0x0067, 0x006b, 0x006f,
+    0x0074, 0x0078, 0x007d, 0x0082, 0x0087, 0x008c, 0x0091, 0x0096,
+    0x009c, 0x00a1, 0x00a7, 0x00ad, 0x00b3, 0x00ba, 0x00c0, 0x00c7,
+    0x00cd, 0x00d4, 0x00db, 0x00e3, 0x00ea, 0x00f2, 0x00fa, 0x0101,
+    0x010a, 0x0112, 0x011b, 0x0123, 0x012c, 0x0135, 0x013f, 0x0148,
+    0x0152, 0x015c, 0x0166, 0x0171, 0x017b, 0x0186, 0x0191, 0x019c,
+    0x01a8, 0x01b4, 0x01c0, 0x01cc, 0x01d9, 0x01e5, 0x01f2, 0x0200,
+    0x020d, 0x021b, 0x0229, 0x0237, 0x0246, 0x0255, 0x0264, 0x0273,
+    0x0283, 0x0293, 0x02a3, 0x02b4, 0x02c4, 0x02d6, 0x02e7, 0x02f9,
+    0x030b, 0x031d, 0x0330, 0x0343, 0x0356, 0x036a, 0x037e, 0x0392,
+    0x03a7, 0x03bc, 0x03d1, 0x03e7, 0x03fc, 0x0413, 0x042a, 0x0441,
+    0x0458, 0x0470, 0x0488, 0x04a0, 0x04b9, 0x04d2, 0x04ec, 0x0506,
+    0x0520, 0x053b, 0x0556, 0x0572, 0x058e, 0x05aa, 0x05c7, 0x05e4,
+    0x0601, 0x061f, 0x063e, 0x065c, 0x067c, 0x069b, 0x06bb, 0x06dc,
+    0x06fd, 0x071e, 0x0740, 0x0762, 0x0784, 0x07a7, 0x07cb, 0x07ef,
+    0x0813, 0x0838, 0x085d, 0x0883, 0x08a9, 0x08d0, 0x08f7, 0x091e,
+    0x0946, 0x096f, 0x0998, 0x09c1, 0x09eb, 0x0a16, 0x0a40, 0x0a6c,
+    0x0a98, 0x0ac4, 0x0af1, 0x0b1e, 0x0b4c, 0x0b7a, 0x0ba9, 0x0bd8,
+    0x0c07, 0x0c38, 0x0c68, 0x0c99, 0x0ccb, 0x0cfd, 0x0d30, 0x0d63,
+    0x0d97, 0x0dcb, 0x0e00, 0x0e35, 0x0e6b, 0x0ea1, 0x0ed7, 0x0f0f,
+    0x0f46, 0x0f7f, 0x0fb7, 0x0ff1, 0x102a, 0x1065, 0x109f, 0x10db,
+    0x1116, 0x1153, 0x118f, 0x11cd, 0x120b, 0x1249, 0x1288, 0x12c7,
+    0x1307, 0x1347, 0x1388, 0x13c9, 0x140b, 0x144d, 0x1490, 0x14d4,
+    0x1517, 0x155c, 0x15a0, 0x15e6, 0x162c, 0x1672, 0x16b9, 0x1700,
+    0x1747, 0x1790, 0x17d8, 0x1821, 0x186b, 0x18b5, 0x1900, 0x194b,
+    0x1996, 0x19e2, 0x1a2e, 0x1a7b, 0x1ac8, 0x1b16, 0x1b64, 0x1bb3,
+    0x1c02, 0x1c51, 0x1ca1, 0x1cf1, 0x1d42, 0x1d93, 0x1de5, 0x1e37,
+    0x1e89, 0x1edc, 0x1f2f, 0x1f82, 0x1fd6, 0x202a, 0x207f, 0x20d4,
+    0x2129, 0x217f, 0x21d5, 0x222c, 0x2282, 0x22da, 0x2331, 0x2389,
+    0x23e1, 0x2439, 0x2492, 0x24eb, 0x2545, 0x259e, 0x25f8, 0x2653,
+    0x26ad, 0x2708, 0x2763, 0x27be, 0x281a, 0x2876, 0x28d2, 0x292e,
+    0x298b, 0x29e7, 0x2a44, 0x2aa1, 0x2aff, 0x2b5c, 0x2bba, 0x2c18,
+    0x2c76, 0x2cd4, 0x2d33, 0x2d91, 0x2df0, 0x2e4f, 0x2eae, 0x2f0d,
+    0x2f6c, 0x2fcc, 0x302b, 0x308b, 0x30ea, 0x314a, 0x31aa, 0x3209,
+    0x3269, 0x32c9, 0x3329, 0x3389, 0x33e9, 0x3449, 0x34a9, 0x3509,
+    0x3569, 0x35c9, 0x3629, 0x3689, 0x36e8, 0x3748, 0x37a8, 0x3807,
+    0x3867, 0x38c6, 0x3926, 0x3985, 0x39e4, 0x3a43, 0x3aa2, 0x3b00,
+    0x3b5f, 0x3bbd, 0x3c1b, 0x3c79, 0x3cd7, 0x3d35, 0x3d92, 0x3def,
+    0x3e4c, 0x3ea9, 0x3f05, 0x3f62, 0x3fbd, 0x4019, 0x4074, 0x40d0,
+    0x412a, 0x4185, 0x41df, 0x4239, 0x4292, 0x42eb, 0x4344, 0x439c,
+    0x43f4, 0x444c, 0x44a3, 0x44fa, 0x4550, 0x45a6, 0x45fc, 0x4651,
+    0x46a6, 0x46fa, 0x474e, 0x47a1, 0x47f4, 0x4846, 0x4898, 0x48e9,
+    0x493a, 0x498a, 0x49d9, 0x4a29, 0x4a77, 0x4ac5, 0x4b13, 0x4b5f,
+    0x4bac, 0x4bf7, 0x4c42, 0x4c8d, 0x4cd7, 0x4d20, 0x4d68, 0x4db0,
+    0x4df7, 0x4e3e, 0x4e84, 0x4ec9, 0x4f0e, 0x4f52, 0x4f95, 0x4fd7,
+    0x5019, 0x505a, 0x509a, 0x50da, 0x5118, 0x5156, 0x5194, 0x51d0,
+    0x520c, 0x5247, 0x5281, 0x52ba, 0x52f3, 0x532a, 0x5361, 0x5397,
+    0x53cc, 0x5401, 0x5434, 0x5467, 0x5499, 0x54ca, 0x54fa, 0x5529,
+    0x5558, 0x5585, 0x55b2, 0x55de, 0x5609, 0x5632, 0x565b, 0x5684,
+    0x56ab, 0x56d1, 0x56f6, 0x571b, 0x573e, 0x5761, 0x5782, 0x57a3,
+    0x57c3, 0x57e2, 0x57ff, 0x581c, 0x5838, 0x5853, 0x586d, 0x5886,
+    0x589e, 0x58b5, 0x58cb, 0x58e0, 0x58f4, 0x5907, 0x5919, 0x592a,
+    0x593a, 0x5949, 0x5958, 0x5965, 0x5971, 0x597c, 0x5986, 0x598f,
+    0x5997, 0x599e, 0x59a4, 0x59a9, 0x59ad, 0x59b0, 0x59b2, 0x59b3,
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,5 +738,48 @@ mod tests {
         assert_eq!(out.len(), 200);
         assert!(out[150] > 0.1, "{}", out[150]);
         assert_eq!(s.read(0x1F80_1D9C) & 1, 1);
+    }
+
+    #[test]
+    fn sweeps_volume() {
+        let mut v = Volume::default();
+        v.write(0x2000); // fixed at 4000h
+        assert_eq!(v.level, 0x4000);
+        // Linear decrease, shift 0, step -8: 8 << 11 a sample.
+        v.write(0x8000 | 1 << 13);
+        v.tick();
+        assert_eq!(v.level, 0x4000 - 0x4000);
+        v.tick();
+        assert_eq!(v.level, 0, "stops at zero");
+        // Linear increase at shift 12: a step every other sample.
+        v.write(0x8000 | 12 << 2);
+        v.tick();
+        assert_eq!(v.level, 0);
+        v.tick();
+        assert_eq!(v.level, 7);
+        // Negative phase increases towards -8000h.
+        v.write(0x8000 | 1 << 12);
+        for _ in 0..8 {
+            v.tick();
+        }
+        assert_eq!(v.level, -0x8000);
+        // Every rate bit set never moves.
+        v.write(0x2000);
+        v.write(0x8000 | 1 << 13 | 0x7F);
+        for _ in 0..100 {
+            v.tick();
+        }
+        assert_eq!(v.level, 0x4000);
+    }
+
+    #[test]
+    fn interpolation_is_normalised() {
+        for i in 0..256 {
+            let sum: i32 = [i, 0xFF - i, 0x100 + i, 0x1FF - i]
+                .iter()
+                .map(|&k| GAUSS[k] as i32)
+                .sum();
+            assert!((0x7F7F..=0x7F81).contains(&sum), "{i}: {sum:#x}");
+        }
     }
 }

@@ -4,7 +4,7 @@
 //! licence region).
 
 use hoist_ps1::cpu::Exe;
-use hoist_ps1::disc::{DiscInfo, MediaFile, SECTOR, Track};
+use hoist_ps1::disc::{DiscInfo, Gap, LEAD_IN, MediaFile, SECTOR, Track};
 use std::path::{Path, PathBuf};
 
 /// Whether `path` has the extension `ext`, in any case.
@@ -48,6 +48,18 @@ fn read_m3u(path: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(cues)
 }
 
+/// Sectors in a cue sheet's `mm:ss:ff`.
+fn sectors_of(msf: &str) -> Option<u32> {
+    let f: Vec<u32> = msf
+        .split(':')
+        .map(|x| x.parse().ok())
+        .collect::<Option<_>>()?;
+    match f[..] {
+        [m, s, fr] => Some((m * 60 + s) * 75 + fr),
+        _ => None,
+    }
+}
+
 /// A disc's table of contents and the files making up its image, from a cue sheet.
 pub fn read_cue(path: &Path) -> Result<(DiscInfo, Vec<u8>), String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
@@ -56,10 +68,23 @@ pub fn read_cue(path: &Path) -> Result<(DiscInfo, Vec<u8>), String> {
     let mut files: Vec<MediaFile> = Vec::new();
     let mut tracks: Vec<Track> = Vec::new();
     let mut data: Vec<u8> = Vec::new();
-    // LBA where the current file starts, and the current track.
+    // The image's sector where the current file starts, and the current track.
     let mut file_start = 0u32;
     let mut current: Option<(u8, bool)> = None;
     let mut pregap: Option<u32> = None;
+    // Gaps not in the files: so far, and the ones still to place (the
+    // current track's `PREGAP`, before its index 1, and the last track's
+    // `POSTGAP`, before the next index).
+    let mut gaps: Vec<Gap> = Vec::new();
+    let mut pending_pregap: Option<u32> = None;
+    let mut pending_postgap: Option<u32> = None;
+    // The disc's sector for the image's `image`, after the gaps so far.
+    let on_disc = |gaps: &[Gap], image: u32| image + gaps.iter().map(|g| g.len).sum::<u32>();
+    // A gap before the image's sector `image`.
+    let add_gap = |gaps: &mut Vec<Gap>, image: u32, len: u32| {
+        let at = on_disc(gaps, image);
+        gaps.push(Gap { at, len });
+    };
     for line in text.lines() {
         let line = line.trim();
         let word = line.split_whitespace().next().unwrap_or("");
@@ -104,7 +129,18 @@ pub fn read_cue(path: &Path) -> Result<(DiscInfo, Vec<u8>), String> {
                 if f.len() != 3 {
                     return Err(err(&format!("bad INDEX line: {line}")));
                 }
-                let lba = file_start + (f[0] * 60 + f[1]) * 75 + f[2];
+                let image = file_start + (f[0] * 60 + f[1]) * 75 + f[2];
+                if let Some(len) = pending_postgap.take() {
+                    add_gap(&mut gaps, image, len);
+                }
+                if index == 1
+                    && let Some(len) = pending_pregap.take()
+                {
+                    // The track's pregap is the gap, unless it has an index 0.
+                    pregap = pregap.or(Some(on_disc(&gaps, image)));
+                    add_gap(&mut gaps, image, len);
+                }
+                let lba = on_disc(&gaps, image);
                 if index == 0 {
                     pregap = Some(lba);
                 } else if index == 1
@@ -119,9 +155,19 @@ pub fn read_cue(path: &Path) -> Result<(DiscInfo, Vec<u8>), String> {
                 }
             }
             "PREGAP" | "POSTGAP" => {
-                return Err(err(
-                    &"PREGAP and POSTGAP are not supported: use a cue sheet whose gaps are in its files",
-                ));
+                let len = line
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(sectors_of)
+                    .ok_or_else(|| err(&format!("bad {word} line: {line}")))?;
+                if word == "POSTGAP" {
+                    pending_postgap = Some(len);
+                } else if !tracks.is_empty() {
+                    pending_pregap = Some(len);
+                } else if len != LEAD_IN {
+                    // The first track's is the lead-in before LBA 0.
+                    return Err(err(&"the first track's PREGAP must be 00:02:00"));
+                }
             }
             _ => {}
         }
@@ -129,9 +175,14 @@ pub fn read_cue(path: &Path) -> Result<(DiscInfo, Vec<u8>), String> {
     if tracks.is_empty() || tracks[0].audio {
         return Err(err(&"no data track"));
     }
+    let image = (data.len() / SECTOR) as u32;
+    if let Some(len) = pending_postgap {
+        add_gap(&mut gaps, image, len);
+    }
     let mut info = DiscInfo {
         tracks,
-        sectors: (data.len() / SECTOR) as u32,
+        sectors: on_disc(&gaps, image),
+        gaps,
         files,
         licence: String::new(),
     };
@@ -234,4 +285,40 @@ pub fn boot_exe(data: &[u8]) -> Option<(String, Exe)> {
     let path = boot_path(data)?;
     let bytes = read_file(data, &path)?;
     Some((path, Exe::parse(&bytes)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gaps_from_the_cue_sheet() {
+        let dir = std::env::temp_dir().join(format!("hoist-cue-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("data.bin"), vec![0u8; 300 * SECTOR]).unwrap();
+        std::fs::write(dir.join("audio.bin"), vec![1u8; 100 * SECTOR]).unwrap();
+        let cue = dir.join("game.cue");
+        std::fs::write(
+            &cue,
+            "FILE \"data.bin\" BINARY\n  TRACK 01 MODE2/2352\n    PREGAP 00:02:00\n    INDEX 01 00:00:00\n\
+             FILE \"audio.bin\" BINARY\n  TRACK 02 AUDIO\n    PREGAP 00:02:00\n    INDEX 01 00:00:00\n    POSTGAP 00:01:00\n",
+        )
+        .unwrap();
+        let (info, data) = read_cue(&cue).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(data.len(), 400 * SECTOR);
+        assert_eq!(info.tracks[1].pregap, 300);
+        assert_eq!(info.tracks[1].start, 450);
+        assert_eq!(
+            info.gaps,
+            vec![Gap { at: 300, len: 150 }, Gap { at: 550, len: 75 }]
+        );
+        assert_eq!(info.sectors, 625);
+        assert_eq!(info.image_sectors(), 400);
+        assert_eq!(info.image_sector(299), Some(299));
+        assert_eq!(info.image_sector(300), None);
+        assert_eq!(info.image_sector(450), Some(300));
+        assert_eq!(info.image_sector(549), Some(399));
+        assert_eq!(info.image_sector(550), None);
+    }
 }
