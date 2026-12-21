@@ -528,6 +528,7 @@ code ffff:8003098c from=play
 code ffff:80030a10 from=play
 code ffff:80030aa0 from=play
 code ffff:80030b88 from=play
+code ffff:80030bb4 from=play
 code ffff:80030c10 from=play
 code ffff:80030c28 from=play
 code ffff:80030c38 from=play
