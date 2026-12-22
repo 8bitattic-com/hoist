@@ -12,6 +12,14 @@ const sliderSpeed = () => SPEEDS[+$("speed").value];
 // The files of disc `n` (from 0), as the player is asked for them.
 const discFiles = (media, n) => mediaDiscs(media)[n].map((f) => f.name).join(", ");
 
+// The screen, for the page's lifetime: `?screen=webgl2` (or `webgpu`, `2d`)
+// tries that backend first.
+const screen = $("screen").transferControlToOffscreen
+  ? new Screen($("screen"), new URLSearchParams(location.search).get("screen"))
+  : null;
+if (screen) screen.onbackend = () => session?.showTitle();
+else showStatus("This browser can't draw from a worker (OffscreenCanvas): use a current Chrome, Edge, Firefox or Safari.");
+
 // Frames asked of the worker and not yet back, at most: enough to keep it
 // busy while the page handles the last one.
 const MAX_IN_FLIGHT = 3;
@@ -48,19 +56,14 @@ class Session {
     this.input = SharedInput.create(info.ports);
     this.auto = false;
     this.autoStopping = false;
+    const port = screen.connect(info.video.width, info.video.height);
     game.post({
-      type: "init", saves: this.saves.stored(), threads: RemoteGame.threads(), audio: audio.ring.shared, input: this.input.shared,
-    });
+      type: "init", saves: this.saves.stored(), threads: RemoteGame.threads(), audio: audio.ring.shared,
+      input: this.input.shared, screen: port,
+    }, [port]);
 
     document.title = info.title;
-    $("title").textContent = `${info.title} (${info.console}/${info.model})`;
-    this.canvas = $("screen");
-    this.canvas.width = info.video.width;
-    this.canvas.height = info.video.height;
-    this.canvas.style.aspectRatio = `${info.video.width} / ${info.video.height}`;
-    this.ctx = this.canvas.getContext("2d");
-    // The newest frame's picture, until it is drawn.
-    this.image = null;
+    this.showTitle();
 
     this.players = info.ports.map((port, i) => new Controls(port, i, info.ports.length));
     // The number of the next frame to run, from power-on.
@@ -89,6 +92,12 @@ class Session {
     requestAnimationFrame(this.tick);
   }
 
+  showTitle() {
+    const { info } = this.game;
+    const drawn = screen?.backend ? `, ${screen.backend}` : "";
+    $("title").textContent = `${info.title} (${info.console}/${info.model}${drawn})`;
+  }
+
   stop() {
     this.running = false;
     this.saves.persist();
@@ -107,7 +116,6 @@ class Session {
     this.last = now;
     this.input.write(this.players.map((c) => c.mask()), this.players.map((c) => c.axes()));
     this.pump();
-    if (this.image) this.draw();
     if (now - this.reportAt > 1000) this.report(now, speed);
     requestAnimationFrame(this.tick);
   };
@@ -193,8 +201,8 @@ class Session {
     }
   }
 
-  // What a frame made: its sound plays at once, its picture at the next
-  // display frame.
+  // What a frame made, beside its sound and picture, which went to the
+  // audio ring and the screen.
   frame(msg) {
     if (msg.auto) this.next = msg.tag + 1;
     else this.inFlight--;
@@ -206,8 +214,6 @@ class Session {
       rumble(this.players, msg.rumble);
     }
     this.disc = msg.disc;
-    const { width, height, data } = msg.video;
-    this.image = new ImageData(data, width, height);
     this.pump();
   }
 
@@ -246,16 +252,6 @@ class Session {
     } finally {
       this.loading = false;
     }
-  }
-
-  draw() {
-    const { image } = this;
-    this.image = null;
-    if (this.canvas.width !== image.width || this.canvas.height !== image.height) {
-      this.canvas.width = image.width;
-      this.canvas.height = image.height;
-    }
-    this.ctx.putImageData(image, 0, 0);
   }
 
   // Lists the game's discs to put in, when it has several, showing which
@@ -385,6 +381,7 @@ const picked = (id, handle) => $(id).addEventListener("change", (e) => {
 let waitingForDisc = null;
 
 picked("file", async (file) => {
+  if (!screen) return;
   session?.stop();
   session = null;
   waitingForDisc?.terminate();

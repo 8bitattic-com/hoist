@@ -19,11 +19,11 @@ threads, which share memory, and a browser only lets a page share memory
 when it is served with the headers `hoist serve` sends
 (`Cross-Origin-Opener-Policy: same-origin` and
 `Cross-Origin-Embedder-Policy: require-corp`). Current Chrome, Edge,
-Firefox and Safari do, on desktop and mobile (Safari from 15.2, on iOS
-too).
+Firefox and Safari do, on desktop and mobile (Safari from 16.4, on iOS
+too, for drawing from a worker).
 
-The game runs in a Web Worker, so the page's own work (drawing, storing
-saves) doesn't hold it up. Work a console can split, such as the
+The game runs in a Web Worker, so the page's own work (storing saves,
+the browser's) doesn't hold it up. Work a console can split, such as the
 Nintendo 64's drawing, runs on helper workers too: one per core, leaving
 one for the page, up to eight threads.
 
@@ -36,6 +36,17 @@ longer than the queue lasts leaves a gap; the status line counts them,
 and the worker then keeps more queued, up to 120 ms, coming back down
 after a few seconds without one. Faster than normal, or paused, the page
 asks for frames itself, without sound.
+
+Pictures go the same way: the game's worker writes each frame into shared
+memory, and a worker of the screen's own draws the newest on the canvas
+at the display's rate, so the page never handles them. It draws with
+WebGPU where the browser offers it, else WebGL2, else a plain 2D canvas,
+and the title line says which. The GPU ones scale the frame to the
+canvas's real pixels with sharp bilinear filtering: every pixel stays a
+crisp block of the same size, blended only along its edges. Chrome on
+Linux offers WebGPU only on some GPUs without flags, so there it usually
+draws with WebGL2, which looks the same. `?screen=webgl2` (or `2d`)
+after the page's address tries that one first.
 
 For a game on several discs, open the first disc's files, and the others'
 at the same time or later. *Disc*, beside the speed, changes discs at any

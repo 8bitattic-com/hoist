@@ -19,7 +19,6 @@ canvas:fullscreen { object-fit: contain; }
 .status { opacity: .7; }
 .issues { border: 1px solid #6b5a2e; border-radius: .4rem; padding: .2rem 1rem .8rem; margin: 1rem 0; }
 .issues h2 { font-size: 1rem; color: #e8b960; }
-.issues h3 { font-size: .9rem; margin: .8rem 0 .3rem; }
 .issues ul { padding-left: 1.2rem; margin: .4rem 0; font-family: ui-monospace, monospace; font-size: .8rem; }
 button.button { background: none; color: inherit; font: inherit; }
 details { opacity: .8; }

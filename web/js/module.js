@@ -173,9 +173,11 @@ class GameModule {
     this.w.hoist_media_supply(first);
   }
 
-  video() {
-    const w = this.w.hoist_video_width(), h = this.w.hoist_video_height(), p = this.w.hoist_video();
-    return new ImageData(new Uint8ClampedArray(this.memory.buffer, p, w * h * 4).slice(), w, h);
+  // This frame's RGBA pixels, in the module's memory (valid until the next
+  // frame): { pixels, width, height }.
+  videoView() {
+    const width = this.w.hoist_video_width(), height = this.w.hoist_video_height(), p = this.w.hoist_video();
+    return { pixels: new Uint8Array(this.memory.buffer, p, width * height * 4), width, height };
   }
 
   // This frame's interleaved samples, in the module's memory (valid until

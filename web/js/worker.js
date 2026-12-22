@@ -1,7 +1,7 @@
-// The game module runs in a Web Worker, so that the page (drawing, sound,
-// storage, the browser's own work) and the game never wait for each other.
-// The page asks for frames, each with its input, and the worker sends back
-// what each made. The module's helper threads run in workers of their own,
+// The game module runs in a Web Worker, so that the page (sound, storage,
+// the browser's own work) and the game never wait for each other. The page
+// asks for frames, each with its input, and the worker sends back what each
+// made; pictures go straight to the screen's worker (screen.js). The module's helper threads run in workers of their own,
 // which the page starts when the module asks, on the module's shared
 // memory. Workers are made from source (the scripts' own functions), so
 // the page needs no worker files beside it.
@@ -10,10 +10,13 @@
 function hoistWorker() {
   let game = null;
   let slots = [];
-  // The page's audio ring, which frames with sound write to, and the
-  // players' input as the page last wrote it (SharedInput).
+  // The page's audio ring, which frames with sound write to, the players'
+  // input as the page last wrote it (SharedInput), and the screen's port
+  // with the frames shared with it (FrameShare).
   let ring = null;
   let input = null;
+  let screen = null;
+  let frames = null;
   // Running frames on its own (see "auto"): the next frame's number, how
   // much sound to keep queued (in frames), when the next is due by the
   // clock while the game is silent, and a disc change for the next frame.
@@ -59,9 +62,15 @@ function hoistWorker() {
       if (samples) ring.write(samples);
       sounding = samples?.length > 0;
     }
-    const image = game.video();
-    out.video = { width: image.width, height: image.height, data: image.data };
-    postMessage(out, [image.data.buffer]);
+    const { pixels, width, height } = game.videoView();
+    if (!frames?.fits(pixels.length)) {
+      // Room for a frame four times this one's size, so a change of
+      // resolution rarely needs another.
+      frames = FrameShare.create(pixels.length * 4);
+      screen.postMessage({ share: frames.buffer });
+    }
+    frames.write(pixels, width, height);
+    postMessage(out);
   };
 
   const fail = (err) => {
@@ -74,6 +83,7 @@ function hoistWorker() {
       case "init":
         ring = new AudioRing(msg.audio);
         input = new SharedInput(msg.input);
+        screen = msg.screen;
         for (const [slot, data] of msg.saves) game.loadSave(slot, data);
         game.setThreads(msg.threads);
         game.init();
@@ -189,7 +199,7 @@ function hoistWorker() {
 class RemoteGame {
   // Starts a worker and loads the module's bytes (an ArrayBuffer, handed over) into it.
   static load(bytes) {
-    const source = `"use strict";\nconst ABI_VERSION = ${ABI_VERSION};\n${moduleMemory}\n${moduleImports}\n${GameModule}\n${AudioRing}\n${SharedInput}\n(${hoistWorker})();\n`;
+    const source = `"use strict";\nconst ABI_VERSION = ${ABI_VERSION};\n${moduleMemory}\n${moduleImports}\n${GameModule}\n${AudioRing}\n${SharedInput}\n${FrameShare}\n(${hoistWorker})();\n`;
     const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
     const worker = new Worker(url);
     return new Promise((resolve, reject) => {
