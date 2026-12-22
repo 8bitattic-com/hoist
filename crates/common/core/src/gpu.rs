@@ -12,7 +12,8 @@
 //! whole, so a frame is drawn completely or, when the host has fallen
 //! behind and the ring has no room, not at all. A batch stands alone: it
 //! declares the textures it uses (re-declaring one is free while its size
-//! and format stay the same), so a dropped one leaves nothing undone.
+//! and format stay the same), so a dropped one leaves nothing undone, and
+//! a host can run only the newest of those waiting.
 //!
 //! The ring is `u32` words: a header of [`HEADER`] words (where the module
 //! has written up to, where the host has read up to, the data's size in
@@ -29,6 +30,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub const NONE: u32 = 0;
 pub const DRAW: u32 = 1;
 pub const COMPUTE: u32 = 2;
+/// Added to the level offered: hand over each picture's pixels too
+/// (`hoist_video`), even when the GPU draws it, to check the two against
+/// each other. Without it, a module drawing on the GPU may leave them out.
+pub const PIXELS_TOO: u32 = 1 << 8;
 
 /// Header words.
 pub const HEADER: usize = 4;
@@ -182,9 +187,16 @@ impl Ring {
             self.words[HEADER + at].store(WRAP, Ordering::Relaxed);
         }
         let start = (at + skip) % size;
-        for (slot, &w) in self.words[HEADER + start..][..len].iter().zip(&batch.words) {
-            slot.store(w, Ordering::Relaxed);
-        }
+        // The host reads none of this until the write position moves past
+        // it, below, so it is copied as plain memory.
+        let to = self.words[HEADER + start..][..len]
+            .as_ptr()
+            .cast::<u32>()
+            .cast_mut();
+        // SAFETY: `len` words from `start` are in the ring (checked above),
+        // atomics hold plain u32s, and nothing else in the module touches
+        // them meanwhile.
+        unsafe { std::ptr::copy_nonoverlapping(batch.words.as_ptr(), to, len) };
         self.words[WRITE].store(((start + len) % size) as u32, Ordering::Release);
         batch.words.truncate(batch.words.len() - 3);
         true

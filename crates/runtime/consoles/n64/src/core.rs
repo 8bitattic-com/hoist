@@ -7,6 +7,7 @@ use crate::cpu::N64;
 use crate::machine::Machine;
 use crate::rec::{Compiled, Program};
 use crate::si::{AXES, BUTTONS, PORTS};
+use crate::vi;
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, VideoInfo};
 use hoist_core::{CpuState, GameCore, Loc, Runtime, gpu};
@@ -158,11 +159,11 @@ impl GameCore for N64Core {
     }
 
     fn gpu(&mut self, offered: u32) -> u32 {
-        // The VI, as a pass of `vi.wgsl`. It still renders each picture
-        // itself too, so `video` keeps it, for checking the GPU's against.
+        // The VI, as a pass of `vi.wgsl`; it renders each picture itself
+        // too only when asked to, for checking the GPU's against.
         let vi = &mut self.n64.machine.vi;
-        if offered >= gpu::DRAW {
-            vi.gpu.get_or_insert_with(Default::default);
+        if offered & !gpu::PIXELS_TOO >= gpu::DRAW {
+            vi.gpu = Some(vi::Gpu::new(offered & gpu::PIXELS_TOO != 0));
             gpu::DRAW
         } else {
             vi.gpu = None;

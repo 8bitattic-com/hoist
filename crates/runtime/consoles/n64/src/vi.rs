@@ -69,14 +69,17 @@ pub struct Vi {
 pub struct Gpu {
     pub ring: Ring,
     batch: Batch,
+    /// Whether the VI still renders each picture itself too.
+    pub pixels_too: bool,
 }
 
-impl Default for Gpu {
-    fn default() -> Self {
+impl Gpu {
+    pub fn new(pixels_too: bool) -> Self {
         Gpu {
             // Several of the largest pictures (640 by 576, 32-bit).
             ring: Ring::new(8 << 20),
             batch: Batch::default(),
+            pixels_too,
         }
     }
 }
@@ -221,6 +224,14 @@ impl Vi {
         })
     }
 
+    /// Show a field: render it, or hand it to the host's GPU, or both.
+    pub fn show(&mut self, rdram: &[u8]) {
+        if self.gpu.as_ref().is_none_or(|g| g.pixels_too) {
+            self.render(rdram);
+        }
+        self.draw(rdram);
+    }
+
     /// Draw the picture from `rdram`: as many of the framebuffer's pixels
     /// and lines as the video ranges cover at the scale registers' scale.
     pub fn render(&mut self, rdram: &[u8]) {
@@ -256,10 +267,17 @@ impl Vi {
         }
     }
 
-    /// Hand the picture [`Vi::render`] just made to the host's GPU, if the
-    /// VI draws on it: the pixels it shows, as numbers, for `vi.wgsl`.
+    /// Hand the picture to the host's GPU, if the VI draws on it: the
+    /// pixels it shows, as RDRAM holds them, for `vi.wgsl`. A blank one
+    /// keeps the last one's size, as [`Vi::render`]'s does.
     pub fn draw(&mut self, rdram: &[u8]) {
+        if self.gpu.is_none() {
+            return;
+        }
         let picture = self.picture();
+        if let Some(p) = &picture {
+            (self.width, self.height) = (p.width, p.height);
+        }
         let (w, h) = (self.width, self.height);
         let Some(g) = &mut self.gpu else { return };
         let b = &mut g.batch;
@@ -274,15 +292,21 @@ impl Vi {
                 let format = if p.bytes == 4 { gpu::R32UI } else { gpu::R16UI };
                 b.texture(PIXELS, w, h, format);
                 b.write_texture(PIXELS, format, [0, 0, w, h], |out| {
-                    let read = |a: usize| rdram.get(a).copied().unwrap_or(0);
-                    let mut texels = out.chunks_exact_mut(p.bytes);
-                    for y in 0..h as usize {
-                        for x in 0..w as usize {
-                            let a = p.at(x, y);
-                            let t = texels.next().expect("w by h texels");
-                            // Big-endian in RDRAM, little-endian numbers here.
-                            for (k, byte) in t.iter_mut().enumerate() {
-                                *byte = read(a + p.bytes - 1 - k);
+                    let row = w as usize * p.bytes;
+                    for (y, line) in out.chunks_exact_mut(row).enumerate() {
+                        let a = p.at(0, y);
+                        // A line runs on in RDRAM, unless it wraps at its end.
+                        match rdram.get(a..a + row) {
+                            Some(from) if p.at(w as usize - 1, y) == a + row - p.bytes => {
+                                line.copy_from_slice(from)
+                            }
+                            _ => {
+                                for (x, t) in line.chunks_exact_mut(p.bytes).enumerate() {
+                                    let a = p.at(x, y);
+                                    for (k, byte) in t.iter_mut().enumerate() {
+                                        *byte = rdram.get(a + k).copied().unwrap_or(0);
+                                    }
+                                }
                             }
                         }
                     }
@@ -340,11 +364,13 @@ mod tests {
             (c << 3 | c >> 2) as u8
         };
         for i in 0..(w * h) as usize {
+            // Texels read little-endian, as a GPU does.
             if depth == 3 {
-                let p = u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
-                out.extend([(p >> 24) as u8, (p >> 16) as u8, (p >> 8) as u8, 255]);
+                let t = u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
+                out.extend([t as u8, (t >> 8) as u8, (t >> 16) as u8, 255]);
             } else {
-                let p = u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]) as u32;
+                let t = u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]) as u32;
+                let p = (t & 255) << 8 | t >> 8;
                 out.extend([c5(p, 11), c5(p, 6), c5(p, 1), 255]);
             }
         }
@@ -363,7 +389,7 @@ mod tests {
         }
         for depth in [2, 3, 0] {
             let mut vi = Vi::new(Region::Ntsc);
-            vi.gpu = Some(Gpu::default());
+            vi.gpu = Some(Gpu::new(true));
             vi.regs[CONTROL] = depth;
             // 300 by 230 from near the end of RDRAM, so addresses wrap.
             vi.regs[ORIGIN] = 0x7F_F000;

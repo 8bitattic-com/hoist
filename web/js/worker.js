@@ -78,7 +78,6 @@ function hoistWorker() {
       }
       frames.write(pixels, width, height);
     }
-    if (gpuLevel > 0) screen.postMessage({ type: "kick" });
     postMessage(out);
   };
 
@@ -93,7 +92,8 @@ function hoistWorker() {
         ring = new AudioRing(msg.audio);
         input = new SharedInput(msg.input);
         screen = msg.screen;
-        gpuLevel = game.gpu(msg.gpu);
+        // Checking needs the module's own pictures too (PIXELS_TOO).
+        gpuLevel = msg.gpu ? game.gpu(msg.gpu | (msg.check ? 0x100 : 0)) : 0;
         check = msg.check && gpuLevel > 0;
         if (gpuLevel > 0) {
           screen.postMessage({

@@ -468,7 +468,9 @@ function hoistScreen() {
     return true;
   };
 
-  // Runs every whole frame of GPU work the module has put in its ring.
+  // Runs the newest frame of GPU work the module has put in its ring, and
+  // passes over the ones before it: each frame stands alone, and only one
+  // can be shown each time the display refreshes.
   const drain = () => {
     if (!gpu) return;
     const buffer = gpu.memory.buffer;
@@ -478,8 +480,24 @@ function hoistScreen() {
       gpu.head = new Int32Array(buffer, gpu.ring.ptr, GPU.HEADER);
     }
     const w = gpu.words, size = w[2];
-    let read = Atomics.load(gpu.head, 1);
     const write = Atomics.load(gpu.head, 0);
+    // Where the newest frame starts: after the frame before it.
+    let read = Atomics.load(gpu.head, 1), newest = -1;
+    for (let at = read, start = read; at !== write;) {
+      if (w[GPU.HEADER + at] === GPU.WRAP) {
+        if (start === at) start = 0;
+        at = 0;
+        continue;
+      }
+      const op = w[GPU.HEADER + at];
+      at = (at + w[GPU.HEADER + at + 1]) % size;
+      if (op === GPU.FRAME) {
+        newest = start;
+        start = at;
+      }
+    }
+    if (newest < 0) return;
+    read = newest;
     while (read !== write) {
       const at = GPU.HEADER + read, op = w[at];
       if (op === GPU.WRAP) {
@@ -605,10 +623,6 @@ function hoistScreen() {
               } catch (err) {
                 postMessage({ type: "error", message: `the module's shaders: ${err.message}` });
               }
-              break;
-            // A frame is in the ring.
-            case "kick":
-              drain();
               break;
           }
         };

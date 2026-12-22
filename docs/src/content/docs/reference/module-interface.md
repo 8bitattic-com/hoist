@@ -79,8 +79,8 @@ takes the highest it can use, up to that:
 | 2 | WebGPU | May use compute shaders as well (no module does yet) |
 
 A module without `hoist_gpu` is at level 0. Above it, `hoist_video` may
-still hold the picture as the module makes it itself (the Nintendo 64's
-does, for checking against), or be empty.
+be empty; offered with 256 added to the level, a module keeps handing over
+each picture as it makes it itself too, to check the GPU's against.
 
 **Shaders.** `hoist_gpu_shaders` lists them (`shaders`), in the order
 draw commands number them. Each has its `name`, its `wgsl` and entry
@@ -101,7 +101,8 @@ data. Positions are word offsets into the data; equal ones mean the ring
 is empty, and the host moves its read position on past what it has run.
 A frame goes in whole, or, when the ring has no room, not at all: it
 stands alone, declaring the textures it uses, so the next one draws
-correctly without it. Records are `[op, words, ...]`, `words` counting
+correctly without it, and a host can pass over frames it has no time to
+show, running only the newest. Records are `[op, words, ...]`, `words` counting
 the whole record; one never wraps, and op 0 in its place means the next
 record is at the start.
 

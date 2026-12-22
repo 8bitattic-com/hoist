@@ -228,8 +228,9 @@ pub trait GameCore {
     /// compare compiled code with the interpreter.
     fn cpu_state(&self) -> CpuState;
     /// Draw through the host's GPU, at up to the level `offered`
-    /// ([`crate::gpu`]): returns the level used from then on. Called before
-    /// the first frame. By default, none.
+    /// ([`crate::gpu`], with [`crate::gpu::PIXELS_TOO`] to keep handing
+    /// over pixels): returns the level used from then on. Called before the
+    /// first frame. By default, none.
     fn gpu(&mut self, _offered: u32) -> u32 {
         crate::gpu::NONE
     }

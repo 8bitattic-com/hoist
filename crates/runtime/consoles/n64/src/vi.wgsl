@@ -1,7 +1,7 @@
 // The VI on the host's GPU: the picture from the framebuffer's pixels,
 // as `Vi::render` makes it. The module copies the pixels the picture
-// shows into `pixels` (each the framebuffer's 16 or 32 bits, as a number);
-// this turns each into RGBA.
+// shows into `pixels` as RDRAM holds them, big-endian, so each texel reads
+// as its bytes swapped; this turns each into RGBA.
 
 struct Params {
     // x: 2 for 16-bit pixels (5-5-5-1), 3 for 32-bit (8-8-8-8); y: 1 to
@@ -38,11 +38,13 @@ fn fs(v: Out) -> @location(0) vec4f {
     }
     let size = vec2f(f32(params.vi.z), f32(params.vi.w));
     let at = vec2i(floor(v.uv * size));
-    let p = textureLoad(pixels, at, 0).r;
+    let t = textureLoad(pixels, at, 0).r;
     var rgb: vec3<u32>;
     if params.vi.x == 3u {
-        rgb = vec3<u32>(p >> 24u, (p >> 16u) & 255u, (p >> 8u) & 255u);
+        // R, G, B, A in memory order: the low byte first.
+        rgb = vec3<u32>(t & 255u, (t >> 8u) & 255u, (t >> 16u) & 255u);
     } else {
+        let p = ((t & 255u) << 8u) | (t >> 8u);
         rgb = vec3<u32>(c5(p, 11u), c5(p, 6u), c5(p, 1u));
     }
     return vec4f(vec3f(rgb) / 255.0, 1.0);

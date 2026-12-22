@@ -324,8 +324,7 @@ impl Machine {
             let at = self.vi.field_due(CPU_HZ);
             // What the RDP has queued is drawn by the time a field is shown.
             self.dp.flush(&mut self.rdram);
-            self.vi.render(&self.rdram);
-            self.vi.draw(&self.rdram);
+            self.vi.show(&self.rdram);
             self.vi.next_field(at);
             self.frame_done = true;
         }
