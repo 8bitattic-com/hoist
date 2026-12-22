@@ -645,7 +645,11 @@ impl Apu {
                 }
             }
             if self.tri.timer <= n {
-                self.tri.timer = self.tri.period as u64 + 1;
+                // The timer counts on while the sequencer is stopped, when `n`
+                // can run past several reloads: keep its phase, so the
+                // waveform picks up where it would however time is split.
+                let reload = self.tri.period as u64 + 1;
+                self.tri.timer = reload - (n - self.tri.timer) % reload;
                 if self.tri.running() && self.tri.period >= 2 {
                     self.tri.step = (self.tri.step + 1) & 31;
                 }
@@ -687,5 +691,53 @@ impl Apu {
 
     pub fn take_samples(&mut self) -> Vec<f32> {
         std::mem::take(&mut self.samples)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run `apu` to `to`, catching up `step` cycles at a time, as a CPU
+    /// that syncs it at every instruction does.
+    fn run_in_steps(apu: &mut Apu, cart: &Cartridge, to: u64, step: u64) {
+        while apu.cycles < to {
+            apu.run_to((apu.cycles + step).min(to), cart);
+        }
+    }
+
+    #[test]
+    fn output_does_not_depend_on_how_time_is_split() {
+        let mut rom = b"NES\x1a\x01\x01".to_vec();
+        rom.resize(16 + 0x4000 + 0x2000, 0);
+        let cart = Cartridge::new(&rom).unwrap();
+        // The triangle stopped (no length) with a period shorter than a
+        // sample, so catching up in one go runs past its reloads, then
+        // playing again; a pulse and slow noise playing throughout.
+        let script: [(u64, u16, u8); 9] = [
+            (0, 0x4015, 0x0F),
+            (10, 0x4000, 0xBF),
+            (20, 0x4002, 0x55),
+            (30, 0x4003, 0x01),
+            (40, 0x400C, 0x3F),
+            (50, 0x400E, 0x0F),
+            (60, 0x400A, 0x08),
+            (20_000, 0x4008, 0xFF),
+            (20_010, 0x400B, 0x08),
+        ];
+        let run = |step: u64| {
+            let mut apu = Apu::new();
+            for &(at, addr, v) in &script {
+                run_in_steps(&mut apu, &cart, at, step);
+                apu.write(addr, v, &cart);
+            }
+            run_in_steps(&mut apu, &cart, 60_000, step);
+            apu.take_samples()
+        };
+        let whole = run(u64::MAX / 2);
+        assert!(!whole.is_empty());
+        for step in [1, 3, 7, 113] {
+            assert_eq!(run(step), whole, "catching up {step} cycles at a time");
+        }
     }
 }
