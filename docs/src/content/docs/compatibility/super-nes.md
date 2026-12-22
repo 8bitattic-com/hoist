@@ -134,11 +134,16 @@ The build finds code from the reset, NMI and IRQ vectors, tracking the
 accumulator and index widths and emulation mode through `REP`, `SEP`, `XCE`,
 `PHP`/`PLP` and calls. It reads `jmp (abs,x)` and `jsr (abs,x)` tables,
 and finds tables behind dispatch routines by running them in a sandbox.
-Anything the build missed runs on the interpreter: slower, never wrong.
+Code in RAM is compiled from the 256-byte pages of RAM modules keep of it,
+a routine for each mode it ran in, and runs only in that mode and where
+RAM holds the routine's bytes. Anything the build missed runs on the
+interpreter: slower, never wrong.
 
 Not compiled, so run on the interpreter:
 
-- Code in RAM.
+- Code in RAM no module has kept a page of.
+- Code that rewrites itself: a module keeps at most 16 copies of a page,
+  and the build compiles at most 8 versions of a routine at one place.
 - Code run through a ROM mirror beyond the ROM's own extent.
 - Code discovery can't reach on its own: where it can't tell the CPU mode,
   behind pointers built at run time, after `BRK`, `COP`, `WDM` or `STP`, and

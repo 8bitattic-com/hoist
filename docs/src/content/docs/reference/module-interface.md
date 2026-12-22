@@ -55,7 +55,7 @@ host changes discs with `hoist_media_insert`.
 | `hoist_save(slot) -> ptr`, `hoist_save_size(slot)`, `hoist_save_dirty(slot)` | Save memory; `dirty` returns 1 once per change |
 | `hoist_set_time(unix_seconds)` | Wall-clock time for real-time clocks: call after filling save slots, before `hoist_init` |
 | `hoist_rumble(port) -> f32` | Controller vibration over the last frame, 0 to 1 |
-| `hoist_misses() -> ptr`, `hoist_misses_len()` | JSON: every instruction that was not compiled and ran through the interpreter, which builds learn from, and (`pages`) the pages of RAM they ran from, in base64, on consoles that keep them (all but the Super NES): 4 KiB on the PlayStation and Nintendo 64, 256 bytes on the Game Boy and NES. Call `hoist_misses` first |
+| `hoist_misses() -> ptr`, `hoist_misses_len()` | JSON: every instruction that was not compiled and ran through the interpreter, which builds learn from, and (`pages`) the pages of RAM they ran from, in base64: 4 KiB on the PlayStation and Nintendo 64, 256 bytes on the Game Boy, NES and Super NES. Each page's `ran` lists where its instructions started, as the console numbers code: on the Super NES, the CPU's mode (M, X and E) above the 24-bit address, as code in RAM decodes by it. Call `hoist_misses` first |
 | `hoist_misses_version() -> u32` | Changes whenever the misses do, so a host need only call `hoist_misses` then |
 | `hoist_error() -> ptr`, `hoist_error_len()` | Last error text |
 

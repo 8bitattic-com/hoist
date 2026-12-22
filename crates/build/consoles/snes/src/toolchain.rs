@@ -1,7 +1,8 @@
 //! The Super NES's part of the build: [`hoist_toolchain::Console`].
 
 use crate::{codegen, discovery};
-use hoist_discovery::play::Play;
+use hoist_core::files::CodePage;
+use hoist_discovery::play::{Play, RamImage, RamRoutine};
 use hoist_discovery::{CodeMap, Loc};
 use hoist_ir::Inst;
 use hoist_snes::cart::{self, Cartridge, Header, Mapping, Region};
@@ -61,8 +62,13 @@ impl Console for SnesConsole {
         Ok(Box::new(move |loc| discovery::lift_rom(&cart, loc)))
     }
 
+    fn page_images(&self, pages: &[CodePage]) -> Vec<RamImage> {
+        pages.iter().map(hoist_toolchain::page_image).collect()
+    }
+
     fn generate(&self, rom: &[u8], plan: &Plan, dir: &Path) -> Result<Generated, String> {
-        codegen::generate(rom, &plan.map, dir)
+        let ram = RamRoutine::found(&plan.images, 4, codegen::lift_ram);
+        codegen::generate(rom, &plan.map, &ram, dir)
     }
 }
 

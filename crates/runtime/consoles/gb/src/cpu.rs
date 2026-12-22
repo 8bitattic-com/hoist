@@ -183,7 +183,9 @@ impl Cpu {
             None => {
                 uncached = self.lift_at(bus);
                 if let Some(log) = &mut self.pages {
-                    log.note(self.pc, uncached.len, |a| bus.peek(a));
+                    log.note(self.pc as u32, self.pc as u32, uncached.len, |a| {
+                        bus.peek(a as u16)
+                    });
                 }
                 &uncached
             }

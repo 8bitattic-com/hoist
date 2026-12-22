@@ -103,6 +103,12 @@ pub trait Space {
     fn shadow_commit(&self) -> String {
         String::new()
     }
+    /// What else must hold for a RAM routine to run, beside RAM holding its
+    /// bytes: Rust over the registers `r`, such as that the CPU is in the
+    /// mode the routine was decoded for. By default nothing.
+    fn ram_entry(&self, _routine: &RamRoutine) -> Option<String> {
+        None
+    }
     /// Offsets of a RAM routine's bytes checked on entry. By default all of them.
     fn guarded(&self, routine: &RamRoutine, _items: &[Inst]) -> Vec<usize> {
         (0..routine.bytes.len()).collect()
@@ -413,9 +419,12 @@ fn {name}_here(cx: &Ctx) -> bool {{
             out: &mut text,
         }
         .region(&name, items, &none);
+        let entry = space
+            .ram_entry(r)
+            .map_or(String::new(), |c| format!("{c} && "));
         let _ = writeln!(
             arms,
-            "        {:#x}..={:#x} if {name}_here(cx) => {name}(cx, r, pc),",
+            "        {:#x}..={:#x} if {entry}{name}_here(cx) => {name}(cx, r, pc),",
             r.addr,
             r.addr as usize + r.bytes.len() - 1
         );

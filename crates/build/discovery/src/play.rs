@@ -25,20 +25,26 @@ pub struct RamImage {
 /// consoles that compile it a routine at a time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RamRoutine {
-    pub addr: u16,
+    /// What else decides how the bytes decode, as the console numbers it:
+    /// the CPU's mode on the Super NES, else 0.
+    pub space: u16,
+    pub addr: u32,
     pub bytes: Vec<u8>,
 }
 
 impl RamRoutine {
+    /// Most routines compiled to start at one place.
+    pub const VERSIONS: usize = 8;
+
     /// Decode the routine front to back. Bytes past its end read as `fill`.
     pub fn lift(
         &self,
         fill: u8,
         lift: impl Fn(u32, &mut dyn FnMut(u32) -> u8) -> Inst,
     ) -> Vec<Inst> {
-        let end = self.addr as u32 + self.bytes.len() as u32;
+        let end = self.addr + self.bytes.len() as u32;
         let mut items = Vec::new();
-        let mut a = self.addr as u32;
+        let mut a = self.addr;
         while a < end {
             let mut fetch = |x: u32| -> u8 {
                 self.bytes
@@ -54,10 +60,14 @@ impl RamRoutine {
     }
 
     /// The routines code ran in RAM as `images` held it: each run of
-    /// instructions that ran at most `max_inst` bytes apart (the longest an
-    /// instruction can be), cut after the last of them, as what follows may
-    /// be data. `lift` decodes a routine. A routine several copies of a page
-    /// hold alike is listed once.
+    /// instructions that ran in the same space at most `max_inst` bytes apart
+    /// (the longest an instruction can be), cut after the last of them, as
+    /// what follows may be data. An image's `ran` holds the space above each
+    /// 24-bit address. `lift` decodes a routine. A routine several copies of
+    /// a page hold alike is listed once. Where more than
+    /// [`RamRoutine::VERSIONS`] routines start at one place (in one space),
+    /// the code there rewrites itself: none of them is listed, so it runs on
+    /// the interpreter rather than through a long list of checks.
     pub fn found(
         images: &[RamImage],
         max_inst: u32,
@@ -65,15 +75,21 @@ impl RamRoutine {
     ) -> Vec<RamRoutine> {
         let mut found: Vec<RamRoutine> = Vec::new();
         for image in images {
+            // By space, then address.
             let mut ran = image.ran.clone();
             ran.sort_unstable();
             ran.dedup();
+            let space = |r: u32| (r >> 24) as u16;
             let mut i = 0;
             while i < ran.len() {
-                let start = ran[i];
+                let here = space(ran[i]);
+                let start = ran[i] & 0xFF_FFFF;
                 let mut last = start;
-                while i < ran.len() && ran[i] <= last + max_inst {
-                    last = ran[i];
+                while i < ran.len()
+                    && space(ran[i]) == here
+                    && ran[i] & 0xFF_FFFF <= last + max_inst
+                {
+                    last = ran[i] & 0xFF_FFFF;
                     i += 1;
                 }
                 let from = start.wrapping_sub(image.base) as usize;
@@ -82,7 +98,8 @@ impl RamRoutine {
                     continue;
                 };
                 let mut routine = RamRoutine {
-                    addr: start as u16,
+                    space: here,
+                    addr: start,
                     bytes: bytes.to_vec(),
                 };
                 let end = lift(&routine)
@@ -95,6 +112,18 @@ impl RamRoutine {
                 }
             }
         }
+        let versions = |r: &RamRoutine| {
+            found
+                .iter()
+                .filter(|o| o.space == r.space && o.addr == r.addr)
+                .count()
+        };
+        let keep: Vec<bool> = found
+            .iter()
+            .map(|r| versions(r) <= Self::VERSIONS)
+            .collect();
+        let mut keep = keep.into_iter();
+        found.retain(|_| keep.next().unwrap_or(false));
         found
     }
 }

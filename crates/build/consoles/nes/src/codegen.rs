@@ -136,7 +136,7 @@ impl Space for Bank {
         // targets are checked.
         let mut at = Vec::new();
         for inst in items {
-            let start = (inst.addr - g.addr as u32) as usize;
+            let start = (inst.addr - g.addr) as usize;
             let fixed = cpu::fixed_len(g.bytes[start]) as usize;
             at.extend(start..(start + fixed).min(g.bytes.len()));
         }

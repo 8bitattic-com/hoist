@@ -332,7 +332,12 @@ impl Nes {
             None => {
                 lifted = lift_at(&self.machine, self.pc);
                 if let Some(log) = &mut self.pages {
-                    log.note(self.pc, lifted.len, |a| self.machine.peek(a));
+                    // A build reads RAM code's operands as it runs, so only
+                    // the opcode (and a branch's offset) decide its code.
+                    let fixed = cpu::fixed_len(self.machine.peek(self.pc));
+                    log.note(self.pc as u32, self.pc as u32, fixed, |a| {
+                        self.machine.peek(a as u16)
+                    });
                 }
                 &lifted
             }

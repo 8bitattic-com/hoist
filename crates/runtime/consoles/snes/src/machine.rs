@@ -18,6 +18,7 @@ use crate::apu::Apu;
 use crate::cart::{CartError, Cartridge, Region};
 use crate::cpu;
 use crate::ppu::{self, Ppu};
+use hoist_core::pages::PageLog;
 use hoist_core::{Loc, RAM_SPACE};
 use hoist_interp::{Bus, Event, Registers, Scratch, execute};
 use hoist_ir::Inst;
@@ -965,6 +966,16 @@ pub struct Snes {
     /// When set, every executed instruction: ROM code as its mode and
     /// `K:PC` ([`cpu::loc`]), RAM code in space [`RAM_SPACE`].
     pub trace: Option<HashSet<Loc>>,
+    /// When set, the pages of RAM code ran from, as they were then, each
+    /// instruction noted with its mode above `K:PC` ([`ram_loc`]).
+    pub pages: Option<PageLog>,
+}
+
+/// How a page of RAM code ([`Snes::pages`]) notes an instruction that ran
+/// at `pc` in `mode`: the mode's bits above the 24 bits of `K:PC`, as RAM
+/// code decodes by the mode it runs in.
+pub fn ram_loc(mode: Mode, pc: u32) -> u32 {
+    (mode.bits() as u32) << 24 | pc
 }
 
 impl Snes {
@@ -993,6 +1004,7 @@ impl Snes {
             scratch: Scratch::default(),
             cache: HashMap::new(),
             trace: None,
+            pages: None,
         })
     }
 
@@ -1043,6 +1055,10 @@ impl Snes {
                 .or_insert_with(|| cpu::lift(mode, pc, &mut |a| m.peek(a)))
         } else {
             lifted = cpu::lift(mode, pc, &mut |a| self.machine.peek(a));
+            if let Some(log) = &mut self.pages {
+                let m = &self.machine;
+                log.note(pc, ram_loc(mode, pc), lifted.len, |a| m.peek(a & 0xFF_FFFF));
+            }
             &lifted
         };
         self.machine.clock += inst.cycles as u64 + inst.len as u64 * self.machine.speed(pc);

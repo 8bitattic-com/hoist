@@ -88,8 +88,7 @@ the page lists these misses. *Download* saves them: put them in
 
 Modules also keep the pages of RAM their missed code ran from, in the
 misses file, so the build compiles that code from them: 4 KiB pages on
-the PlayStation and Nintendo 64, 256 bytes on the Game Boy and NES. Super
-NES modules don't yet, so code a Super NES game runs from RAM stays on the
-interpreter. Each download is its own misses file, named by when
+the PlayStation and Nintendo 64, 256 bytes on the Game Boy, NES and Super
+NES. Each download is its own misses file, named by when
 its first miss happened. Keep them all: a file's pages are the only copy
 of that code.

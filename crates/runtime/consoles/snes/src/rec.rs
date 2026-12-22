@@ -47,6 +47,13 @@ impl Ctx<'_> {
         self.m.read8(addr) as u32
     }
 
+    /// Read without side effects, for compiled RAM code to check that RAM
+    /// holds its bytes before it runs.
+    #[inline]
+    pub fn peek(&self, addr: u32) -> u8 {
+        self.m.peek(addr)
+    }
+
     /// Write the low byte of `v` for compiled code. A register write that
     /// changes when the hardware next needs a look ends the budget, so the
     /// region returns to the dispatcher after this instruction.

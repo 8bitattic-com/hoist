@@ -4,8 +4,10 @@ use crate::apu::SAMPLE_RATE;
 use crate::machine::{BUTTONS, Snes};
 use crate::ppu::{HEIGHT, WIDTH};
 use crate::rec::{Compiled, RunFn};
+use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
-use hoist_core::{CpuState, GameCore, Loc, RAM_SPACE, Runtime};
+use hoist_core::pages::PageLog;
+use hoist_core::{CpuState, GameCore, Loc, Runtime};
 use std::collections::HashSet;
 
 pub struct SnesCore {
@@ -30,10 +32,12 @@ impl SnesCore {
     }
 
     /// Run compiled code instead of the interpreter. Code that was not
-    /// compiled still runs, through the interpreter, which records where.
+    /// compiled still runs, through the interpreter, which records where,
+    /// and keeps the pages of RAM it ran from.
     pub fn with_program(mut self, run: RunFn) -> Self {
         self.compiled = Some(Compiled::new(run, &self.snes));
         self.snes.trace = Some(HashSet::new());
+        self.snes.pages = Some(PageLog::default());
         self
     }
 }
@@ -82,9 +86,11 @@ impl GameCore for SnesCore {
         // Battery RAM survives a reset; the rest of the console starts over.
         let ram = std::mem::take(&mut self.snes.machine.cart.sram);
         let misses = self.snes.trace.take();
+        let pages = self.snes.pages.take();
         self.snes = Snes::new(self.rom).expect("ROM parsed before");
         self.snes.machine.cart.sram = ram;
         self.snes.trace = misses;
+        self.snes.pages = pages;
         self.compiled = self.compiled.take().map(|c| c.restart(&self.snes));
     }
 
@@ -130,10 +136,16 @@ impl GameCore for SnesCore {
     fn set_time(&mut self, _unix_seconds: f64) {}
 
     fn misses(&self) -> Vec<Loc> {
-        // Code that ran from RAM is not compiled, so a build has no use for it.
-        let mut v = hoist_core::loc::sorted(self.snes.trace.as_ref());
-        v.retain(|l| l.space != RAM_SPACE);
-        v
+        hoist_core::loc::sorted(self.snes.trace.as_ref())
+    }
+
+    fn miss_pages(&self) -> Option<&[CodePage]> {
+        Some(self.snes.pages.as_ref().map_or(&[], |l| &l.pages))
+    }
+
+    fn misses_version(&self) -> u64 {
+        let misses = self.snes.trace.as_ref().map_or(0, |t| t.len() as u64);
+        misses + self.snes.pages.as_ref().map_or(0, |l| l.changes)
     }
 
     fn cpu_state(&self) -> CpuState {

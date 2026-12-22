@@ -2,8 +2,8 @@
 // until it is downloaded into recordings/<console>/<library id>/: the
 // misses, every instruction a module ran through its interpreter because
 // the build did not compile it. The build adds them to the game's labels.
-// Modules also give the pages of RAM that code ran from (all but the Super
-// NES's), so the build compiles it. Each download
+// Modules also give the pages of RAM that code ran from, so the build
+// compiles it. Each download
 // is its own file: its pages are the only copy of that code.
 
 // Downloads `doc` as `<name>.json`.
