@@ -3,7 +3,9 @@
 use crate::machine::{BUTTONS, Nes};
 use crate::ppu::{HEIGHT, WIDTH};
 use crate::rec::{Compiled, RunFn};
+use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::pages::PageLog;
 use hoist_core::{CpuState, GameCore, Loc, Runtime};
 use std::collections::HashSet;
 
@@ -33,10 +35,12 @@ impl NesCore {
     }
 
     /// Run compiled code instead of the interpreter. Code that was not
-    /// compiled still runs, through the interpreter, which records where.
+    /// compiled still runs, through the interpreter, which records where,
+    /// and keeps the pages of RAM it ran from.
     pub fn with_program(mut self, run: RunFn) -> Self {
         self.compiled = Some(Compiled::new(run, &self.nes));
         self.nes.trace = Some(HashSet::new());
+        self.nes.pages = Some(PageLog::default());
         self
     }
 }
@@ -82,9 +86,11 @@ impl GameCore for NesCore {
         // Battery RAM survives a reset; the rest of the console starts over.
         let ram = std::mem::take(&mut self.nes.machine.cart.prg_ram);
         let misses = self.nes.trace.take();
+        let pages = self.nes.pages.take();
         self.nes = Nes::new(self.rom).expect("ROM parsed before");
         self.nes.machine.cart.prg_ram = ram;
         self.nes.trace = misses;
+        self.nes.pages = pages;
         self.compiled = self.compiled.take().map(|c| c.restart(&self.nes));
     }
 
@@ -131,6 +137,15 @@ impl GameCore for NesCore {
 
     fn misses(&self) -> Vec<Loc> {
         hoist_core::loc::sorted(self.nes.trace.as_ref())
+    }
+
+    fn miss_pages(&self) -> Option<&[CodePage]> {
+        Some(self.nes.pages.as_ref().map_or(&[], |l| &l.pages))
+    }
+
+    fn misses_version(&self) -> u64 {
+        let misses = self.nes.trace.as_ref().map_or(0, |t| t.len() as u64);
+        misses + self.nes.pages.as_ref().map_or(0, |l| l.changes)
     }
 
     fn cpu_state(&self) -> CpuState {

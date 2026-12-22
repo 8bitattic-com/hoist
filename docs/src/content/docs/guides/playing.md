@@ -86,9 +86,10 @@ When code the build did not compile runs, on the module's interpreter,
 the page lists these misses. *Download* saves them: put them in
 `recordings/<console>/<library id>/` and [build](./building.md) again.
 
-A PlayStation or Nintendo 64 module also keeps the 4 KiB pages of RAM its
-missed code ran from, in the misses file, so the build compiles that code
-from them. Other consoles' modules don't, so code they run from RAM stays
-on the interpreter. Each download is its own misses file, named by when
+Modules also keep the pages of RAM their missed code ran from, in the
+misses file, so the build compiles that code from them: 4 KiB pages on
+the PlayStation and Nintendo 64, 256 bytes on the Game Boy and NES. Super
+NES modules don't yet, so code a Super NES game runs from RAM stays on the
+interpreter. Each download is its own misses file, named by when
 its first miss happened. Keep them all: a file's pages are the only copy
 of that code.

@@ -10,9 +10,9 @@ sidebar:
    reading jump tables. (The NES build doesn't track banks: it follows code
    only into banks the board keeps fixed, and learns the rest from play.)
    Builds also add the misses modules report (code they ran on their
-   interpreter) to the library. Code in RAM is compiled only on the
-   PlayStation and the Nintendo 64, whose modules keep the pages of RAM it
-   ran from; on the other consoles it runs on the interpreter.
+   interpreter) to the library. Code in RAM is compiled from the pages of
+   RAM modules keep of it, on every console but the Super NES, where it
+   runs on the interpreter.
 2. **Code generation** turns each instruction into Rust through a shared IR,
    as region functions, one file per ROM bank. Each CPU is described once in
    that IR, and the interpreter is built from the same description.

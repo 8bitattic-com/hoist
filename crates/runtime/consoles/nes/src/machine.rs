@@ -10,6 +10,7 @@
 use crate::apu::Apu;
 use crate::cart::{CartError, Cartridge};
 use crate::ppu::Ppu;
+use hoist_core::pages::PageLog;
 use hoist_core::{Loc, RAM_SPACE};
 use hoist_interp::{Bus, Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa};
@@ -255,6 +256,8 @@ pub struct Nes {
     cache: HashMap<(u16, u16), Inst>,
     /// When set, every executed instruction's (bank, address); RAM is bank [`RAM_SPACE`].
     pub trace: Option<HashSet<Loc>>,
+    /// When set, the pages of RAM code ran from, as they were then.
+    pub pages: Option<PageLog>,
 }
 
 impl Nes {
@@ -276,6 +279,7 @@ impl Nes {
             scratch: Scratch::default(),
             cache: HashMap::new(),
             trace: None,
+            pages: None,
         })
     }
 
@@ -327,6 +331,9 @@ impl Nes {
             }
             None => {
                 lifted = lift_at(&self.machine, self.pc);
+                if let Some(log) = &mut self.pages {
+                    log.note(self.pc, lifted.len, |a| self.machine.peek(a));
+                }
                 &lifted
             }
         };

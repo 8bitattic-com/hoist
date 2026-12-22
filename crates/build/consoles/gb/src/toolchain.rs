@@ -1,7 +1,8 @@
 //! The Game Boy's part of the build: [`hoist_toolchain::Console`].
 
 use crate::{codegen, discovery};
-use hoist_discovery::play::Play;
+use hoist_core::files::CodePage;
+use hoist_discovery::play::{Play, RamImage, RamRoutine};
 use hoist_discovery::{CodeMap, Loc};
 use hoist_gb::header::{CgbSupport, Header};
 use hoist_ir::Inst;
@@ -69,8 +70,13 @@ impl Console for GbConsole {
         Ok(Box::new(move |loc| discovery::lift_rom(rom, loc)))
     }
 
+    fn page_images(&self, pages: &[CodePage]) -> Vec<RamImage> {
+        pages.iter().map(hoist_toolchain::page_image).collect()
+    }
+
     fn generate(&self, rom: &[u8], plan: &Plan, dir: &Path) -> Result<Generated, String> {
-        codegen::generate(rom, &header(rom)?, &plan.map, dir)
+        let ram = RamRoutine::found(&plan.images, 4, codegen::lift_ram);
+        codegen::generate(rom, &header(rom)?, &plan.map, &ram, dir)
             .map_err(|e| format!("{}: {e}", dir.display()))
     }
 }

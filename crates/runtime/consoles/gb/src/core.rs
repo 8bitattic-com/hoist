@@ -4,7 +4,9 @@ use crate::machine::{BUTTONS, GameBoy, Model};
 use crate::mbc::CYCLES_PER_SECOND;
 use crate::ppu::{FRAME_CYCLES, HEIGHT, WIDTH};
 use crate::rec::{Compiled, RunFn};
+use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::pages::PageLog;
 use hoist_core::{CpuState, GameCore, Loc, Runtime};
 use std::collections::HashSet;
 
@@ -48,10 +50,12 @@ impl GbCore {
     }
 
     /// Run compiled code instead of the interpreter. Code that was not
-    /// compiled still runs, through the interpreter, which records where.
+    /// compiled still runs, through the interpreter, which records where,
+    /// and keeps the pages of RAM it ran from.
     pub fn with_program(mut self, run: RunFn) -> Self {
         self.compiled = Some(Compiled::new(run, &self.gb.cpu));
         self.gb.cpu.trace = Some(HashSet::new());
+        self.gb.cpu.pages = Some(PageLog::default());
         self
     }
 
@@ -127,8 +131,10 @@ impl GameCore for GbCore {
         let ram = std::mem::take(&mut self.gb.machine.cart.ram);
         let clock = self.gb.machine.cart.clock.take();
         let misses = self.gb.cpu.trace.take();
+        let pages = self.gb.cpu.pages.take();
         self.gb = GameBoy::new(self.rom).expect("ROM parsed before");
         self.gb.cpu.trace = misses;
+        self.gb.cpu.pages = pages;
         if self.gb.machine.cart.ram.len() == ram.len() {
             self.gb.machine.cart.ram = ram;
         }
@@ -215,6 +221,15 @@ impl GameCore for GbCore {
 
     fn misses(&self) -> Vec<Loc> {
         hoist_core::loc::sorted(self.gb.cpu.trace.as_ref())
+    }
+
+    fn miss_pages(&self) -> Option<&[CodePage]> {
+        Some(self.gb.cpu.pages.as_ref().map_or(&[], |l| &l.pages))
+    }
+
+    fn misses_version(&self) -> u64 {
+        let misses = self.gb.cpu.trace.as_ref().map_or(0, |t| t.len() as u64);
+        misses + self.gb.cpu.pages.as_ref().map_or(0, |l| l.changes)
     }
 
     fn cpu_state(&self) -> CpuState {

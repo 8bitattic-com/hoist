@@ -272,7 +272,7 @@ impl Console for N64Console {
     }
 
     fn page_images(&self, pages: &[CodePage]) -> Vec<RamImage> {
-        pages.iter().map(trace::page_image).collect()
+        pages.iter().map(hoist_toolchain::page_image).collect()
     }
 
     /// Code in the cart (space 0), read at its address there.

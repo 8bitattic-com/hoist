@@ -1,3 +1,4 @@
+use hoist_core::pages::PageLog;
 use hoist_core::{Loc, RAM_SPACE};
 use hoist_interp::{Bus, Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa};
@@ -89,6 +90,8 @@ pub struct Cpu {
     /// When set, every executed instruction's (bank, address) is recorded.
     /// RAM addresses are recorded with bank [`RAM_SPACE`].
     pub trace: Option<HashSet<Loc>>,
+    /// When set, the pages of RAM code ran from, as they were then.
+    pub pages: Option<PageLog>,
 }
 
 impl Cpu {
@@ -101,6 +104,7 @@ impl Cpu {
             cache: HashMap::new(),
             cycles: 0,
             trace: None,
+            pages: None,
         }
     }
 
@@ -178,6 +182,9 @@ impl Cpu {
             }
             None => {
                 uncached = self.lift_at(bus);
+                if let Some(log) = &mut self.pages {
+                    log.note(self.pc, uncached.len, |a| bus.peek(a));
+                }
                 &uncached
             }
         };

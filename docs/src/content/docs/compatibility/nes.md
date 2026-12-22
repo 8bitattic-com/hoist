@@ -126,12 +126,15 @@ The build finds code from the NMI, reset and IRQ vectors in the banks
 mapped at power-on, from the library's labels and from the misses modules
 report. It resolves indirect jumps whose targets are constant, and reads
 jump tables after dispatch routines (like Super Mario Bros.'
-`JumpEngine`). Anything the build missed runs on the interpreter: slower,
-never wrong.
+`JumpEngine`). Code in RAM is compiled from the 256-byte pages of RAM
+modules keep of it, a routine at a time, with its operands read live so
+self-modifying code works; it runs only where RAM holds the routine's
+opcodes. Anything the build missed runs on the interpreter: slower, never
+wrong.
 
 Not compiled, so run on the interpreter:
 
-- Code in RAM.
+- Code in RAM no module has kept a page of.
 - Code in switchable banks that no miss or label reached. There is no
   bank tracking: discovery follows code within its own 8 KiB window and
   into windows the board keeps fixed.

@@ -104,6 +104,19 @@ pub trait Console: Sync {
     fn generate(&self, rom: &[u8], plan: &Plan, dir: &Path) -> Result<Generated, String>;
 }
 
+/// A page of RAM a module kept as a snapshot of RAM from the page's
+/// address, for consoles whose [`Console::page_images`] are their pages.
+pub fn page_image(page: &CodePage) -> RamImage {
+    let mut ran = page.ran.clone();
+    ran.sort_unstable();
+    ran.dedup();
+    RamImage {
+        base: page.addr,
+        bytes: page.bytes.clone(),
+        ran,
+    }
+}
+
 /// What the build compiles: discovered code, and RAM as code ran from it.
 pub struct Plan {
     pub map: CodeMap,

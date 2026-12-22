@@ -1,8 +1,8 @@
 //! Region functions: how every console's compiled code is laid out.
 //!
 //! The generator writes a directory of Rust files that `hoist-module`
-//! compiles in. Each file holds the code of one space (a ROM bank, or a
-//! version of a page of RAM) as region functions: a run of consecutive instructions
+//! compiles in. Each file holds the code of one space (a ROM bank, or code
+//! copied to RAM) as region functions: a run of consecutive instructions
 //! compiled as `loop { match pc { ... } }`, of the shape
 //! `fn(&mut Ctx, &mut [u32; N], pc) -> pc` ([`Space::reg_slots`]), or
 //! `[u64; N]` for a CPU with registers wider than 32 bits. Jumps inside a
@@ -13,12 +13,16 @@
 //! - Straight-line code falls through from one instruction to the next
 //!   instead of going back to the `match`. Each instruction keeps its own
 //!   entry point, because the cycle budget can run out anywhere.
+//! - Code in RAM is compiled from the bytes a module saw there, and runs
+//!   only where RAM holds them, checked on entry. Different code at the same
+//!   place is compiled as a routine each.
 //!
 //! What differs between CPUs (how cycles are counted, which instructions
 //! must return to the dispatcher for interrupts) comes from a [`Space`].
 
 use crate::{Target, emit_ops};
-use hoist_ir::{Exit, Inst, RegInfo};
+use hoist_discovery::play::RamRoutine;
+use hoist_ir::{Exit, Inst, Op, RegInfo};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
@@ -99,6 +103,10 @@ pub trait Space {
     fn shadow_commit(&self) -> String {
         String::new()
     }
+    /// Offsets of a RAM routine's bytes checked on entry. By default all of them.
+    fn guarded(&self, routine: &RamRoutine, _items: &[Inst]) -> Vec<usize> {
+        (0..routine.bytes.len()).collect()
+    }
 }
 
 /// The element type of the register array: `u64` when any register is
@@ -120,14 +128,27 @@ enum Tail {
     Fall,
 }
 
+/// Whether the ops write memory.
+fn stores(ops: &[Op]) -> bool {
+    ops.iter().any(|op| match op {
+        Op::Store { .. } => true,
+        Op::If { ops, .. } => stores(ops),
+        _ => false,
+    })
+}
+
 struct Emitter<'a, S: Space> {
     space: &'a S,
+    /// The routine when compiling code copied to RAM.
+    ram: Option<&'a RamRoutine>,
     out: &'a mut String,
 }
 
 impl<S: Space> Emitter<'_, S> {
     fn can_fall(&self, inst: &Inst) -> bool {
-        matches!(inst.exit, Exit::Next) && self.space.may_fall(inst)
+        matches!(inst.exit, Exit::Next)
+            && self.space.may_fall(inst)
+            && !(self.ram.is_some() && stores(&inst.ops))
     }
 
     /// The `match` arm for one instruction.
@@ -210,6 +231,12 @@ impl<S: Space> Emitter<'_, S> {
             out.push_str(&code);
             return;
         }
+        if self.ram.is_some() && stores(&inst.ops) {
+            // Code in RAM is checked against its bytes on entry only. A store may
+            // have changed them, so go back through the dispatcher to check again.
+            out.push_str("                break 'run pc;\n");
+            return;
+        }
         let _ = writeln!(
             out,
             "                if {cyc} >= cx.budget {{ break 'run pc; }}"
@@ -286,7 +313,7 @@ impl<S: Space> Emitter<'_, S> {
             while j < items.len()
                 && self.can_fall(&items[j - 1])
                 && items[j].addr == items[j - 1].next_addr() & self.space.pc_mask()
-                && self.space.same_region(items[j - 1].addr, items[j].addr)
+                && (self.ram.is_some() || self.space.same_region(items[j - 1].addr, items[j].addr))
             {
                 j += 1;
             }
@@ -324,6 +351,7 @@ fn emit_space<S: Space>(space: &S, items: &[Inst]) -> (String, usize) {
     }
     let mut e = Emitter {
         space,
+        ram: None,
         out: &mut out,
     };
     for (i, chunk) in chunks.iter().enumerate() {
@@ -345,6 +373,68 @@ fn emit_space<S: Space>(space: &S, items: &[Inst]) -> (String, usize) {
     (out, ranges.len())
 }
 
+/// The file of RAM routines: one region each, run only where RAM holds the
+/// routine's bytes. Routines at the same place (code loaded there at
+/// different times) are tried in turn.
+fn emit_ram<S: Space>(space: &S, routines: &[(RamRoutine, Vec<Inst>)]) -> (String, usize) {
+    let mut text = String::from(
+        "use super::*;
+
+",
+    );
+    let mut arms = String::new();
+    let none = BTreeSet::new();
+    for (i, (r, items)) in routines.iter().enumerate() {
+        let name = format!("ram{i}");
+        let checks: Vec<String> = space
+            .guarded(r, items)
+            .into_iter()
+            .map(|k| format!("cx.peek({:#x}) == {:#x}", r.addr as usize + k, r.bytes[k]))
+            .collect();
+        let _ = writeln!(
+            text,
+            "/// Whether RAM holds `{name}`'s code.
+fn {name}_here(cx: &Ctx) -> bool {{
+    {}
+}}
+",
+            if checks.is_empty() {
+                "true".to_string()
+            } else {
+                checks.join(
+                    "
+        && ",
+                )
+            }
+        );
+        Emitter {
+            space,
+            ram: Some(r),
+            out: &mut text,
+        }
+        .region(&name, items, &none);
+        let _ = writeln!(
+            arms,
+            "        {:#x}..={:#x} if {name}_here(cx) => {name}(cx, r, pc),",
+            r.addr,
+            r.addr as usize + r.bytes.len() - 1
+        );
+    }
+    let _ = write!(
+        text,
+        "pub fn run(cx: &mut Ctx, r: &mut [{}; {}], pc: u32) -> u32 {{
+    match pc & {:#x} {{
+{arms}        _ => pc,
+    }}
+}}
+",
+        reg_array(space.registers()),
+        space.reg_slots(),
+        space.pc_mask()
+    );
+    (text, routines.len())
+}
+
 /// Write one file per space (named by `file`) into `dir`, with the
 /// [`Space`] each is compiled for. Returns the spaces written.
 pub fn write_program<S: Space>(
@@ -364,6 +454,21 @@ pub fn write_program<S: Space>(
     }
     stats.banks = banks.len();
     Ok(banks)
+}
+
+/// Write `ram.rs` into `dir`: the RAM routines, compiled for `space`, and
+/// its `run` (address to routine).
+pub fn write_ram<S: Space>(
+    dir: &Path,
+    space: &S,
+    routines: &[(RamRoutine, Vec<Inst>)],
+    stats: &mut Generated,
+) -> io::Result<()> {
+    let (text, regions) = emit_ram(space, routines);
+    stats.instructions += routines.iter().map(|(_, items)| items.len()).sum::<usize>();
+    stats.regions += regions;
+    stats.lines += text.lines().count();
+    std::fs::write(dir.join("ram.rs"), text)
 }
 
 /// `dir/file` as a path Rust's `#[path]` accepts.
