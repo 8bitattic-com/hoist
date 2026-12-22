@@ -9,8 +9,9 @@
 //!     cargo run --release -p hoist-module --features gb --example diff -- [frames] [compiled|interpreter]
 //! ```
 //!
-//! `HOIST_RECORDING=<recording.json>` replays a test-host recording (for at
-//! most its length); without one no buttons are pressed.
+//! `HOIST_PRESS=frame:mask[,...]` holds controller 1's buttons (as
+//! `hoist_input_buttons` numbers them) for 5 frames from each frame given;
+//! without it no buttons are pressed.
 //! `HOIST_MISSES=<file.json>` writes the compiled run's misses, as the test
 //! host downloads them. A second argument
 //! skips the comparison and times only that engine. For a game on a disc,
@@ -18,13 +19,12 @@
 //! for a game on several).
 
 use hoist_core::GameCore;
-use hoist_core::files::Recording;
 use std::io::{Read, Seek, SeekFrom};
 use std::process::ExitCode;
 use std::time::Instant;
 
 fn main() -> ExitCode {
-    let mut frames: u32 = std::env::args()
+    let frames: u32 = std::env::args()
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(5000);
@@ -34,52 +34,25 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let start = |compiled: bool| hoist_module::start(compiled).expect("the game starts");
-    let recording = std::env::var("HOIST_RECORDING").ok().map(|p| {
-        let text = std::fs::read_to_string(&p).expect("recording");
-        Recording::parse(&text).expect("recording")
-    });
-    // Sets each frame's input: the buttons held, the axes that changed,
-    // and the disc changes.
-    let play = || -> Box<dyn FnMut(u32, &mut dyn GameCore) + '_> {
-        match &recording {
-            Some(r) => {
-                let (mut buttons, mut axes) = (r.replay(), r.replay_axes());
-                let mut media = r.replay_media();
-                let mut plugs = r.replay_plugs();
-                Box::new(move |f, core| {
-                    for &(_, port, on) in plugs(f) {
-                        core.connect(port, on);
-                    }
-                    for (port, mask) in buttons(f).into_iter().enumerate() {
-                        core.set_buttons(port as u32, mask);
-                    }
-                    for &(_, axis, value, port) in axes(f) {
-                        core.set_axis(port, axis, value);
-                    }
-                    for &(_, disc) in media(f) {
-                        core.media_insert(disc);
-                    }
-                })
-            }
-            None => Box::new(|_, _| {}),
-        }
+    let presses: Vec<(u32, u32)> = std::env::var("HOIST_PRESS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|p| {
+            let (f, m) = p.split_once(':')?;
+            Some((f.parse().ok()?, m.parse().ok()?))
+        })
+        .collect();
+    // Sets each frame's buttons.
+    let input = |f: u32, core: &mut dyn GameCore| {
+        let held = presses
+            .iter()
+            .filter(|&&(at, _)| (at..at + 5).contains(&f))
+            .fold(0, |m, &(_, b)| m | b);
+        core.set_buttons(0, held);
     };
 
     let mut interp = start(false);
     let mut comp = start(true);
-    if let Some(r) = &recording {
-        frames = frames.min(r.frames);
-        for (slot, save) in r.saves.iter().enumerate() {
-            let Some(save) = save else { continue };
-            for core in [&mut interp, &mut comp] {
-                if let Some(ram) = core.save_mut(slot as u32) {
-                    let n = ram.len().min(save.len());
-                    ram[..n].copy_from_slice(&save[..n]);
-                }
-            }
-        }
-    }
-    let (mut input, mut input2) = (play(), play());
     // A checksum of every frame's picture and sound, to compare runtime changes across builds.
     let mut sum: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
@@ -89,7 +62,7 @@ fn main() -> ExitCode {
     };
     for f in (0..frames).take_while(|_| only.is_none()) {
         input(f, interp.as_mut());
-        input2(f, comp.as_mut());
+        input(f, comp.as_mut());
         if let Err(e) = frame(interp.as_mut()) {
             eprintln!("frame {f}: interpreter: {e}");
             return ExitCode::from(1);
@@ -139,7 +112,6 @@ fn main() -> ExitCode {
             continue;
         }
         let mut core = start(compiled);
-        let mut input = play();
         let t = Instant::now();
         for f in 0..frames {
             input(f, core.as_mut());

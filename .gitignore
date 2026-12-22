@@ -3,7 +3,7 @@
 # Downloaded by scripts/fetch-test-roms.sh.
 /test-roms/
 
-# Game data never goes in the repository: test-host recordings and misses,
+# Game data never goes in the repository: test-host misses files,
 # built modules and ROMs.
 /recordings/
 /out/

@@ -63,11 +63,8 @@ class Session {
     this.image = null;
 
     this.players = info.ports.map((port, i) => new Controls(port, i, info.ports.length));
-    // Play is always recorded, from power-on, so a problem can be replayed
-    // by the next build. The recording is only kept if one happens. It
-    // starts once the worker says what the saves were.
-    this.recording = null;
-    this.replay = null;
+    // The number of the next frame to run, from power-on.
+    this.next = 0;
     this.issues = new Issues(info);
     // This session's misses (and pages, by pageKey) that were already
     // downloaded or cleared, and the module's misses as last sent.
@@ -120,26 +117,18 @@ class Session {
   // so the sound card's clock sets the pace with no round trip through the
   // page: it keeps AUDIO_TARGET of sound queued (or, while the game makes
   // no sound, follows the clock). Otherwise the page asks for frames: by
-  // the display's clock, through the time owed; at the fastest speed, as
-  // fast as frames come; and for a replay, each with its recorded input.
+  // the display's clock, through the time owed, or at the fastest speed,
+  // as fast as frames come.
   pump() {
     if (!this.running || !this.ready) return;
-    const auto = !this.replay && !this.paused && this.speed === 1 && this.audio.running;
+    const auto = !this.paused && this.speed === 1 && this.audio.running;
     if (auto !== this.auto) this.setAuto(auto);
     if (this.auto) {
       if (this.pendingMedia !== undefined) this.game.post({ type: "media", media: this.pendingMedia });
       this.pendingMedia = undefined;
       return;
     }
-    if (this.autoStopping || this.loading) return;
-    if (this.replay) {
-      while (this.inFlight < MAX_IN_FLIGHT && !this.replay.done) {
-        const tag = this.replay.frame;
-        this.ask(this.replay.input(), tag);
-      }
-      return;
-    }
-    if (this.paused) return;
+    if (this.autoStopping || this.loading || this.paused) return;
     const speed = this.speed;
     while (this.inFlight < MAX_IN_FLIGHT) {
       if (speed !== Infinity) {
@@ -150,41 +139,36 @@ class Session {
         buttons: this.players.map((c) => c.mask()), axes: this.players.map((c) => c.axes()), media: this.pendingMedia,
       };
       this.pendingMedia = undefined;
-      const tag = this.recording.frames;
-      this.recording.push(input);
       // Frames asked for play no sound: only frames the worker runs on its
       // own, at normal speed, do.
-      this.ask(input, tag);
+      this.ask(input);
     }
   }
 
   // Starts or stops the worker running frames on its own. Frames already
-  // asked for run first; frames it runs are recorded as they come back,
-  // numbered on from those.
+  // asked for run first; frames it runs are numbered on from those.
   setAuto(on) {
     this.auto = on;
     if (on) {
       const rate = this.audio.context.sampleRate;
       const [target, most] = [AUDIO_TARGET, AUDIO_MOST].map((s) => Math.ceil(s * rate));
-      this.game.post({ type: "auto", on: true, tag: this.recording.frames, target, most, frameMs: this.frameMs });
+      this.game.post({ type: "auto", on: true, tag: this.next, target, most, frameMs: this.frameMs });
     } else {
       this.autoStopping = true;
       this.game.post({ type: "auto", on: false });
     }
   }
 
-  // Asks for a frame with this input; `tag` is its number in the recording
-  // (or replay).
-  ask(input, tag) {
+  // Asks for a frame with this input, numbered by its `tag`.
+  ask(input) {
     this.inFlight++;
-    this.game.post({ type: "frame", input, tag });
+    this.game.post({ type: "frame", input, tag: this.next++ });
   }
 
   message(msg) {
     if (!this.running) return;
     switch (msg.type) {
       case "ready":
-        this.recording = new Recording(this.game.info, this.startingSaves(msg.saves));
         this.disc = msg.disc;
         this.ready = true;
         this.pump();
@@ -212,7 +196,7 @@ class Session {
   // What a frame made: its sound plays at once, its picture at the next
   // display frame.
   frame(msg) {
-    if (msg.auto) this.recording?.push(msg.input);
+    if (msg.auto) this.next = msg.tag + 1;
     else this.inFlight--;
     this.frames++;
     for (const [slot, data] of msg.saves) this.saves.note(slot, data);
@@ -224,39 +208,16 @@ class Session {
     this.disc = msg.disc;
     const { width, height, data } = msg.video;
     this.image = new ImageData(data, width, height);
-    const { replay } = this;
-    if (replay) {
-      if (replay.done && this.inFlight === 0) {
-        this.recording = Recording.after(replay);
-        this.replay = null;
-        this.owed = 0;
-        showStatus(`Replayed ${replay.doc.frames} frames. Play on from here.`);
-      } else {
-        const other = replay.doc.title === this.game.info.title ? "" : ` (recorded on ${replay.doc.title})`;
-        showStatus(`Replaying${other}: frame ${replay.frame} of ${replay.doc.frames}.`);
-      }
-    }
     this.pump();
   }
 
-  // The game stopped: keep what led to it.
+  // The game stopped: keep its misses, which may say why.
   failed(msg) {
     this.running = false;
     this.saves.persist();
     if (msg.misses) this.noteMisses(msg.misses);
-    const frame = msg.tag ?? (this.replay ? this.replay.frame - 1 : this.recording?.frames ?? 0);
-    if (this.replay) this.replay.frame = frame + 1;
-    const where = this.replay ? ` during replay at frame ${frame}` : "";
-    if (this.recording || this.replay) this.keepRecording("error", msg.message, frame);
-    showStatus(`Stopped${where}: ${msg.message}. The recording up to here is kept below.`);
-  }
-
-  // Each save slot as the game starts ([slot, bytes or null] pairs), by
-  // slot number, for the recording.
-  startingSaves(pairs) {
-    const saves = [];
-    for (const [slot, data] of pairs) saves[slot] = data && base64.encode(data);
-    return Array.from(saves, (s) => s ?? null);
+    const where = msg.tag === undefined ? "" : ` at frame ${msg.tag}`;
+    showStatus(`Stopped${where}: ${msg.message}.`);
   }
 
   // Hands the worker the disc sectors its frame waits for: from the chunk
@@ -316,8 +277,6 @@ class Session {
     if (n >= 0 && !this.discs[n]) {
       showStatus(`Open disc ${n + 1}'s files first: ${discFiles(this.game.info.media, n)}.`);
       $("discButton").hidden = false;
-    } else if (this.replay) {
-      showStatus("Change discs once the replay is done.");
     } else {
       this.pendingMedia = n;
     }
@@ -344,7 +303,7 @@ class Session {
     const dry = this.audio.ring.dry();
     const gaps = dry - (this.dry ?? dry);
     this.dry = dry;
-    if (!this.replay && !this.paused) {
+    if (!this.paused) {
       const gapText = gaps > 0 ? ` Sound gaps: ${gaps}.` : "";
       showStatus(`Running at ${this.frames} fps${speed === 1 ? "" : ` (${speedLabel(speed)})`}.${gapText}`);
     }
@@ -352,21 +311,18 @@ class Session {
     this.frames = 0;
     this.reportAt = now;
     this.saves.persist();
-    if (!this.replay) this.game.post({ type: "misses" });
+    this.game.post({ type: "misses" });
   }
 
   // Notes code the module ran through its interpreter (its misses
   // document). Code in ROM only needs its address. Code in RAM needs its
-  // bytes: from the pages of it the module gives, or else from a replay, so
-  // the session's recording is kept.
+  // bytes too, from the pages of it the module gives, if it gives them.
   noteMisses(doc) {
     this.misses = doc;
     const added = this.issues.noteMisses(doc.locations.filter((l) => !this.handedOver.has(l)));
-    const pages = doc.pages?.filter((p) => !this.handedOverPages.has(pageKey(p)));
-    if (pages) this.issues.notePages(pages);
-    const ram = added.filter((l) => l.startsWith(RAM_SPACE)).map((l) => l.slice(RAM_SPACE.length));
-    if (ram.length && !pages && this.recording) this.keepRecording("ram", `code in RAM at ${ram.join(" ")} was not compiled`);
-    else if (added.length) this.showIssues();
+    const pages = doc.pages?.filter((p) => !this.handedOverPages.has(pageKey(p))) ?? [];
+    this.issues.notePages(pages);
+    if (added.length || pages.length) this.showIssues();
   }
 
   // Empties the list once its files are downloaded (or thrown away). The
@@ -379,19 +335,7 @@ class Session {
     this.showIssues();
   }
 
-  // Keeps the session's recording up to `frame`, noting what happened there.
-  keepRecording(kind, detail, frame = this.recording?.frames ?? 0) {
-    if (this.replay) {
-      // A problem during a replay: keep the replay, cut where it got to.
-      this.recording = Recording.upTo(this.replay);
-      this.replay = null;
-    }
-    this.recording.issues.push({ frame, kind, detail });
-    this.issues.keep(this.recording);
-    this.showIssues();
-  }
-
-  // Lists the files for the next build, and the errors found.
+  // Lists the files for the next build.
   showIssues() {
     const { issues } = this;
     try {
@@ -406,19 +350,11 @@ class Session {
       const pages = issues.pages.size ? `, with ${issues.pages.size} pages of RAM code` : "";
       files.push(`${issues.missesName()}.json: ${issues.misses.size} instructions not compiled (${ram} in RAM)${pages}`);
     }
-    for (const { name, doc } of issues.recordings) {
-      const what = doc.issues.map((x) => x.kind === "error" ? "error" : "code in RAM").join(", ");
-      files.push(`${name}.json: recording of ${doc.frames} frames, up to ${what}`);
-    }
-    const errors = issues.errors().map((x) => `${x.name}, frame ${x.frame}: ${x.detail}`);
-    const fill = (id, lines) => $(id).replaceChildren(...lines.map((t) => {
+    $("issueFiles").replaceChildren(...files.map((t) => {
       const li = document.createElement("li");
       li.textContent = t;
       return li;
     }));
-    fill("issueFiles", files);
-    fill("issueErrors", errors);
-    $("issueErrorsBlock").hidden = errors.length === 0;
   }
 
   key(e, down) {
@@ -432,31 +368,6 @@ class Session {
     } else if (this.players[0]?.key(e.code, down)) {
       e.preventDefault();
     }
-  }
-
-  // Runs a recording from power-on at full speed, then carries on recording
-  // from where it ends.
-  async openReplay(file) {
-    if (!this.running || !this.ready) {
-      showStatus(this.running ? "The game is still starting." : "The game has stopped. Open the module again to replay.");
-      return;
-    }
-    let replay;
-    try {
-      replay = new Replay(this.game.info, await file.text());
-    } catch (err) {
-      showStatus(`Cannot replay ${file.name}: ${err.message}.`);
-      return;
-    }
-    const saves = replay.saves.flatMap((save, slot) =>
-      (save && this.saves.slots.includes(slot) ? [[slot, base64.decode(save)]] : []));
-    // Frames already asked for (or run on the worker's own) run first, on
-    // the game as it was.
-    if (this.auto) this.setAuto(false);
-    this.game.post({ type: "reset", saves });
-    this.recording = null;
-    this.replay = replay;
-    this.pump();
   }
 }
 
@@ -524,11 +435,6 @@ $("disc").addEventListener("change", async (e) => {
 });
 
 $("discSelect").addEventListener("change", (e) => session?.changeDisc(+e.target.value));
-
-picked("replay", (file) => {
-  if (session) session.openReplay(file);
-  else showStatus("Open a game module first.");
-});
 
 $("issuesDownload").addEventListener("click", () => {
   if (!session) return;

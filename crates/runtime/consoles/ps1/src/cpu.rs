@@ -191,8 +191,8 @@ impl CodeLog {
 }
 
 /// Pages of RAM that code ran from, as they were then: a module keeps them
-/// for the code its interpreter runs, so a build can compile that code
-/// without replaying play. A page is kept again when code runs from it
+/// for the code its interpreter runs, so a build can compile that code.
+/// A page is kept again when code runs from it
 /// whose bytes differ from the last copy (another overlay).
 #[derive(Default)]
 pub struct PageLog {

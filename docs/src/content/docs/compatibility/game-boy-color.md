@@ -131,10 +131,10 @@ Not implemented:
 ## Compiled code
 
 The build finds code from the entry point, the interrupt and `RST` vectors,
-the library's labels, and recordings of play. It follows ROM bank switches
-(including short routines that set the bank) and reads jump tables. Code in
-RAM is compiled if a recording ran it. Anything the build missed runs on the
-interpreter: slower, never wrong.
+the library's labels, and the misses modules report. It follows ROM bank
+switches (including short routines that set the bank) and reads jump
+tables. Anything the build missed runs on the interpreter: slower, never
+wrong.
 
 Not compiled, so run on the interpreter:
 
@@ -142,8 +142,7 @@ Not compiled, so run on the interpreter:
   be complete.
 - Calls into a bank the build can't work out: one set from a computed value
   or an unrecognised routine, or above MBC1 bank 0x1F or MBC5 bank 0xFF.
-- Earlier versions of code in RAM: one version per address, the last
-  recorded.
+- Code in RAM, such as the routine games copy to HRAM for OAM DMA.
 - Code at `0x0000–0x3FFF` while MBC1's mode 1 maps another bank there, as
   multi-game carts do for every game but the first.
 

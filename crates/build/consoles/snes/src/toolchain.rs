@@ -1,8 +1,7 @@
 //! The Super NES's part of the build: [`hoist_toolchain::Console`].
 
-use crate::{codegen, discovery, trace};
-use hoist_core::files::Recording;
-use hoist_discovery::play::{Play, RamRoutine, Trace};
+use crate::{codegen, discovery};
+use hoist_discovery::play::Play;
 use hoist_discovery::{CodeMap, Loc};
 use hoist_ir::Inst;
 use hoist_snes::cart::{self, Cartridge, Header, Mapping, Region};
@@ -47,10 +46,6 @@ impl Console for SnesConsole {
         "hoist_snes::SnesRuntime"
     }
 
-    fn record(&self, rom: &[u8], recording: &Recording) -> Result<Trace, String> {
-        trace::record(rom, recording)
-    }
-
     fn discover(
         &self,
         rom: &[u8],
@@ -64,11 +59,6 @@ impl Console for SnesConsole {
     fn lifter<'a>(&self, rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> Inst + 'a>, String> {
         let cart = Cartridge::new(rom).map_err(|e| e.to_string())?;
         Ok(Box::new(move |loc| discovery::lift_rom(&cart, loc)))
-    }
-
-    fn lift_ram(&self, _routine: &RamRoutine) -> Vec<Inst> {
-        // Code that runs from RAM is not compiled ([`trace`] keeps none).
-        Vec::new()
     }
 
     fn generate(&self, rom: &[u8], plan: &Plan, dir: &Path) -> Result<Generated, String> {

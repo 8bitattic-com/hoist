@@ -1,10 +1,10 @@
-//! Which code a Nintendo 64 game runs: booting it, or a test-host
-//! recording replayed, through the interpreter (a build tool), keeping the
-//! pages of RDRAM code ran from as they were then.
+//! Which code a Nintendo 64 game runs when it boots, through the
+//! interpreter (a build tool), keeping the pages of RDRAM code ran from as
+//! they were then.
 
 use hoist_core::Loc;
-use hoist_core::files::{CodePage, Recording};
-use hoist_discovery::play::{RamImage, Trace};
+use hoist_core::files::CodePage;
+use hoist_discovery::play::RamImage;
 use hoist_n64::N64;
 use hoist_n64::code::PageLog;
 use hoist_n64::machine::Machine;
@@ -45,42 +45,4 @@ pub fn boot(rom: &[u8], frames: u32) -> Result<(Vec<RamImage>, HashSet<Loc>), St
             .map_err(|e| format!("booting, frame {f}: {e}"))?;
     }
     Ok(finish(&mut n64))
-}
-
-/// Replay `recording`.
-pub fn record(rom: &[u8], recording: &Recording) -> Result<Trace, String> {
-    let mut n64 = start(rom)?;
-    let mut buttons = recording.replay();
-    let mut axes = recording.replay_axes();
-    let mut plugs = recording.replay_plugs();
-    let mut stopped = None;
-    for f in 0..recording.frames {
-        let pads = &mut n64.machine.si.pads;
-        for &(_, port, connected) in plugs(f) {
-            if let Some(p) = pads.get_mut(port as usize) {
-                p.connected = connected;
-            }
-        }
-        for (pad, mask) in pads.iter_mut().zip(buttons(f)) {
-            pad.buttons = mask;
-        }
-        for &(_, axis, value, port) in axes(f) {
-            if let Some(a) = pads
-                .get_mut(port as usize)
-                .and_then(|p| p.axes.get_mut(axis as usize))
-            {
-                *a = value;
-            }
-        }
-        if let Err(e) = n64.run_frame() {
-            stopped = Some(format!("frame {f}: {e}"));
-            break;
-        }
-    }
-    let (images, ran) = finish(&mut n64);
-    let mut trace = Trace::collect(ran, HashSet::new(), 4, |_| 0);
-    trace.ram_code.clear();
-    trace.images = images;
-    trace.stopped = stopped;
-    Ok(trace)
 }

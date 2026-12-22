@@ -14,7 +14,7 @@
 
 use hoist_discovery::RAM_SPACE;
 use hoist_discovery::eval::{self, Consts};
-use hoist_discovery::play::{CODE_LIKENESS_MIN, CodeLikeness};
+use hoist_discovery::play::CodeLikeness;
 use hoist_discovery::{CodeMap, Discovery, Loc, Origin, Platform, State};
 use hoist_gb::header::{Header, Mapper};
 use hoist_gb::mbc;
@@ -292,163 +292,11 @@ pub fn discover(rom: &[u8], header: &Header, symbols: &[Loc], learned: &[Loc]) -
     d.finish()
 }
 
-/// [`CODE_LIKENESS_MIN`] for entries of tables only guessed from the code
-/// around an indirect jump, which are wrong more often.
+/// Least [`CodeLikeness::score`] for an entry of a table guessed from the
+/// code around an indirect jump to count as code. On Pokemon Yellow,
+/// measured against its disassembly, real code scored above 1 and most data
+/// below; guessed tables are wrong often enough to need more.
 const GUESS_LIKENESS_MIN: f64 = 3.0;
-
-/// Jump-table entries found from tables seen in use during play.
-///
-/// When a game reads a 16-bit value from ROM and code later runs at that
-/// address, the value most likely came from a table of code addresses (a jump
-/// table, or a list of handlers). That table is real, so its neighbouring
-/// entries are read too, in both directions, for as long as each is a
-/// plausible code address. Unlike guessing where tables are from the code
-/// around an indirect jump, this starts only from tables play has used.
-///
-/// `rom_words` are `(where, value)` pairs read as data; `executed` is every
-/// instruction run.
-pub fn observed_table_entries(
-    rom: &[u8],
-    header: &Header,
-    executed: &HashSet<Loc>,
-    rom_words: &HashSet<(Loc, u16)>,
-) -> Vec<Loc> {
-    let platform = GbPlatform::new(rom, header);
-    let d = Discovery::new(&platform);
-    let byte = |bank: u16, addr: u32| platform.rom_byte(bank, addr);
-    // Where the code that ran goes directly: falling through, returning, or a
-    // jump or call to a constant. A value that matches one of these is as
-    // likely a coincidence as a pointer; a jump table's targets are reached
-    // only through the table.
-    let mut direct: HashSet<Loc> = HashSet::new();
-    let mut direct_any_bank: HashSet<u32> = HashSet::new();
-    for &loc in executed {
-        let Some(inst) = platform.lift(loc) else {
-            continue;
-        };
-        let mut add = |t: u32| {
-            if t < 0x4000 {
-                direct.insert(Loc { space: 0, addr: t });
-            } else if loc.addr >= 0x4000 {
-                direct.insert(Loc {
-                    space: loc.space,
-                    addr: t,
-                });
-            } else {
-                direct_any_bank.insert(t);
-            }
-        };
-        if inst.exit.falls_through() {
-            add(inst.next_addr());
-        }
-        if let Exit::Jump { target, kind } | Exit::Branch { target, kind, .. } = &inst.exit {
-            if let JumpKind::Call { ret } = kind {
-                add(*ret);
-            }
-            for op in &inst.ops {
-                if let hoist_ir::Op::Const { dst, value } = op
-                    && dst == target
-                {
-                    add(*value);
-                }
-            }
-        }
-    }
-    let banks = platform.banks as u32;
-    let looks = CodeLikeness::learn(&platform, executed);
-    // Where an entry's code is: `addr` in bank 0, or in `bank` (from the
-    // entry itself or the table's own bank) above 0x4000.
-    let entry_loc = |bank: Option<u32>, own: u16, t: u16| -> Option<Loc> {
-        if !(0x0150..0x8000).contains(&t) {
-            return None;
-        }
-        if t < 0x4000 {
-            return Some(Loc {
-                space: 0,
-                addr: t as u32,
-            });
-        }
-        let b = match bank {
-            Some(b) if (1..banks).contains(&b) => b as u16,
-            Some(_) => return None,
-            None if own != 0 => own,
-            None => return None,
-        };
-        Some(Loc {
-            space: b,
-            addr: t as u32,
-        })
-    };
-    // Table layouts: plain addresses, or (bank, address) / (address, bank).
-    // `bank` is the offset of the bank byte from the address, if any.
-    const LAYOUTS: [(i64, Option<i64>); 3] = [(2, None), (3, Some(-1)), (3, Some(2))];
-    let mut found: HashSet<Loc> = HashSet::new();
-    let mut tables: HashSet<(Loc, usize)> = HashSet::new();
-    for &(at, value) in rom_words {
-        for (layout, &(stride, bank_at)) in LAYOUTS.iter().enumerate() {
-            let read = |addr: u32| -> Option<Loc> {
-                let lo = byte(at.space, addr)?;
-                let hi = byte(at.space, addr + 1)?;
-                let bank = match bank_at {
-                    Some(o) => Some(byte(at.space, (addr as i64 + o) as u32)? as u32),
-                    None => None,
-                };
-                entry_loc(bank, at.space, u16::from_le_bytes([lo, hi]))
-            };
-            let Some(anchor) = read(at.addr) else {
-                continue;
-            };
-            debug_assert_eq!(anchor.addr, value as u32);
-            if !executed.contains(&anchor)
-                || direct.contains(&anchor)
-                || (anchor.addr >= 0x4000 && direct_any_bank.contains(&anchor.addr))
-                || !tables.insert((at, layout))
-            {
-                continue;
-            }
-            let window = if at.addr < 0x4000 {
-                0..0x3FFDi64
-            } else {
-                0x4000..0x7FFD
-            };
-            for step in [stride, -stride] {
-                for k in 1..TABLE_MAX as i64 {
-                    let addr = at.addr as i64 + step * k;
-                    if !window.contains(&addr) {
-                        break;
-                    }
-                    let addr = addr as u32;
-                    // A table does not run into code that ran.
-                    if (0..stride as u32).any(|i| {
-                        executed.contains(&Loc {
-                            space: at.space,
-                            addr: addr + i,
-                        })
-                    }) {
-                        break;
-                    }
-                    let Some(loc) = read(addr) else {
-                        break;
-                    };
-                    // Entries of one table stay on the same side of 0x4000.
-                    if (loc.addr >= 0x4000) != (anchor.addr >= 0x4000)
-                        || !d.plausible(loc)
-                        || looks.score(&platform, loc) < CODE_LIKENESS_MIN
-                    {
-                        break;
-                    }
-                    found.insert(loc);
-                }
-            }
-        }
-    }
-    let mut v: Vec<Loc> = found
-        .into_iter()
-        .filter(|l| !executed.contains(l))
-        .collect();
-    v.sort();
-    v
-}
 
 /// Instructions looked at before a dispatch site for the table's address.
 const TABLE_WINDOW: usize = 8;
@@ -839,23 +687,6 @@ mod tests {
             addr: 0x4000
         }));
         assert!(map.unresolved.is_empty(), "{:?}", map.unresolved);
-    }
-
-    #[test]
-    fn reads_whole_table_from_one_entry_seen_in_play() {
-        let (mut rom, header) = rom();
-        // A table of three handlers at $1000, then data; play saw handler 0.
-        let handler: &[u8] = &[0x3E, 0x01, 0xEA, 0x00, 0xC0, 0xC9]; // ld a,1 ; ld [$c000],a ; ret
-        for (i, at) in [0x2000usize, 0x2010, 0x2020].iter().enumerate() {
-            rom[*at..*at + handler.len()].copy_from_slice(handler);
-            rom[0x1000 + 2 * i..0x1002 + 2 * i].copy_from_slice(&(*at as u16).to_le_bytes());
-        }
-        rom[0x1006..0x1008].copy_from_slice(&[0xFF, 0xFF]); // not a code address: the table ends
-        let l = |addr| Loc { space: 0, addr };
-        let executed: HashSet<Loc> = [l(0x2000), l(0x2002), l(0x2005)].into_iter().collect();
-        let words: HashSet<(Loc, u16)> = [(l(0x1000), 0x2000)].into_iter().collect();
-        let found = observed_table_entries(&rom, &header, &executed, &words);
-        assert_eq!(found, vec![l(0x2010), l(0x2020)]);
     }
 
     #[test]

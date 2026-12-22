@@ -141,8 +141,8 @@ Not implemented:
 ## Compiled code
 
 Games run their code from RDRAM, where they copy it from the cart. The
-build boots the game on the interpreter for 600 frames, and replays
-recordings, keeping the 4 KiB pages of RDRAM code ran from; modules keep
+build boots the game on the interpreter for 600 frames, keeping the 4 KiB
+pages of RDRAM code ran from; modules keep
 the pages their interpreter ran, and report them with their misses. The
 build finds the code in each page and compiles it, one version per set of
 bytes, so overlays get a version each. Before a page's code runs, the
@@ -175,13 +175,12 @@ which can halt the RSP or load new microcode.
 
 Where play ran code in a page booting leaves as it was, the build saves
 where it started as a learned label, so later builds find it without the
-recording. Code booting does not leave in RDRAM, such as overlays loaded
-later, comes back only from a replay or a kept page: once the pages
-modules kept hold all of a recording's, the build says it can be deleted.
+misses. Code booting does not leave in RDRAM, such as overlays loaded
+later, comes back only from a page a module kept.
 
 Not compiled, so run on the interpreter:
 
-- Code no boot, recording or kept page saw, at any address.
+- Code no boot or kept page saw, at any address.
 - Code a jump reaches from another page through a register, until play
   shows it.
 - Code run through TLB-mapped addresses, or from the cart.

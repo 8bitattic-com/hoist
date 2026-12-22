@@ -1,8 +1,8 @@
 //! Region functions: how every console's compiled code is laid out.
 //!
 //! The generator writes a directory of Rust files that `hoist-module`
-//! compiles in. Each file holds the code of one space (a ROM bank, or code
-//! copied to RAM) as region functions: a run of consecutive instructions
+//! compiles in. Each file holds the code of one space (a ROM bank, or a
+//! version of a page of RAM) as region functions: a run of consecutive instructions
 //! compiled as `loop { match pc { ... } }`, of the shape
 //! `fn(&mut Ctx, &mut [u32; N], pc) -> pc` ([`Space::reg_slots`]), or
 //! `[u64; N]` for a CPU with registers wider than 32 bits. Jumps inside a
@@ -13,15 +13,12 @@
 //! - Straight-line code falls through from one instruction to the next
 //!   instead of going back to the `match`. Each instruction keeps its own
 //!   entry point, because the cycle budget can run out anywhere.
-//! - Code copied to RAM is compiled from the bytes seen at build time and
-//!   checked against them on entry.
 //!
 //! What differs between CPUs (how cycles are counted, which instructions
 //! must return to the dispatcher for interrupts) comes from a [`Space`].
 
 use crate::{Target, emit_ops};
-use hoist_discovery::play::RamRoutine;
-use hoist_ir::{Exit, Inst, Op, RegInfo};
+use hoist_ir::{Exit, Inst, RegInfo};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
@@ -102,10 +99,6 @@ pub trait Space {
     fn shadow_commit(&self) -> String {
         String::new()
     }
-    /// Offsets of a RAM routine's bytes checked on entry. By default all of them.
-    fn guarded(&self, routine: &RamRoutine, _items: &[Inst]) -> Vec<usize> {
-        (0..routine.bytes.len()).collect()
-    }
 }
 
 /// The element type of the register array: `u64` when any register is
@@ -127,27 +120,14 @@ enum Tail {
     Fall,
 }
 
-/// Whether the ops write memory.
-fn stores(ops: &[Op]) -> bool {
-    ops.iter().any(|op| match op {
-        Op::Store { .. } => true,
-        Op::If { ops, .. } => stores(ops),
-        _ => false,
-    })
-}
-
 struct Emitter<'a, S: Space> {
     space: &'a S,
-    /// The routine when compiling code copied to RAM.
-    ram: Option<&'a RamRoutine>,
     out: &'a mut String,
 }
 
 impl<S: Space> Emitter<'_, S> {
     fn can_fall(&self, inst: &Inst) -> bool {
-        matches!(inst.exit, Exit::Next)
-            && self.space.may_fall(inst)
-            && !(self.ram.is_some() && stores(&inst.ops))
+        matches!(inst.exit, Exit::Next) && self.space.may_fall(inst)
     }
 
     /// The `match` arm for one instruction.
@@ -230,12 +210,6 @@ impl<S: Space> Emitter<'_, S> {
             out.push_str(&code);
             return;
         }
-        if self.ram.is_some() && stores(&inst.ops) {
-            // Code in RAM is checked against its bytes on entry only. A store may
-            // have changed them, so go back through the dispatcher to check again.
-            out.push_str("                break 'run pc;\n");
-            return;
-        }
         let _ = writeln!(
             out,
             "                if {cyc} >= cx.budget {{ break 'run pc; }}"
@@ -290,16 +264,6 @@ impl<S: Space> Emitter<'_, S> {
             reg_array(self.space.registers()),
             self.space.reg_slots()
         );
-        if let Some(g) = self.ram {
-            // RAM code is compiled from the bytes seen at build time; refuse to run anything else.
-            let checks: Vec<String> = self
-                .space
-                .guarded(g, items)
-                .into_iter()
-                .map(|i| format!("cx.peek({:#x}) != {:#x}", g.addr as usize + i, g.bytes[i]))
-                .collect();
-            let _ = writeln!(self.out, "    if {} {{ return pc; }}", checks.join(" || "));
-        }
         let here: BTreeSet<u32> = items
             .iter()
             .map(|i| i.addr)
@@ -322,7 +286,7 @@ impl<S: Space> Emitter<'_, S> {
             while j < items.len()
                 && self.can_fall(&items[j - 1])
                 && items[j].addr == items[j - 1].next_addr() & self.space.pc_mask()
-                && (self.ram.is_some() || self.space.same_region(items[j - 1].addr, items[j].addr))
+                && self.space.same_region(items[j - 1].addr, items[j].addr)
             {
                 j += 1;
             }
@@ -360,7 +324,6 @@ fn emit_space<S: Space>(space: &S, items: &[Inst]) -> (String, usize) {
     }
     let mut e = Emitter {
         space,
-        ram: None,
         out: &mut out,
     };
     for (i, chunk) in chunks.iter().enumerate() {
@@ -382,45 +345,13 @@ fn emit_space<S: Space>(space: &S, items: &[Inst]) -> (String, usize) {
     (out, ranges.len())
 }
 
-/// The file of RAM routines: one region each, guarded by its bytes.
-fn emit_ram<S: Space>(space: &S, routines: &[(RamRoutine, Vec<Inst>)]) -> (String, usize) {
-    let mut text = String::from("use super::*;\n\n");
-    let mut arms = String::new();
-    let none = BTreeSet::new();
-    for (i, (r, items)) in routines.iter().enumerate() {
-        let name = format!("ram{i}");
-        Emitter {
-            space,
-            ram: Some(r),
-            out: &mut text,
-        }
-        .region(&name, items, &none);
-        let _ = writeln!(
-            arms,
-            "        {:#x}..={:#x} => {name}(cx, r, pc),",
-            r.addr,
-            r.addr as usize + r.bytes.len() - 1
-        );
-    }
-    let _ = write!(
-        text,
-        "pub fn run(cx: &mut Ctx, r: &mut [{}; {}], pc: u32) -> u32 {{\n    match pc & {:#x} {{\n{arms}        _ => pc,\n    }}\n}}\n",
-        reg_array(space.registers()),
-        space.reg_slots(),
-        space.pc_mask()
-    );
-    (text, routines.len())
-}
-
-/// Write one file per space (named by `file`) and `ram.rs` into `dir`,
-/// with the [`Space`] each is compiled for. Returns the spaces written.
+/// Write one file per space (named by `file`) into `dir`, with the
+/// [`Space`] each is compiled for. Returns the spaces written.
 pub fn write_program<S: Space>(
     dir: &Path,
     spaces: BTreeMap<u16, Vec<Inst>>,
-    ram: &[(RamRoutine, Vec<Inst>)],
     file: impl Fn(u16) -> String,
     space: impl Fn(u16) -> S,
-    ram_space: S,
     stats: &mut Generated,
 ) -> io::Result<Vec<u16>> {
     let banks: Vec<u16> = spaces.keys().copied().collect();
@@ -432,11 +363,6 @@ pub fn write_program<S: Space>(
         std::fs::write(dir.join(file(id)), text)?;
     }
     stats.banks = banks.len();
-    let (text, regions) = emit_ram(&ram_space, ram);
-    stats.instructions += ram.iter().map(|(_, items)| items.len()).sum::<usize>();
-    stats.regions += regions;
-    stats.lines += text.lines().count();
-    std::fs::write(dir.join("ram.rs"), text)?;
     Ok(banks)
 }
 

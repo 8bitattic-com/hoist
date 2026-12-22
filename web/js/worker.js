@@ -36,10 +36,6 @@ function hoistWorker() {
     return game.misses();
   };
 
-  const loadSaves = (saves) => {
-    for (const [slot, data] of saves) game.loadSave(slot, data);
-  };
-
   // After running (part of) the current frame: asks for the disc sectors
   // it waits for, or sends what the frame made.
   const ran = (done) => {
@@ -59,7 +55,6 @@ function hoistWorker() {
     // Only frames run on its own play sound.
     if (req.auto) {
       out.auto = true;
-      out.input = req.input;
       const samples = game.audioView();
       if (samples) ring.write(samples);
       sounding = samples?.length > 0;
@@ -79,14 +74,10 @@ function hoistWorker() {
       case "init":
         ring = new AudioRing(msg.audio);
         input = new SharedInput(msg.input);
-        loadSaves(msg.saves);
+        for (const [slot, data] of msg.saves) game.loadSave(slot, data);
         game.setThreads(msg.threads);
         game.init();
-        postMessage({ type: "ready", saves: slots.map((slot) => [slot, game.save(slot)]), disc: game.mediaDisc() });
-        break;
-      case "reset":
-        loadSaves(msg.saves);
-        game.reset();
+        postMessage({ type: "ready", disc: game.mediaDisc() });
         break;
       case "frame":
         current = msg;
@@ -141,7 +132,7 @@ function hoistWorker() {
     auto.due = Math.max(auto.due, now - 3 * auto.frameMs) + auto.frameMs;
     const frameInput = { ...input.read(), media: auto.media };
     auto.media = undefined;
-    current = { tag: auto.tag++, auto: true, input: frameInput };
+    current = { tag: auto.tag++, auto: true };
     try {
       ran(game.runFrame(frameInput));
     } catch (err) {

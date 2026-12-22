@@ -1,6 +1,6 @@
 [package]
 name = "hoist-core"
-description = "What game modules, console runtimes and builds share: the GameCore and Runtime interfaces, code locations, and the recording and misses files."
+description = "What game modules, console runtimes and builds share: the GameCore and Runtime interfaces, code locations, and the misses files."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

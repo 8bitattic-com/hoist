@@ -6,8 +6,8 @@
 //! supplies.
 
 use crate::{codegen, disc, discovery, trace};
-use hoist_core::files::{CodePage, Recording};
-use hoist_discovery::play::{Play, RamImage, RamRoutine, Trace};
+use hoist_core::files::CodePage;
+use hoist_discovery::play::{Play, RamImage};
 use hoist_discovery::{CodeMap, Loc, Platform, RAM_SPACE};
 use hoist_ir::Inst;
 use hoist_ps1::disc::{BootPack, DiscInfo, image_start};
@@ -149,7 +149,7 @@ fn code_at(image: &RamImage, addr: u32) -> Option<&[u8]> {
 }
 
 /// Whether booting puts the code `image` ran at `addr` in RAM, so a build
-/// finds it without replaying.
+/// finds it without the pages.
 fn booted(b: &Boot, image: &RamImage, addr: u32) -> bool {
     let code = code_at(image, addr);
     b.images.iter().any(|i| code_at(i, addr) == code)
@@ -383,11 +383,6 @@ impl Console for Ps1Console {
         BootPack::read(rom).ok().map(|(pack, _)| pack.write(&[]))
     }
 
-    fn record(&self, rom: &[u8], recording: &Recording) -> Result<Trace, String> {
-        parts(rom)?;
-        trace::record(rom, recording)
-    }
-
     fn discover(
         &self,
         rom: &[u8],
@@ -428,29 +423,6 @@ impl Console for Ps1Console {
         page_images(pages)
     }
 
-    fn replay_only(&self, rom: &[u8], trace: &Trace, pages: &[RamImage]) -> usize {
-        let Ok(b) = boot(rom) else {
-            return trace.executed.len();
-        };
-        // Pages are RAM only where they were kept: zeros elsewhere.
-        let paged = |image: &RamImage, a: u32| {
-            let code = code_at(image, a);
-            code.is_some_and(|c| c != [0; 8]) && pages.iter().any(|p| code_at(p, a) == code)
-        };
-        let only: HashSet<u32> = trace
-            .images
-            .iter()
-            .flat_map(|image| {
-                image
-                    .ran
-                    .iter()
-                    .copied()
-                    .filter(|&a| !booted(&b, image, a) && !paged(image, a))
-            })
-            .collect();
-        only.len()
-    }
-
     fn lifter<'a>(&self, rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> Inst + 'a>, String> {
         let (pack, _) = parts(rom)?;
         let bios = pack.bios;
@@ -458,11 +430,6 @@ impl Console for Ps1Console {
             let at = |a: u32| bios.get((a & 0x7_FFFF) as usize).copied().unwrap_or(0);
             hoist_ps1::cpu::lift(loc.addr, &mut |a| at(a))
         }))
-    }
-
-    fn lift_ram(&self, _routine: &RamRoutine) -> Vec<Inst> {
-        // RAM code comes from snapshots ([`Plan::images`]), not routines.
-        Vec::new()
     }
 
     fn generate(&self, rom: &[u8], plan: &Plan, dir: &Path) -> Result<Generated, String> {

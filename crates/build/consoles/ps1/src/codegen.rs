@@ -289,7 +289,6 @@ pub fn generate(
     regions::write_program(
         &dir,
         spaces,
-        &[],
         |k| {
             if k == 0 {
                 "bios.rs".into()
@@ -298,7 +297,6 @@ pub fn generate(
             }
         },
         |_| Code,
-        Code,
         &mut g,
     )
     .map_err(io)?;

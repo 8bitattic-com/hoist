@@ -215,8 +215,7 @@ pub trait GameCore {
     /// sorted ([`crate::loc::sorted`]); empty if all of it ran compiled.
     fn misses(&self) -> Vec<Loc>;
     /// The pages of RAM the misses there ran from, as they were then, so a
-    /// build can compile them without replaying play; `None` for consoles
-    /// that do not keep them.
+    /// build can compile them; `None` for consoles that do not keep them.
     fn miss_pages(&self) -> Option<&[crate::files::CodePage]> {
         None
     }

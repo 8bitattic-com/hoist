@@ -10,7 +10,6 @@
 use crate::apu::Apu;
 use crate::cart::{CartError, Cartridge};
 use crate::ppu::Ppu;
-use hoist_core::loc::RomReads;
 use hoist_core::{Loc, RAM_SPACE};
 use hoist_interp::{Bus, Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa};
@@ -33,8 +32,6 @@ pub struct Machine {
     strobe: bool,
     /// CPU cycles since power-on, including the instruction being run.
     pub cycles: u64,
-    /// When set, ROM bytes read as data, for discovery (see the Game Boy's).
-    pub rom_reads: Option<RomReads>,
 }
 
 impl Machine {
@@ -51,7 +48,6 @@ impl Machine {
             shift: [0; 2],
             strobe: false,
             cycles: 0,
-            rom_reads: None,
         }
     }
 
@@ -178,19 +174,6 @@ impl Machine {
         }
         self.cycles += stall;
     }
-
-    fn note_rom_read(&mut self, addr: u16, v: u8) {
-        let space = self.cart.code_bank(addr).unwrap_or(0);
-        if let Some(r) = &mut self.rom_reads {
-            r.note(
-                Loc {
-                    space,
-                    addr: addr as u32,
-                },
-                v,
-            );
-        }
-    }
 }
 
 impl Bus for Machine {
@@ -211,13 +194,7 @@ impl Bus for Machine {
             }
             // Open bus: the high byte of the address is what the bus last held.
             0x4000..=0x401F => (addr >> 8) as u8,
-            _ => {
-                let v = self.cart.cpu_read(addr).unwrap_or((addr >> 8) as u8);
-                if addr >= 0x8000 && self.rom_reads.is_some() {
-                    self.note_rom_read(addr, v);
-                }
-                v
-            }
+            _ => self.cart.cpu_read(addr).unwrap_or((addr >> 8) as u8),
         }
     }
 

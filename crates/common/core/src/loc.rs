@@ -35,27 +35,6 @@ impl fmt::Display for Loc {
     }
 }
 
-/// 16-bit values a game read from ROM as data, as `(where, value)`: pairs
-/// of consecutive bytes read in a row. Builds look for jump tables in them.
-#[derive(Default)]
-pub struct RomReads {
-    last: Option<(Loc, u8)>,
-    pub pairs: HashSet<(Loc, u16)>,
-}
-
-impl RomReads {
-    /// The game read `v` at `at`.
-    pub fn note(&mut self, at: Loc, v: u8) {
-        if let Some((prev, lo)) = self.last
-            && prev.space == at.space
-            && prev.addr + 1 == at.addr
-        {
-            self.pairs.insert((prev, u16::from_le_bytes([lo, v])));
-        }
-        self.last = Some((at, v));
-    }
-}
-
 /// A runtime's trace of instructions run, sorted, as [`crate::GameCore::misses`]
 /// returns it.
 pub fn sorted(trace: Option<&HashSet<Loc>>) -> Vec<Loc> {
@@ -83,15 +62,5 @@ mod tests {
         };
         assert_eq!(banked.to_string(), "03:0198d0");
         assert_eq!(Loc::parse("03:0198d0"), Some(banked));
-    }
-
-    #[test]
-    fn pairs_consecutive_reads() {
-        let mut r = RomReads::default();
-        let at = |addr| Loc { space: 3, addr };
-        r.note(at(0x4000), 0x34);
-        r.note(at(0x4001), 0x12);
-        r.note(at(0x5000), 0xFF);
-        assert_eq!(r.pairs, HashSet::from([(at(0x4000), 0x1234)]));
     }
 }

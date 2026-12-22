@@ -484,16 +484,7 @@ pub fn generate(
         let insts = v.insts.values().filter(|i| !idle.contains(&i.addr));
         spaces.insert(i as u16, insts.cloned().collect());
     }
-    regions::write_program(
-        &dir,
-        spaces,
-        &[],
-        |k| format!("v{k}.rs"),
-        |_| Code,
-        Code,
-        &mut g,
-    )
-    .map_err(io)?;
+    regions::write_program(&dir, spaces, |k| format!("v{k}.rs"), |_| Code, &mut g).map_err(io)?;
     let mut spaces: BTreeMap<u16, Vec<Inst>> = BTreeMap::new();
     for (i, v) in microcode.iter().enumerate() {
         // Illegal instructions stop the RSP as the interpreter leaves it.
@@ -503,31 +494,14 @@ pub fn generate(
             .filter(|i| !matches!(i.exit, Exit::Illegal));
         spaces.insert(i as u16, insts.cloned().collect());
     }
-    regions::write_program(
-        &dir,
-        spaces,
-        &[],
-        |k| format!("m{k}.rs"),
-        |_| Microcode,
-        Microcode,
-        &mut g,
-    )
-    .map_err(io)?;
+    regions::write_program(&dir, spaces, |k| format!("m{k}.rs"), |_| Microcode, &mut g)
+        .map_err(io)?;
     let spaces: BTreeMap<u16, Vec<Inst>> = blocks
         .iter()
         .enumerate()
         .map(|(i, b)| (i as u16, b.insts.clone()))
         .collect();
-    regions::write_program(
-        &dir,
-        spaces,
-        &[],
-        |k| format!("b{k}.rs"),
-        |_| Code,
-        Code,
-        &mut g,
-    )
-    .map_err(io)?;
+    regions::write_program(&dir, spaces, |k| format!("b{k}.rs"), |_| Code, &mut g).map_err(io)?;
     g.banks = pages.len() + microcode.len() + blocks.len();
     std::fs::write(
         dir.join("root.rs"),

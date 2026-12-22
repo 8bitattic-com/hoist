@@ -10,7 +10,7 @@
 
 use hoist_discovery::RAM_SPACE;
 use hoist_discovery::eval::{self, Consts};
-use hoist_discovery::play::{CODE_LIKENESS_MIN, CodeLikeness, Play};
+use hoist_discovery::play::Play;
 use hoist_discovery::{CodeMap, Discovery, Loc, Origin, Platform, State};
 use hoist_ir::{Inst, Isa};
 use hoist_isa_6502::{Mos6502, REGISTERS};
@@ -306,94 +306,3 @@ fn inline_table_entries(
 }
 
 const TABLE_MAX: i64 = 256;
-
-/// Jump-table entries found from tables seen in use during play.
-///
-/// When the game reads a 16-bit value from PRG and code later runs at that
-/// address (or the next one, for tables used with the `rts` trick), the
-/// value most likely came from a table of code addresses. The table is real,
-/// so its neighbours are read too, in both directions, while each is a
-/// plausible code address. Addresses the code that ran reaches directly
-/// (falling through, returning, constant jumps) don't count as evidence.
-pub fn observed_table_entries(cart: &Cartridge, play: &Play) -> Vec<Loc> {
-    if play.rom_words.is_empty() {
-        return Vec::new();
-    }
-    let platform = NesPlatform::new(cart);
-    let d = Discovery::new(&platform);
-    let mut direct: HashSet<u32> = HashSet::new();
-    for &loc in &play.executed {
-        let Some(inst) = platform.lift(loc) else {
-            continue;
-        };
-        if inst.exit.falls_through() {
-            direct.insert(inst.next_addr());
-        }
-        if let hoist_ir::Exit::Jump { target, kind } | hoist_ir::Exit::Branch { target, kind, .. } =
-            &inst.exit
-        {
-            if let hoist_ir::JumpKind::Call { ret } = kind {
-                direct.insert(*ret);
-            }
-            for op in &inst.ops {
-                if let hoist_ir::Op::Const { dst, value } = op
-                    && dst == target
-                {
-                    direct.insert(*value);
-                }
-            }
-        }
-    }
-    let looks = CodeLikeness::learn(&platform, &play.executed);
-    let mut found: HashSet<Loc> = HashSet::new();
-    let mut tables: HashSet<(Loc, u32)> = HashSet::new();
-    for &(at, _) in &play.rom_words {
-        // `plus` is 0 for plain addresses, 1 for `rts`-trick tables.
-        for plus in [0u32, 1] {
-            let read = |addr: u32| -> Option<Loc> {
-                let lo = platform.byte(at.space, addr)?;
-                let hi = platform.byte(at.space, addr + 1)?;
-                let t = (u16::from_le_bytes([lo, hi]) as u32 + plus) & 0xFFFF;
-                platform.locate(at, t, &platform.seed_state(at))
-            };
-            let Some(anchor) = read(at.addr) else {
-                continue;
-            };
-            if !play.executed.contains(&anchor)
-                || direct.contains(&anchor.addr)
-                || !tables.insert((at, plus))
-            {
-                continue;
-            }
-            let window = at.addr as i64 & !0x1FFF;
-            for step in [2i64, -2] {
-                for k in 1..TABLE_MAX {
-                    let addr = at.addr as i64 + step * k;
-                    if addr < window || addr + 1 >= window + 0x2000 {
-                        break;
-                    }
-                    let addr = addr as u32;
-                    // A table does not run into code that ran.
-                    if (0..2).any(|i| {
-                        play.executed.contains(&Loc {
-                            space: at.space,
-                            addr: addr + i,
-                        })
-                    }) {
-                        break;
-                    }
-                    let Some(loc) = read(addr) else {
-                        break;
-                    };
-                    if !d.plausible(loc) || looks.score(&platform, loc) < CODE_LIKENESS_MIN {
-                        break;
-                    }
-                    found.insert(loc);
-                }
-            }
-        }
-    }
-    let mut v: Vec<Loc> = found.into_iter().collect();
-    v.sort();
-    v
-}

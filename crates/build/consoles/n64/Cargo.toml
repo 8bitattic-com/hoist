@@ -1,6 +1,6 @@
 [package]
 name = "hoist-n64-build"
-description = "Nintendo 64: the console's part of the build (reading ROMs, replaying recordings, code generation)."
+description = "Nintendo 64: the console's part of the build (reading ROMs, booting, discovery, code generation)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

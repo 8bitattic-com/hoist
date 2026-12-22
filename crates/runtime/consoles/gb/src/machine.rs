@@ -6,8 +6,6 @@ use crate::cpu::{Cpu, CpuError, GbBus};
 use crate::header::{CgbSupport, Header, HeaderError};
 use crate::mbc::Cartridge;
 use crate::ppu::{FRAME_CYCLES, Ppu};
-use hoist_core::Loc;
-use hoist_core::loc::RomReads;
 use hoist_interp::Bus;
 use hoist_isa_sm83 as sm83;
 
@@ -69,9 +67,6 @@ pub struct Machine {
     hdma_dst: u16,
     hdma_remaining: u8,
     hdma_active: bool,
-    /// When set, 16-bit values the game reads from ROM as data. A build's
-    /// replay of a recording uses them to find jump tables.
-    pub rom_reads: Option<RomReads>,
 }
 
 impl Machine {
@@ -103,20 +98,6 @@ impl Machine {
             hdma_dst: 0,
             hdma_remaining: 0,
             hdma_active: false,
-            rom_reads: None,
-        }
-    }
-
-    fn note_rom_read(&mut self, addr: u16, v: u8) {
-        let space = self.code_bank(addr).unwrap_or(0);
-        if let Some(r) = &mut self.rom_reads {
-            r.note(
-                Loc {
-                    space,
-                    addr: addr as u32,
-                },
-                v,
-            );
         }
     }
 
@@ -352,11 +333,7 @@ impl Machine {
 
 impl Bus for Machine {
     fn read8(&mut self, addr: u32) -> u8 {
-        let v = self.peek(addr as u16);
-        if self.rom_reads.is_some() && addr < 0x8000 {
-            self.note_rom_read(addr as u16, v);
-        }
-        v
+        self.peek(addr as u16)
     }
 
     fn write8(&mut self, addr: u32, v: u8) {

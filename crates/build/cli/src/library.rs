@@ -175,8 +175,7 @@ fn without_moved_article(title: &str) -> String {
 /// Add a ROM to the library, or refresh `existing`, its entry: its header
 /// notes and which ROM it is. A new entry is named from `title` (the
 /// caller passes the file name), or else the cartridge title; an existing
-/// entry keeps its id and title, which misses files and recordings are
-/// checked against.
+/// entry keeps its id and title, which misses files are checked against.
 pub fn add(
     rom: &Rom,
     console: &dyn Console,

@@ -5,8 +5,8 @@
 //! - `root.rs`: memory helpers and `run`, the entry the dispatcher
 //!   ([`hoist_nes::rec`]) calls. `run` picks the bank file from the PRG bank
 //!   mapped at the address.
-//! - `bNNN.rs`, one per 8 KiB PRG bank, and `ram.rs` for code that runs
-//!   from RAM.
+//! - `bNNN.rs`, one per 8 KiB PRG bank. Code in RAM runs on the
+//!   interpreter.
 //!
 //! Code is compiled for the bank it was found in, so its reads from its own
 //! window (and from windows the board never switches) with a constant
@@ -18,7 +18,6 @@ use hoist_codegen::regions::{self, Generated, Space};
 use hoist_codegen::{Target, Val, reg_name};
 use hoist_discovery::CodeMap;
 use hoist_discovery::RAM_SPACE;
-use hoist_discovery::play::RamRoutine;
 use hoist_ir::{Exit, Inst, JumpKind, Op, RegInfo, Size};
 use hoist_isa_6502 as cpu;
 use hoist_nes::cart::Cartridge;
@@ -26,16 +25,13 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-/// Code compiled for one PRG bank (or RAM).
+/// Code compiled for one PRG bank.
 struct Bank {
     bank: u16,
-    /// RAM code, which folds no ROM reads of its own.
-    ram: bool,
 }
 
 struct NesTarget {
-    /// The bank and window (0-3 for $8000-$E000) the code was compiled for;
-    /// window 4 for RAM code, which folds nothing of its own.
+    /// The bank and window (0-3 for $8000-$E000) the code was compiled for.
     bank: usize,
     window: usize,
 }
@@ -79,11 +75,7 @@ impl Space for Bank {
     fn target(&self, inst: &Inst) -> NesTarget {
         NesTarget {
             bank: self.bank as usize,
-            window: if self.ram {
-                4
-            } else {
-                (inst.addr as usize - 0x8000) >> 13
-            },
+            window: (inst.addr as usize - 0x8000) >> 13,
         }
     }
     fn registers(&self) -> &'static [RegInfo] {
@@ -131,22 +123,6 @@ impl Space for Bank {
     fn may_fall(&self, inst: &Inst) -> bool {
         !delays_irq_mask(inst) && !restores_flags(inst)
     }
-    fn guarded(&self, g: &RamRoutine, items: &[Inst]) -> Vec<usize> {
-        // Data operands are read as the code runs, so only opcodes and jump
-        // targets are checked.
-        let mut at = Vec::new();
-        for inst in items {
-            let start = (inst.addr - g.addr as u32) as usize;
-            let fixed = cpu::fixed_len(g.bytes[start]) as usize;
-            at.extend(start..(start + fixed).min(g.bytes.len()));
-        }
-        at
-    }
-}
-
-/// Decode a routine copied to RAM.
-pub fn lift_ram(r: &RamRoutine) -> Vec<Inst> {
-    r.lift(0x02, |a, fetch| cpu::lift_live(a, fetch))
 }
 
 fn root_rs(prg_offset: usize, fixed: [Option<u16>; 4], banks: &[u16], dir: &Path) -> String {
@@ -190,25 +166,18 @@ fn rd<const B: usize, const W: usize>(cx: &mut Ctx, a: u32) -> u32 {
         let path = regions::source_path(dir, &format!("b{b:03x}.rs"));
         let _ = writeln!(s, "#[path = \"{path}\"]\nmod b{b:03x};");
     }
-    let path = regions::source_path(dir, "ram.rs");
-    let _ = writeln!(s, "#[path = \"{path}\"]\nmod ram;\n");
     s.push_str(
-        "pub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {\n    let a = pc & 0xFFFF;\n    if a >= 0x8000 {\n        return match cx.bank(a as u16) {\n",
+        "\npub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {\n    let a = pc & 0xFFFF;\n    if a >= 0x8000 {\n        return match cx.bank(a as u16) {\n",
     );
     for b in banks {
         let _ = writeln!(s, "            {b} => b{b:03x}::run(cx, r, pc),");
     }
-    s.push_str("            _ => pc,\n        };\n    }\n    ram::run(cx, r, pc)\n}\n");
+    s.push_str("            _ => pc,\n        };\n    }\n    pc\n}\n");
     s
 }
 
-/// Write the program for `map` (plus RAM routines) into `dir`.
-pub fn generate(
-    rom: &[u8],
-    map: &CodeMap,
-    ram: &[RamRoutine],
-    dir: &Path,
-) -> Result<Generated, String> {
+/// Write the program for `map` into `dir`.
+pub fn generate(rom: &[u8], map: &CodeMap, dir: &Path) -> Result<Generated, String> {
     let cart = Cartridge::new(rom).map_err(|e| e.to_string())?;
     let io = |e: std::io::Error| format!("{}: {e}", dir.display());
     std::fs::create_dir_all(dir).map_err(io)?;
@@ -223,15 +192,12 @@ pub fn generate(
             .or_default()
             .push(discovery::lift_prg(&cart, *loc));
     }
-    let ram: Vec<(RamRoutine, Vec<Inst>)> = ram.iter().map(|r| (r.clone(), lift_ram(r))).collect();
     let mut g = Generated::default();
     let banks = regions::write_program(
         &dir,
         by_bank,
-        &ram,
         |b| format!("b{b:03x}.rs"),
-        |bank| Bank { bank, ram: false },
-        Bank { bank: 0, ram: true },
+        |bank| Bank { bank },
         &mut g,
     )
     .map_err(io)?;

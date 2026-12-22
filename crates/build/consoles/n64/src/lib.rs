@@ -6,9 +6,8 @@
 //!
 //! Games run their code from RDRAM, where they copy it from the cart, and
 //! the RSP's microcode from IMEM. The build boots the game on the
-//! interpreter, and replays recordings, keeping the pages of RDRAM code ran
-//! from and the copies of IMEM ([`trace`]); modules keep the pages their
-//! interpreter ran too. It finds the code in each page ([`discovery`]) and
+//! interpreter, keeping the pages of RDRAM code ran from and the copies of
+//! IMEM ([`trace`]); modules keep the pages their interpreter ran too. It finds the code in each page ([`discovery`]) and
 //! compiles it, guarded by the words it came from ([`codegen`]); code that
 //! may be loaded elsewhere is compiled to run wherever it is ([`moved`]).
 
@@ -17,8 +16,8 @@ pub mod discovery;
 pub mod moved;
 pub mod trace;
 
-use hoist_core::files::{CodePage, Recording};
-use hoist_discovery::play::{Play, RamImage, RamRoutine, Trace};
+use hoist_core::files::CodePage;
+use hoist_discovery::play::{Play, RamImage};
 use hoist_discovery::{CodeMap, Loc, Platform, RAM_SPACE};
 use hoist_ir::{Inst, Isa};
 use hoist_isa_vr4300::Vr4300;
@@ -41,7 +40,7 @@ struct Boot {
 
 impl Boot {
     /// The copies booting kept that hold the code `image` ran at `addr`
-    /// (it and its delay slot), so a build finds it without replaying.
+    /// (it and its delay slot), so a build finds it without the pages.
     fn holding<'a>(&'a self, image: &'a RamImage, addr: u32) -> impl Iterator<Item = usize> + 'a {
         let code = code_at(image, addr);
         self.pages
@@ -57,16 +56,6 @@ impl Boot {
 fn code_at(image: &RamImage, addr: u32) -> Option<&[u8]> {
     let off = addr.wrapping_sub(image.base) as usize;
     image.bytes.get(off..off + 8)
-}
-
-/// Whether `addr` in `image` holds code only a replay brings back: not
-/// what booting leaves there, nor in a page modules kept.
-fn replay_only(b: &Boot, image: &RamImage, addr: u32, pages: &[RamImage]) -> bool {
-    let code = code_at(image, addr);
-    b.holding(image, addr).next().is_none()
-        && !pages
-            .iter()
-            .any(|p| p.base == image.base && code_at(p, addr) == code)
 }
 
 /// Rounds of finding what play ran beyond the labels.
@@ -260,10 +249,6 @@ impl Console for N64Console {
         Some(rom.to_vec())
     }
 
-    fn record(&self, rom: &[u8], recording: &Recording) -> Result<Trace, String> {
-        trace::record(rom, recording)
-    }
-
     fn discover(
         &self,
         rom: &[u8],
@@ -290,24 +275,6 @@ impl Console for N64Console {
         pages.iter().map(trace::page_image).collect()
     }
 
-    fn replay_only(&self, rom: &[u8], trace: &Trace, pages: &[RamImage]) -> usize {
-        let Ok(b) = boot(rom) else {
-            return trace.executed.len();
-        };
-        let only: std::collections::HashSet<u32> = trace
-            .images
-            .iter()
-            .flat_map(|image| {
-                image
-                    .ran
-                    .iter()
-                    .copied()
-                    .filter(|&a| replay_only(&b, image, a, pages))
-            })
-            .collect();
-        only.len()
-    }
-
     /// Code in the cart (space 0), read at its address there.
     fn lifter<'a>(&self, rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> Inst + 'a>, String> {
         Ok(Box::new(move |loc: Loc| {
@@ -317,21 +284,6 @@ impl Console for N64Console {
                 rom.get(off as usize).copied().unwrap_or(0)
             })
         }))
-    }
-
-    fn lift_ram(&self, routine: &RamRoutine) -> Vec<Inst> {
-        let base = routine.addr as u32;
-        let fetch = |a: u32| {
-            routine
-                .bytes
-                .get(a.wrapping_sub(base) as usize)
-                .copied()
-                .unwrap_or(0)
-        };
-        (0..routine.bytes.len() as u32)
-            .step_by(4)
-            .map(|o| Vr4300.lift(base + o, &mut |a| fetch(a)))
-            .collect()
     }
 
     fn generate(&self, rom: &[u8], plan: &Plan, dir: &Path) -> Result<Generated, String> {

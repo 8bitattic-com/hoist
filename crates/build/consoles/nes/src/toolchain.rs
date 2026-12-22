@@ -1,9 +1,7 @@
 //! The NES's part of the build: [`hoist_toolchain::Console`].
 
-use crate::{codegen, discovery, trace};
-use hoist_core::files::Recording;
-use hoist_discovery::play::RamRoutine;
-use hoist_discovery::play::{Play, Trace};
+use crate::{codegen, discovery};
+use hoist_discovery::play::Play;
 use hoist_discovery::{CodeMap, Loc};
 use hoist_ir::Inst;
 use hoist_nes::cart::{Cartridge, Header};
@@ -47,10 +45,6 @@ impl Console for NesConsole {
         "hoist_nes::NesRuntime"
     }
 
-    fn record(&self, rom: &[u8], recording: &Recording) -> Result<Trace, String> {
-        trace::record(rom, recording)
-    }
-
     fn discover(
         &self,
         rom: &[u8],
@@ -61,26 +55,13 @@ impl Console for NesConsole {
         discovery::discover(rom, symbols, learned, play)
     }
 
-    fn tables_seen(&self, rom: &[u8], symbols: &[Loc], play: &Play) -> Result<Vec<Loc>, String> {
-        // A disassembly's labels already name every routine.
-        if !symbols.is_empty() {
-            return Ok(Vec::new());
-        }
-        let cart = Cartridge::new(rom).map_err(|e| e.to_string())?;
-        Ok(discovery::observed_table_entries(&cart, play))
-    }
-
     fn lifter<'a>(&self, rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> Inst + 'a>, String> {
         let cart = Cartridge::new(rom).map_err(|e| e.to_string())?;
         Ok(Box::new(move |loc| discovery::lift_prg(&cart, loc)))
     }
 
-    fn lift_ram(&self, routine: &RamRoutine) -> Vec<Inst> {
-        codegen::lift_ram(routine)
-    }
-
     fn generate(&self, rom: &[u8], plan: &Plan, dir: &Path) -> Result<Generated, String> {
-        codegen::generate(rom, &plan.map, &plan.ram, dir)
+        codegen::generate(rom, &plan.map, dir)
     }
 }
 

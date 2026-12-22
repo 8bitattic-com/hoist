@@ -1,15 +1,24 @@
 // What the next build should learn from, per game, kept in local storage
-// until it is downloaded into recordings/<console>/<library id>/:
-//
-// - the misses: every instruction a module ran through its interpreter
-//   because the build did not compile it. The build adds them to the
-//   game's labels. Modules that can (the PlayStation's) also give the pages
-//   of RAM that code ran from, so the build compiles it without a replay.
-//   Each download is its own file, kept like a recording: its pages are
-//   the only copy of that code.
-// - a recording of each play session that met something only a replay can
-//   show (an error, or code in RAM that was not compiled and has no page),
-//   from power-on to the problem.
+// until it is downloaded into recordings/<console>/<library id>/: the
+// misses, every instruction a module ran through its interpreter because
+// the build did not compile it. The build adds them to the game's labels.
+// Modules that can (the PlayStation's and the Nintendo 64's) also give the
+// pages of RAM that code ran from, so the build compiles it. Each download
+// is its own file: its pages are the only copy of that code.
+
+// Downloads `doc` as `<name>.json`.
+const downloadJson = (doc, name) => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(doc)], { type: "application/json" }));
+  a.download = `${name}.json`;
+  a.click();
+};
+
+// A file name made from a game's title.
+const slug = (title) => title.replace(/[^\w.-]+/g, "_");
+
+// The time now, for naming files: 20261220T210931.
+const fileStamp = () => new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
 
 const MISSES_FORMAT = "hoist-misses-1";
 // Module misses in RAM have this space (labels format `space:address`).
@@ -32,11 +41,9 @@ class Issues {
     this.notePages(stored?.pages ?? []);
     // When the first miss in the list was noted, which names the file.
     this.stamp = stored?.stamp ?? null;
-    // { name, doc } for each recording file.
-    this.recordings = stored?.recordings ?? [];
   }
 
-  get empty() { return this.misses.size === 0 && this.pages.size === 0 && this.recordings.length === 0; }
+  get empty() { return this.misses.size === 0 && this.pages.size === 0; }
 
   missesName() {
     this.stamp ??= fileStamp();
@@ -60,39 +67,21 @@ class Issues {
     }
   }
 
-  // Keeps (or updates) a session's recording.
-  keep(recording) {
-    const entry = { name: recording.name, doc: recording.doc() };
-    const i = this.recordings.findIndex((r) => r.name === entry.name);
-    if (i < 0) this.recordings.push(entry);
-    else this.recordings[i] = entry;
-  }
-
-  // Every error, with the recording that leads up to it.
-  errors() {
-    return this.recordings.flatMap(({ name, doc }) =>
-      doc.issues.filter((x) => x.kind === "error").map((x) => ({ name, ...x })));
-  }
-
   // Throws if local storage is full.
   persist() {
-    const data = {
-      misses: [...this.misses], pages: this.pageList(), stamp: this.stamp, recordings: this.recordings,
-    };
+    const data = { misses: [...this.misses], pages: this.pageList(), stamp: this.stamp };
     localStorage.setItem(this.key, JSON.stringify(data));
   }
 
   download() {
     const { info } = this;
-    if (this.misses.size || this.pages.size) {
-      const doc = {
-        format: MISSES_FORMAT, console: info.console, title: info.title,
-        locations: [...this.misses].sort(),
-      };
-      if (this.pages.size) doc.pages = this.pageList();
-      downloadJson(doc, this.missesName());
-    }
-    for (const { name, doc } of this.recordings) downloadJson(doc, name);
+    if (this.empty) return;
+    const doc = {
+      format: MISSES_FORMAT, console: info.console, title: info.title,
+      locations: [...this.misses].sort(),
+    };
+    if (this.pages.size) doc.pages = this.pageList();
+    downloadJson(doc, this.missesName());
   }
 
   pageList() {
@@ -103,7 +92,6 @@ class Issues {
     this.misses.clear();
     this.pages.clear();
     this.stamp = null;
-    this.recordings = [];
     localStorage.removeItem(this.key);
   }
 }

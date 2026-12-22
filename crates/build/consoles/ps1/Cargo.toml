@@ -1,6 +1,6 @@
 [package]
 name = "hoist-ps1-build"
-description = "PlayStation: the console's part of the build (reading discs, discovery, replaying recordings, code generation)."
+description = "PlayStation: the console's part of the build (reading discs, booting, discovery, code generation)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

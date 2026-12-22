@@ -1,5 +1,4 @@
-//! Standard base64 (RFC 4648, with padding), for save data in recordings
-//! and code in misses files.
+//! Standard base64 (RFC 4648, with padding), for code in misses files.
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 

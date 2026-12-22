@@ -50,14 +50,6 @@ impl Rom {
         &self.sha1
     }
 
-    /// What identifies the whole image, lowercase hex: the game's SHA-1, and
-    /// one of what is around it (a dump's header, a console's BIOS).
-    pub fn identity(&self) -> String {
-        let mut rest = self.bytes[..self.data.start].to_vec();
-        rest.extend_from_slice(&self.bytes[self.data.end..]);
-        format!("{}{}", self.sha1, hoist_util::sha1::hex_digest(&rest))
-    }
-
     /// Size of the game's own bytes (without a dump's header).
     pub fn data_len(&self) -> usize {
         self.data.len()

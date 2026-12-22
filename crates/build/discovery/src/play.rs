@@ -1,30 +1,15 @@
 //! What play shows about a game's code.
 //!
-//! A build replays the test host's recordings through the interpreter and
-//! records every instruction that ran. That finds code analysis alone cannot
-//! (code reached only through computed jumps, code copied to RAM) and checks
-//! that discovery found everything. This module holds the parts every
-//! console shares: the trace a replay leaves, and how a trace compares
-//! with a [`CodeMap`]. Recordings themselves are `hoist_core::files`.
+//! Modules note every instruction they run through their interpreter (their
+//! misses, `hoist_core::files`), and some keep the pages of RAM it ran from.
+//! That finds code analysis alone cannot (code reached only through computed
+//! jumps, code loaded into RAM) and checks that discovery found everything.
+//! This module holds the parts every console shares: what play showed, and
+//! how it compares with a [`CodeMap`].
 
 use crate::{CodeMap, Loc, Platform, RAM_SPACE};
-use hoist_ir::{Exit, Inst};
+use hoist_ir::Exit;
 use std::collections::HashSet;
-
-/// What a game ran during play.
-pub struct Trace {
-    pub executed: HashSet<Loc>,
-    /// Code run from RAM, with the bytes there at the end of the run.
-    pub ram_code: Vec<RamRoutine>,
-    /// Why the game stopped before the recording ended, if it did (the trace
-    /// covers play up to there).
-    pub stopped: Option<String>,
-    /// 16-bit values read from ROM as data: `(where, value)`.
-    pub rom_words: HashSet<(Loc, u16)>,
-    /// RAM as code ran from it, for consoles that compile code in RAM from
-    /// snapshots rather than from [`RamRoutine`]s.
-    pub images: Vec<RamImage>,
-}
 
 /// RAM as it was while code ran from it: its bytes from `base`, and the
 /// addresses (as the CPU ran them) of the instructions run while it held them,
@@ -36,88 +21,11 @@ pub struct RamImage {
     pub ran: Vec<u32>,
 }
 
-impl Trace {
-    /// Build a trace from what the interpreter recorded: `ran` holds every
-    /// instruction run, `rom_words` the 16-bit values read from ROM. Code
-    /// run in RAM is grouped into routines: a gap of up to `max_inst` bytes
-    /// stays in one routine, which takes `max_inst` bytes past its last
-    /// instruction (the longest an instruction can be), read with `peek`.
-    pub fn collect(
-        ran: HashSet<Loc>,
-        rom_words: HashSet<(Loc, u16)>,
-        max_inst: u16,
-        mut peek: impl FnMut(u16) -> u8,
-    ) -> Trace {
-        let mut ram: Vec<u16> = ran
-            .iter()
-            .filter(|l| l.space == RAM_SPACE)
-            .map(|l| l.addr as u16)
-            .collect();
-        ram.sort_unstable();
-        let mut ram_code = Vec::new();
-        let mut i = 0;
-        while i < ram.len() {
-            let start = ram[i];
-            let mut end = start;
-            while i < ram.len() && ram[i] <= end.saturating_add(max_inst) {
-                end = ram[i];
-                i += 1;
-            }
-            let len = (end - start) as usize + max_inst as usize;
-            let bytes = (0..len)
-                .map(|k| peek(start.wrapping_add(k as u16)))
-                .collect();
-            ram_code.push(RamRoutine { addr: start, bytes });
-        }
-        Trace {
-            executed: ran,
-            ram_code,
-            stopped: None,
-            rom_words,
-            images: Vec::new(),
-        }
-    }
-}
-
-/// Code that runs from RAM, with the bytes it is compiled from.
-#[derive(Debug, Clone)]
-pub struct RamRoutine {
-    pub addr: u16,
-    pub bytes: Vec<u8>,
-}
-
-impl RamRoutine {
-    /// Decode the routine front to back. Bytes past its end read as `fill`.
-    pub fn lift(
-        &self,
-        fill: u8,
-        lift: impl Fn(u32, &mut dyn FnMut(u32) -> u8) -> Inst,
-    ) -> Vec<Inst> {
-        let end = self.addr as u32 + self.bytes.len() as u32;
-        let mut items = Vec::new();
-        let mut a = self.addr as u32;
-        while a < end {
-            let mut fetch = |x: u32| -> u8 {
-                self.bytes
-                    .get((x as usize).wrapping_sub(self.addr as usize))
-                    .copied()
-                    .unwrap_or(fill)
-            };
-            let inst = lift(a, &mut fetch);
-            a = inst.next_addr();
-            items.push(inst);
-        }
-        items
-    }
-}
-
-/// What play saw, for finding jump tables: every instruction run, and the
-/// 16-bit values read from ROM as data, as `(where, value)`; and RAM as code
-/// ran from it ([`Trace::images`]).
+/// What play showed: every instruction modules ran through their
+/// interpreter, and RAM as code ran from it, from the pages modules kept.
 #[derive(Default)]
 pub struct Play {
     pub executed: HashSet<Loc>,
-    pub rom_words: HashSet<(Loc, u16)>,
     pub images: Vec<RamImage>,
 }
 
@@ -146,11 +54,6 @@ pub fn coverage(map: &CodeMap, executed: &HashSet<Loc>) -> Coverage {
         ram,
     }
 }
-
-/// Least [`CodeLikeness::score`] for an entry of a jump table seen in use to
-/// count as code. On Pokemon Yellow, measured against its disassembly, every
-/// real entry scored above 1, and most data read as entries below.
-pub const CODE_LIKENESS_MIN: f64 = 1.0;
 
 /// How much the bytes at a location look like the code a game is known to
 /// run: the opcodes of the instructions there, scored against how often the

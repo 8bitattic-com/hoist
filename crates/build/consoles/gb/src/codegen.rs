@@ -5,7 +5,7 @@
 //! - `root.rs`: memory helpers, and `run`, the entry the dispatcher
 //!   ([`hoist_gb::rec`]) calls. `run` picks the bank file from the address and
 //!   the bank currently mapped.
-//! - `bNN.rs`, one per ROM bank, and `ram.rs` for code copied to RAM.
+//! - `bNN.rs`, one per ROM bank. Code in RAM runs on the interpreter.
 //!
 //! Code in a switchable bank is compiled for that bank, so its reads from
 //! 0x4000..=0x7FFF with a constant address become constants. That is valid
@@ -14,11 +14,10 @@
 use crate::discovery;
 use hoist_codegen::regions::{self, Generated, Space};
 use hoist_codegen::{Target, Val, reg_name};
-use hoist_discovery::play::RamRoutine;
 use hoist_discovery::{CodeMap, RAM_SPACE};
 use hoist_gb::header::{Header, Mapper};
-use hoist_ir::{Exit, Inst, Isa, JumpKind, Op, RegInfo, Size};
-use hoist_isa_sm83::{self as sm83, Sm83};
+use hoist_ir::{Exit, Inst, JumpKind, Op, RegInfo, Size};
+use hoist_isa_sm83 as sm83;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -140,11 +139,6 @@ impl<'a> Space for &'a Bank {
     }
 }
 
-/// Decode a routine copied to RAM.
-pub fn lift_ram(r: &RamRoutine) -> Vec<Inst> {
-    r.lift(0, |a, fetch| Sm83.lift(a, fetch))
-}
-
 fn root_rs(rom_len: usize, low_fixed: bool, banks: &[u16], dir: &Path) -> String {
     let mut s = String::new();
     let _ = writeln!(
@@ -177,10 +171,8 @@ fn rd<const B: usize>(cx: &mut Ctx, a: u32, at: u32) -> u32 {
         let path = regions::source_path(dir, &format!("b{b:02x}.rs"));
         let _ = writeln!(s, "#[path = \"{path}\"]\nmod b{b:02x};");
     }
-    let path = regions::source_path(dir, "ram.rs");
-    let _ = writeln!(s, "#[path = \"{path}\"]\nmod ram;\n");
     s.push_str(
-        "pub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {\n    let a = pc & 0xFFFF;\n",
+        "\npub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {\n    let a = pc & 0xFFFF;\n",
     );
     // Code there is compiled for bank 0: if MBC1's mode 1 maps another,
     // returning `pc` untouched runs it on the interpreter.
@@ -193,18 +185,12 @@ fn rd<const B: usize>(cx: &mut Ctx, a: u32, at: u32) -> u32 {
     for b in banks.iter().filter(|&&b| b != 0) {
         let _ = writeln!(s, "            {b} => b{b:02x}::run(cx, r, pc),");
     }
-    s.push_str("            _ => pc,\n        };\n    }\n    ram::run(cx, r, pc)\n}\n");
+    s.push_str("            _ => pc,\n        };\n    }\n    pc\n}\n");
     s
 }
 
-/// Write the program for `map` (plus RAM routines) into `dir`.
-pub fn generate(
-    rom: &[u8],
-    header: &Header,
-    map: &CodeMap,
-    ram: &[RamRoutine],
-    dir: &Path,
-) -> io::Result<Generated> {
+/// Write the program for `map` into `dir`.
+pub fn generate(rom: &[u8], header: &Header, map: &CodeMap, dir: &Path) -> io::Result<Generated> {
     std::fs::create_dir_all(dir)?;
     let dir = std::fs::canonicalize(dir)?;
     let mut by_bank: BTreeMap<u16, Vec<Inst>> = BTreeMap::new();
@@ -217,19 +203,15 @@ pub fn generate(
             .or_default()
             .push(discovery::lift_rom(rom, *loc));
     }
-    let ram: Vec<(RamRoutine, Vec<Inst>)> = ram.iter().map(|r| (r.clone(), lift_ram(r))).collect();
     let banks: Vec<Bank> = (0..=by_bank.keys().max().copied().unwrap_or(0))
         .map(|b| Bank::new(b as usize))
         .collect();
-    let in_ram = Bank::new(0);
     let mut g = Generated::default();
     let written = regions::write_program(
         &dir,
         by_bank,
-        &ram,
         |b| format!("b{b:02x}.rs"),
         |b| &banks[b as usize],
-        &in_ram,
         &mut g,
     )?;
     let low_fixed = !matches!(header.cartridge.mapper, Mapper::Mbc1 | Mapper::Mbc1M);

@@ -1,6 +1,6 @@
 [package]
 name = "hoist-gb-build"
-description = "Game Boy / Game Boy Color: the console's part of the build (discovery, replaying recordings, code generation)."
+description = "Game Boy / Game Boy Color: the console's part of the build (discovery, code generation)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

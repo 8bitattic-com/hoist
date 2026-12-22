@@ -163,10 +163,8 @@ pub fn generate(rom: &[u8], map: &CodeMap, dir: &Path) -> Result<Generated, Stri
     let keys = regions::write_program(
         &dir,
         by_bank,
-        &[],
         |k| format!("b{k:03x}.rs"),
         |k| Code { fast: fast(k) },
-        Code { fast: false },
         &mut g,
     )
     .map_err(io)?;

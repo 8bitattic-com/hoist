@@ -1,6 +1,6 @@
 [package]
 name = "hoist-nes-build"
-description = "NES / Famicom: the console's part of the build (discovery, replaying recordings, code generation)."
+description = "NES / Famicom: the console's part of the build (discovery, code generation)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

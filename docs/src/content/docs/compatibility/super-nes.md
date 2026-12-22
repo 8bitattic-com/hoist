@@ -118,7 +118,7 @@ Not implemented:
 Implemented: two standard controllers, with the automatic read at V-blank,
 either of which can be unplugged through the module interface (an empty
 port reads 0s, without a pad's signature). In the test host a second
-gamepad plays player 2, and recordings hold both.
+gamepad plays player 2.
 
 Not implemented:
 
@@ -138,11 +138,12 @@ Anything the build missed runs on the interpreter: slower, never wrong.
 
 Not compiled, so run on the interpreter:
 
-- Code in RAM, even if a recording ran it.
+- Code in RAM.
 - Code run through a ROM mirror beyond the ROM's own extent.
 - Code discovery can't reach on its own: where it can't tell the CPU mode,
   behind pointers built at run time, after `BRK`, `COP`, `WDM` or `STP`, and
-  at the emulation-mode interrupt vectors. Recordings teach these.
+  at the emulation-mode interrupt vectors. The misses modules report
+  teach these.
 
 A build fails if discovery finds more instructions than a quarter of the
 ROM's size, rather than compiling less.

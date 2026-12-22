@@ -21,7 +21,7 @@
 //!   starting with `#` are comments; `# platform <name>` says which console
 //!   the file is for.
 //! - `title <text>` is the game's name: the ROM's file name when it was
-//!   added. Misses files and recordings are checked against it.
+//!   added. Misses files are checked against it.
 //! - `game sha1=<hex> [size=<bytes>]` says which exact ROM the file
 //!   describes: the SHA-1 and size of the game's own bytes.
 //! - `note <text>` lines describe the ROM's header, for people reading the

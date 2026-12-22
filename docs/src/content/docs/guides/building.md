@@ -17,14 +17,9 @@ cargo run --release -p hoist-cli -- build -o out/game.wasm game.gbc
 
 `build` finds the game in the library by hash, or adds it, named from the
 file name. It compiles the game's code into one `.wasm` in a minute or two,
-learning from every `.json` in `recordings/<console>/<library id>/` (see
-[recordings](./playing.md#recordings-and-misses)). Colour games run
-as on a Game Boy Color, the rest as on a Game Boy.
-
-Replaying recordings is most of a build's time, about as long as the play
-took. A build keeps what each replay found in `target/hoist-replays/`, and
-replays only recordings that are new or changed, or every one when `hoist`
-itself has changed (its interpreter is what replays them).
+learning from every misses file in `recordings/<console>/<library id>/`
+(see [misses](./playing.md#misses)). Colour games run as on a Game Boy
+Color, the rest as on a Game Boy.
 
 `hoist add --labels <file>` merges a hoist-labels file (such as a converted
 disassembly) into the library, and `hoist info` identifies a ROM; `hoist`
@@ -63,4 +58,4 @@ cargo run --release -p hoist-cli -- build -o out/game.wasm game.z64
 
 The module holds the ROM in the console's own order. The build boots the
 game for 600 frames on the interpreter to find the code it runs, which
-takes most of a minute, plus the time to replay any recordings.
+takes most of a minute.

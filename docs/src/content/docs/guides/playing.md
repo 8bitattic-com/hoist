@@ -1,5 +1,5 @@
 ---
-title: Playing and recording
+title: Playing
 description: Run a module in the test host and feed what it learns back into builds.
 sidebar:
   order: 2
@@ -34,14 +34,13 @@ own, reading the controls from shared memory, to keep 40 ms of sound
 queued, so the sound card's clock sets the pace. A frame that takes
 longer than the queue lasts leaves a gap; the status line counts them,
 and the worker then keeps more queued, up to 120 ms, coming back down
-after a few seconds without one. Faster than normal, paused or
-replaying, the page asks for frames itself, without sound.
+after a few seconds without one. Faster than normal, or paused, the page
+asks for frames itself, without sound.
 
 For a game on several discs, open the first disc's files, and the others'
 at the same time or later. *Disc*, beside the speed, changes discs at any
 time: the lid opens for a few seconds, then closes on the disc picked, as
-a player would swap them. Recordings keep the changes, so replays and
-builds follow them.
+a player would swap them.
 
 ## Controls
 
@@ -81,16 +80,15 @@ Games on a cartridge with a tilt sensor (Kirby Tilt 'n' Tumble) are tilted
 with I, J, K and L (halfway), a gamepad's right stick, or by tilting a
 phone or tablet with a motion sensor.
 
-## Recordings and misses
+## Misses
 
-Play is recorded from power-on. When code that was not compiled runs, or
-the game stops with an error, the page lists the misses and the recording.
-*Download* saves them: put them in `recordings/<console>/<library id>/` and [build](./building.md)
-again.
+When code the build did not compile runs, on the module's interpreter,
+the page lists these misses. *Download* saves them: put them in
+`recordings/<console>/<library id>/` and [build](./building.md) again.
 
 A PlayStation or Nintendo 64 module also keeps the 4 KiB pages of RAM its
-missed code ran from, in the misses file, so the build compiles that code from them
-without a recording; a recording is only kept for an error. Each download
-is its own misses file, named by when its first miss happened. Keep them
-all, as you would recordings: a file's pages are the only copy of that
-code.
+missed code ran from, in the misses file, so the build compiles that code
+from them. Other consoles' modules don't, so code they run from RAM stays
+on the interpreter. Each download is its own misses file, named by when
+its first miss happened. Keep them all: a file's pages are the only copy
+of that code.
