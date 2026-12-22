@@ -24,7 +24,7 @@ may use runtime crates, never the other way round.
 | `crates/build/consoles/{gb,nes,snes,ps1,n64}` | Each console's part of the build: discovery, replaying recordings, code generation and its `Console` |
 | `crates/build/cli` | The `hoist` command, the game library and its labels format, and the list of supported consoles |
 | `library/` | The game library. No ROM data |
-| `web/` | Test host page, opened from disk (development only) |
+| `web/` | Test host page, served by `hoist serve` (development only) |
 | `scripts/` | Test ROM download |
 | `docs/` | This documentation site (Astro and Starlight) |
 

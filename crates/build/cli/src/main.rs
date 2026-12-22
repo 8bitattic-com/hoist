@@ -2,6 +2,7 @@ mod consoles;
 mod labels;
 mod library;
 mod rom;
+mod serve;
 
 use hoist_core::files::{self, CodePage, MISSES_FORMAT, RECORDING_FORMAT, Recording};
 use hoist_discovery::Loc;
@@ -20,6 +21,9 @@ usage:
       hoist-labels file.
   hoist info [--bios <file>] <rom>
       Identify a ROM and check it against the library.
+  hoist serve [--port <n>] [<dir>]
+      Serve the player (web/, or <dir>) at http://localhost:8064/, with
+      the headers that let modules run on several threads.
 
 A PlayStation game is its disc's cue sheet (.cue) and needs the console's
 BIOS (--bios). A game on several discs is every disc's cue sheet in
@@ -33,6 +37,7 @@ fn main() -> ExitCode {
         Some("build") => build,
         Some("add") => add_cmd,
         Some("info") => info,
+        Some("serve") => serve::serve,
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(2);
@@ -217,7 +222,7 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
                 "build",
                 "--release",
                 "--target",
-                "wasm32-unknown-unknown",
+                "wasm32-wasip1-threads",
                 "-p",
                 "hoist-module",
                 "--features",
@@ -231,7 +236,7 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
     if !status.success() {
         return Err("cargo build failed".into());
     }
-    let built = target.join("wasm32-unknown-unknown/release/hoist_module.wasm");
+    let built = target.join("wasm32-wasip1-threads/release/hoist_module.wasm");
     std::fs::copy(&built, &out).map_err(|e| format!("copying {}: {e}", built.display()))?;
     let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
     eprintln!("wrote {out} ({size} bytes)");

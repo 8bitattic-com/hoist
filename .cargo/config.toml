@@ -3,3 +3,17 @@
 # found and yanked within days. Needs Cargo 1.100 or later.
 [registry]
 global-min-publish-age = "7 days"
+
+# Modules are built for WASM with threads: shared memory and atomics, which
+# the pool of parallel jobs needs, and the 128-bit SIMD the software
+# renderers' four-channel colour maths compiles to. Every current browser
+# runs both. A shared memory's maximum is fixed when it is made, and some
+# devices refuse to set aside a large one: 512 MiB is several times what
+# any console needs (a Nintendo 64 game with a 64 MiB cartridge, about
+# 100 MiB; a PlayStation 2's 44 MiB of memories plus runtime, estimated
+# at 150 to 250 MiB).
+[target.wasm32-wasip1-threads]
+rustflags = [
+    "-C", "target-feature=+simd128",
+    "-C", "link-arg=--max-memory=536870912",
+]

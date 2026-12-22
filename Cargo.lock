@@ -202,6 +202,7 @@ dependencies = [
  "hoist-core",
  "hoist-discovery",
  "hoist-ir",
+ "hoist-isa-rsp",
  "hoist-isa-vr4300",
  "hoist-n64",
  "hoist-toolchain",

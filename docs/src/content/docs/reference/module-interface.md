@@ -5,9 +5,31 @@ sidebar:
   order: 2
 ---
 
-Every module imports nothing and exports the same functions. All data
-passes through the module's memory, so a host can be a canvas page, a Web
-Worker, Node or wasmtime.
+Every module exports the same functions. All data passes through the
+module's memory, so a host can be a Web Worker, Node or wasmtime.
+
+A module is built for `wasm32-wasip1-threads`: its memory is shared, so
+that helper threads can work in it, and it imports that memory and the
+few calls Rust's standard library makes. The host:
+
+- Makes the memory: `new WebAssembly.Memory({ initial, maximum, shared:
+  true })`, with the sizes the module's import of `env.memory` gives,
+  then instantiates the module on it and calls its `_initialize` once.
+- Supplies `wasi_snapshot_preview1`'s `random_get`, `environ_get`,
+  `environ_sizes_get`, `clock_time_get`, `fd_write` (panic messages),
+  `proc_exit` and `sched_yield`. Fixed bytes from `random_get` keep runs
+  alike.
+- Supplies `wasi`'s `thread-spawn(arg) -> tid`: start a worker that
+  instantiates the same module on the same memory and calls
+  `wasi_thread_start(tid, arg)`, and return a tid above 0 (or below 0
+  if it can't). The module only spawns from `hoist_set_threads`.
+
+The module waits on its helpers with atomics, which a browser's main
+thread may not do: run it in a worker. In a browser, shared memory needs
+a cross-origin isolated page (served with
+`Cross-Origin-Opener-Policy: same-origin` and
+`Cross-Origin-Embedder-Policy: require-corp`). `web/js/module.js` is a
+host that does all this.
 
 A game on a disc gets the disc's sectors from the host: `hoist_run_frame`
 stops part way through a frame to ask for them, and carries on when called
@@ -16,8 +38,9 @@ host changes discs with `hoist_media_insert`.
 
 | Export | Meaning |
 | --- | --- |
-| `hoist_abi_version() -> u32` | Interface version (1) |
+| `hoist_abi_version() -> u32` | Interface version (2) |
 | `hoist_info() -> ptr`, `hoist_info_len()` | JSON: console and model, title, video size and fps, audio rate and channels, controller ports and buttons, save slots, and `media`: the sector size and, in `discs`, each disc's `files` (names and sizes, end to end), or null. `media.files` repeats the first disc's |
+| `hoist_set_threads(n) -> u32` | Run work the console can split on up to `n` threads, the calling one included; returns how many there are. Call before `hoist_init`. What the game does doesn't change with it, only how fast |
 | `hoist_init() -> i32` | Start; 0 on success. Fill save slots first |
 | `hoist_reset()` | Power-cycle, keeping saves |
 | `hoist_run_frame() -> i32` | Advance one video frame; 0 on success, 1 when the game waits for disc sectors (supply them, then call again to finish the frame) |

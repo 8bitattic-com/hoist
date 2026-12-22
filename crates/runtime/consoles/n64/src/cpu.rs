@@ -43,6 +43,16 @@ pub struct N64 {
     scratch: Scratch,
     /// Every instruction the interpreter ran, when set.
     pub trace: Option<HashSet<Loc>>,
+    /// The clock the hardware next needs a look at, which an idle loop skips to.
+    budget: u64,
+}
+
+/// Whether the two words at `pc` are an idle loop: a branch or jump to
+/// itself with nothing in its delay slot, which only an interrupt leaves.
+pub fn is_idle_loop(pc: u32, words: u64) -> bool {
+    let (w, slot) = ((words >> 32) as u32, words as u32);
+    let jump_self = 0x0800_0000 | ((pc >> 2) & 0x03FF_FFFF);
+    slot == 0 && (w == 0x1000_FFFF || w == jump_self)
 }
 
 impl N64 {
@@ -59,6 +69,7 @@ impl N64 {
             cache: HashMap::new(),
             scratch: Scratch::default(),
             trace: None,
+            budget: 0,
         }
     }
 
@@ -68,28 +79,53 @@ impl N64 {
         (w(pc) as u64) << 32 | w(pc.wrapping_add(4)) as u64
     }
 
-    fn lifted(&mut self, pc: u32) -> Rc<Inst> {
+    /// The instruction at `pc`, and the two words it was lifted from.
+    fn lifted(&mut self, pc: u32) -> (Rc<Inst>, u64) {
         let key = self.words(pc);
         if let Some((k, inst)) = self.cache.get(&pc)
             && *k == key
         {
-            return inst.clone();
+            return (inst.clone(), key);
         }
         let m = &self.machine;
         let inst = Rc::new(Vr4300.lift(pc, &mut |a| m.peek(a)));
         self.cache.insert(pc, (key, inst.clone()));
-        inst
+        (inst, key)
     }
 
     /// Run one instruction (a branch with its delay slot).
     pub fn step(&mut self) -> Result<(), CpuError> {
         let pc = self.pc;
-        let inst = self.lifted(pc);
+        let (inst, words) = self.lifted(pc);
+        if !self.machine.cop0.fpu_usable() {
+            // The FPU is unusable: an instruction using it (or its delay
+            // slot) raises the exception before it runs, so it isn't noted
+            // as run (compiled code hands it over for this).
+            let (main, slot) = ((words >> 32) as u32, words as u32);
+            let in_slot = inst.len == 8 && isa::uses_fpu(slot);
+            if isa::uses_fpu(main) || in_slot {
+                self.machine.clock += 1;
+                self.pc = self.machine.cop0.unusable(1, pc, !isa::uses_fpu(main));
+                return Ok(());
+            }
+        }
         if let Some(t) = &mut self.trace {
             t.insert(loc(&self.machine, pc));
         }
+        if self.machine.page_log.is_some() {
+            let phys = self.machine.phys(pc);
+            let m = &mut self.machine;
+            if let Some(log) = &mut m.page_log {
+                log.note(&m.rdram, phys, pc, inst.len);
+            }
+        }
+        if is_idle_loop(pc, words) {
+            // Nothing changes until the hardware's next event: go straight
+            // there (compiled code's dispatcher does the same).
+            self.machine.clock = self.machine.clock.max(self.budget);
+            return Ok(());
+        }
         self.machine.clock += inst.cycles as u64;
-        self.machine.cop0.retired += 1;
         let out = execute(&inst, &mut self.regs, &mut self.machine, &mut self.scratch);
         if out.event == Event::Illegal {
             let word = (self.words(pc) >> 32) as u32;
@@ -103,6 +139,11 @@ impl N64 {
     pub fn interrupt(m: &mut Machine, pc: u32) -> Option<u32> {
         let line = m.rcp_line();
         m.cop0.pending(line).then(|| m.cop0.interrupt(pc))
+    }
+
+    /// Set the clock the hardware next needs a look at, which an idle loop skips to.
+    pub fn set_budget(&mut self, budget: u64) {
+        self.budget = budget;
     }
 
     /// Run until the frame is done (a field of video ends).
@@ -120,6 +161,7 @@ impl N64 {
                     self.pc = pc;
                 }
                 budget = self.machine.due();
+                self.budget = budget;
             }
             self.step()?;
         }

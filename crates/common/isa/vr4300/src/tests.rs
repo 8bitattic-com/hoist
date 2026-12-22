@@ -486,3 +486,80 @@ fn every_word_lifts() {
         }
     }
 }
+
+#[test]
+fn moved_words() {
+    // jal 0x1100, lui t0 for 0x1_8100 (rounded up), addiu t0, 0x8100.
+    let jal = 0x0C00_0000 | 0x1100 >> 2;
+    assert_eq!(Moved::Jump.word(jal, 0x2000), 0x0C00_0000 | 0x3100 >> 2);
+    let lui = i(0x0F, 0, 8, 0x0002);
+    assert_eq!(Moved::Hi(0x1_8100).word(lui, 0), lui);
+    // Moved by 0x0FFF_0000 the low half is the same and the high half follows.
+    assert_eq!(
+        Moved::Hi(0x1_8100).word(lui, 0x10_0000),
+        i(0x0F, 0, 8, 0x0012)
+    );
+    let addiu = i(0x09, 8, 8, 0x8100);
+    assert_eq!(
+        Moved::Lo(0x1_8100).word(addiu, 0x100),
+        i(0x09, 8, 8, 0x8200)
+    );
+    // The low half crossing its sign: the high half rounds the other way.
+    assert_eq!(
+        Moved::Lo(0x1_8100).word(addiu, 0x7F00),
+        i(0x09, 8, 8, 0x0000)
+    );
+    assert_eq!(Moved::Hi(0x1_8100).word(lui, 0x7F00), i(0x0F, 0, 8, 0x0002));
+    assert_eq!(
+        Moved::Lo(0x1_8100).word(addiu, -0x200i32 as u32),
+        i(0x09, 8, 8, 0x7F00)
+    );
+    assert_eq!(
+        Moved::Hi(0x1_8100).word(lui, -0x200i32 as u32),
+        i(0x0F, 0, 8, 0x0001)
+    );
+    assert_eq!(unmoved(jal), 0x0C00_0000);
+    assert_eq!(unmoved(addiu), addiu & 0xFFFF_0000);
+    assert_eq!(unmoved(r(0x21, 4, 5, 6, 0)), r(0x21, 4, 5, 6, 0));
+}
+
+#[test]
+fn moved_code_runs_where_it_moved_to() {
+    // Compiled at 0x1000, where the copy was: the address 0x1100 built
+    // with lui and addiu, a jal to 0x1100, and (there) jr ra.
+    let code = [
+        i(0x0F, 0, 8, 0x0000),
+        i(0x09, 8, 8, 0x1100),
+        0x0C00_0000 | 0x1100 >> 2,
+        0,
+    ];
+    let field = |a: u32| match a {
+        0x1000 => Moved::Hi(0x1100),
+        0x1004 => Moved::Lo(0x1100),
+        0x1008 => Moved::Jump,
+        _ => Moved::Fixed,
+    };
+    let fetch = |a: u32| {
+        let w = code
+            .get(((a - 0x1000) / 4) as usize)
+            .copied()
+            .unwrap_or(0x03E0_0008);
+        (w >> (24 - 8 * (a & 3))) as u8
+    };
+    // Running 0x2000 further on.
+    let mut regs = Registers::new(REGISTERS);
+    regs.set64(DELTA, 0x2000);
+    let mut mem = Cpu::new(&[]).mem;
+    let mut step = |regs: &mut Registers, pc: u32| {
+        let inst = lift_moved(pc, &mut |a| fetch(a), &field);
+        execute(&inst, regs, &mut mem, &mut Scratch::default()).next_pc
+    };
+    assert_eq!(step(&mut regs, 0x1000), 0x1004);
+    assert_eq!(step(&mut regs, 0x1004), 0x1008);
+    assert_eq!(regs.get64(gpr(8)), 0x3100, "the address moved");
+    // The jump stays in the code as compiled; the link is where it runs.
+    assert_eq!(step(&mut regs, 0x1008), 0x1100);
+    assert_eq!(regs.get64(RA), 0x3010);
+    // `jr ra` comes back to the code as compiled.
+    assert_eq!(step(&mut regs, 0x1100), 0x1010);
+}

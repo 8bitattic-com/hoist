@@ -27,14 +27,15 @@ Its source is in `docs/`. To run it locally: `cd docs && pnpm install && pnpm de
 
 ## Quick start
 
-Needs Rust 1.100 or newer with the WASM target
-(`rustup target add wasm32-unknown-unknown`).
+Needs Rust 1.100 or newer with the threaded WASM target
+(`rustup target add wasm32-wasip1-threads`).
 
 ```sh
 cargo run --release -p hoist-cli -- build -o out/game.wasm game.gbc
 ```
 
-Then open `web/index.html` straight from disk and open the module.
+Then serve the player with `cargo run --release -p hoist-cli -- serve`,
+open http://localhost:8064/ and open the module.
 
 ## Tests
 

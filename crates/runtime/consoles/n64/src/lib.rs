@@ -14,14 +14,18 @@
 
 pub mod ai;
 pub mod cart;
+pub mod code;
 pub mod cop0;
 pub mod core;
 pub mod cpu;
 pub mod fpu;
 pub mod machine;
+pub mod moved;
 pub mod pi;
 pub mod rdp;
+pub mod rec;
 pub mod rsp;
+pub mod rsp_rec;
 pub mod si;
 pub mod vi;
 pub mod vu;

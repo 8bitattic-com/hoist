@@ -1,8 +1,12 @@
 //! The RSP: its memories, registers and DMA ([`Sp`]), and its core
-//! ([`RspCore`]), which runs its code on the interpreter with the vector
+//! ([`RspCore`]), which runs its code compiled ([`crate::rsp_rec`]) where a
+//! build compiled it, and on the interpreter otherwise, with the vector
 //! unit ([`crate::vu`]) behind the lifted code's calls.
 
+use crate::code::PageLog;
 use crate::rdp::Dp;
+use crate::rec::{Words, word_sets};
+use crate::rsp_rec::{HALTED, RspCtx, RspProgram};
 use crate::vu::Vu;
 use hoist_interp::{Bus, Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa, Size};
@@ -28,6 +32,11 @@ pub struct Sp {
     pub status: u32,
     semaphore: bool,
     pub pc: u32,
+    /// RDRAM DMA wrote since the console last looked: `(address, length)`.
+    pub written: Vec<(u32, u32)>,
+    /// How many times IMEM has been written: compiled code checked against
+    /// it is good while this is the count it was checked at.
+    pub imem_generation: u32,
 }
 
 pub mod status {
@@ -48,7 +57,14 @@ impl Sp {
             status: status::HALT,
             semaphore: false,
             pc: 0,
+            written: Vec::new(),
+            imem_generation: 1,
         }
+    }
+
+    /// Something wrote IMEM.
+    pub fn imem_written(&mut self) {
+        self.imem_generation = self.imem_generation.wrapping_add(1).max(1);
     }
 
     /// The memory at `addr` (in 0x04000000-0x04001FFF): DMEM, then IMEM.
@@ -146,8 +162,14 @@ impl Sp {
                     rdram[d..d + 8].copy_from_slice(&sp[a..a + 8]);
                 }
             }
+            if !to_rsp {
+                self.written.push((dram, len));
+            }
             mem = mem & 0x1000 | (mem + len) & 0xFFF;
             dram = (dram + len + skip) & 0xFF_FFF8;
+        }
+        if to_rsp && self.mem_addr & 0x1000 != 0 {
+            self.imem_written();
         }
         self.mem_addr = mem;
         self.dram_addr = dram;
@@ -173,12 +195,12 @@ pub struct Events {
 
 /// The RSP's view of the console while it runs: DMEM through its loads
 /// and stores, and the SP's and DP's registers through coprocessor 0.
-struct RspBus<'a> {
-    sp: &'a mut Sp,
-    dp: &'a mut Dp,
-    vu: &'a mut Vu,
-    rdram: &'a mut [u8],
-    events: &'a mut Events,
+pub(crate) struct RspBus<'a> {
+    pub sp: &'a mut Sp,
+    pub dp: &'a mut Dp,
+    pub vu: &'a mut Vu,
+    pub rdram: &'a mut [u8],
+    pub events: &'a mut Events,
 }
 
 impl Bus for RspBus<'_> {
@@ -254,6 +276,12 @@ pub struct RspCore {
     pub vu: Vu,
     cache: Vec<Option<(u64, Rc<Inst>)>>,
     scratch: Scratch,
+    /// The compiled microcode, when a build made some.
+    pub program: Option<RspProgram>,
+    /// Each compiled variant's words.
+    words: Vec<Words>,
+    /// The IMEM generation each compiled variant was last found good at (0: never).
+    checked: Vec<u32>,
 }
 
 impl Default for RspCore {
@@ -269,7 +297,17 @@ impl RspCore {
             vu: Vu::default(),
             cache: vec![None; 0x400],
             scratch: Scratch::default(),
+            program: None,
+            words: Vec::new(),
+            checked: Vec::new(),
         }
+    }
+
+    /// Run `program` where it has code for what IMEM holds.
+    pub fn set_program(&mut self, program: RspProgram) {
+        self.checked = vec![0; program.variants.len()];
+        self.words = word_sets(program.variants);
+        self.program = Some(program);
     }
 
     fn lifted(&mut self, imem: &[u8], pc: u32) -> Rc<Inst> {
@@ -289,8 +327,8 @@ impl RspCore {
         inst
     }
 
-    /// Run up to `cycles` of the RSP's clock while it isn't halted.
-    /// Returns the cycles run.
+    /// Run up to `cycles` of the RSP's clock while it isn't halted,
+    /// noting what the interpreter runs in `log`. Returns the cycles run.
     pub fn run(
         &mut self,
         sp: &mut Sp,
@@ -298,34 +336,83 @@ impl RspCore {
         rdram: &mut [u8],
         cycles: u64,
         events: &mut Events,
+        mut log: Option<&mut PageLog>,
     ) -> u64 {
         let mut ran = 0;
         while ran < cycles && sp.status & status::HALT == 0 {
-            let pc = sp.pc;
-            let inst = self.lifted(&sp.imem, pc);
-            let mut bus = RspBus {
-                sp: &mut *sp,
-                dp: &mut *dp,
-                vu: &mut self.vu,
-                rdram: &mut *rdram,
-                events: &mut *events,
-            };
-            let out = execute(&inst, &mut self.regs, &mut bus, &mut self.scratch);
-            ran += inst.cycles as u64;
-            sp.pc = out.next_pc & 0xFFC;
-            match out.event {
-                Event::None => {}
-                // BREAK: stop, and say so if asked to.
-                Event::Halt => {
-                    sp.status |= status::HALT | status::BROKE;
-                    if sp.status & status::INTR_BREAK != 0 {
-                        events.sp_irq = Some(true);
+            if let Some(program) = self.program {
+                let pc = sp.pc;
+                let mut cx = RspCtx {
+                    sp: &mut *sp,
+                    dp: &mut *dp,
+                    vu: &mut self.vu,
+                    rdram: &mut *rdram,
+                    events: &mut *events,
+                    cycles: ran,
+                    budget: cycles,
+                    variants: program.variants,
+                    words: &self.words,
+                    checked: &mut self.checked,
+                };
+                let regs: &mut [u32; isa::COUNT] = self
+                    .regs
+                    .values_mut()
+                    .try_into()
+                    .expect("the RSP's registers");
+                let out = (program.run)(&mut cx, regs, pc);
+                let after = cx.cycles;
+                if out != pc || after != ran {
+                    ran = after;
+                    sp.pc = out & 0xFFC;
+                    if out & HALTED != 0 {
+                        halt(sp, events);
                     }
+                    continue;
                 }
-                // An instruction the RSP doesn't have: stop rather than run on.
-                Event::Stop | Event::Illegal => sp.status |= status::HALT,
             }
+            ran += self.step(sp, dp, rdram, events, log.as_deref_mut());
         }
         ran
+    }
+
+    /// Run one instruction (a branch with its delay slot) on the
+    /// interpreter. Returns its cycles.
+    fn step(
+        &mut self,
+        sp: &mut Sp,
+        dp: &mut Dp,
+        rdram: &mut [u8],
+        events: &mut Events,
+        log: Option<&mut PageLog>,
+    ) -> u64 {
+        let pc = sp.pc;
+        let inst = self.lifted(&sp.imem, pc);
+        if let Some(log) = log {
+            log.note_imem(&sp.imem, sp.imem_generation, pc);
+        }
+        let mut bus = RspBus {
+            sp: &mut *sp,
+            dp: &mut *dp,
+            vu: &mut self.vu,
+            rdram: &mut *rdram,
+            events: &mut *events,
+        };
+        let out = execute(&inst, &mut self.regs, &mut bus, &mut self.scratch);
+        sp.pc = out.next_pc & 0xFFC;
+        match out.event {
+            Event::None => {}
+            Event::Halt => halt(sp, events),
+            // An instruction the RSP doesn't have: stop rather than run on.
+            Event::Stop | Event::Illegal => sp.status |= status::HALT,
+        }
+        inst.cycles as u64
+    }
+}
+
+/// `BREAK`: stop, and say so if asked to.
+fn halt(sp: &mut Sp, events: &mut Events) {
+    sp.status |= status::HALT | status::BROKE;
+    if sp.status & status::INTR_BREAK != 0 {
+        events.sp_irq = Some(true);
     }
 }

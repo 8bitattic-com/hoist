@@ -3,6 +3,8 @@
 //! the blender into the framebuffer.
 
 use super::State;
+use super::raster::{self, Prim, S, T, W, Z, sign};
+use super::tex::Sampler;
 
 /// The cycle types of the other modes.
 const TWO_CYCLE: u32 = 1;
@@ -15,12 +17,204 @@ struct Fragment {
     shade: [i32; 4],
     /// Texture coordinates in s10.5, when the primitive is textured.
     st: Option<(i32, i32)>,
-    /// The texture's level of detail fraction, 0 to 255, and its level.
+    /// The level of detail fraction, 0 to 255, and the tiles of the two
+    /// texels.
     lod_frac: i32,
-    level: usize,
+    tile0: usize,
+    tile1: usize,
     /// Depth, 18 bits, and its slope.
     z: u32,
     dz: u32,
+}
+
+/// A colour combiner input: a constant for the primitive, or what the pixel brings.
+#[derive(Clone, Copy)]
+enum In {
+    K([i32; 3]),
+    Combined,
+    Tex0,
+    Tex1,
+    Shade,
+    CombinedA,
+    Tex0A,
+    Tex1A,
+    ShadeA,
+    Lod,
+}
+
+/// An alpha combiner input.
+#[derive(Clone, Copy)]
+enum AIn {
+    K(i32),
+    Combined,
+    Tex0,
+    Tex1,
+    Shade,
+    Lod,
+}
+
+/// One cycle of the colour combiner: (A - B) * C + D, for colour and alpha.
+#[derive(Clone, Copy)]
+struct Combiner {
+    rgb: [In; 4],
+    alpha: [AIn; 4],
+}
+
+impl Combiner {
+    /// Whether the cycle reads its first texel input (`tex0` of [`Combiner::run`]).
+    fn reads_tex0(&self) -> bool {
+        self.rgb.iter().any(|i| matches!(i, In::Tex0 | In::Tex0A))
+            || self.alpha.iter().any(|i| matches!(i, AIn::Tex0))
+    }
+
+    /// Whether the cycle reads the shade colour or its alpha.
+    fn reads_shade(&self) -> bool {
+        self.rgb.iter().any(|i| matches!(i, In::Shade | In::ShadeA))
+            || self.alpha.iter().any(|i| matches!(i, AIn::Shade))
+    }
+
+    /// Whether the cycle reads the level of detail fraction.
+    fn reads_lod(&self) -> bool {
+        self.rgb.iter().any(|i| matches!(i, In::Lod))
+            || self.alpha.iter().any(|i| matches!(i, AIn::Lod))
+    }
+
+    /// Whether the cycle reads its second texel input.
+    fn reads_tex1(&self) -> bool {
+        self.rgb.iter().any(|i| matches!(i, In::Tex1 | In::Tex1A))
+            || self.alpha.iter().any(|i| matches!(i, AIn::Tex1))
+    }
+
+    /// Where each input is read from in a pixel's [`Rows`]: the row of its
+    /// colour and the row whose last lane is its alpha. Constants go in
+    /// rows from `konst` on. `swap` swaps the two texels, as the second of
+    /// two cycles sees them.
+    fn select(&self, rows: &mut Rows, konst: usize, swap: bool) -> [(u8, u8); 4] {
+        let (t0, t1) = if swap {
+            (row::TEX1, row::TEX0)
+        } else {
+            (row::TEX0, row::TEX1)
+        };
+        std::array::from_fn(|n| {
+            let k = konst + n;
+            let rgb = match self.rgb[n] {
+                In::K(c) => {
+                    rows[k][..3].copy_from_slice(&c);
+                    k
+                }
+                In::Combined => row::COMBINED,
+                In::Tex0 => t0,
+                In::Tex1 => t1,
+                In::Shade => row::SHADE,
+                In::CombinedA => row::COMBINED_A,
+                In::Tex0A => t0 + row::ALPHA,
+                In::Tex1A => t1 + row::ALPHA,
+                In::ShadeA => row::SHADE_A,
+                In::Lod => row::LOD,
+            };
+            let alpha = match self.alpha[n] {
+                AIn::K(c) => {
+                    rows[k][3] = c;
+                    k
+                }
+                AIn::Combined => row::COMBINED,
+                AIn::Tex0 => t0,
+                AIn::Tex1 => t1,
+                AIn::Shade => row::SHADE,
+                AIn::Lod => row::LOD,
+            };
+            (rgb as u8, alpha as u8)
+        })
+    }
+}
+
+/// A pixel's combiner inputs, a row each: what the pixel brings (written
+/// for each pixel), then the primitive's constants.
+type Rows = [[i32; 4]; 32];
+
+/// The rows of [`Rows`].
+mod row {
+    pub const COMBINED: usize = 0;
+    pub const TEX0: usize = 1;
+    pub const TEX1: usize = 2;
+    pub const SHADE: usize = 3;
+    /// A row's alpha in all four lanes is this many rows on.
+    pub const ALPHA: usize = 4;
+    pub const COMBINED_A: usize = COMBINED + ALPHA;
+    pub const SHADE_A: usize = SHADE + ALPHA;
+    pub const LOD: usize = 8;
+    /// The first constant's row.
+    pub const KONST: usize = 9;
+}
+
+/// A cycle of the blender: one of its inputs as it is (P when blending
+/// isn't forced, or M when P is weighed by nothing and M by all), or
+/// (P * A + M * B). Inputs are numbered as the modes number them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Blend {
+    Take(u8),
+    Mix([u8; 4]),
+}
+
+/// How the pipeline treats a primitive's pixels ([`State::setup`]).
+struct Setup {
+    two: bool,
+    /// Whether the combiner reads the primitive's texel, and (in two
+    /// cycles) the next level's: what it doesn't read isn't sampled.
+    tex0: bool,
+    tex1: bool,
+    /// Whether the combiner or blender reads the shade: what nothing reads
+    /// isn't worked out.
+    shade: bool,
+    samplers: [Sampler; 8],
+    /// Mipmapping: the level of detail picks the tiles.
+    lod: bool,
+    /// Whether the level of detail is worked out: for mipmapping, or for
+    /// the combiner.
+    dolod: bool,
+    /// Each cycle's inputs, as rows of `rows` ([`Combiner::select`]).
+    select: [[(u8, u8); 4]; 2],
+    rows: Rows,
+    /// The rows of `rows` either cycle reads, a bit each.
+    reads: u32,
+    /// Whether the second of two cycles passes the first's result on as
+    /// it is.
+    pass: bool,
+    alpha_compare: bool,
+    /// With alpha compare, a pixel with no alpha is dropped.
+    alpha_zero: bool,
+    z_prim: bool,
+    z_compare: bool,
+    z_update: bool,
+    decal: bool,
+    image_read: bool,
+    /// What the blender does in each cycle it runs, and whether that
+    /// leaves the pixel as the combiner gave it.
+    blends: [Blend; 2],
+    blend_cycles: usize,
+    blend_none: bool,
+    fog: [i32; 4],
+    blend: [i32; 4],
+}
+
+impl Setup {
+    /// One cycle of the combiner, from the pixel's rows.
+    #[inline(always)]
+    fn combine(&self, cycle: usize) -> [i32; 4] {
+        let r = &self.rows;
+        let input = |n: usize| {
+            let (c, a) = self.select[cycle][n];
+            let c = r[c as usize & 31];
+            [c[0], c[1], c[2], r[a as usize & 31][3]]
+        };
+        mix(input(0), input(1), input(2), input(3))
+    }
+
+    /// A texel of `tile` ([`State::sample`]).
+    #[inline(always)]
+    fn sample(&self, st: &State, tile: usize, s: i32, t: i32) -> [u8; 4] {
+        self.samplers[tile].sample(&st.tmem, &st.palette, s, t)
+    }
 }
 
 /// The decompressed value of each depth exponent, and its mantissa's shift.
@@ -44,7 +238,14 @@ fn z_decompress(v: u16) -> u32 {
     Z_BASE[e] + (m << Z_SHIFT[e])
 }
 
+/// The combiner's (A - B) * C + D on all four channels, clamped ([`clamp9`]).
+#[inline(always)]
+fn mix(a: [i32; 4], b: [i32; 4], c: [i32; 4], d: [i32; 4]) -> [i32; 4] {
+    std::array::from_fn(|i| clamp9(((a[i] - b[i]) * c[i] + (d[i] << 8) + 0x80) >> 8))
+}
+
 /// The RDP's clamp of a combiner result, from 9 bits signed.
+#[inline(always)]
 fn clamp9(v: i32) -> i32 {
     let v = v & 0x1FF;
     if v & 0x100 != 0 {
@@ -73,9 +274,15 @@ impl State {
         [xh >> 2, yh >> 2, (xl + 3) >> 2, (yl + 3) >> 2]
     }
 
+    #[inline(always)]
     fn put_raw(&self, rdram: &mut [u8], x: i32, y: i32, bytes: &[u8]) {
         let n = bytes.len() as u32;
         let a = self.color.addr + (y as u32 * self.color.width + x as u32) * n;
+        let at = (a & 0x7F_FFFF) as usize;
+        if let Some(dst) = rdram.get_mut(at..at + n as usize) {
+            dst.copy_from_slice(bytes);
+            return;
+        }
         for (i, b) in bytes.iter().enumerate() {
             if let Some(p) = rdram.get_mut(((a + i as u32) & 0x7F_FFFF) as usize) {
                 *p = *b;
@@ -86,6 +293,17 @@ impl State {
     fn get_color(&self, rdram: &[u8], x: i32, y: i32) -> [i32; 4] {
         let n = self.pixel_bytes();
         let a = (self.color.addr + (y as u32 * self.color.width + x as u32) * n) as usize;
+        let at = a & 0x7F_FFFF;
+        if n == 2
+            && let Some(p) = rdram.get(at..at + 2)
+        {
+            let v = (p[0] as i32) << 8 | p[1] as i32;
+            let c = |s: i32| {
+                let x = (v >> s) & 31;
+                x << 3 | x >> 2
+            };
+            return [c(11), c(6), c(1), if v & 1 != 0 { 255 } else { 0 }];
+        }
         let b = |i: usize| rdram.get((a + i) & 0x7F_FFFF).copied().unwrap_or(0) as i32;
         match n {
             4 => [b(0), b(1), b(2), b(3)],
@@ -136,16 +354,21 @@ impl State {
         };
         let (x0, y0) = ((xh >> 2).max(cx0), (yh >> 2).max(cy0));
         let (x1, y1) = (x1.min(cx1), y1.min(cy1));
+        let mut su = self.setup();
         for y in y0..y1 {
+            if !self.owns(y) {
+                continue;
+            }
             for x in x0..x1 {
                 if cycle == FILL {
                     self.fill_pixel(rdram, x, y);
                 } else {
                     let frag = Fragment {
                         z: (self.prim_z as u32) << 3,
+                        lod_frac: if su.lod { 0 } else { 255 },
                         ..Fragment::default()
                     };
-                    self.pixel(rdram, x, y, &frag);
+                    self.pixel(&mut su, rdram, x, y, &frag);
                 }
             }
         }
@@ -194,7 +417,11 @@ impl State {
         };
         // Copy mode moves four texels a pixel's time: its step is four times too big.
         let dsdx = if cycle == COPY { dsdx >> 2 } else { dsdx };
+        let mut su = self.setup();
         for y in (yh >> 2).max(cy0)..y1.min(cy1) {
+            if !self.owns(y) {
+                continue;
+            }
             for x in (xh >> 2).max(cx0)..x1.min(cx1) {
                 // s5.10 steps on s10.5 coordinates, from the rectangle's corner.
                 let dx = x - (xh >> 2);
@@ -203,24 +430,37 @@ impl State {
                 let s = s0 + ((dsdx * a) >> 5);
                 let t = t0 + ((dtdy * b) >> 5);
                 if cycle == COPY {
-                    self.copy_pixel(rdram, x, y, tile as usize, s, t);
+                    self.copy_pixel(&su, rdram, x, y, tile as usize, s, t);
                 } else {
                     let frag = Fragment {
                         st: Some((s, t)),
                         z: (self.prim_z as u32) << 3,
-                        level: tile as usize,
+                        tile0: tile as usize,
+                        tile1: tile as usize + 1,
+                        // Without mipmapping the fraction reads as all ones.
+                        lod_frac: if su.lod { 0 } else { 255 },
                         ..Fragment::default()
                     };
-                    self.pixel(rdram, x, y, &frag);
+                    self.pixel(&mut su, rdram, x, y, &frag);
                 }
             }
         }
     }
 
     /// Copy mode: the texel straight to the framebuffer.
-    fn copy_pixel(&self, rdram: &mut [u8], x: i32, y: i32, tile: usize, s: i32, t: i32) {
+    #[allow(clippy::too_many_arguments)]
+    fn copy_pixel(
+        &self,
+        su: &Setup,
+        rdram: &mut [u8],
+        x: i32,
+        y: i32,
+        tile: usize,
+        s: i32,
+        t: i32,
+    ) {
         let tl = self.tiles[tile];
-        let texel = self.sample(tile, s, t);
+        let texel = su.sample(self, tile & 7, s, t);
         // Alpha compare in copy mode skips texels with no alpha.
         if self.modes & 1 != 0 && texel[3] == 0 {
             return;
@@ -248,68 +488,306 @@ impl State {
         self.put_color(rdram, x, y, texel.map(|v| v as i32));
     }
 
-    /// One pixel through the pipeline, in one or two cycles.
-    fn pixel(&self, rdram: &mut [u8], x: i32, y: i32, frag: &Fragment) {
+    /// How the pipeline treats a primitive's pixels under the current
+    /// modes, decided once for it.
+    fn setup(&mut self) -> Setup {
+        let samplers: [Sampler; 8] = std::array::from_fn(|t| self.sampler(t));
+        if samplers.iter().any(|s| s.uses_palette()) {
+            self.decode_palette();
+        }
+        let m = self.modes;
         let two = self.cycle_type() == TWO_CYCLE;
+        let c = self.combine;
+        let g = |shift: u32, bits: u32| ((c >> shift) & ((1 << bits) - 1)) as u32;
+        let prim = self.prim.map(|v| v as i32);
+        let env = self.env.map(|v| v as i32);
+        let k = self.convert;
+        let rgb = |src: u32, which: u32| -> In {
+            let k3 = |v: i32| In::K([v; 3]);
+            match (which, src) {
+                // 0: sub A, 1: sub B, 2: multiply, 3: add.
+                (_, 0) => In::Combined,
+                (_, 1) => In::Tex0,
+                (_, 2) => In::Tex1,
+                (_, 3) => In::K([prim[0], prim[1], prim[2]]),
+                (_, 4) => In::Shade,
+                (_, 5) => In::K([env[0], env[1], env[2]]),
+                (0, 6) | (3, 6) => k3(255),
+                (1, 7) => k3(k[4]),
+                (2, 7) => In::CombinedA,
+                (2, 8) => In::Tex0A,
+                (2, 9) => In::Tex1A,
+                (2, 10) => k3(prim[3]),
+                (2, 11) => In::ShadeA,
+                (2, 12) => k3(env[3]),
+                (2, 13) => In::Lod,
+                (2, 14) => k3(self.prim_lod_frac as i32),
+                (2, 15) => k3(k[5]),
+                // Noise, the key's centre and scale, and the rest.
+                _ => k3(0),
+            }
+        };
+        let alpha = |src: u32, mul: bool| -> AIn {
+            match (mul, src) {
+                (false, 0) => AIn::Combined,
+                (true, 0) => AIn::Lod,
+                (_, 1) => AIn::Tex0,
+                (_, 2) => AIn::Tex1,
+                (_, 3) => AIn::K(prim[3]),
+                (_, 4) => AIn::Shade,
+                (_, 5) => AIn::K(env[3]),
+                (false, 6) => AIn::K(255),
+                (true, 6) => AIn::K(self.prim_lod_frac as i32),
+                _ => AIn::K(0),
+            }
+        };
+        let cycle = |n: u32| {
+            let (sa, sb, mul, add, asa, asb, amul, aadd) = if n == 0 {
+                (
+                    g(52, 4),
+                    g(28, 4),
+                    g(47, 5),
+                    g(15, 3),
+                    g(44, 3),
+                    g(12, 3),
+                    g(41, 3),
+                    g(9, 3),
+                )
+            } else {
+                (
+                    g(37, 4),
+                    g(24, 4),
+                    g(32, 5),
+                    g(6, 3),
+                    g(21, 3),
+                    g(3, 3),
+                    g(18, 3),
+                    g(0, 3),
+                )
+            };
+            Combiner {
+                rgb: [rgb(sa, 0), rgb(sb, 1), rgb(mul, 2), rgb(add, 3)],
+                alpha: [
+                    alpha(asa, false),
+                    alpha(asb, false),
+                    alpha(amul, true),
+                    alpha(aadd, false),
+                ],
+            }
+        };
+        let sel = |shift: u32| (m >> shift & 3) as u8;
+        let combiner = [cycle(0), cycle(1)];
+        // In two cycles the second cycle's texel inputs are swapped.
+        let (tex0, tex1) = if two {
+            (
+                combiner[0].reads_tex0() || combiner[1].reads_tex1(),
+                combiner[0].reads_tex1() || combiner[1].reads_tex0(),
+            )
+        } else {
+            (combiner[1].reads_tex0() || combiner[1].reads_tex1(), false)
+        };
+        let blender = [
+            [sel(30), sel(26), sel(22), sel(18)],
+            [sel(28), sel(24), sel(20), sel(16)],
+        ];
+        // One cycle runs the combiner's second cycle and the blender's first.
+        let (combiners, blenders) = if two { (0..2, 0..2) } else { (1..2, 0..1) };
+        let shade = combiners.clone().any(|n| combiner[n].reads_shade())
+            || blenders.into_iter().any(|n| blender[n][1] == 2);
+        let lod = m >> 48 & 1 != 0;
+        let dolod = lod || combiners.into_iter().any(|n| combiner[n].reads_lod());
+        let force_blend = m >> 14 & 1 != 0;
+        // Without forced blending, the first cycle of a two-cycle blend
+        // still runs (fog), and the last passes the pixel on.
+        let blends: [Blend; 2] = std::array::from_fn(|n| {
+            let [p, a, m, b] = blender[n];
+            if !(force_blend || (two && n == 0)) {
+                Blend::Take(p)
+            } else if a == 3 && b == 2 {
+                Blend::Take(m)
+            } else {
+                Blend::Mix(blender[n])
+            }
+        });
+        let blend_cycles = if two { 2 } else { 1 };
+        let blend_none = blends[..blend_cycles].iter().all(|&b| b == Blend::Take(0));
+        let mut rows = [[0; 4]; 32];
+        // In two cycles the second cycle's texel inputs are swapped.
+        let select = [
+            combiner[0].select(&mut rows, row::KONST, false),
+            combiner[1].select(&mut rows, row::KONST + 4, two),
+        ];
+        let used = if two { &select[..] } else { &select[1..] };
+        let reads = used
+            .iter()
+            .flatten()
+            .fold(0, |m, &(c, a)| m | 1 << c | 1 << a);
+        // (A - B) * C + D is D when C is nothing, or A and B are the same
+        // constant; D being the combined input, it passes it on.
+        let pass = {
+            let c = &combiner[1];
+            let rgb = match c.rgb {
+                [_, _, In::K([0, 0, 0]), In::Combined] => true,
+                [In::K(a), In::K(b), _, In::Combined] => a == b,
+                _ => false,
+            };
+            let alpha = match c.alpha {
+                [_, _, AIn::K(0), AIn::Combined] => true,
+                [AIn::K(a), AIn::K(b), _, AIn::Combined] => a == b,
+                _ => false,
+            };
+            two && rgb && alpha
+        };
+        Setup {
+            two,
+            tex0,
+            tex1,
+            shade,
+            samplers,
+            lod,
+            dolod,
+            select,
+            rows,
+            reads,
+            pass,
+            alpha_compare: m & 1 != 0,
+            alpha_zero: m >> 1 & 1 == 0,
+            z_prim: m >> 2 & 1 != 0,
+            z_compare: m >> 4 & 1 != 0,
+            z_update: m >> 5 & 1 != 0,
+            decal: m >> 10 & 3 == 3,
+            image_read: m >> 6 & 1 != 0,
+            blends,
+            blend_cycles,
+            blend_none,
+            fog: self.fog.map(|v| v as i32),
+            blend: self.blend.map(|v| v as i32),
+        }
+    }
+
+    /// One pixel through the pipeline, in one or two cycles.
+    fn pixel(&self, su: &mut Setup, rdram: &mut [u8], x: i32, y: i32, frag: &Fragment) {
+        if let Some(depth) = self.depth(su, rdram, x, y, frag.z, frag.dz) {
+            self.color(su, rdram, x, y, frag, depth);
+        }
+    }
+
+    /// The depth test, which comes first: a pixel that fails it is dropped
+    /// whatever its colour, so its texels and combining needn't be worked
+    /// out. Gives the pixel's depth and where it goes in the depth buffer,
+    /// or `None` when it fails.
+    #[inline(always)]
+    fn depth(
+        &self,
+        su: &Setup,
+        rdram: &[u8],
+        x: i32,
+        y: i32,
+        z: u32,
+        dz: u32,
+    ) -> Option<(u32, usize)> {
+        let z = if su.z_prim {
+            (self.prim_z as u32) << 3
+        } else {
+            z
+        };
+        let za = self.z_at(x, y);
+        if su.z_compare {
+            let old = z_decompress(u16::from_be_bytes([
+                rdram.get(za).copied().unwrap_or(0),
+                rdram.get(za + 1).copied().unwrap_or(0),
+            ]));
+            let pass = if su.decal {
+                // Decal: on the surface already there.
+                z.abs_diff(old) <= dz.max(8) * 2
+            } else {
+                z <= old
+            };
+            if !pass {
+                return None;
+            }
+        }
+        Some((z, za))
+    }
+
+    /// The rest of a pixel's way, once it has passed the depth test.
+    #[inline(always)]
+    fn color(
+        &self,
+        su: &mut Setup,
+        rdram: &mut [u8],
+        x: i32,
+        y: i32,
+        frag: &Fragment,
+        (z, za): (u32, usize),
+    ) {
+        let two = su.two;
         let (tex0, tex1) = match frag.st {
             Some((s, t)) => {
-                let t0 = self.sample(frag.level, s, t);
-                let t1 = if two {
-                    self.sample(frag.level + 1, s, t)
+                let (l0, l1) = (frag.tile0 & 7, frag.tile1 & 7);
+                let t0 = if su.tex0 {
+                    su.sample(self, l0, s, t)
                 } else {
+                    [0; 4]
+                };
+                let t1 = if !two {
                     t0
+                } else if su.tex1 {
+                    su.sample(self, l1, s, t)
+                } else {
+                    [0; 4]
                 };
                 (t0.map(|v| v as i32), t1.map(|v| v as i32))
             }
             None => ([0; 4], [0; 4]),
         };
-        // Without mipmapping the level of detail fraction reads as all ones.
-        let mut frag = *frag;
-        if self.modes >> 48 & 1 == 0 {
-            frag.lod_frac = 255;
+        let lod = frag.lod_frac;
+        let shade = frag.shade.map(|v| v.clamp(0, 255));
+        // The rows the combiner reads: what it doesn't is left as it was.
+        let reads = su.reads;
+        let read = |n: usize| reads & 1 << n != 0;
+        let r = &mut su.rows;
+        r[row::TEX0] = tex0;
+        r[row::TEX1] = tex1;
+        r[row::SHADE] = shade;
+        if read(row::TEX0 + row::ALPHA) {
+            r[row::TEX0 + row::ALPHA] = [tex0[3]; 4];
         }
-        let frag = &frag;
-        // One cycle uses the combiner's second cycle; two run both.
+        if read(row::TEX1 + row::ALPHA) {
+            r[row::TEX1 + row::ALPHA] = [tex1[3]; 4];
+        }
+        if read(row::SHADE_A) {
+            r[row::SHADE_A] = [shade[3]; 4];
+        }
+        if read(row::LOD) {
+            r[row::LOD] = [lod; 4];
+        }
+        // One cycle uses the combiner's second cycle; two run both, the
+        // first's result being the second's combined input. The combined
+        // input reads as nothing before then.
         let combined = if two {
-            let first = self.combine(0, [0; 4], tex0, tex1, frag);
-            // The second cycle's texel inputs are the next ones along.
-            self.combine(1, first, tex1, tex0, frag)
+            if read(row::COMBINED) || read(row::COMBINED_A) {
+                r[row::COMBINED] = [0; 4];
+                r[row::COMBINED_A] = [0; 4];
+            }
+            let first = su.combine(0);
+            if su.pass {
+                first
+            } else {
+                su.rows[row::COMBINED] = first;
+                su.rows[row::COMBINED_A] = [first[3]; 4];
+                su.combine(1)
+            }
         } else {
-            self.combine(1, [0; 4], tex0, tex1, frag)
+            su.combine(1)
         };
         // Alpha compare: against the blend colour's alpha.
-        if self.modes & 1 != 0 && combined[3] < self.blend[3] as i32 {
+        if su.alpha_compare && (combined[3] < su.blend[3] || combined[3] == 0 && su.alpha_zero) {
             return;
         }
-        if self.modes & 1 != 0 && combined[3] == 0 && self.modes >> 1 & 1 == 0 {
-            return;
-        }
-        // Depth.
-        let z_compare = self.modes >> 4 & 1 != 0;
-        let z_update = self.modes >> 5 & 1 != 0;
-        let z = if self.modes >> 2 & 1 != 0 {
-            (self.prim_z as u32) << 3
-        } else {
-            frag.z
-        };
-        let za = self.z_at(x, y);
-        if z_compare {
-            let old = z_decompress(u16::from_be_bytes([
-                rdram.get(za).copied().unwrap_or(0),
-                rdram.get(za + 1).copied().unwrap_or(0),
-            ]));
-            let pass = match self.modes >> 10 & 3 {
-                // Decal: on the surface already there.
-                3 => z.abs_diff(old) <= frag.dz.max(8) * 2,
-                _ => z <= old,
-            };
-            if !pass {
-                return;
-            }
-        }
-        let out = self.blend_pixel(rdram, x, y, combined, frag, two);
+        let out = self.blend_pixel(su, rdram, x, y, combined, frag.shade[3]);
         self.put_color(rdram, x, y, out);
-        if z_update {
+        if su.z_update {
             let v = z_compress(z).to_be_bytes();
             if za + 1 < rdram.len() {
                 rdram[za] = v[0];
@@ -318,142 +796,47 @@ impl State {
         }
     }
 
-    /// The colour combiner's cycle `n`: (A - B) * C + D, for colour and alpha.
-    fn combine(
-        &self,
-        n: u32,
-        combined: [i32; 4],
-        tex0: [i32; 4],
-        tex1: [i32; 4],
-        f: &Fragment,
-    ) -> [i32; 4] {
-        let m = self.combine;
-        let g = |shift: u32, bits: u32| ((m >> shift) & ((1 << bits) - 1)) as u32;
-        let (sa, sb, mul, add, asa, asb, amul, aadd) = if n == 0 {
-            (
-                g(52, 4),
-                g(28, 4),
-                g(47, 5),
-                g(15, 3),
-                g(44, 3),
-                g(12, 3),
-                g(41, 3),
-                g(9, 3),
-            )
-        } else {
-            (
-                g(37, 4),
-                g(24, 4),
-                g(32, 5),
-                g(6, 3),
-                g(21, 3),
-                g(3, 3),
-                g(18, 3),
-                g(0, 3),
-            )
-        };
-        let prim = self.prim.map(|v| v as i32);
-        let env = self.env.map(|v| v as i32);
-        let shade = f.shade.map(|v| v.clamp(0, 255));
-        let k = &self.convert;
-        let rgb = |src: u32, which: u32| -> [i32; 3] {
-            let c: [i32; 4] = match (which, src) {
-                // 0: sub A, 1: sub B, 2: multiply, 3: add.
-                (_, 0) => combined,
-                (_, 1) => tex0,
-                (_, 2) => tex1,
-                (_, 3) => prim,
-                (_, 4) => shade,
-                (_, 5) => env,
-                (0, 6) | (3, 6) => [255; 4],
-                (0, 7) => [0; 4], // noise
-                (1, 6) => [0; 4], // key centre
-                (1, 7) => [k[4]; 4],
-                (2, 6) => [0; 4], // key scale
-                (2, 7) => [combined[3]; 4],
-                (2, 8) => [tex0[3]; 4],
-                (2, 9) => [tex1[3]; 4],
-                (2, 10) => [prim[3]; 4],
-                (2, 11) => [shade[3]; 4],
-                (2, 12) => [env[3]; 4],
-                (2, 13) => [f.lod_frac; 4],
-                (2, 14) => [self.prim_lod_frac as i32; 4],
-                (2, 15) => [k[5]; 4],
-                _ => [0; 4],
-            };
-            [c[0], c[1], c[2]]
-        };
-        let alpha = |src: u32, mul: bool| -> i32 {
-            match (mul, src) {
-                (false, 0) => combined[3],
-                (true, 0) => f.lod_frac,
-                (_, 1) => tex0[3],
-                (_, 2) => tex1[3],
-                (_, 3) => prim[3],
-                (_, 4) => shade[3],
-                (_, 5) => env[3],
-                (false, 6) => 255,
-                (true, 6) => self.prim_lod_frac as i32,
-                _ => 0,
-            }
-        };
-        let (a, b, c, d) = (rgb(sa, 0), rgb(sb, 1), rgb(mul, 2), rgb(add, 3));
-        let mix = |a: i32, b: i32, c: i32, d: i32| clamp9(((a - b) * c + (d << 8) + 0x80) >> 8);
-        let ca = mix(
-            alpha(asa, false),
-            alpha(asb, false),
-            alpha(amul, true),
-            alpha(aadd, false),
-        );
-        [
-            mix(a[0], b[0], c[0], d[0]),
-            mix(a[1], b[1], c[1], d[1]),
-            mix(a[2], b[2], c[2], d[2]),
-            ca,
-        ]
-    }
-
-    /// The blender: (P * A + M * B) in each cycle, or the pixel as it is
-    /// when blending isn't forced.
+    /// The blender: (P * A + M * B) in each cycle, or one input as it is.
+    #[inline(always)]
     fn blend_pixel(
         &self,
+        su: &Setup,
         rdram: &[u8],
         x: i32,
         y: i32,
         combined: [i32; 4],
-        f: &Fragment,
-        two: bool,
+        shade_alpha: i32,
     ) -> [i32; 4] {
-        let m = self.modes;
-        let force = m >> 14 & 1 != 0;
-        let memory = if m >> 6 & 1 != 0 {
+        if su.blend_none {
+            return combined;
+        }
+        let memory = if su.image_read {
             self.get_color(rdram, x, y)
         } else {
             [0, 0, 0, 255]
         };
-        let fog = self.fog.map(|v| v as i32);
-        let blend = self.blend.map(|v| v as i32);
-        let cycles = if two { 2 } else { 1 };
+        let (fog, blend) = (su.fog, su.blend);
         let mut pixel = combined;
-        for n in 0..cycles {
-            let sel = |shift: u32| (m >> shift & 3) as u32;
-            let (pa, aa, ma, ba) = if n == 0 {
-                (sel(30), sel(26), sel(22), sel(18))
-            } else {
-                (sel(28), sel(24), sel(20), sel(16))
-            };
-            let color = |s: u32| match s {
+        for op in &su.blends[..su.blend_cycles] {
+            let color = |s: u8| match s {
                 0 => pixel,
                 1 => memory,
                 2 => blend,
                 _ => fog,
             };
-            let p = color(pa);
-            let mc = color(ma);
+            let [pa, aa, ma, ba] = match *op {
+                Blend::Take(s) => {
+                    let c = color(s);
+                    pixel = [c[0], c[1], c[2], pixel[3]];
+                    continue;
+                }
+                Blend::Mix(sel) => sel,
+            };
+            let (p, mc) = (color(pa), color(ma));
             let a = match aa {
                 0 => combined[3],
                 1 => fog[3],
-                2 => f.shade[3].clamp(0, 255),
+                2 => shade_alpha.clamp(0, 255),
                 _ => 0,
             };
             let b = match ba {
@@ -462,20 +845,15 @@ impl State {
                 2 => 255,
                 _ => 0,
             };
-            // Without forced blending, the first cycle of a two-cycle
-            // blend still runs (fog), and the last passes the pixel on.
-            if force || (two && n == 0) {
-                let mixed: [i32; 4] = std::array::from_fn(|i| {
-                    if i == 3 {
-                        pixel[3]
-                    } else {
-                        (p[i] * a + mc[i] * b) / 255
-                    }
-                });
-                pixel = mixed;
-            } else {
-                pixel = [p[0], p[1], p[2], pixel[3]];
-            }
+            // The blender weighs in eighths of its alphas: A's top five
+            // bits, and B's plus one.
+            let (a, b) = (a >> 3, (b >> 3) + 1);
+            pixel = [
+                ((p[0] * a + mc[0] * b) >> 5) & 0xFF,
+                ((p[1] * a + mc[1] * b) >> 5) & 0xFF,
+                ((p[2] * a + mc[2] * b) >> 5) & 0xFF,
+                pixel[3],
+            ];
         }
         pixel
     }
@@ -486,143 +864,238 @@ impl State {
         let c = w[0];
         let id = (c >> 56) as u32 & 0x3F;
         let (shaded, textured, zbuf) = (id & 4 != 0, id & 2 != 0, id & 1 != 0);
-        let lft = c >> 55 & 1 != 0;
-        let levels = (c >> 51 & 7) as u32;
-        let tile = (c >> 48 & 7) as usize;
-        let s14 = |v: u64| ((((v & 0x3FFF) as u32) << 18) as i32 >> 18) as f64 / 4.0;
-        let (yl, ym, yh) = (s14(c >> 32), s14(c >> 16), s14(c));
-        let edge = |v: u64| {
-            (
-                (v >> 32) as u32 as i32 as f64 / 65536.0,
-                v as u32 as i32 as f64 / 65536.0,
-            )
+        let hi = |v: u64| (v >> 32) as u32 as i32;
+        let lo = |v: u64| v as u32 as i32;
+        let mut p = Prim {
+            flip: c >> 55 & 1 != 0,
+            levels: (c >> 51 & 7) as u32,
+            tile: (c >> 48 & 7) as usize,
+            yl: sign(hi(c), 14),
+            ym: sign(lo(c) >> 16, 14),
+            yh: sign(lo(c), 14),
+            xl: sign(hi(w[1]), 28),
+            dxldy: sign(lo(w[1]), 30),
+            xh: sign(hi(w[2]), 28),
+            dxhdy: sign(lo(w[2]), 30),
+            dxhdy_neg: lo(w[2]) < 0,
+            xm: sign(hi(w[3]), 28),
+            dxmdy: sign(lo(w[3]), 30),
+            ..Prim::default()
         };
-        let (xl, dxldy) = edge(w[1]);
-        let (xh, dxhdy) = edge(w[2]);
-        let (xm, dxmdy) = edge(w[3]);
         // Coefficients: lane `i` of an integer word and a fraction word.
-        let coef = |int: u64, frac: u64, i: u32| {
-            let s = 48 - 16 * i;
-            let v = (((int >> s) & 0xFFFF) as u32) << 16 | ((frac >> s) & 0xFFFF) as u32;
-            v as i32 as f64 / 65536.0
+        let coef = |int: u64, frac: u64, i: usize| {
+            let s = 48 - 16 * i as u32;
+            ((((int >> s) & 0xFFFF) << 16) | ((frac >> s) & 0xFFFF)) as u32 as i32
         };
         let mut at = 4;
-        let mut shade = [[0.0f64; 4]; 3];
         if shaded {
             let s = &w[at..at + 8];
             for i in 0..4 {
-                shade[0][i] = coef(s[0], s[2], i as u32);
-                shade[1][i] = coef(s[1], s[3], i as u32);
-                shade[2][i] = coef(s[4], s[6], i as u32);
+                p.attr[i] = coef(s[0], s[2], i);
+                p.ddx[i] = coef(s[1], s[3], i);
+                p.dde[i] = coef(s[4], s[6], i);
+                p.ddy[i] = coef(s[5], s[7], i);
             }
             at += 8;
         }
-        let mut tex = [[0.0f64; 3]; 3];
         if textured {
             let s = &w[at..at + 8];
             for i in 0..3 {
-                tex[0][i] = coef(s[0], s[2], i as u32);
-                tex[1][i] = coef(s[1], s[3], i as u32);
-                tex[2][i] = coef(s[4], s[6], i as u32);
+                p.attr[S + i] = coef(s[0], s[2], i);
+                p.ddx[S + i] = coef(s[1], s[3], i);
+                p.dde[S + i] = coef(s[4], s[6], i);
+                p.ddy[S + i] = coef(s[5], s[7], i);
             }
             at += 8;
         }
-        let mut z = [0.0f64; 4];
         if zbuf {
             let s = &w[at..at + 2];
-            z = [
-                (s[0] >> 32) as u32 as i32 as f64 / 65536.0,
-                s[0] as u32 as i32 as f64 / 65536.0,
-                (s[1] >> 32) as u32 as i32 as f64 / 65536.0,
-                s[1] as u32 as i32 as f64 / 65536.0,
-            ];
+            p.attr[Z] = hi(s[0]);
+            p.ddx[Z] = lo(s[0]);
+            p.dde[Z] = hi(s[1]);
+            p.ddy[Z] = lo(s[1]);
         }
+        self.primitive(&p, shaded, textured, rdram);
+    }
+
+    /// Draw `p`: walk its edges into spans, then each span's pixels from
+    /// the major edge to the minor, stepping the attributes.
+    fn primitive(&mut self, p: &Prim, shaded: bool, textured: bool, rdram: &mut [u8]) {
         let cycle = self.cycle_type();
-        let persp = self.modes >> 51 & 1 != 0;
-        let lod_en = self.modes >> 48 & 1 != 0;
-        let [cx0, cy0, cx1, cy1] = self.clip();
-        // The coefficients hold at the major edge on the scanline holding yh.
-        let ybase = yh.floor();
-        let y0 = (yh.floor() as i32).max(cy0);
-        let y1 = (yl.ceil() as i32).min(cy1);
-        let dz = (z[1].abs() + z[3].abs()) as u32;
-        for y in y0..y1 {
-            let yc = y as f64 + 0.5;
-            if yc < yh || yc >= yl {
+        let mut su = self.setup();
+        let mut spans = std::mem::take(&mut self.spans);
+        let mut cvg = std::mem::take(&mut self.cvg);
+        spans.resize(1026, raster::Span::default());
+        cvg.resize(1024, 0);
+        let clip = self.scissor.map(|v| v as i32);
+        let lines = raster::walk(p, clip, cycle == COPY, &mut spans);
+
+        let m = self.modes;
+        let persp = m >> 51 & 1 != 0;
+        let (sharpen, detail) = (m >> 49 & 1 != 0, m >> 50 & 1 != 0);
+        let antialias = m >> 3 & 1 != 0;
+        let rcp = raster::reciprocals();
+        let flip = p.flip;
+        let xinc = if flip { 1 } else { -1 };
+        // The steps along a span, by which way it goes.
+        let step: [i32; 8] = std::array::from_fn(|i| {
+            let d = if i == Z { p.ddx[Z] } else { p.ddx[i] & !0x1F };
+            if flip { d } else { d.wrapping_neg() }
+        });
+        let down = [p.ddy[S] & !0x7FFF, p.ddy[T] & !0x7FFF, p.ddy[W] & !0x7FFF];
+        // The depth slope: the whole parts of its steps in x and y.
+        let slope = |v: i32| {
+            let v = (v >> 16) & 0xFFFF;
+            if v & 0x8000 != 0 { !v & 0x7FFF } else { v }
+        };
+        let dz = (slope(p.ddx[Z]) + slope(p.ddy[Z])) as u32;
+        let min_level = self.prim_min_level as i32;
+        // For partly covered pixels: shade and depth steps to a sample, in
+        // quarters of a pixel and quarter lines.
+        let sample_dx: [i32; 4] = std::array::from_fn(|i| sign((p.ddx[i] & !0x1F) >> 14, 13));
+        let sample_dy: [i32; 4] = std::array::from_fn(|i| sign(p.ddy[i] >> 14, 13));
+        let (zdx, zdy) = (sign(p.ddx[Z] >> 10, 22), sign(p.ddy[Z] >> 10, 22));
+        let (tile, tile_next) = (p.tile, p.tile + 1);
+
+        for y in lines.first.max(0)..=lines.last.min(1023) {
+            let sp = &spans[y as usize];
+            if !sp.valid || !self.owns(y) {
                 continue;
             }
-            let dy = yc - ybase;
-            let xmaj = xh + dxhdy * dy;
-            let xmin = if yc < ym {
-                xm + dxmdy * dy
+            let (length, scdiff) = if flip {
+                (sp.lx - sp.rx, sp.rx - sp.unscrx)
             } else {
-                xl + dxldy * (yc - ym)
+                (sp.rx - sp.lx, sp.unscrx - sp.rx)
             };
-            let (left, right) = if lft { (xmaj, xmin) } else { (xmin, xmaj) };
-            let xa = ((left - 0.5).ceil() as i32).max(cx0);
-            let xb = ((right - 0.5).ceil() as i32).min(cx1);
-            for x in xa..xb {
-                let dx = x as f64 + 0.5 - xmaj;
-                let mut frag = Fragment {
-                    level: tile,
-                    ..Fragment::default()
-                };
-                if shaded {
-                    for i in 0..4 {
-                        frag.shade[i] = (shade[0][i] + shade[2][i] * dy + shade[1][i] * dx) as i32;
-                    }
+            if length < 0 {
+                continue;
+            }
+            if cycle < COPY {
+                raster::coverage(sp, flip, &mut cvg);
+            }
+            let mut a = sp.attr;
+            if scdiff != 0 {
+                let n = scdiff & 0xFFF;
+                for (v, d) in a.iter_mut().zip(step) {
+                    *v = v.wrapping_add(d.wrapping_mul(n));
                 }
-                if textured {
-                    let st = |dx: f64, dy: f64| {
-                        let v = |i: usize| tex[0][i] + tex[2][i] * dy + tex[1][i] * dx;
-                        let (s, t, w) = (v(0), v(1), v(2));
-                        if persp && w > 0.0 {
-                            (s / w * 32768.0, t / w * 32768.0)
-                        } else {
-                            (s, t)
-                        }
-                    };
-                    let (s, t) = st(dx, dy);
-                    frag.st = Some((s as i32, t as i32));
-                    if lod_en {
-                        // The level of detail: how many texels a pixel spans.
-                        let (sx, tx) = st(dx + 1.0, dy);
-                        let (sy, ty) = st(dx, dy + 1.0);
-                        let span = ((sx - s).abs().max((tx - t).abs()))
-                            .max((sy - s).abs().max((ty - t).abs()))
-                            / 32.0;
-                        let (level, frac) = if span <= 1.0 {
-                            (0, 0)
-                        } else {
-                            let l = span.log2();
-                            let level = (l.floor() as u32).min(levels);
-                            let frac = if level >= levels {
-                                255
-                            } else {
-                                ((l - l.floor()) * 256.0) as i32
-                            };
-                            (level, frac.min(255))
-                        };
-                        frag.level = tile + level as usize;
-                        frag.lod_frac = frac;
-                    }
-                }
-                if zbuf {
-                    let zv = z[0] + z[2] * dy + z[1] * dx;
-                    frag.z = ((zv * 8.0).max(0.0) as u32).min(0x3_FFFF);
-                    frag.dz = dz;
-                }
+            }
+            let mut x = sp.rx;
+            for _ in 0..=length {
                 match cycle {
                     FILL => self.fill_pixel(rdram, x, y),
                     COPY => {
-                        if let Some((s, t)) = frag.st {
-                            self.copy_pixel(rdram, x, y, tile, s, t);
-                        }
+                        let (s, t) = raster::divide(rcp, persp, a[S] >> 16, a[T] >> 16, a[W] >> 16);
+                        let (s, t) = (raster::clamp_coord(s), raster::clamp_coord(t));
+                        self.copy_pixel(&su, rdram, x, y, tile, s, t);
                     }
-                    _ => self.pixel(rdram, x, y, &frag),
+                    _ => 'pixel: {
+                        let c = cvg[x as usize & 1023];
+                        if if antialias { c == 0 } else { c & 0x80 == 0 } {
+                            break 'pixel;
+                        }
+                        let full = c == 0xFF;
+                        let (ox, oy) = raster::SAMPLE[c as usize];
+                        let (ox, oy) = (ox as i32, oy as i32);
+                        let z = (a[Z] >> 10) & 0x3F_FFFF;
+                        let z = if full {
+                            z >> 3
+                        } else {
+                            ((z << 2) + ox * zdx + oy * zdy) >> 5
+                        };
+                        let z = match (z >> 17) & 3 {
+                            2 => 0x3_FFFF,
+                            3 => 0,
+                            _ => z & 0x3_FFFF,
+                        } as u32;
+                        let Some(depth) = self.depth(&su, rdram, x, y, z, dz) else {
+                            break 'pixel;
+                        };
+                        let mut frag = Fragment {
+                            z,
+                            dz,
+                            tile0: tile,
+                            tile1: tile_next,
+                            ..Fragment::default()
+                        };
+                        if shaded && su.shade {
+                            for i in 0..4 {
+                                // Bits 8 and 7 clamp: over 255, or under 0.
+                                let v = if full {
+                                    a[i] >> 16
+                                } else {
+                                    ((a[i] >> 14 << 2) + ox * sample_dx[i] + oy * sample_dy[i]) >> 4
+                                };
+                                let v = v & 0x1FF;
+                                frag.shade[i] = match v >> 7 {
+                                    2 => 0xFF,
+                                    3 => 0,
+                                    _ => v & 0xFF,
+                                };
+                            }
+                        }
+                        if textured {
+                            let div = |s: i32, t: i32, w: i32| {
+                                raster::divide(rcp, persp, s >> 16, t >> 16, w >> 16)
+                            };
+                            let (s, t) = div(a[S], a[T], a[W]);
+                            frag.st = Some((raster::clamp_coord(s), raster::clamp_coord(t)));
+                            if su.dolod {
+                                // The level of detail: how far the
+                                // coordinates move to the next pixel
+                                // and the next line.
+                                let (ns, nt) = div(
+                                    a[S].wrapping_add(step[S]),
+                                    a[T].wrapping_add(step[T]),
+                                    a[W].wrapping_add(step[W]),
+                                );
+                                let (ys, yt) = div(
+                                    a[S].wrapping_add(down[0]),
+                                    a[T].wrapping_add(down[1]),
+                                    a[W].wrapping_add(down[2]),
+                                );
+                                let clamped =
+                                    [s, t, ns, nt, ys, yt].iter().any(|v| v & 0x6_0000 != 0);
+                                let lod = if clamped {
+                                    0
+                                } else {
+                                    let lod = raster::lod_between(s, t, ns, nt, 0);
+                                    raster::lod_between(s, t, ys, yt, lod)
+                                };
+                                let l = raster::level(
+                                    lod, clamped, p.levels, min_level, sharpen, detail,
+                                );
+                                frag.lod_frac = l.frac;
+                                if su.lod {
+                                    let lt = if l.distant { p.levels } else { l.level } as usize;
+                                    let base = tile + lt;
+                                    (frag.tile0, frag.tile1) = if !detail {
+                                        let same = l.distant || (!sharpen && l.magnify);
+                                        (base, if same { base } else { base + 1 })
+                                    } else {
+                                        (
+                                            if l.magnify { base } else { base + 1 },
+                                            if !l.distant && !l.magnify {
+                                                base + 2
+                                            } else {
+                                                base + 1
+                                            },
+                                        )
+                                    };
+                                }
+                            }
+                        }
+                        self.color(&mut su, rdram, x, y, &frag, depth);
+                    }
                 }
+                for (v, d) in a.iter_mut().zip(step) {
+                    *v = v.wrapping_add(d);
+                }
+                x += xinc;
             }
         }
+        self.spans = spans;
+        self.cvg = cvg;
     }
 }
 

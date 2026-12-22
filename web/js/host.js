@@ -12,10 +12,14 @@ const sliderSpeed = () => SPEEDS[+$("speed").value];
 // The files of disc `n` (from 0), as the player is asked for them.
 const discFiles = (media, n) => mediaDiscs(media)[n].map((f) => f.name).join(", ");
 
-// One running module.
+// Frames asked of the worker and not yet back, at most: enough to keep it
+// busy while the page handles the last one.
+const MAX_IN_FLIGHT = 3;
+
+// One running module, in its worker (a RemoteGame).
 class Session {
-  static start(game, discs) {
-    const audio = new AudioOut(game.info.audio.sample_rate, game.info.audio.channels);
+  static async start(game, discs) {
+    const audio = await AudioOut.create(game.info.audio.sample_rate, game.info.audio.channels);
     return new Session(game, audio, discs);
   }
 
@@ -23,20 +27,30 @@ class Session {
     const { info } = game;
     this.game = game;
     this.audio = audio;
+    game.onmessage = (msg) => this.message(msg);
     // The game's discs, if it has any: each a Disc once its files are open,
-    // or null. While sectors are read, `loading` holds the read and the
-    // frame waits (`midFrame`) to carry on; it waits too for the files of a
-    // disc put in before they are open (`discOpened` ends the wait).
+    // or null. While the worker waits for sectors, `loading` is set; it
+    // waits too for the files of a disc put in before they are open
+    // (`discOpened` ends the wait). `supplied` is the sector last asked for.
     this.discs = discs;
-    this.loading = null;
+    this.loading = false;
     this.discOpened = null;
-    this.midFrame = false;
-    // A disc change the player asked for, made before the next frame.
+    this.supplied = -1;
+    // The disc in the drive, as the worker last said, and a disc change
+    // the player asked for, made before the next frame.
+    this.disc = 0;
     this.pendingMedia = undefined;
-    this.showDiscs();
-    this.saves = new Saves(game);
-    this.saves.restore();
-    game.init();
+    this.saves = new Saves(info);
+    // Nothing runs until the worker has started the game.
+    this.ready = false;
+    // The players' input, shared with the worker for frames it runs on
+    // its own (`auto`); `autoStopping` while it finishes those.
+    this.input = SharedInput.create(info.ports);
+    this.auto = false;
+    this.autoStopping = false;
+    game.post({
+      type: "init", saves: this.saves.stored(), threads: RemoteGame.threads(), audio: audio.ring.shared, input: this.input.shared,
+    });
 
     document.title = info.title;
     $("title").textContent = `${info.title} (${info.console}/${info.model})`;
@@ -45,28 +59,31 @@ class Session {
     this.canvas.height = info.video.height;
     this.canvas.style.aspectRatio = `${info.video.width} / ${info.video.height}`;
     this.ctx = this.canvas.getContext("2d");
+    // The newest frame's picture, until it is drawn.
+    this.image = null;
 
     this.players = info.ports.map((port, i) => new Controls(port, i, info.ports.length));
     // Play is always recorded, from power-on, so a problem can be replayed
-    // by the next build. The recording is only kept if one happens.
-    this.recording = new Recording(info, this.startingSaves());
+    // by the next build. The recording is only kept if one happens. It
+    // starts once the worker says what the saves were.
+    this.recording = null;
     this.replay = null;
     this.issues = new Issues(info);
     // This session's misses (and pages, by pageKey) that were already
-    // downloaded or cleared.
+    // downloaded or cleared, and the module's misses as last sent.
     this.handedOver = new Set();
     this.handedOverPages = new Set();
+    this.misses = null;
     this.showIssues();
     this.paused = false;
     this.turbo = false;
-    // Whether the last frame made sound, so the sound card can set the pace.
-    this.sounding = true;
     this.rumbling = false;
 
     // Frame pacing: run frames at the module's rate, independent of the
     // display's refresh rate.
     this.frameMs = 1000 / info.video.fps;
     this.running = true;
+    this.inFlight = 0;
     this.last = performance.now();
     this.owed = 0;
     this.frames = 0;
@@ -79,147 +96,200 @@ class Session {
     this.running = false;
     this.saves.persist();
     this.audio.close();
+    this.game.terminate();
   }
+
+  get speed() { return this.turbo ? Infinity : sliderSpeed(); }
 
   tick = (now) => {
     if (!this.running) return;
-    if (this.loading) {
-      this.last = now;
-      requestAnimationFrame(this.tick);
-      return;
-    }
-    const speed = this.turbo ? Infinity : sliderSpeed();
-    this.owed += Math.min(now - this.last, 100) * (speed === Infinity ? 1e6 : speed);
+    const speed = this.speed;
+    if (!this.loading) this.owed += Math.min(now - this.last, 100) * (speed === Infinity ? 1 : speed);
+    // Don't save up more than a few frames to catch up with.
+    this.owed = Math.min(this.owed, MAX_IN_FLIGHT * this.frameMs * (speed === Infinity ? 1 : speed));
     this.last = now;
-    // At normal speed with sound playing, the sound card's clock sets the
-    // pace: run frames while less than AUDIO_TARGET of sound is queued.
-    // Otherwise (or while the game makes no sound) the display's clock
-    // does, through the time owed.
-    const byAudio = speed === 1 && this.audio.running && this.sounding;
-    const due = () => (byAudio ? this.audio.queued < AUDIO_TARGET : this.owed >= this.frameMs);
-    // Leave some of each display frame for drawing and the browser.
-    const deadline = now + 12;
-    let ran = false;
-    try {
-      if (this.replay) ran = this.runReplay(deadline);
-      while (!this.replay && !this.paused && !this.loading && due()) {
-        if (ran && performance.now() > deadline) {
-          // Behind: carry the time owed over, unless too far behind to
-          // catch up (a slow machine, or a long stall).
-          if (this.owed > 4 * this.frameMs) this.owed = 0;
-          break;
-        }
-        if (!this.step(speed === 1)) break;
-        this.owed = Math.max(0, this.owed - this.frameMs);
-        ran = true;
-        this.frames++;
-      }
-    } catch (err) {
-      this.running = false;
-      this.saves.persist();
-      const where = this.replay ? ` during replay at frame ${this.replay.frame - 1}` : "";
-      this.checkMisses();
-      this.keepRecording("error", err.message);
-      showStatus(`Stopped${where}: ${err.message}. The recording up to here is kept below.`);
-      return;
-    }
-    if (ran) this.draw();
+    this.input.write(this.players.map((c) => c.mask()), this.players.map((c) => c.axes()));
+    this.pump();
+    if (this.image) this.draw();
     if (now - this.reportAt > 1000) this.report(now, speed);
     requestAnimationFrame(this.tick);
   };
 
-  // Runs a frame (or the rest of one that waited for the disc). Returns
-  // false while the frame waits for sectors.
-  step(sound) {
-    let done;
-    if (this.midFrame) {
-      done = this.game.resume();
-    } else {
+  // Keeps frames coming. At normal speed with sound playing, the worker
+  // runs frames on its own, reading the players' input from shared memory,
+  // so the sound card's clock sets the pace with no round trip through the
+  // page: it keeps AUDIO_TARGET of sound queued (or, while the game makes
+  // no sound, follows the clock). Otherwise the page asks for frames: by
+  // the display's clock, through the time owed; at the fastest speed, as
+  // fast as frames come; and for a replay, each with its recorded input.
+  pump() {
+    if (!this.running || !this.ready) return;
+    const auto = !this.replay && !this.paused && this.speed === 1 && this.audio.running;
+    if (auto !== this.auto) this.setAuto(auto);
+    if (this.auto) {
+      if (this.pendingMedia !== undefined) this.game.post({ type: "media", media: this.pendingMedia });
+      this.pendingMedia = undefined;
+      return;
+    }
+    if (this.autoStopping || this.loading) return;
+    if (this.replay) {
+      while (this.inFlight < MAX_IN_FLIGHT && !this.replay.done) {
+        const tag = this.replay.frame;
+        this.ask(this.replay.input(), tag);
+      }
+      return;
+    }
+    if (this.paused) return;
+    const speed = this.speed;
+    while (this.inFlight < MAX_IN_FLIGHT) {
+      if (speed !== Infinity) {
+        if (this.owed < this.frameMs) break;
+        this.owed -= this.frameMs;
+      }
       const input = {
         buttons: this.players.map((c) => c.mask()), axes: this.players.map((c) => c.axes()), media: this.pendingMedia,
       };
       this.pendingMedia = undefined;
+      const tag = this.recording.frames;
       this.recording.push(input);
-      done = this.game.runFrame(input);
+      // Frames asked for play no sound: only frames the worker runs on its
+      // own, at normal speed, do.
+      this.ask(input, tag);
     }
-    if (!this.waited(done)) return false;
-    if (sound) {
-      // Sound is muted when running faster than normal.
-      const pcm = this.game.audio();
-      this.sounding = pcm?.length > 0;
-      if (this.sounding) this.audio.play(pcm);
-    }
-    return true;
   }
 
-  // Replays as many frames as fit before the deadline, at any speed.
-  runReplay(deadline) {
-    const { replay } = this;
-    let ran = false;
-    while (!replay.done && !this.loading && performance.now() < deadline) {
-      const done = this.midFrame ? this.game.resume() : this.game.runFrame(replay.input());
-      if (!this.waited(done)) break;
-      ran = true;
-    }
-    const { doc } = replay;
-    if (replay.done) {
-      this.recording = Recording.after(replay);
-      this.replay = null;
-      this.owed = 0;
-      showStatus(`Replayed ${doc.frames} frames. Play on from here.`);
+  // Starts or stops the worker running frames on its own. Frames already
+  // asked for run first; frames it runs are recorded as they come back,
+  // numbered on from those.
+  setAuto(on) {
+    this.auto = on;
+    if (on) {
+      const rate = this.audio.context.sampleRate;
+      const [target, most] = [AUDIO_TARGET, AUDIO_MOST].map((s) => Math.ceil(s * rate));
+      this.game.post({ type: "auto", on: true, tag: this.recording.frames, target, most, frameMs: this.frameMs });
     } else {
-      const other = doc.title === this.game.info.title ? "" : ` (recorded on ${doc.title})`;
-      showStatus(`Replaying${other}: frame ${replay.frame} of ${doc.frames}.`);
+      this.autoStopping = true;
+      this.game.post({ type: "auto", on: false });
     }
-    return ran;
   }
 
-  // After running (part of) a frame: whether it is done. While it waits for
-  // disc sectors that are already read, supplies them and carries on; else
-  // starts reading them, and the frame waits.
-  waited(done) {
-    let supplied = -1;
-    while (!done) {
-      const n = this.game.mediaDisc();
-      const disc = this.discs?.[n];
+  // Asks for a frame with this input; `tag` is its number in the recording
+  // (or replay).
+  ask(input, tag) {
+    this.inFlight++;
+    this.game.post({ type: "frame", input, tag });
+  }
+
+  message(msg) {
+    if (!this.running) return;
+    switch (msg.type) {
+      case "ready":
+        this.recording = new Recording(this.game.info, this.startingSaves(msg.saves));
+        this.disc = msg.disc;
+        this.ready = true;
+        this.pump();
+        break;
+      case "frame":
+        this.frame(msg);
+        break;
+      case "autoOff":
+        this.autoStopping = false;
+        this.owed = 0;
+        this.pump();
+        break;
+      case "media":
+        this.supply(msg);
+        break;
+      case "misses":
+        if (msg.doc) this.noteMisses(msg.doc);
+        break;
+      case "error":
+        this.failed(msg);
+        break;
+    }
+  }
+
+  // What a frame made: its sound plays at once, its picture at the next
+  // display frame.
+  frame(msg) {
+    if (msg.auto) this.recording?.push(msg.input);
+    else this.inFlight--;
+    this.frames++;
+    for (const [slot, data] of msg.saves) this.saves.note(slot, data);
+    const on = msg.rumble.some((s) => s > 0);
+    if (on || this.rumbling) {
+      this.rumbling = on;
+      rumble(this.players, msg.rumble);
+    }
+    this.disc = msg.disc;
+    const { width, height, data } = msg.video;
+    this.image = new ImageData(data, width, height);
+    const { replay } = this;
+    if (replay) {
+      if (replay.done && this.inFlight === 0) {
+        this.recording = Recording.after(replay);
+        this.replay = null;
+        this.owed = 0;
+        showStatus(`Replayed ${replay.doc.frames} frames. Play on from here.`);
+      } else {
+        const other = replay.doc.title === this.game.info.title ? "" : ` (recorded on ${replay.doc.title})`;
+        showStatus(`Replaying${other}: frame ${replay.frame} of ${replay.doc.frames}.`);
+      }
+    }
+    this.pump();
+  }
+
+  // The game stopped: keep what led to it.
+  failed(msg) {
+    this.running = false;
+    this.saves.persist();
+    if (msg.misses) this.noteMisses(msg.misses);
+    const frame = msg.tag ?? (this.replay ? this.replay.frame - 1 : this.recording?.frames ?? 0);
+    if (this.replay) this.replay.frame = frame + 1;
+    const where = this.replay ? ` during replay at frame ${frame}` : "";
+    if (this.recording || this.replay) this.keepRecording("error", msg.message, frame);
+    showStatus(`Stopped${where}: ${msg.message}. The recording up to here is kept below.`);
+  }
+
+  // Each save slot as the game starts ([slot, bytes or null] pairs), by
+  // slot number, for the recording.
+  startingSaves(pairs) {
+    const saves = [];
+    for (const [slot, data] of pairs) saves[slot] = data && base64.encode(data);
+    return Array.from(saves, (s) => s ?? null);
+  }
+
+  // Hands the worker the disc sectors its frame waits for: from the chunk
+  // read already, or once it is read, or once the disc's files are open.
+  async supply({ disc: n, first }) {
+    this.loading = true;
+    try {
+      let disc = this.discs?.[n];
       if (!disc) {
-        // A disc whose files are not open yet: wait for them.
-        this.midFrame = true;
-        this.loading = new Promise((resolve) => { this.discOpened = resolve; }).then(() => {
-          this.loading = null;
-        });
         $("discButton").hidden = false;
         showStatus(`Open disc ${n + 1}'s files to carry on: ${discFiles(this.game.info.media, n)}.`);
-        return false;
+        await new Promise((resolve) => { this.discOpened = resolve; });
+        disc = this.discs[n];
       }
-      const { first } = this.game.mediaWanted();
-      const chunk = first === supplied ? null : disc.take(first);
-      if (!chunk) {
-        this.midFrame = true;
-        this.loading = disc.ready(first).then(() => {
-          this.loading = null;
-        }, (err) => {
-          this.running = false;
-          showStatus(`Cannot read the disc: ${err.message}.`);
-        });
-        return false;
+      // Asked again for what was just supplied: give the read a turn first.
+      let chunk = first === this.supplied ? null : disc.take(first);
+      while (!chunk) {
+        await disc.ready(first);
+        chunk = disc.take(first);
       }
-      this.game.supplyMedia(chunk.first, chunk.bytes);
-      supplied = first;
-      done = this.game.resume();
+      this.supplied = first;
+      if (this.running) this.game.post({ type: "sectors", first: chunk.first, bytes: chunk.bytes });
+    } catch (err) {
+      this.running = false;
+      showStatus(`Cannot read the disc: ${err.message}.`);
+    } finally {
+      this.loading = false;
     }
-    this.midFrame = false;
-    return true;
   }
 
   draw() {
-    const strengths = this.game.rumble();
-    const on = strengths.some((s) => s > 0);
-    if (on || this.rumbling) {
-      this.rumbling = on;
-      rumble(this.players, strengths);
-    }
-    const image = this.game.video();
+    const { image } = this;
+    this.image = null;
     if (this.canvas.width !== image.width || this.canvas.height !== image.height) {
       this.canvas.width = image.width;
       this.canvas.height = image.height;
@@ -237,7 +307,7 @@ class Session {
     if (select.options.length !== discs.length + 1) {
       select.replaceChildren(...discs.map((_, i) => new Option(`Disc ${i + 1}`, i)), new Option("Lid open", -1));
     }
-    select.value = this.pendingMedia ?? this.game.mediaDisc();
+    select.value = this.pendingMedia ?? this.disc;
   }
 
   // Puts disc `n` in (from 0), or opens the lid (-1), before the next
@@ -268,43 +338,34 @@ class Session {
     this.discOpened = null;
   }
 
-  // Once a second: show progress, store changed saves and note misses.
+  // Once a second: show progress, store changed saves and ask for misses.
   report(now, speed) {
+    // Times the sound ran dry since the last report.
+    const dry = this.audio.ring.dry();
+    const gaps = dry - (this.dry ?? dry);
+    this.dry = dry;
     if (!this.replay && !this.paused) {
-      showStatus(`Running at ${this.frames} fps${speed === 1 ? "" : ` (${speedLabel(speed)})`}.`);
+      const gapText = gaps > 0 ? ` Sound gaps: ${gaps}.` : "";
+      showStatus(`Running at ${this.frames} fps${speed === 1 ? "" : ` (${speedLabel(speed)})`}.${gapText}`);
     }
     this.showDiscs();
     this.frames = 0;
     this.reportAt = now;
     this.saves.persist();
-    if (!this.replay) this.checkMisses();
+    if (!this.replay) this.game.post({ type: "misses" });
   }
 
-  // Each save slot as the game starts, for the recording.
-  startingSaves() {
-    const saves = [];
-    for (const slot of this.saves.slots) {
-      const save = this.game.save(slot);
-      saves[slot] = save && base64.encode(save);
-    }
-    return Array.from(saves, (s) => s ?? null);
-  }
-
-  // Notes code the module ran through its interpreter. Code in ROM only
-  // needs its address. Code in RAM needs its bytes: from the pages of it the
-  // module gives, or else from a replay, so the session's recording is kept.
-  checkMisses() {
-    // Only fetch the misses (with their pages) when they have changed.
-    const version = this.game.missesVersion();
-    if (version !== null && version === this.missesSeen) return;
-    this.missesSeen = version;
-    const doc = this.game.misses();
-    if (!doc) return;
+  // Notes code the module ran through its interpreter (its misses
+  // document). Code in ROM only needs its address. Code in RAM needs its
+  // bytes: from the pages of it the module gives, or else from a replay, so
+  // the session's recording is kept.
+  noteMisses(doc) {
+    this.misses = doc;
     const added = this.issues.noteMisses(doc.locations.filter((l) => !this.handedOver.has(l)));
     const pages = doc.pages?.filter((p) => !this.handedOverPages.has(pageKey(p)));
     if (pages) this.issues.notePages(pages);
     const ram = added.filter((l) => l.startsWith(RAM_SPACE)).map((l) => l.slice(RAM_SPACE.length));
-    if (ram.length && !pages) this.keepRecording("ram", `code in RAM at ${ram.join(" ")} was not compiled`);
+    if (ram.length && !pages && this.recording) this.keepRecording("ram", `code in RAM at ${ram.join(" ")} was not compiled`);
     else if (added.length) this.showIssues();
   }
 
@@ -313,20 +374,19 @@ class Session {
   // out, so only new ones come back.
   handOver() {
     this.issues.clear();
-    const doc = this.game.misses();
-    this.handedOver = new Set(doc?.locations ?? []);
-    this.handedOverPages = new Set((doc?.pages ?? []).map(pageKey));
+    this.handedOver = new Set(this.misses?.locations ?? []);
+    this.handedOverPages = new Set((this.misses?.pages ?? []).map(pageKey));
     this.showIssues();
   }
 
-  // Keeps the session's recording up to now, noting what happened.
-  keepRecording(kind, detail) {
+  // Keeps the session's recording up to `frame`, noting what happened there.
+  keepRecording(kind, detail, frame = this.recording?.frames ?? 0) {
     if (this.replay) {
       // A problem during a replay: keep the replay, cut where it got to.
       this.recording = Recording.upTo(this.replay);
       this.replay = null;
     }
-    this.recording.issues.push({ frame: this.recording.frames, kind, detail });
+    this.recording.issues.push({ frame, kind, detail });
     this.issues.keep(this.recording);
     this.showIssues();
   }
@@ -377,8 +437,8 @@ class Session {
   // Runs a recording from power-on at full speed, then carries on recording
   // from where it ends.
   async openReplay(file) {
-    if (!this.running) {
-      showStatus("The game has stopped. Open the module again to replay.");
+    if (!this.running || !this.ready) {
+      showStatus(this.running ? "The game is still starting." : "The game has stopped. Open the module again to replay.");
       return;
     }
     let replay;
@@ -388,13 +448,15 @@ class Session {
       showStatus(`Cannot replay ${file.name}: ${err.message}.`);
       return;
     }
-    replay.saves.forEach((save, slot) => {
-      if (save && this.saves.slots.includes(slot)) this.game.loadSave(slot, base64.decode(save));
-    });
-    this.game.reset();
-    this.midFrame = false;
+    const saves = replay.saves.flatMap((save, slot) =>
+      (save && this.saves.slots.includes(slot) ? [[slot, base64.decode(save)]] : []));
+    // Frames already asked for (or run on the worker's own) run first, on
+    // the game as it was.
+    if (this.auto) this.setAuto(false);
+    this.game.post({ type: "reset", saves });
     this.recording = null;
     this.replay = replay;
+    this.pump();
   }
 }
 
@@ -414,12 +476,13 @@ let waitingForDisc = null;
 picked("file", async (file) => {
   session?.stop();
   session = null;
+  waitingForDisc?.terminate();
   waitingForDisc = null;
   $("discButton").hidden = true;
   $("discPick").hidden = true;
   showStatus(`Loading ${file.name}…`);
   try {
-    const game = await GameModule.load(await file.arrayBuffer());
+    const game = await RemoteGame.load(await file.arrayBuffer());
     const { media } = game.info;
     if (media) {
       waitingForDisc = game;
@@ -430,13 +493,13 @@ picked("file", async (file) => {
       showStatus(`${game.info.title} is on ${which}.`);
       return;
     }
-    session = Session.start(game, null);
+    session = await Session.start(game, null);
   } catch (err) {
     showStatus(`Cannot start ${file.name}: ${err.message}.`);
   }
 });
 
-$("disc").addEventListener("change", (e) => {
+$("disc").addEventListener("change", async (e) => {
   // Copied first: clearing the input empties its live FileList.
   const files = [...e.target.files];
   e.target.value = "";
@@ -453,7 +516,11 @@ $("disc").addEventListener("change", (e) => {
     return;
   }
   waitingForDisc = null;
-  session = Session.start(game, discs);
+  try {
+    session = await Session.start(game, discs);
+  } catch (err) {
+    showStatus(`Cannot start ${game.info.title}: ${err.message}.`);
+  }
 });
 
 $("discSelect").addEventListener("change", (e) => session?.changeDisc(+e.target.value));

@@ -1,0 +1,286 @@
+// The game module runs in a Web Worker, so that the page (drawing, sound,
+// storage, the browser's own work) and the game never wait for each other.
+// The page asks for frames, each with its input, and the worker sends back
+// what each made. The module's helper threads run in workers of their own,
+// which the page starts when the module asks, on the module's shared
+// memory. Workers are made from source (the scripts' own functions), so
+// the page needs no worker files beside it.
+
+// The worker's side. Self-contained: it runs from its own source text.
+function hoistWorker() {
+  let game = null;
+  let slots = [];
+  // The page's audio ring, which frames with sound write to, and the
+  // players' input as the page last wrote it (SharedInput).
+  let ring = null;
+  let input = null;
+  // Running frames on its own (see "auto"): the next frame's number, how
+  // much sound to keep queued (in frames), when the next is due by the
+  // clock while the game is silent, and a disc change for the next frame.
+  let auto = null;
+  let autoTimer = null;
+  let sounding = false;
+  // Messages waiting their turn while a frame waits for disc sectors.
+  const queue = [];
+  let waiting = false;
+  // The frame being run, and whether the game has stopped.
+  let current = null;
+  let stopped = false;
+  // The misses version last sent, so only changes are.
+  let missesSent;
+
+  const changedMisses = () => {
+    const version = game.missesVersion();
+    if (version !== null && version === missesSent) return null;
+    missesSent = version;
+    return game.misses();
+  };
+
+  const loadSaves = (saves) => {
+    for (const [slot, data] of saves) game.loadSave(slot, data);
+  };
+
+  // After running (part of) the current frame: asks for the disc sectors
+  // it waits for, or sends what the frame made.
+  const ran = (done) => {
+    if (!done) {
+      waiting = true;
+      postMessage({ type: "media", disc: game.mediaDisc(), ...game.mediaWanted() });
+      return;
+    }
+    const req = current;
+    current = null;
+    const out = { type: "frame", tag: req.tag, rumble: game.rumble(), disc: game.mediaDisc(), saves: [] };
+    for (const slot of slots) {
+      if (!game.saveDirty(slot)) continue;
+      const data = game.save(slot);
+      if (data) out.saves.push([slot, data]);
+    }
+    // Only frames run on its own play sound.
+    if (req.auto) {
+      out.auto = true;
+      out.input = req.input;
+      const samples = game.audioView();
+      if (samples) ring.write(samples);
+      sounding = samples?.length > 0;
+    }
+    const image = game.video();
+    out.video = { width: image.width, height: image.height, data: image.data };
+    postMessage(out, [image.data.buffer]);
+  };
+
+  const fail = (err) => {
+    stopped = true;
+    postMessage({ type: "error", message: err.message, tag: current?.tag, misses: changedMisses() });
+  };
+
+  const handle = (msg) => {
+    switch (msg.type) {
+      case "init":
+        ring = new AudioRing(msg.audio);
+        input = new SharedInput(msg.input);
+        loadSaves(msg.saves);
+        game.setThreads(msg.threads);
+        game.init();
+        postMessage({ type: "ready", saves: slots.map((slot) => [slot, game.save(slot)]), disc: game.mediaDisc() });
+        break;
+      case "reset":
+        loadSaves(msg.saves);
+        game.reset();
+        break;
+      case "frame":
+        current = msg;
+        ran(game.runFrame(msg.input));
+        break;
+      case "misses":
+        postMessage({ type: "misses", doc: changedMisses() });
+        break;
+      // Run frames on its own with the players' input as it is, keeping
+      // between `target` and `most` frames of sound queued (or, while the
+      // game is silent, a frame every `frameMs`), numbering them from
+      // `tag`; or stop, and say so once every frame run is sent.
+      case "auto":
+        if (msg.on) {
+          auto = {
+            tag: msg.tag, least: msg.target, target: msg.target, most: msg.most, frameMs: msg.frameMs,
+            due: performance.now(), media: undefined, dry: ring.dry(), calm: performance.now(),
+          };
+          sounding = true;
+        } else {
+          auto = null;
+          postMessage({ type: "autoOff" });
+        }
+        break;
+      case "media":
+        if (auto) auto.media = msg.media;
+        break;
+    }
+  };
+
+  // The next frame of running on its own, when it is due.
+  const autoStep = () => {
+    autoTimer = null;
+    if (!auto || waiting || stopped || current || queue.length) return;
+    const now = performance.now();
+    // The sound ran dry (a frame took longer than the queue lasted): keep
+    // more queued. After a while without, come back down a step.
+    const dry = ring.dry();
+    if (dry !== auto.dry) {
+      auto.dry = dry;
+      auto.target = Math.min(auto.most, auto.target + auto.least / 4);
+      auto.calm = now;
+    } else if (now - auto.calm > 5000 && auto.target > auto.least) {
+      auto.target = Math.max(auto.least, auto.target - auto.least / 8);
+      auto.calm = now;
+    }
+    if (sounding ? ring.queued() >= auto.target : now < auto.due) {
+      autoTimer = setTimeout(autoStep, sounding ? 2 : auto.due - now);
+      return;
+    }
+    // By the clock: on schedule, without saving up more than a few frames.
+    auto.due = Math.max(auto.due, now - 3 * auto.frameMs) + auto.frameMs;
+    const frameInput = { ...input.read(), media: auto.media };
+    auto.media = undefined;
+    current = { tag: auto.tag++, auto: true, input: frameInput };
+    try {
+      ran(game.runFrame(frameInput));
+    } catch (err) {
+      fail(err);
+    }
+    schedule();
+  };
+
+  const schedule = () => {
+    if (auto && !autoTimer) autoTimer = setTimeout(autoStep, 0);
+  };
+
+  const drain = () => {
+    while (!waiting && !stopped && queue.length) {
+      try {
+        handle(queue.shift());
+      } catch (err) {
+        fail(err);
+      }
+    }
+    schedule();
+  };
+
+  onmessage = ({ data: msg }) => {
+    if (msg.type === "load") {
+      // Helper threads' workers are started by the page, which is never
+      // blocked, so they start even while this worker waits on them.
+      const spawn = (module, memory, tid, arg) => postMessage({ type: "spawn", module, memory, tid, arg });
+      GameModule.load(msg.bytes, spawn).then((g) => {
+        game = g;
+        slots = g.info.saves.map((s) => s.slot);
+        postMessage({ type: "loaded", info: g.info });
+      }, (err) => postMessage({ type: "error", message: err.message }));
+      return;
+    }
+    if (msg.type === "sectors") {
+      if (stopped) return;
+      waiting = false;
+      try {
+        game.supplyMedia(msg.first, msg.bytes);
+        ran(game.resume());
+      } catch (err) {
+        fail(err);
+      }
+    } else {
+      queue.push(msg);
+    }
+    drain();
+  };
+}
+
+// The page's side: a module running in its worker. `onmessage` gets what
+// the worker sends.
+class RemoteGame {
+  // Starts a worker and loads the module's bytes (an ArrayBuffer, handed over) into it.
+  static load(bytes) {
+    const source = `"use strict";\nconst ABI_VERSION = ${ABI_VERSION};\n${moduleMemory}\n${moduleImports}\n${GameModule}\n${AudioRing}\n${SharedInput}\n(${hoistWorker})();\n`;
+    const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+    const worker = new Worker(url);
+    return new Promise((resolve, reject) => {
+      const failed = (message) => {
+        URL.revokeObjectURL(url);
+        worker.terminate();
+        reject(new Error(message));
+      };
+      worker.onerror = (e) => failed(e.message || "the game's worker did not start");
+      worker.onmessage = ({ data }) => {
+        if (data.type === "error") return failed(data.message);
+        URL.revokeObjectURL(url);
+        resolve(new RemoteGame(worker, data.info));
+      };
+      worker.postMessage({ type: "load", bytes }, [bytes]);
+    });
+  }
+
+  constructor(worker, info) {
+    this.worker = worker;
+    this.info = info;
+    this.onmessage = null;
+    this.helpers = [];
+    worker.onmessage = ({ data }) => (data.type === "spawn" ? this.spawn(data) : this.onmessage?.(data));
+    worker.onerror = (e) => this.onmessage?.({ type: "error", message: e.message || "the game's worker failed" });
+  }
+
+  // How many threads to ask the module for, its own included: one per
+  // core, leaving one for the page and the browser.
+  static threads() {
+    return Math.max(1, Math.min((navigator.hardwareConcurrency || 2) - 1, 8));
+  }
+
+  // Starts a helper thread's worker for the module.
+  spawn({ module, memory, tid, arg }) {
+    if (!RemoteGame.helperUrl) {
+      const source = `"use strict";\n${moduleImports}\n(${hoistHelper})();\n`;
+      RemoteGame.helperUrl = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+    }
+    const helper = new Worker(RemoteGame.helperUrl);
+    helper.onerror = (e) => this.onmessage?.({ type: "error", message: `a helper thread stopped: ${e.message}` });
+    helper.postMessage({ module, memory, tid, arg });
+    this.helpers.push(helper);
+  }
+
+  post(msg, transfer = []) { this.worker.postMessage(msg, transfer); }
+
+  terminate() {
+    this.worker.terminate();
+    for (const helper of this.helpers) helper.terminate();
+  }
+}
+
+// The players' input in shared memory: the page writes each port's
+// buttons and axes as they change, and the worker reads them for each
+// frame it runs on its own. Self-contained: the worker runs it from its
+// source text.
+class SharedInput {
+  static create(ports) {
+    const stride = 1 + Math.max(0, ...ports.map((p) => p.axes.length));
+    return new SharedInput({ buffer: new SharedArrayBuffer(ports.length * stride * 4), axes: ports.map((p) => p.axes.length) });
+  }
+
+  constructor(shared) {
+    this.shared = shared;
+    this.view = new Int32Array(shared.buffer);
+    this.axes = shared.axes;
+    this.stride = this.view.length / Math.max(1, this.axes.length);
+  }
+
+  write(buttons, axes) {
+    buttons.forEach((mask, p) => {
+      Atomics.store(this.view, p * this.stride, mask);
+      axes[p].forEach((v, i) => Atomics.store(this.view, p * this.stride + 1 + i, v));
+    });
+  }
+
+  read() {
+    const at = (p, i) => Atomics.load(this.view, p * this.stride + i);
+    return {
+      buttons: this.axes.map((_, p) => at(p, 0)),
+      axes: this.axes.map((n, p) => Array.from({ length: n }, (_, i) => at(p, 1 + i))),
+    };
+  }
+}

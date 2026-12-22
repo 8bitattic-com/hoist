@@ -5,9 +5,11 @@ sidebar:
   order: 1
 ---
 
-Needs Rust 1.100 or newer with the WASM target
-(`rustup target add wasm32-unknown-unknown`). `.cargo/config.toml` holds
-crate versions back until they are 7 days old.
+Needs Rust 1.100 or newer with the threaded WASM target
+(`rustup target add wasm32-wasip1-threads`), which stable Rust ships with
+a standard library built for threads. `.cargo/config.toml` holds crate
+versions back until they are 7 days old, and builds modules with WASM's
+SIMD instructions and a shared memory of up to 512 MiB.
 
 ```sh
 cargo run --release -p hoist-cli -- build -o out/game.wasm game.gbc
@@ -59,5 +61,6 @@ A Nintendo 64 game is built from its ROM in any byte order (`.z64`,
 cargo run --release -p hoist-cli -- build -o out/game.wasm game.z64
 ```
 
-The module holds the ROM in the console's own order. Nothing is compiled
-yet, so the game runs on the interpreter.
+The module holds the ROM in the console's own order. The build boots the
+game for 600 frames on the interpreter to find the code it runs, which
+takes most of a minute, plus the time to replay any recordings.

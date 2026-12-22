@@ -8,7 +8,7 @@ use crate::Loc;
 use hoist_util::json::Value;
 
 /// Version of the `hoist_*` export interface. Bumped on incompatible changes.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 #[derive(Debug)]
 pub struct GameInfo {

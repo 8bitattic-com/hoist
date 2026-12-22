@@ -83,6 +83,12 @@ impl Registers {
     pub fn values(&self) -> &[u32] {
         &self.values
     }
+
+    /// Every register's low 32 bits, to change in place: for registers of
+    /// 32 bits, which nothing masks.
+    pub fn values_mut(&mut self) -> &mut [u32] {
+        &mut self.values
+    }
 }
 
 /// What happened when an instruction ran.

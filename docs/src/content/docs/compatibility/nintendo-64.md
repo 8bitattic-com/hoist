@@ -7,9 +7,9 @@ sidebar:
 
 NTSC and PAL, by the cart's region, with every game given the Expansion
 Pak's 8 MiB. ROMs in any byte order (`.z64`, `.v64`, `.n64`) build into a
-module holding the console's own order. Nothing is compiled yet: modules
-run the game on the interpreter, which is too slow to play at full speed.
-Super Mario 64 and Ocarina of Time reach their title screens.
+module holding the console's own order. Super Mario 64 and Ocarina of Time
+reach their title screens; Ocarina of Time's intro runs at about 105
+frames a second in a module, and its attract mode at about 85.
 
 Each section below lists what is implemented, then what isn't and why.
 
@@ -36,7 +36,9 @@ Implemented: every VR4300 instruction games use, with 64-bit registers and
 unaligned loads and stores, LL/SC, traps, SYSCALL, BREAK and ERET. The FPU
 works in both register modes, with conversions in every rounding mode and
 the compares. Coprocessor 0 has the timer and its interrupt, the TLB, and
-exceptions. Every test in PeterLemon's CPU, FPU and COP0 suites shows what
+exceptions, among them coprocessor unusable: libultra waits for a thread's
+first FPU instruction to raise it before it saves that thread's FPU
+registers when switching threads. Every test in PeterLemon's CPU, FPU and COP0 suites shows what
 a console does.
 
 Not implemented:
@@ -52,14 +54,16 @@ Not implemented:
 
 Implemented: the scalar core and the whole vector unit, with the
 accumulator, flags, the divide unit and its tables, and every load and
-store. It runs beside the CPU at the RCP's clock, on the interpreter. 45
-of PeterLemon's 56 RSP tests show what a console does.
+store. It runs beside the CPU at the RCP's clock, its microcode compiled
+where a build saw it (see [Compiled code](#compiled-code)) and on the
+interpreter otherwise. 45 of PeterLemon's 56 RSP tests show what a
+console does.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| The reserved vector opcodes, and LWV | Microcode doesn't use them |
+| The reserved vector opcodes, LWV, LFV from an element other than 0, and the rounding of VMULQ and VMACQ | Graphics and sound microcode don't use them (VMULQ and VMACQ are for MPEG) |
 | SP DMA rows with skips that aren't whole doublewords | Not done yet |
 
 ## RDP
@@ -68,16 +72,40 @@ Implemented: a software rasteriser. Fill and copy modes, one and two
 cycles, rectangles and every triangle type, TMEM with its loads, every
 texture format but YUV, palettes, the tiles' clamp, mirror, mask and
 shift, the three-point filter, mipmap levels, the colour combiner, alpha
-compare, the blender, and the compressed depth buffer. 52 of PeterLemon's
-129 RDP tests match their screenshots; most of the rest differ by a few
-per cent at edges.
+compare, the blender, and the compressed depth buffer.
+
+Triangles are drawn in the RDP's own fixed point. The edge walker steps
+each edge a quarter line at a time, and each pixel's coverage of its
+eight samples decides whether it is drawn. Attributes step by addition
+as the RDP's do. Perspective divides through the RDP's reciprocal table,
+and the level of detail is worked out as the RDP works it out. A partly
+covered pixel takes its shade and depth at a sample it covers, so they
+aren't extrapolated past the triangle. The blender weighs in eighths as
+the RDP's does.
+
+67 of PeterLemon's 126 RDP tests match their screenshots; most of the
+rest differ by a few per cent at edges. How a primitive's pixels go
+through the pipeline (the texture format and filter, the combiner's
+inputs, the blender) is worked out once for the primitive, not for each
+pixel, and a palette is decoded once when it is loaded. A combiner or
+blender cycle that passes its input on unchanged is skipped. The depth
+test comes first, so a hidden pixel's texels and colour aren't worked
+out.
+
+The RDP draws on all the module's threads. Commands are queued, and
+drawn at a full sync, when a field is shown, or before a texture load
+from memory the queue draws to. Each thread then runs the whole queue on
+its own copy of the RDP's state and draws every nth line, so the
+picture is the same on any number of threads. Ocarina of Time's file
+select, the heaviest screen measured, runs at about 54 frames a second
+on one thread and 123 on four.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| A bit-exact rasteriser | Edges are sampled at pixel centres rather than with the RDP's coverage, so textures can sit a pixel apart at their edges |
-| Anti-aliasing, coverage and dither | Not done yet |
+| Rectangles on the edge walker | Rectangles are still drawn pixel by pixel from their corner, so a filtered texture can sit a pixel apart at their edges |
+| Coverage in the framebuffer, anti-aliased edges and dither | Coverage decides which pixels are drawn, but isn't stored or blended into edges, and there is no dither |
 | YUV textures | Not done yet |
 | Drawing taking time | Commands are drawn as soon as they arrive |
 
@@ -109,6 +137,56 @@ Not implemented:
 | --- | --- |
 | Saves (EEPROM, SRAM, FlashRAM) | Not done yet. The save type isn't in the header, so a game gets none |
 | Controller Pak, Rumble Pak, Transfer Pak | Not done yet |
+
+## Compiled code
+
+Games run their code from RDRAM, where they copy it from the cart. The
+build boots the game on the interpreter for 600 frames, and replays
+recordings, keeping the 4 KiB pages of RDRAM code ran from; modules keep
+the pages their interpreter ran, and report them with their misses. The
+build finds the code in each page and compiles it, one version per set of
+bytes, so overlays get a version each. Before a page's code runs, the
+module checks that RDRAM holds what it was compiled from, and trusts that
+until a store or a DMA writes one of those words. An idle loop (a branch
+to itself) skips the clock to the hardware's next event, in compiled code
+and the interpreter alike. Anything the build missed runs on the
+interpreter: slower, never wrong. Compiled Ocarina of Time matches the
+interpreter frame for frame.
+
+Code that isn't where booting left it, such as overlays loaded into
+memory used for other things too, is compiled to run wherever it is
+loaded. Games that load code wherever there is room relocate it there, as
+a linker would: jumps within it and addresses of its own code and data
+move with it (Ocarina of Time loads each actor's code this way). The build
+splits such code into blocks and works out from the code alone which
+words would move: jumps, and addresses built with `LUI` and an immediate,
+that land near the block. When the module meets code it has no page for,
+it looks the words there up in an index of the blocks, ignoring the
+fields that move, then checks every word of the block against memory as
+it would be moved that far. A block runs only where memory holds exactly
+its words, moved; a wrong guess only leaves code on the interpreter.
+
+The RSP's microcode is compiled the same way as pages, with IMEM as one page: the
+build keeps a copy of IMEM for each set of microcode it held (a graphics
+task's, an audio task's, each overlay), and a module checks IMEM against
+a version when something has written IMEM since. Compiled microcode goes
+back to the dispatcher after each write to the SP's or DP's registers,
+which can halt the RSP or load new microcode.
+
+Where play ran code in a page booting leaves as it was, the build saves
+where it started as a learned label, so later builds find it without the
+recording. Code booting does not leave in RDRAM, such as overlays loaded
+later, comes back only from a replay or a kept page: once the pages
+modules kept hold all of a recording's, the build says it can be deleted.
+
+Not compiled, so run on the interpreter:
+
+- Code no boot, recording or kept page saw, at any address.
+- Code a jump reaches from another page through a register, until play
+  shows it.
+- Code run through TLB-mapped addresses, or from the cart.
+
+The RDP, drawing in software, is now about half of a frame's time.
 
 ## Testing
 

@@ -104,25 +104,65 @@ fn split(b: &mut Builder, v: Temp) -> (Temp, Temp) {
     (lo, hi)
 }
 
-/// The address `imm(rs)`.
-fn address(b: &mut Builder, rs: u32, imm: u32) -> Temp {
-    let base = get32(b, rs);
-    b.add_k(base, sext16(imm))
+/// How far moved code is from where it was compiled ([`DELTA`]).
+fn delta(b: &mut Builder) -> Temp {
+    let d = b.get(DELTA);
+    b.trunc(d)
 }
 
-/// Take exception `code` at `pc`, giving the vector.
-fn exception(b: &mut Builder, pc: u32, code: u32) -> Temp {
+/// The constant `k` in moved code, as where the code runs has it: `k`
+/// plus [`DELTA`] when `moved`.
+fn runtime(b: &mut Builder, k: u32, moved: bool) -> Temp {
+    let v = b.konst(k);
+    if moved {
+        let d = delta(b);
+        b.add(v, d)
+    } else {
+        v
+    }
+}
+
+/// An address the CPU runs at, as moved code's own addresses have it.
+fn compiled(b: &mut Builder, v: Temp) -> Temp {
+    let d = delta(b);
+    b.sub(v, d)
+}
+
+/// The immediate of an instruction that may be the low half of a moved
+/// address (`lo`, [`Moved::Lo`]): sign-extended.
+fn immediate(b: &mut Builder, imm: u32, lo: Option<u32>) -> Temp {
+    match lo {
+        Some(addr) => {
+            let v = runtime(b, addr, true);
+            sext(b, v, 16)
+        }
+        None => b.konst(sext16(imm)),
+    }
+}
+
+/// The address `imm(rs)`; `lo` as [`immediate`].
+fn address(b: &mut Builder, rs: u32, imm: u32, lo: Option<u32>) -> Temp {
+    let base = get32(b, rs);
+    if lo.is_none() {
+        return b.add_k(base, sext16(imm));
+    }
+    let off = immediate(b, imm, lo);
+    b.add(base, off)
+}
+
+/// Take exception `code` at `pc` (moved code's, if `moved`), giving the vector.
+fn exception(b: &mut Builder, pc: u32, code: u32, moved: bool) -> Temp {
     let c = b.konst(code);
-    let p = b.konst(pc);
+    let p = runtime(b, pc, moved);
     b.call(EXCEPTION, &[c, p])
 }
 
 /// A trap when `cond`.
-fn trap_if(b: &mut Builder, pc: u32, cond: Temp) -> Flow {
+fn trap_if(b: &mut Builder, pc: u32, cond: Temp, moved: bool) -> Flow {
     // The vector is only defined when the trap is taken, which is when it is used.
     let target = b.temp();
     b.begin_if(cond);
-    let v = exception(b, pc, exc::TRAP);
+    let v = exception(b, pc, exc::TRAP, moved);
     b.assign(target, v);
     b.end_if();
     Flow::Trap {
@@ -131,9 +171,47 @@ fn trap_if(b: &mut Builder, pc: u32, cond: Temp) -> Flow {
     }
 }
 
+/// How the words of moved code move ([`lift_moved`]), or `None` for code
+/// lifted where it is.
+type MovedBy<'a> = Option<&'a dyn Fn(u32) -> Moved>;
+
 /// Emit one instruction's ops. Returns how it passes control on, and its
-/// extra cycles.
-fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
+/// extra cycles. In moved code (`mv`), the instruction's own addresses
+/// (branch targets, and moved jumps) are where it was compiled; addresses
+/// that leave it (links, register jumps, exceptions) are where it runs.
+fn ops(b: &mut Builder, pc: u32, w: u32, mv: MovedBy) -> (Flow, u32) {
+    let moved = mv.is_some();
+    let field = mv.map_or(Moved::Fixed, |f| f(pc));
+    let lo = match field {
+        Moved::Lo(addr) => Some(addr),
+        _ => None,
+    };
+    let (flow, extra) = ops_in(b, pc, w, moved, field, lo);
+    if !moved {
+        return (flow, extra);
+    }
+    // Where an exception or `ERET` goes is where the CPU runs.
+    let flow = match flow {
+        Flow::Trap { cond, target } => Flow::Trap {
+            cond,
+            target: compiled(b, target),
+        },
+        Flow::Eret { target } => Flow::Eret {
+            target: compiled(b, target),
+        },
+        f => f,
+    };
+    (flow, extra)
+}
+
+fn ops_in(
+    b: &mut Builder,
+    pc: u32,
+    w: u32,
+    moved: bool,
+    field: Moved,
+    lo: Option<u32>,
+) -> (Flow, u32) {
     let op = w >> 26;
     let rs = (w >> 21) & 31;
     let rt = (w >> 16) & 31;
@@ -145,8 +223,13 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
     let mut extra = 0;
     let link = |b: &mut Builder, r: u32| {
         if r != 0 {
-            let v = b.konst64(sext32(after));
-            b.set(gpr(r), v);
+            if moved {
+                let v = runtime(b, after, true);
+                set32(b, r, v);
+            } else {
+                let v = b.konst64(sext32(after));
+                b.set(gpr(r), v);
+            }
         }
     };
     let flow = match op {
@@ -186,6 +269,7 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
             }
             0x08 | 0x09 => {
                 let target = get32(b, rs);
+                let target = if moved { compiled(b, target) } else { target };
                 let is_link = w & 63 == 0x09;
                 if is_link {
                     link(b, rd);
@@ -204,11 +288,11 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
             }
             0x0C => Flow::Trap {
                 cond: None,
-                target: exception(b, pc, exc::SYSCALL),
+                target: exception(b, pc, exc::SYSCALL, moved),
             },
             0x0D => Flow::Trap {
                 cond: None,
-                target: exception(b, pc, exc::BREAK),
+                target: exception(b, pc, exc::BREAK, moved),
             },
             // SYNC
             0x0F => Flow::Next,
@@ -336,7 +420,7 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
                 let x = get(b, rs);
                 let y = get(b, rt);
                 let cond = trap_cond(b, w & 7, x, y);
-                trap_if(b, pc, cond)
+                trap_if(b, pc, cond, moved)
             }
             // DSLL, DSRL, DSRA and their 32 forms.
             0x38 | 0x3A | 0x3B | 0x3C | 0x3E | 0x3F => {
@@ -377,7 +461,7 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
                 let x = get(b, rs);
                 let y = b.konst64(sext16_64(imm));
                 let cond = trap_cond(b, rt & 7, x, y);
-                trap_if(b, pc, cond)
+                trap_if(b, pc, cond, moved)
             }
             _ => Flow::Illegal,
         },
@@ -387,9 +471,16 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
             if is_link {
                 link(b, 31);
             }
+            // A jump to somewhere else the code was compiled with is where it runs.
+            let target = if moved && !matches!(field, Moved::Jump) {
+                let t = b.konst(target);
+                compiled(b, t)
+            } else {
+                b.konst(target)
+            };
             Flow::Jump {
                 cond: None,
-                target: b.konst(target),
+                target,
                 kind: if is_link {
                     JumpKind::Call { ret: after }
                 } else {
@@ -436,7 +527,12 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
         // ADDI, ADDIU
         0x08 | 0x09 => {
             let x = get32(b, rs);
-            let v = b.add_k(x, sext16(imm));
+            let v = if lo.is_some() {
+                let k = immediate(b, imm, lo);
+                b.add(x, k)
+            } else {
+                b.add_k(x, sext16(imm))
+            };
             set32(b, rt, v);
             Flow::Next
         }
@@ -456,6 +552,14 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
             Flow::Next
         }
         0x0F => {
+            if let Moved::Hi(addr) = field {
+                // The high half of the moved address, rounded for its low
+                // half's sign.
+                let v = runtime(b, addr.wrapping_add(0x8000), true);
+                let v = b.and_k(v, 0xFFFF_0000);
+                set32(b, rt, v);
+                return (Flow::Next, 0);
+            }
             let v = b.konst64(sext32(imm << 16));
             set(b, rt, v);
             Flow::Next
@@ -476,7 +580,7 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
         }
         // LDL, LDR
         0x1A | 0x1B => {
-            let a = address(b, rs, imm);
+            let a = address(b, rs, imm, lo);
             let aligned = b.and_k(a, !7);
             let data = b.load_sized(aligned, Size::Dword);
             let low = b.and_k(a, 7);
@@ -502,7 +606,7 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
             Flow::Next
         }
         0x20 | 0x21 | 0x23 | 0x24 | 0x25 | 0x27 | 0x37 => {
-            let a = address(b, rs, imm);
+            let a = address(b, rs, imm, lo);
             let size = match op {
                 0x20 | 0x24 => Size::Byte,
                 0x21 | 0x25 => Size::Half,
@@ -530,7 +634,7 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
         }
         // LWL, LWR: merge part of the aligned word into the low word of `rt`.
         0x22 | 0x26 => {
-            let a = address(b, rs, imm);
+            let a = address(b, rs, imm, lo);
             let aligned = b.and_k(a, !3);
             let data = b.load_sized(aligned, Size::Word);
             let low = b.and_k(a, 3);
@@ -554,7 +658,7 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
             Flow::Next
         }
         0x28 | 0x29 | 0x2B | 0x3F => {
-            let a = address(b, rs, imm);
+            let a = address(b, rs, imm, lo);
             let (v, size) = match op {
                 0x28 => (get32(b, rt), Size::Byte),
                 0x29 => (get32(b, rt), Size::Half),
@@ -566,7 +670,7 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
         }
         // SWL, SWR: merge part of `rt`'s low word into the aligned word.
         0x2A | 0x2E => {
-            let a = address(b, rs, imm);
+            let a = address(b, rs, imm, lo);
             let aligned = b.and_k(a, !3);
             let data = b.load_sized(aligned, Size::Word);
             let low = b.and_k(a, 3);
@@ -591,7 +695,7 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
         }
         // SDL, SDR
         0x2C | 0x2D => {
-            let a = address(b, rs, imm);
+            let a = address(b, rs, imm, lo);
             let aligned = b.and_k(a, !7);
             let data = b.load_sized(aligned, Size::Dword);
             let low = b.and_k(a, 7);
@@ -618,7 +722,7 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
         0x2F => Flow::Next,
         // LL, LLD: load, and remember the link.
         0x30 | 0x34 => {
-            let a = address(b, rs, imm);
+            let a = address(b, rs, imm, lo);
             if op == 0x30 {
                 let v = b.load_sized(a, Size::Word);
                 set32(b, rt, v);
@@ -636,7 +740,7 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
         }
         // SC, SCD: store while the link holds; `rt` says whether it did.
         0x38 | 0x3C => {
-            let a = address(b, rs, imm);
+            let a = address(b, rs, imm, lo);
             let (v, size) = if op == 0x38 {
                 (get32(b, rt), Size::Word)
             } else {
@@ -652,14 +756,14 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
         }
         // LWC1, LDC1, SWC1, SDC1
         0x31 => {
-            let a = address(b, rs, imm);
+            let a = address(b, rs, imm, lo);
             let v = b.load_sized(a, Size::Word);
             let n = b.konst(rt);
             b.call(FPU_WRITE, &[n, v]);
             Flow::Next
         }
         0x35 => {
-            let a = address(b, rs, imm);
+            let a = address(b, rs, imm, lo);
             let v = b.load_sized(a, Size::Dword);
             let (lo, hi) = split(b, v);
             let n = b.konst(rt);
@@ -667,14 +771,14 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
             Flow::Next
         }
         0x39 => {
-            let a = address(b, rs, imm);
+            let a = address(b, rs, imm, lo);
             let n = b.konst(rt);
             let v = b.call(FPU_READ, &[n]);
             b.store_sized(a, v, Size::Word);
             Flow::Next
         }
         0x3D => {
-            let a = address(b, rs, imm);
+            let a = address(b, rs, imm, lo);
             let n = b.konst(rt);
             let lo = b.call(FPU_READ, &[n]);
             let hi = b.call(FPU_READ_HI, &[n]);
@@ -840,9 +944,25 @@ fn cop1(b: &mut Builder, w: u32, rs: u32, rt: u32, fs: u32, branch_to: u32) -> F
 
 /// Lift the instruction at `addr`, with its delay slot if it has one.
 pub fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8) -> Inst {
+    lift_with(addr, fetch, None)
+}
+
+/// Lift the instruction at `addr` of code compiled to run wherever it is
+/// found moved to: its words move as `field` says, and it runs with
+/// [`DELTA`] holding how far it moved. Its own addresses stay those it
+/// was compiled at: a region of it runs at `pc - DELTA`.
+pub fn lift_moved(
+    addr: u32,
+    fetch: &mut dyn FnMut(u32) -> u8,
+    field: &dyn Fn(u32) -> Moved,
+) -> Inst {
+    lift_with(addr, fetch, Some(field))
+}
+
+fn lift_with(addr: u32, fetch: &mut dyn FnMut(u32) -> u8, mv: MovedBy) -> Inst {
     let w = word(fetch, addr);
     let mut b = Builder::new();
-    let (flow, extra) = ops(&mut b, addr, w);
+    let (flow, extra) = ops(&mut b, addr, w, mv);
     let text = decode_asm(addr, w);
     // The exception handler returns after the instruction, as from a call.
     let trap_kind = JumpKind::Call { ret: addr + 4 };
@@ -895,7 +1015,7 @@ pub fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8) -> Inst {
             if let (true, Some(c)) = (likely, cond) {
                 b.begin_if(c);
             }
-            let (dflow, dextra) = ops(&mut b, slot, d);
+            let (dflow, dextra) = ops(&mut b, slot, d, mv);
             if likely {
                 b.end_if();
             }

@@ -8,6 +8,7 @@
 
 use crate::ai::Ai;
 use crate::cart::{Cic, Header, Region};
+use crate::code::{CodeWatch, PageLog};
 use crate::cop0::{Cop0, status};
 use crate::fpu::Fpu;
 use crate::pi::Pi;
@@ -73,6 +74,11 @@ pub struct Machine {
     isv: Vec<u8>,
     /// Text the game printed through the ISViewer, for tests.
     pub tty: Vec<u8>,
+    /// Which RDRAM words compiled code came from.
+    pub code: CodeWatch,
+    /// Pages of the code the interpreters ran (the CPU's in RDRAM, the
+    /// RSP's in IMEM), when set.
+    pub page_log: Option<PageLog>,
     /// A field ended: the frame is done.
     pub frame_done: bool,
     /// Something changed when the hardware next needs a look, or an
@@ -114,6 +120,8 @@ impl Machine {
             ai_vi_clocks: 0,
             isv: vec![0; ISV_SIZE],
             tty: Vec::new(),
+            code: CodeWatch::default(),
+            page_log: None,
             frame_done: false,
             replan: true,
         };
@@ -266,12 +274,14 @@ impl Machine {
             &mut self.rdram,
             target - self.rsp_cycles,
             &mut events,
+            self.page_log.as_mut(),
         );
         self.rsp_cycles = if self.sp.status & sp_status::HALT != 0 {
             target
         } else {
             self.rsp_cycles + ran
         };
+        self.sp_written();
         match events.sp_irq {
             Some(true) => self.raise(mi::SP),
             Some(false) => self.lower(mi::SP),
@@ -279,6 +289,13 @@ impl Machine {
         }
         if events.dp_irq {
             self.raise(mi::DP);
+        }
+    }
+
+    /// Tell the code watch what SP DMA wrote to RDRAM.
+    fn sp_written(&mut self) {
+        for (a, len) in self.sp.written.drain(..) {
+            self.code.written_range(a, len);
         }
     }
 
@@ -305,6 +322,8 @@ impl Machine {
         }
         if self.vi.field_due(CPU_HZ) <= clock {
             let at = self.vi.field_due(CPU_HZ);
+            // What the RDP has queued is drawn by the time a field is shown.
+            self.dp.flush(&mut self.rdram);
             self.vi.render(&self.rdram);
             self.vi.next_field(at);
             self.frame_done = true;
@@ -372,11 +391,14 @@ impl Machine {
         self.sync();
         self.replan = true;
         match p {
-            0x0404_0000..=0x0404_001F => match self.sp.write(p & 0x1F, v, &mut self.rdram) {
-                Irq::Set => self.raise(mi::SP),
-                Irq::Clear => self.lower(mi::SP),
-                Irq::None => {}
-            },
+            0x0404_0000..=0x0404_001F => {
+                match self.sp.write(p & 0x1F, v, &mut self.rdram) {
+                    Irq::Set => self.raise(mi::SP),
+                    Irq::Clear => self.lower(mi::SP),
+                    Irq::None => {}
+                }
+                self.sp_written();
+            }
             0x0408_0000 => self.sp.pc = v & 0xFFC,
             0x0410_0000..=0x0410_001F => {
                 if self.dp.write(p & 0x1F, v, &mut self.rdram, &self.sp.dmem) {
@@ -486,6 +508,7 @@ impl Machine {
                         *d = b;
                     }
                 }
+                self.code.written_range(dram, written);
             }
             left -= block;
             cart = cart.wrapping_add(block + (block & 1));
@@ -523,6 +546,7 @@ impl Machine {
             self.si.run();
         } else {
             self.rdram[a..a + 64].copy_from_slice(&self.si.ram);
+            self.code.written_range(a as u32, 64);
         }
         self.si.busy_until = Some(self.clock + si::DMA_CYCLES);
     }
@@ -585,10 +609,16 @@ impl Machine {
             }
         };
         match p {
-            _ if pu < RDRAM_SIZE => put(&mut self.rdram, pu),
+            _ if pu < RDRAM_SIZE => {
+                put(&mut self.rdram, pu);
+                self.code.written(p);
+            }
             0x0400_0000..=0x0403_FFFF => {
                 let (mem, a) = self.sp.mem(p);
                 put(mem, a);
+                if p & 0x1000 != 0 {
+                    self.sp.imem_written();
+                }
             }
             0x1000_0000..=0x1FBF_FFFF => {
                 if (ISV_BASE..ISV_BASE + ISV_SIZE as u32).contains(&p) {
@@ -669,7 +699,7 @@ impl Bus for Machine {
                 0
             }
             isa::TLB => {
-                self.cop0.tlb_command(arg(0));
+                self.cop0.tlb_command(arg(0), self.clock);
                 0
             }
             isa::EXCEPTION => self.cop0.exception(arg(0), arg(1), false),

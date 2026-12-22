@@ -2,16 +2,115 @@
 // knows nothing about any console; everything comes from these exports and
 // the module's hoist_info() description.
 
-const ABI_VERSION = 1;
+const ABI_VERSION = 2;
+
+// The memory a module's binary (`bytes`) imports: its initial and largest
+// size, in 64 KiB pages.
+function moduleMemory(bytes) {
+  const b = new Uint8Array(bytes);
+  let at = 8;
+  const leb = () => {
+    let v = 0, shift = 0, byte;
+    do {
+      byte = b[at++];
+      v += (byte & 0x7f) * 2 ** shift;
+      shift += 7;
+    } while (byte & 0x80);
+    return v;
+  };
+  const skipName = () => { const n = leb(); at += n; };
+  while (at < b.length) {
+    const id = b[at++], size = leb(), end = at + size;
+    if (id !== 2) { at = end; continue; }
+    for (let n = leb(); n > 0; n--) {
+      skipName();
+      skipName();
+      const kind = b[at++];
+      if (kind === 0) leb();
+      else if (kind === 1 || kind === 2) {
+        if (kind === 1) at++;
+        const flags = b[at++], initial = leb(), maximum = flags & 1 ? leb() : undefined;
+        if (kind === 2) return { initial, maximum };
+      } else if (kind === 3) at += 2;
+    }
+    break;
+  }
+  throw new Error("the module imports no memory: it was built for an older host");
+}
+
+// What a module imports besides its memory: the few WASI calls Rust's
+// standard library makes. `spawn(arg)` starts a thread running the
+// module's wasi_thread_start(tid, arg) and returns its tid, or a negative
+// number if it can't.
+function moduleImports(memory, spawn) {
+  const view = () => new DataView(memory.buffer);
+  const stderr = [];
+  const wasi = {
+    // Fixed bytes: hash tables seeded alike every run keep runs alike.
+    random_get: (ptr, len) => { new Uint8Array(memory.buffer, ptr, len).fill(0); return 0; },
+    environ_get: () => 0,
+    environ_sizes_get: (count, size) => { view().setUint32(count, 0, true); view().setUint32(size, 0, true); return 0; },
+    clock_time_get: (id, _precision, out) => {
+      const ns = id === 0 ? BigInt(Date.now()) * 1000000n : BigInt(Math.round(performance.now() * 1e6));
+      view().setBigUint64(out, ns, true);
+      return 0;
+    },
+    // Output (panic messages): to the console, a line at a time.
+    fd_write: (_fd, iovs, count, written) => {
+      const v = view();
+      let total = 0;
+      for (let i = 0; i < count; i++) {
+        const ptr = v.getUint32(iovs + i * 8, true), len = v.getUint32(iovs + i * 8 + 4, true);
+        stderr.push(...new Uint8Array(memory.buffer, ptr, len));
+        total += len;
+      }
+      for (let nl; (nl = stderr.indexOf(10)) >= 0;) {
+        console.error(new TextDecoder().decode(new Uint8Array(stderr.splice(0, nl + 1))));
+      }
+      v.setUint32(written, total, true);
+      return 0;
+    },
+    proc_exit: (code) => { throw new Error(`the module exited (${code})`); },
+    sched_yield: () => 0,
+  };
+  return { env: { memory }, wasi_snapshot_preview1: wasi, wasi: { "thread-spawn": (arg) => (spawn ? spawn(arg) : -1) } };
+}
+
+// A helper thread's worker: runs one thread of a module on its shared
+// memory. Self-contained: it runs from its own source text, with
+// moduleImports'.
+function hoistHelper() {
+  onmessage = ({ data: { module, memory, tid, arg } }) => {
+    const instance = new WebAssembly.Instance(module, moduleImports(memory, null));
+    instance.exports.wasi_thread_start(tid, arg);
+    close();
+  };
+}
 
 class GameModule {
-  static async load(bytes) {
-    const { instance } = await WebAssembly.instantiate(bytes, {});
-    return new GameModule(instance.exports);
+  // Loads a module's binary on a new shared memory. `spawn(module, memory,
+  // tid, arg)` starts a helper thread's worker (with hoistHelper); without
+  // it, the module runs on one thread.
+  static async load(bytes, spawn = null) {
+    if (typeof SharedArrayBuffer === "undefined") {
+      throw new Error("this page can't share memory between threads: serve it with `hoist serve`, not from disk");
+    }
+    const module = await WebAssembly.compile(bytes);
+    const memory = new WebAssembly.Memory({ ...moduleMemory(bytes), shared: true });
+    let tid = 0;
+    const start = spawn && ((arg) => {
+      tid += 1;
+      spawn(module, memory, tid, arg);
+      return tid;
+    });
+    const instance = await WebAssembly.instantiate(module, moduleImports(memory, start));
+    instance.exports._initialize?.();
+    return new GameModule(instance.exports, memory);
   }
 
-  constructor(exports) {
+  constructor(exports, memory) {
     this.w = exports;
+    this.memory = memory;
     const abi = exports.hoist_abi_version?.();
     if (abi !== ABI_VERSION) throw new Error(`module ABI ${abi}, host expects ${ABI_VERSION}`);
     // Call first, then view memory: a call can grow memory and detach old views.
@@ -20,9 +119,14 @@ class GameModule {
     this.info = JSON.parse(this.text(ptr, len));
   }
 
-  bytes(ptr, len) { return new Uint8Array(this.w.memory.buffer, ptr, len); }
-  text(ptr, len) { return new TextDecoder().decode(this.bytes(ptr, len)); }
+  bytes(ptr, len) { return new Uint8Array(this.memory.buffer, ptr, len); }
+  // A copy first: text can't be decoded straight from shared memory.
+  text(ptr, len) { return new TextDecoder().decode(this.bytes(ptr, len).slice()); }
   error() { return this.text(this.w.hoist_error(), this.w.hoist_error_len()); }
+
+  // Run parallel work on up to `n` threads, this one included; returns how
+  // many there are. Call before init().
+  setThreads(n) { return this.w.hoist_set_threads(n); }
 
   init() {
     this.w.hoist_set_time(Date.now() / 1000);
@@ -71,14 +175,16 @@ class GameModule {
 
   video() {
     const w = this.w.hoist_video_width(), h = this.w.hoist_video_height(), p = this.w.hoist_video();
-    return new ImageData(new Uint8ClampedArray(this.w.memory.buffer, p, w * h * 4).slice(), w, h);
+    return new ImageData(new Uint8ClampedArray(this.memory.buffer, p, w * h * 4).slice(), w, h);
   }
 
-  // This frame's interleaved samples, or null if there are none.
-  audio() {
+  // This frame's interleaved samples, in the module's memory (valid until
+  // the next frame), or null if there are none.
+  audioView() {
     const p = this.w.hoist_audio(), n = this.w.hoist_audio_frames() * this.info.audio.channels;
-    return n ? new Float32Array(this.w.memory.buffer, p, n).slice() : null;
+    return n ? new Float32Array(this.memory.buffer, p, n) : null;
   }
+
 
   // Strength of each port's rumble, 0 to 1.
   rumble() { return this.info.ports.map((_, port) => this.w.hoist_rumble?.(port) ?? 0); }

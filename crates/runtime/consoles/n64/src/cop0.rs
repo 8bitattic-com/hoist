@@ -16,6 +16,10 @@ pub mod status {
     pub const BEV: u64 = 1 << 22;
     /// 32 64-bit FPU registers, rather than 16 pairs.
     pub const FR: u64 = 1 << 26;
+    /// The FPU may be used. libultra clears it for a new thread and sets
+    /// it when the thread first uses the FPU, which is when it starts
+    /// saving the thread's FPU registers.
+    pub const CU1: u64 = 1 << 29;
 }
 
 /// Cause register bits.
@@ -53,8 +57,8 @@ pub struct Cop0 {
     /// `Count` was `count_base` at clock `count_clock`.
     count_base: u32,
     count_clock: u64,
-    /// Instructions retired, for `Random`.
-    pub retired: u64,
+    /// The clock `Wired` was last written at, from which `Random` counts down.
+    random_clock: u64,
 }
 
 impl Default for Cop0 {
@@ -99,7 +103,7 @@ impl Cop0 {
             tlb: [Entry::default(); 32],
             count_base: 0,
             count_clock: 0,
-            retired: 0,
+            random_clock: 0,
         }
     }
 
@@ -123,20 +127,22 @@ impl Cop0 {
         base + ticks * 2
     }
 
-    fn random(&self) -> u64 {
+    /// `Random`: it counts down from 31 to `Wired` and wraps, once an
+    /// instruction (here, a cycle, so compiled code and the interpreter agree).
+    fn random(&self, clock: u64) -> u64 {
         let wired = self.r[reg::WIRED as usize] & 31;
         if wired >= 31 {
             return 31;
         }
         let span = 32 - wired;
-        31 - (self.retired % span)
+        31 - (clock.wrapping_sub(self.random_clock) % span)
     }
 
     /// Read register `n` at `clock`.
     pub fn read(&self, n: u32, clock: u64) -> u64 {
         match n {
             reg::COUNT => self.count(clock) as u64,
-            reg::RANDOM => self.random(),
+            reg::RANDOM => self.random(clock),
             _ => self.r[n as usize & 31],
         }
     }
@@ -155,7 +161,7 @@ impl Cop0 {
             }
             reg::WIRED => {
                 self.r[i] = v & 0x3F;
-                self.retired = 0;
+                self.random_clock = clock;
             }
             _ => {
                 let mask = write_mask(n);
@@ -183,6 +189,19 @@ impl Cop0 {
         } else {
             0x8000_0180
         }
+    }
+
+    /// A coprocessor-unusable exception for coprocessor `cop`, otherwise
+    /// as [`Cop0::exception`].
+    pub fn unusable(&mut self, cop: u32, pc: u32, delay: bool) -> u32 {
+        let vector = self.exception(hoist_isa_vr4300::exc::UNUSABLE, pc, delay);
+        self.r[reg::CAUSE as usize] |= ((cop & 3) as u64) << 28;
+        vector
+    }
+
+    /// Whether the FPU may be used.
+    pub fn fpu_usable(&self) -> bool {
+        self.status() & status::CU1 != 0
     }
 
     /// `ERET`: where to go back to.
@@ -221,8 +240,8 @@ impl Cop0 {
         self.exception(exc::INTERRUPT, pc, false)
     }
 
-    /// A TLB command (`hoist_isa_vr4300::tlb`).
-    pub fn tlb_command(&mut self, cmd: u32) {
+    /// A TLB command (`hoist_isa_vr4300::tlb`) at `clock`.
+    pub fn tlb_command(&mut self, cmd: u32, clock: u64) {
         use hoist_isa_vr4300::tlb;
         let index = (self.r[reg::INDEX as usize] & 31) as usize;
         match cmd {
@@ -236,7 +255,7 @@ impl Cop0 {
             }
             tlb::WRITE_INDEXED | tlb::WRITE_RANDOM => {
                 let i = if cmd == tlb::WRITE_RANDOM {
-                    self.random() as usize
+                    self.random(clock) as usize
                 } else {
                     index
                 };
@@ -326,12 +345,12 @@ mod tests {
         c.write(reg::ENTRY_HI, 0x0040_0000, 0);
         c.write(reg::ENTRY_LO0, (0x100 << 6) | 2 | 1, 0);
         c.write(reg::ENTRY_LO1, (0x200 << 6) | 2 | 1, 0);
-        c.tlb_command(hoist_isa_vr4300::tlb::WRITE_INDEXED);
+        c.tlb_command(hoist_isa_vr4300::tlb::WRITE_INDEXED, 0);
         assert_eq!(c.translate(0x0040_0123), Some(0x0010_0123));
         assert_eq!(c.translate(0x0040_1FFC), Some(0x0020_0FFC));
         assert_eq!(c.translate(0x0040_2000), None);
         c.write(reg::ENTRY_HI, 0x0040_1000, 0);
-        c.tlb_command(hoist_isa_vr4300::tlb::PROBE);
+        c.tlb_command(hoist_isa_vr4300::tlb::PROBE, 0);
         assert_eq!(c.read(reg::INDEX, 0), 3);
     }
 }

@@ -11,31 +11,35 @@ const base64 = {
   },
 };
 
+// The page's copy of the game's saves: what the worker sends when a slot
+// changes, stored now and then.
 class Saves {
-  constructor(game) {
-    this.game = game;
-    this.slots = game.info.saves.map((s) => s.slot);
+  constructor(info) {
+    this.info = info;
+    this.slots = info.saves.map((s) => s.slot);
+    // Slots changed since they were last stored.
+    this.changed = new Map();
   }
 
   key(slot) {
-    const { info } = this.game;
+    const { info } = this;
     return `hoist:${info.console}:${info.title}:save${slot}`;
   }
 
-  // Loads stored saves into the module. Call before init.
-  restore() {
-    for (const slot of this.slots) {
+  // The stored saves, as [slot, bytes] pairs, to load before init.
+  stored() {
+    return this.slots.flatMap((slot) => {
       const stored = localStorage.getItem(this.key(slot));
-      if (stored) this.game.loadSave(slot, base64.decode(stored));
-    }
+      return stored ? [[slot, base64.decode(stored)]] : [];
+    });
   }
 
-  // Stores every slot the module reports as changed.
+  // A slot the game changed.
+  note(slot, data) { this.changed.set(slot, data); }
+
+  // Stores every slot changed since last time.
   persist() {
-    for (const slot of this.slots) {
-      if (!this.game.saveDirty(slot)) continue;
-      const data = this.game.save(slot);
-      if (data) localStorage.setItem(this.key(slot), base64.encode(data));
-    }
+    for (const [slot, data] of this.changed) localStorage.setItem(this.key(slot), base64.encode(data));
+    this.changed.clear();
   }
 }

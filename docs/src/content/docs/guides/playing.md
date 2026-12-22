@@ -5,8 +5,37 @@ sidebar:
   order: 2
 ---
 
-Open `web/index.html` straight from disk and open a module (for a
-PlayStation game, then the disc's `.bin` files). Saves stay in the browser.
+Serve the player and open it:
+
+```sh
+cargo run --release -p hoist-cli -- serve
+```
+
+then open http://localhost:8064/ and open a module (for a PlayStation
+game, then the disc's `.bin` files). Saves stay in the browser.
+
+The page has to be served, not opened from disk: modules run on several
+threads, which share memory, and a browser only lets a page share memory
+when it is served with the headers `hoist serve` sends
+(`Cross-Origin-Opener-Policy: same-origin` and
+`Cross-Origin-Embedder-Policy: require-corp`). Current Chrome, Edge,
+Firefox and Safari do, on desktop and mobile (Safari from 15.2, on iOS
+too).
+
+The game runs in a Web Worker, so the page's own work (drawing, storing
+saves) doesn't hold it up. Work a console can split, such as the
+Nintendo 64's drawing, runs on helper workers too: one per core, leaving
+one for the page, up to eight threads.
+
+Sound goes through a ring buffer in shared memory: the game's worker
+writes each frame's samples into it, and an AudioWorklet plays them on
+the browser's audio thread. At normal speed the worker runs frames on its
+own, reading the controls from shared memory, to keep 40 ms of sound
+queued, so the sound card's clock sets the pace. A frame that takes
+longer than the queue lasts leaves a gap; the status line counts them,
+and the worker then keeps more queued, up to 120 ms, coming back down
+after a few seconds without one. Faster than normal, paused or
+replaying, the page asks for frames itself, without sound.
 
 For a game on several discs, open the first disc's files, and the others'
 at the same time or later. *Disc*, beside the speed, changes discs at any
@@ -59,8 +88,8 @@ the game stops with an error, the page lists the misses and the recording.
 *Download* saves them: put them in `recordings/<console>/<library id>/` and [build](./building.md)
 again.
 
-A PlayStation module also keeps the 4 KiB pages of RAM its missed code ran
-from, in the misses file, so the build compiles that code from them
+A PlayStation or Nintendo 64 module also keeps the 4 KiB pages of RAM its
+missed code ran from, in the misses file, so the build compiles that code from them
 without a recording; a recording is only kept for an error. Each download
 is its own misses file, named by when its first miss happened. Keep them
 all, as you would recordings: a file's pages are the only copy of that

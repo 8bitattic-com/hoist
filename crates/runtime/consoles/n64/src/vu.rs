@@ -5,40 +5,52 @@
 //! The semantics follow the RSP as ares and n64brew describe it; element
 //! 0 is a register's most significant lane (its first bytes in memory).
 
-/// A vector register: 16 bytes, big-endian lanes.
-pub type Vreg = [u8; 16];
+/// A vector register: eight 16-bit lanes, element 0 first. Loads and
+/// stores see it as 16 bytes, each lane's high byte first ([`byte`]).
+pub type Vreg = [u16; 8];
 
-fn lane(v: &Vreg, i: usize) -> u16 {
-    u16::from_be_bytes([v[i * 2], v[i * 2 + 1]])
+/// Byte `i` (0 to 15) of a register as memory sees it.
+#[inline(always)]
+fn byte(v: &Vreg, i: usize) -> u8 {
+    let l = v[(i >> 1) & 7];
+    if i & 1 == 0 { (l >> 8) as u8 } else { l as u8 }
 }
 
-fn set_lane(v: &mut Vreg, i: usize, x: u16) {
-    v[i * 2..i * 2 + 2].copy_from_slice(&x.to_be_bytes());
+#[inline(always)]
+fn set_byte(v: &mut Vreg, i: usize, b: u8) {
+    let l = &mut v[(i >> 1) & 7];
+    *l = if i & 1 == 0 {
+        (*l & 0x00FF) | (b as u16) << 8
+    } else {
+        (*l & 0xFF00) | b as u16
+    };
 }
 
-fn lanes(v: &Vreg) -> [u16; 8] {
-    std::array::from_fn(|i| lane(v, i))
-}
-
-fn from_lanes(l: [u16; 8]) -> Vreg {
-    let mut v = [0; 16];
-    for (i, x) in l.iter().enumerate() {
-        set_lane(&mut v, i, *x);
+/// Which lane each lane reads under each element selector.
+const SELECT: [[usize; 8]; 16] = {
+    let mut t = [[0; 8]; 16];
+    let mut e = 0;
+    while e < 16 {
+        let mut i = 0;
+        while i < 8 {
+            t[e][i] = match e {
+                0 | 1 => i,
+                2 | 3 => (i & !1) | (e & 1),
+                4..=7 => (i & !3) | (e & 3),
+                _ => e & 7,
+            };
+            i += 1;
+        }
+        e += 1;
     }
-    v
-}
+    t
+};
 
-/// `vt` with element selector `e` applied: which lane each lane reads.
+/// `vt` with element selector `e` applied.
+#[inline(always)]
 fn select(v: &Vreg, e: u32) -> [u16; 8] {
-    std::array::from_fn(|i| {
-        let j = match e {
-            0 | 1 => i,
-            2 | 3 => (i & !1) | (e as usize & 1),
-            4..=7 => (i & !3) | (e as usize & 3),
-            _ => e as usize & 7,
-        };
-        lane(v, j)
-    })
+    let sel = &SELECT[e as usize & 15];
+    std::array::from_fn(|i| v[sel[i]])
 }
 
 fn clamp_s16(v: i32) -> u16 {
@@ -66,6 +78,8 @@ fn tables() -> &'static Tables {
             }
             rsq[i as usize] = (b >> 1) as u16;
         }
+        // The formula gives 0x1_0000 for 1/1.0, which the table holds as all ones.
+        rcp[0] = 0xFFFF;
         Tables { rcp, rsq }
     })
 }
@@ -73,10 +87,8 @@ fn tables() -> &'static Tables {
 #[derive(Debug, Clone, Default)]
 pub struct Vu {
     pub v: [Vreg; 32],
-    /// The accumulator's high, middle and low 16 bits of each lane.
-    pub acc_h: [u16; 8],
-    pub acc_m: [u16; 8],
-    pub acc_l: [u16; 8],
+    /// The accumulator: 48 bits a lane, sign-extended.
+    pub acc: [i64; 8],
     /// `VCO`: carry (low byte) and not-equal (high byte), a bit a lane.
     pub vco_c: u8,
     pub vco_ne: u8,
@@ -116,15 +128,20 @@ fn mem_fields(w: u32, base: u32) -> Mem {
 }
 
 impl Vu {
+    #[inline(always)]
     fn acc(&self, i: usize) -> i64 {
-        let v = (self.acc_h[i] as u64) << 32 | (self.acc_m[i] as u64) << 16 | self.acc_l[i] as u64;
-        ((v << 16) as i64) >> 16
+        self.acc[i]
     }
 
+    #[inline(always)]
     fn set_acc(&mut self, i: usize, v: i64) {
-        self.acc_h[i] = (v >> 32) as u16;
-        self.acc_m[i] = (v >> 16) as u16;
-        self.acc_l[i] = v as u16;
+        self.acc[i] = (v << 16) >> 16;
+    }
+
+    /// Set the accumulator's low 16 bits.
+    #[inline(always)]
+    fn set_acc_l(&mut self, i: usize, v: u16) {
+        self.acc[i] = (self.acc[i] & !0xFFFF) | v as i64;
     }
 
     /// The accumulator's middle, clamped to 16 signed bits.
@@ -140,7 +157,7 @@ impl Vu {
         } else if hm > 32767 {
             0xFFFF
         } else {
-            self.acc_l[i]
+            self.acc[i] as u16
         }
     }
 
@@ -168,7 +185,7 @@ impl Vu {
         }
         let e = ((w >> 7) & 15) as usize;
         let v = &self.v[rd];
-        u16::from_be_bytes([v[e], v[(e + 1) & 15]]) as i16 as i32 as u32
+        u16::from_be_bytes([byte(v, e), byte(v, (e + 1) & 15)]) as i16 as i32 as u32
     }
 
     /// `MTC2` (rs 4) and `CTC2` (rs 6).
@@ -190,9 +207,9 @@ impl Vu {
         }
         let e = ((w >> 7) & 15) as usize;
         let v = &mut self.v[rd];
-        v[e] = (x >> 8) as u8;
+        set_byte(v, e, (x >> 8) as u8);
         if e < 15 {
-            v[e + 1] = x as u8;
+            set_byte(v, e + 1, x as u8);
         }
     }
 
@@ -200,13 +217,32 @@ impl Vu {
     pub fn load(&mut self, w: u32, base: u32, dmem: &[u8]) {
         let Mem { vt, e, addr, op } = mem_fields(w, base);
         let rd = |a: u32| dmem[(a & 0xFFF) as usize];
+        // Whole lanes from an even element: two bytes a lane.
+        if (1..=4).contains(&op) && e & 1 == 0 {
+            let n = if op == 4 {
+                16 - (addr & 15) as usize
+            } else {
+                1 << op
+            };
+            if n & 1 == 0 {
+                let v = &mut self.v[vt];
+                for k in 0..n / 2 {
+                    let lane = e / 2 + k;
+                    if lane < 8 {
+                        let a = addr.wrapping_add(2 * k as u32);
+                        v[lane] = (rd(a) as u16) << 8 | rd(a.wrapping_add(1)) as u16;
+                    }
+                }
+                return;
+            }
+        }
         match op {
             // LBV, LSV, LLV, LDV: bytes from the element on, wrapping in the register.
             0..=3 => {
                 let n = 1usize << op;
                 for i in 0..n {
                     if e + i < 16 {
-                        self.v[vt][e + i] = rd(addr.wrapping_add(i as u32));
+                        set_byte(&mut self.v[vt], e + i, rd(addr.wrapping_add(i as u32)));
                     }
                 }
             }
@@ -215,7 +251,7 @@ impl Vu {
                 let n = 16 - (addr & 15) as usize;
                 for i in 0..n {
                     if e + i < 16 {
-                        self.v[vt][e + i] = rd(addr.wrapping_add(i as u32));
+                        set_byte(&mut self.v[vt], e + i, rd(addr.wrapping_add(i as u32)));
                     }
                 }
             }
@@ -223,8 +259,8 @@ impl Vu {
             5 => {
                 let start = e + 16 - (addr & 15) as usize;
                 let a = addr & !15;
-                for (k, b) in self.v[vt].iter_mut().skip(start).enumerate() {
-                    *b = rd(a + k as u32);
+                for (k, i) in (start..16).enumerate() {
+                    set_byte(&mut self.v[vt], i, rd(a + k as u32));
                 }
             }
             // LPV, LUV: bytes into the lanes' tops, shifted 8 or 7.
@@ -234,7 +270,7 @@ impl Vu {
                 let shift = if op == 6 { 8 } else { 7 };
                 for i in 0..8 {
                     let b = rd(a + (index.wrapping_add(i) & 15)) as u16;
-                    set_lane(&mut self.v[vt], i as usize, b << shift);
+                    self.v[vt][i as usize] = b << shift;
                 }
             }
             // LHV: every other byte, shifted 7.
@@ -243,7 +279,7 @@ impl Vu {
                 let a = addr & !7;
                 for i in 0..8 {
                     let b = rd(a + (index.wrapping_add(i * 2) & 15)) as u16;
-                    set_lane(&mut self.v[vt], i as usize, b << 7);
+                    self.v[vt][i as usize] = b << 7;
                 }
             }
             // LFV: every fourth byte, into four lanes.
@@ -253,14 +289,14 @@ impl Vu {
                 let start = e >> 1;
                 for i in start..start + 4 {
                     let b = rd(a + (index.wrapping_add(i as u32 * 4) & 15)) as u16;
-                    set_lane(&mut self.v[vt], i & 7, b << 7);
+                    self.v[vt][i & 7] = b << 7;
                 }
             }
             // LWV: bytes into the register from 16 less the element, wrapping.
             10 => {
                 let mut a = addr;
                 for i in (16 - e)..(e + 16) {
-                    self.v[vt][i & 15] = rd(a);
+                    set_byte(&mut self.v[vt], i & 15, rd(a));
                     a = a.wrapping_add(1);
                 }
             }
@@ -272,7 +308,7 @@ impl Vu {
                 let mut off = e >> 1;
                 for i in 0..8 {
                     for k in 0..2 {
-                        self.v[base + off][i * 2 + k] = rd(a);
+                        set_byte(&mut self.v[base + off], i * 2 + k, rd(a));
                         a += 1;
                         if a == begin + 16 {
                             a = begin;
@@ -290,16 +326,33 @@ impl Vu {
         let Mem { vt, e, addr, op } = mem_fields(w, base);
         let v = &self.v[vt];
         let mut wr = |a: u32, b: u8| dmem[(a & 0xFFF) as usize] = b;
+        // Whole lanes from an even element, wrapping in the register.
+        if (1..=4).contains(&op) && e & 1 == 0 {
+            let n = if op == 4 {
+                16 - (addr & 15) as usize
+            } else {
+                1 << op
+            };
+            if n & 1 == 0 {
+                for k in 0..n / 2 {
+                    let l = v[(e / 2 + k) & 7];
+                    let a = addr.wrapping_add(2 * k as u32);
+                    wr(a, (l >> 8) as u8);
+                    wr(a.wrapping_add(1), l as u8);
+                }
+                return;
+            }
+        }
         match op {
             0..=3 => {
                 for i in 0..1u32 << op {
-                    wr(addr.wrapping_add(i), v[(e + i as usize) & 15]);
+                    wr(addr.wrapping_add(i), byte(v, (e + i as usize) & 15));
                 }
             }
             4 => {
                 let n = 16 - (addr & 15);
                 for i in 0..n {
-                    wr(addr.wrapping_add(i), v[(e + i as usize) & 15]);
+                    wr(addr.wrapping_add(i), byte(v, (e + i as usize) & 15));
                 }
             }
             5 => {
@@ -307,16 +360,16 @@ impl Vu {
                 let base = 16 - n as usize;
                 let a = addr & !15;
                 for i in 0..n {
-                    wr(a + i, v[(e + base + i as usize) & 15]);
+                    wr(a + i, byte(v, (e + base + i as usize) & 15));
                 }
             }
             6 | 7 => {
                 for (k, offset) in (e..e + 8).enumerate() {
                     let packed = (offset & 15) < 8;
                     let b = if packed == (op == 6) {
-                        v[(offset & 7) << 1]
+                        byte(v, (offset & 7) << 1)
                     } else {
-                        (lane(v, offset & 7) >> 7) as u8
+                        (v[offset & 7] >> 7) as u8
                     };
                     wr(addr.wrapping_add(k as u32), b);
                 }
@@ -325,8 +378,8 @@ impl Vu {
                 let index = addr & 7;
                 let a = addr & !7;
                 for k in 0..8 {
-                    let byte = e + k * 2;
-                    let b = v[byte & 15] << 1 | v[(byte + 1) & 15] >> 7;
+                    let at = e + k * 2;
+                    let b = byte(v, at & 15) << 1 | byte(v, (at + 1) & 15) >> 7;
                     wr(a + ((index + k as u32 * 2) & 15), b);
                 }
             }
@@ -344,7 +397,7 @@ impl Vu {
                 let index = addr & 7;
                 let a = addr & !7;
                 for k in 0..4 {
-                    let b = order.map_or(0, |o| (lane(v, o[k]) >> 7) as u8);
+                    let b = order.map_or(0, |o| (v[o[k]] >> 7) as u8);
                     wr(a + ((index + k as u32 * 4) & 15), b);
                 }
             }
@@ -352,7 +405,7 @@ impl Vu {
                 let index = addr & 7;
                 let a = addr & !7;
                 for (k, offset) in (e..e + 16).enumerate() {
-                    wr(a + ((index + k as u32) & 15), v[offset & 15]);
+                    wr(a + ((index + k as u32) & 15), byte(v, offset & 15));
                 }
             }
             11 => {
@@ -362,7 +415,7 @@ impl Vu {
                 let a = addr & !7;
                 for reg in &self.v[start..start + 8] {
                     for _ in 0..2 {
-                        wr(a + (index & 15), reg[element & 15]);
+                        wr(a + (index & 15), byte(reg, element & 15));
                         index = index.wrapping_add(1);
                         element += 1;
                     }
@@ -374,14 +427,33 @@ impl Vu {
 
     /// A computation (`COP2` with bit 25).
     pub fn op(&mut self, w: u32) {
+        macro_rules! by_funct {
+            ($($f:literal)*) => {
+                match w & 63 {
+                    $($f => self.op_f::<$f>(w),)*
+                    _ => unreachable!(),
+                }
+            };
+        }
+        by_funct!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63)
+    }
+
+    /// [`Vu::op`] for one function (the word's low 6 bits), compiled for
+    /// it alone: compiled code calls it directly.
+    #[inline(never)]
+    pub fn op_f<const F: u32>(&mut self, w: u32) {
+        self.compute(w, F)
+    }
+
+    #[inline(always)]
+    fn compute(&mut self, w: u32, funct: u32) {
         let e = (w >> 21) & 15;
         let vt = ((w >> 16) & 31) as usize;
         let vs = ((w >> 11) & 31) as usize;
         let vd = ((w >> 6) & 31) as usize;
-        let s = lanes(&self.v[vs]);
+        let s = self.v[vs];
         let t = select(&self.v[vt], e);
         let mut out = [0u16; 8];
-        let funct = w & 63;
         match funct {
             // Multiplies, and multiply-accumulates.
             0x00..=0x0F => {
@@ -445,7 +517,7 @@ impl Vu {
                     } else {
                         s[i] as i16 as i32 - t[i] as i16 as i32 - c
                     };
-                    self.acc_l[i] = r as u16;
+                    self.set_acc_l(i, r as u16);
                     out[i] = clamp_s16(r);
                 }
                 self.vco_c = 0;
@@ -466,7 +538,7 @@ impl Vu {
                         }
                         _ => (t[i], t[i]),
                     };
-                    self.acc_l[i] = acc;
+                    self.set_acc_l(i, acc);
                     out[i] = r;
                 }
             }
@@ -480,7 +552,7 @@ impl Vu {
                         s[i] as i32 - t[i] as i32
                     };
                     out[i] = r as u16;
-                    self.acc_l[i] = r as u16;
+                    self.set_acc_l(i, r as u16);
                     if funct == 0x14 {
                         c |= ((r >> 16 != 0) as u8) << i;
                     } else {
@@ -494,9 +566,9 @@ impl Vu {
             // VSAR: read a slice of the accumulator.
             0x1D => {
                 out = match e {
-                    8 => self.acc_h,
-                    9 => self.acc_m,
-                    10 => self.acc_l,
+                    8 => self.acc.map(|a| (a >> 32) as u16),
+                    9 => self.acc.map(|a| (a >> 16) as u16),
+                    10 => self.acc.map(|a| a as u16),
                     _ => [0; 8],
                 };
             }
@@ -515,7 +587,7 @@ impl Vu {
                     };
                     cc |= (r as u8) << i;
                     let v = if r { s[i] } else { t[i] };
-                    self.acc_l[i] = v;
+                    self.set_acc_l(i, v);
                     out[i] = v;
                 }
                 self.vcc_lo = cc;
@@ -553,7 +625,7 @@ impl Vu {
                         }
                         if self.vcc_hi & bit != 0 { t[i] } else { s[i] }
                     };
-                    self.acc_l[i] = v;
+                    self.set_acc_l(i, v);
                     out[i] = v;
                 }
                 self.vco_c = 0;
@@ -591,7 +663,7 @@ impl Vu {
                     if funct == 0x25 {
                         c |= (sign as u8) << i;
                     }
-                    self.acc_l[i] = v;
+                    self.set_acc_l(i, v);
                     out[i] = v;
                 }
                 self.vcc_lo = lo;
@@ -608,7 +680,7 @@ impl Vu {
                     } else {
                         t[i]
                     };
-                    self.acc_l[i] = v;
+                    self.set_acc_l(i, v);
                     out[i] = v;
                 }
                 self.vco_c = 0;
@@ -625,7 +697,7 @@ impl Vu {
                         0x2C => s[i] ^ t[i],
                         _ => !(s[i] ^ t[i]),
                     };
-                    self.acc_l[i] = v;
+                    self.set_acc_l(i, v);
                     out[i] = v;
                 }
             }
@@ -635,13 +707,13 @@ impl Vu {
                 let mut d = self.v[vd];
                 match funct {
                     0x32 | 0x36 => {
-                        self.div_in = lane(&self.v[vt], e as usize & 7);
+                        self.div_in = self.v[vt][e as usize & 7];
                         self.div_dp = true;
-                        set_lane(&mut d, de, self.div_out);
+                        d[de] = self.div_out;
                     }
-                    0x33 => set_lane(&mut d, de, t[de]),
+                    0x33 => d[de] = t[de],
                     0x30 | 0x31 | 0x34 | 0x35 => {
-                        let x = lane(&self.v[vt], e as usize & 7);
+                        let x = self.v[vt][e as usize & 7];
                         let long = matches!(funct, 0x31 | 0x35) && self.div_dp;
                         let input = if long {
                             ((self.div_in as u32) << 16 | x as u32) as i32
@@ -651,11 +723,13 @@ impl Vu {
                         let r = divide(input, funct >= 0x34);
                         self.div_dp = false;
                         self.div_out = (r >> 16) as u16;
-                        set_lane(&mut d, de, r as u16);
+                        d[de] = r as u16;
                     }
                     _ => {}
                 }
-                self.acc_l = t;
+                for (i, &x) in t.iter().enumerate() {
+                    self.set_acc_l(i, x);
+                }
                 self.v[vd] = d;
                 return;
             }
@@ -664,11 +738,11 @@ impl Vu {
             // The reserved numbers: the accumulator gets the sum, the result is 0.
             _ => {
                 for i in 0..8 {
-                    self.acc_l[i] = s[i].wrapping_add(t[i]);
+                    self.set_acc_l(i, s[i].wrapping_add(t[i]));
                 }
             }
         }
-        self.v[vd] = from_lanes(out);
+        self.v[vd] = out;
     }
 }
 
@@ -723,32 +797,32 @@ mod tests {
     #[test]
     fn multiply_fractions() {
         let mut u = Vu::default();
-        u.v[1] = from_lanes([0x4000; 8]); // 0.5
-        u.v[2] = from_lanes([0x4000, 0x8000, 0, 0x7FFF, 0, 0, 0, 0]);
+        u.v[1] = [0x4000; 8]; // 0.5
+        u.v[2] = [0x4000, 0x8000, 0, 0x7FFF, 0, 0, 0, 0];
         u.op(vop(0x00, 3, 1, 2, 0)); // vmulf
-        assert_eq!(lanes(&u.v[3])[..4], [0x2000, 0xC000, 0, 0x4000]);
+        assert_eq!(u.v[3][..4], [0x2000, 0xC000, 0, 0x4000]);
         // VMULF of -1 by -1 overflows to 0x7fff.
-        u.v[4] = from_lanes([0x8000; 8]);
+        u.v[4] = [0x8000; 8];
         u.op(vop(0x00, 5, 4, 4, 0));
-        assert_eq!(lanes(&u.v[5])[0], 0x7FFF);
+        assert_eq!(u.v[5][0], 0x7FFF);
     }
 
     #[test]
     fn add_with_carry_and_clamp() {
         let mut u = Vu::default();
-        u.v[1] = from_lanes([0xFFFF, 0x7FFF, 1, 0, 0, 0, 0, 0]);
-        u.v[2] = from_lanes([1, 1, 2, 0, 0, 0, 0, 0]);
+        u.v[1] = [0xFFFF, 0x7FFF, 1, 0, 0, 0, 0, 0];
+        u.v[2] = [1, 1, 2, 0, 0, 0, 0, 0];
         u.op(vop(0x14, 3, 1, 2, 0)); // vaddc
-        assert_eq!(lanes(&u.v[3])[..3], [0, 0x8000, 3]);
+        assert_eq!(u.v[3][..3], [0, 0x8000, 3]);
         assert_eq!(u.vco_c, 1);
         u.op(vop(0x10, 4, 1, 2, 0)); // vadd, with the carry
-        assert_eq!(lanes(&u.v[4])[..3], [1, 0x7FFF, 3]);
+        assert_eq!(u.v[4][..3], [1, 0x7FFF, 3]);
         assert_eq!(u.vco_c, 0);
     }
 
     #[test]
     fn element_selection() {
-        let v = from_lanes([0, 1, 2, 3, 4, 5, 6, 7]);
+        let v = [0, 1, 2, 3, 4, 5, 6, 7];
         assert_eq!(select(&v, 2), [0, 0, 2, 2, 4, 4, 6, 6]);
         assert_eq!(select(&v, 5), [1, 1, 1, 1, 5, 5, 5, 5]);
         assert_eq!(select(&v, 11), [3; 8]);
@@ -757,14 +831,14 @@ mod tests {
     #[test]
     fn reciprocal() {
         let mut u = Vu::default();
-        u.v[1] = from_lanes([2, 0, 0, 0, 0, 0, 0, 0]);
+        u.v[1] = [2, 0, 0, 0, 0, 0, 0, 0];
         // vrcp v2[0], v1[0], then vrcph for the high half: 1/x is 2^30 / x.
         u.op(vop(0x30, 2, 0, 1, 8));
         u.op(vop(0x32, 3, 0, 1, 8));
-        assert_eq!(lanes(&u.v[3])[0], 0x2000);
-        assert_eq!(divide(1, false), 0x4000_0000);
+        assert_eq!(u.v[3][0], 0x3FFF);
+        assert_eq!(divide(1, false), 0x7FFF_C000);
         assert_eq!(divide(0, false), 0x7FFF_FFFF);
-        assert_eq!(divide(-1, false), !0x4000_0000);
+        assert_eq!(divide(-1, false), 0x8000_3FFF_u32 as i32);
     }
 
     #[test]
@@ -777,7 +851,10 @@ mod tests {
         // lqv v1[0], 0x100(r0); sqv v1[0], 0x200(r0)
         let lqv = 0xC800_2000 | 1 << 16 | 0x10;
         u.load(lqv, 0, &dmem);
-        assert_eq!(u.v[1][..4], [1, 2, 3, 4]);
+        assert_eq!(
+            (0..4).map(|i| byte(&u.v[1], i)).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
         let sqv = 0xE800_2000 | 1 << 16 | 0x20;
         u.store(sqv, 0, &mut dmem);
         assert_eq!(dmem[0x200..0x210], dmem[0x100..0x110].to_vec()[..]);

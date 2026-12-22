@@ -1,8 +1,10 @@
 //! A game module: one game plus its console's runtime, behind fixed exports.
 //!
-//! Every module, for every console, exports the same plain functions and
-//! imports nothing. All data passes through the module's own memory, so any
-//! host works: a page drawing to a canvas, a Web Worker, Node, or wasmtime.
+//! Every module, for every console, exports the same plain functions. It
+//! imports its memory, which is shared so helper threads can work in it,
+//! and the few WASI calls Rust's standard library makes (time, output,
+//! random numbers, and starting a thread). All data passes through the
+//! module's memory, so any host works: a Web Worker, Node, or wasmtime.
 //!
 //! The exports are listed in the repository's README.
 //!
@@ -128,6 +130,15 @@ pub extern "C" fn hoist_info() -> *const u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn hoist_info_len() -> u32 {
     with(|s| s.info.len() as u32)
+}
+
+/// Run parallel work on up to `threads` threads, the caller's included:
+/// starts helpers through the host's `thread-spawn`. Returns how many
+/// there are. Call before `hoist_init`; what the game does doesn't change
+/// with it, only how fast.
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_set_threads(threads: u32) -> u32 {
+    hoist_core::jobs::set_threads(threads.max(1) as usize) as u32
 }
 
 #[unsafe(no_mangle)]

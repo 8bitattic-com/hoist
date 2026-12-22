@@ -2,9 +2,12 @@
 
 use crate::ai::SAMPLE_RATE;
 use crate::cart::{Header, Region};
+use crate::code::PageLog;
 use crate::cpu::N64;
 use crate::machine::Machine;
+use crate::rec::{Compiled, Program};
 use crate::si::{AXES, BUTTONS, PORTS};
+use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, VideoInfo};
 use hoist_core::{CpuState, GameCore, Loc, Runtime};
 use std::collections::HashSet;
@@ -14,6 +17,7 @@ pub struct N64Core {
     title: String,
     n64: N64,
     audio: Vec<f32>,
+    compiled: Option<Compiled>,
 }
 
 impl N64Core {
@@ -22,12 +26,21 @@ impl N64Core {
         let header = Header::parse(rom).ok_or("not an N64 ROM image")?;
         let mut n64 = N64::new(Machine::new(rom)?);
         n64.trace = Some(HashSet::new());
+        n64.machine.page_log = Some(PageLog::default());
         Ok(N64Core {
             rom,
             title: title.unwrap_or(header.title),
             n64,
             audio: Vec::new(),
+            compiled: None,
         })
+    }
+
+    /// Run compiled code instead of the interpreter. Code that was not
+    /// compiled still runs, through the interpreter, which records where.
+    pub fn with_program(mut self, program: Program) -> Self {
+        self.compiled = Some(Compiled::new(program, &mut self.n64));
+        self
     }
 }
 
@@ -65,14 +78,21 @@ impl GameCore for N64Core {
 
     fn reset(&mut self) {
         let trace = self.n64.trace.take();
+        let pages = self.n64.machine.page_log.take();
         if let Ok(m) = Machine::new(self.rom) {
             self.n64 = N64::new(m);
         }
         self.n64.trace = trace;
+        self.n64.machine.page_log = pages;
+        self.compiled = self.compiled.take().map(|c| c.restart(&mut self.n64));
     }
 
     fn run_frame(&mut self) -> Result<(), String> {
-        self.n64.run_frame().map_err(|e| e.to_string())?;
+        match &mut self.compiled {
+            Some(c) => c.run_frame(&mut self.n64),
+            None => self.n64.run_frame(),
+        }
+        .map_err(|e| e.to_string())?;
         self.audio = std::mem::take(&mut self.n64.machine.ai.out);
         Ok(())
     }
@@ -125,24 +145,37 @@ impl GameCore for N64Core {
         hoist_core::loc::sorted(self.n64.trace.as_ref())
     }
 
+    fn miss_pages(&self) -> Option<&[CodePage]> {
+        Some(self.n64.machine.page_log.as_ref().map_or(&[], |l| &l.pages))
+    }
+
+    fn misses_version(&self) -> u64 {
+        let misses = self.n64.trace.as_ref().map_or(0, |t| t.len() as u64);
+        misses + self.n64.machine.page_log.as_ref().map_or(0, |l| l.changes)
+    }
+
     fn cpu_state(&self) -> CpuState {
+        let (pc, regs) = match &self.compiled {
+            Some(c) => (
+                c.pc,
+                c.regs[..hoist_isa_vr4300::COUNT]
+                    .iter()
+                    .map(|&v| v as u32)
+                    .collect(),
+            ),
+            None => (self.n64.pc, self.n64.regs.values().to_vec()),
+        };
         CpuState {
-            pc: self.n64.pc,
+            pc,
             halted: false,
             cycles: self.n64.machine.clock,
-            regs: self.n64.regs.values().to_vec(),
+            regs,
         }
     }
 }
 
-/// A compiled program's entry point: run from `pc`, returning where it
-/// stopped. A program that returns `pc` itself has no code there, and the
-/// interpreter takes over.
-pub type Program = fn(pc: u32) -> u32;
-
 /// The Nintendo 64 runtime, as a game module starts it. Its "ROM" is the
-/// image in the console's byte order. Nothing is compiled yet, so the
-/// program goes unused and the interpreter runs the game.
+/// image in the console's byte order.
 pub struct N64Runtime;
 
 impl Runtime for N64Runtime {
@@ -151,8 +184,12 @@ impl Runtime for N64Runtime {
     fn create(
         rom: &'static [u8],
         title: Option<String>,
-        _program: Option<Program>,
+        program: Option<Program>,
     ) -> Result<Box<dyn GameCore>, String> {
-        Ok(Box::new(N64Core::new(rom, title)?))
+        let core = N64Core::new(rom, title)?;
+        Ok(Box::new(match program {
+            Some(p) => core.with_program(p),
+            None => core,
+        }))
     }
 }

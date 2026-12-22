@@ -1,5 +1,10 @@
 //! Run an N64 ROM on the interpreter for some frames and save the last
 //! frame: `cargo run --release -p hoist-n64 --example run -- game.z64 [frames] [out.png]`.
+//!
+//! With `HOIST_HASH` set, it also prints a hash of every frame shown and
+//! of RDRAM at the end: what to compare when a change must not alter what
+//! the console does. `HOIST_THREADS=n` runs parallel work on `n` threads
+//! (1 by default); what is drawn must not change with it.
 
 use hoist_n64::N64;
 use hoist_n64::cart::{Cic, Header, normalize};
@@ -21,13 +26,62 @@ fn main() -> Result<(), String> {
         Cic::detect(rom),
         h.region()
     );
+    let threads = std::env::var("HOIST_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    hoist_core::jobs::set_threads(threads);
     let mut n64 = N64::new(Machine::new(rom)?);
     let start = std::time::Instant::now();
+    let hashing = std::env::var_os("HOIST_HASH").is_some();
+    let mix = |h: u64, bytes: &[u8]| {
+        bytes
+            .iter()
+            .fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+    };
+    let mut frames_hash = 0xcbf2_9ce4_8422_2325u64;
+    // `HOIST_DUMP=dir:n` saves every nth frame as dir/<frame>.png.
+    let dump = std::env::var("HOIST_DUMP").ok().and_then(|v| {
+        let (dir, n) = v.rsplit_once(':')?;
+        Some((dir.to_string(), n.parse::<u32>().ok()?.max(1)))
+    });
+    // `HOIST_PRESS=frame:mask[,...]` holds controller 1's buttons (as
+    // hoist_input_buttons numbers them) for 5 frames from each frame given.
+    let presses: Vec<(u32, u32)> = std::env::var("HOIST_PRESS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|p| {
+            let (f, m) = p.split_once(':')?;
+            Some((f.parse().ok()?, m.parse().ok()?))
+        })
+        .collect();
     for f in 0..frames {
+        n64.machine.si.pads[0].buttons = presses
+            .iter()
+            .filter(|&&(at, _)| (at..at + 5).contains(&f))
+            .fold(0, |m, &(_, b)| m | b);
         if let Err(e) = n64.run_frame() {
             eprintln!("frame {f}: {e}");
             break;
         }
+        if hashing {
+            frames_hash = mix(frames_hash, &n64.machine.vi.pixels);
+        }
+        if let Some((dir, every)) = &dump
+            && (f + 1) % every == 0
+        {
+            let vi = &n64.machine.vi;
+            save_png(
+                &format!("{dir}/{:05}.png", f + 1),
+                vi.width,
+                vi.height,
+                &vi.pixels,
+            )?;
+        }
+    }
+    if hashing {
+        let rdram = mix(0xcbf2_9ce4_8422_2325, &n64.machine.rdram);
+        eprintln!("hash: frames {frames_hash:016x} rdram {rdram:016x}");
     }
     let m = &n64.machine;
     eprintln!(
@@ -63,13 +117,16 @@ fn main() -> Result<(), String> {
         eprintln!("tty: {}", String::from_utf8_lossy(&m.tty));
     }
     let (w, h) = (m.vi.width, m.vi.height);
-    let file = std::fs::File::create(&out).map_err(|e| e.to_string())?;
+    save_png(&out, w, h, &m.vi.pixels)?;
+    eprintln!("{w}x{h} frame in {out}");
+    Ok(())
+}
+
+fn save_png(path: &str, w: u32, h: u32, pixels: &[u8]) -> Result<(), String> {
+    let file = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     let mut wr = enc.write_header().map_err(|e| e.to_string())?;
-    wr.write_image_data(&m.vi.pixels)
-        .map_err(|e| e.to_string())?;
-    eprintln!("{w}x{h} frame in {out}");
-    Ok(())
+    wr.write_image_data(pixels).map_err(|e| e.to_string())
 }

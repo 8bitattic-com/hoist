@@ -22,8 +22,9 @@
 //!   (the bus decides what a miss reads).
 //! - A jump in a delay slot does not jump. An exception in a delay slot
 //!   (`SYSCALL`, `BREAK`, a trap, `ERET`) stops the game as illegal.
-//! - The FPU's exceptions aren't raised, and neither is the
-//!   coprocessor-unusable exception.
+//! - The FPU's exceptions aren't raised. The coprocessor-unusable
+//!   exception is the runtime's to raise, before an instruction that
+//!   [`uses_fpu`] while the status register says it can't.
 //! - `CACHE` and `SYNC` do nothing; the caches aren't modelled.
 //!
 //! [`Inst::cycles`] is the CPU's own cost in pipeline cycles: one an
@@ -36,7 +37,7 @@ mod lift;
 use hoist_ir::{Inst, Isa, Reg, RegInfo};
 
 pub use asm::decode_asm;
-pub use lift::lift;
+pub use lift::{lift, lift_moved};
 
 /// General-purpose register `n` (0 to 31). `r0` reads as 0 and is never written.
 pub const fn gpr(n: u32) -> Reg {
@@ -50,9 +51,12 @@ pub const HI: Reg = Reg(32);
 pub const LO: Reg = Reg(33);
 /// Set by `LL` and `LLD`, cleared by `ERET`; `SC` and `SCD` store only while it is set.
 pub const LLBIT: Reg = Reg(34);
+/// Not the CPU's: how far moved code ([`lift_moved`]) runs from where it
+/// was compiled. Only moved code reads it.
+pub const DELTA: Reg = Reg(35);
 
 /// Number of registers.
-pub const COUNT: usize = 35;
+pub const COUNT: usize = 36;
 
 pub const REGISTERS: &[RegInfo] = &{
     let mut r = [RegInfo { bits: 64 }; COUNT];
@@ -89,6 +93,61 @@ pub const FPU_READ_CONTROL: u16 = 11;
 pub const FPU_WRITE_CONTROL: u16 = 12;
 /// The FPU's compare condition, 0 or 1 (`BC1F`, `BC1T`).
 pub const FPU_CONDITION: u16 = 13;
+
+/// How a word of code moves when the code is loaded somewhere else and
+/// relocated, as linkers' relocations move it ([`lift_moved`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moved {
+    /// It stays as it is.
+    Fixed,
+    /// `J` or `JAL` to code that moves with it: the target moves.
+    Jump,
+    /// `LUI` of the high half of an address that moves (the address it
+    /// was, whole).
+    Hi(u32),
+    /// The low half of an address that moves, as an immediate added to a
+    /// register (`ADDIU`, a load or store).
+    Lo(u32),
+}
+
+impl Moved {
+    /// The word `w` as it is once the code has moved by `delta`.
+    pub fn word(self, w: u32, delta: u32) -> u32 {
+        match self {
+            Moved::Fixed => w,
+            Moved::Jump => {
+                let target = (w & 0x03FF_FFFF) << 2;
+                w & 0xFC00_0000 | (target.wrapping_add(delta) >> 2) & 0x03FF_FFFF
+            }
+            Moved::Hi(addr) => {
+                w & 0xFFFF_0000 | addr.wrapping_add(delta).wrapping_add(0x8000) >> 16
+            }
+            Moved::Lo(addr) => w & 0xFFFF_0000 | addr.wrapping_add(delta) & 0xFFFF,
+        }
+    }
+}
+
+/// The word `w` without the fields relocation may change (a jump's target,
+/// the immediate of `LUI`, `ADDIU`, loads and stores), so that code that
+/// moved looks the same as where it was compiled.
+pub const fn unmoved(w: u32) -> u32 {
+    match w >> 26 {
+        0x02 | 0x03 => w & 0xFC00_0000,
+        0x09 | 0x0F | 0x20..=0x3F => w & 0xFFFF_0000,
+        _ => w,
+    }
+}
+
+/// Whether the instruction word `w` uses the FPU: coprocessor 1's
+/// instructions, and its loads and stores.
+pub const fn uses_fpu(w: u32) -> bool {
+    matches!(w >> 26, 0x11 | 0x31 | 0x35 | 0x39 | 0x3D)
+}
+
+/// Whether a call is to one of the FPU's functions.
+pub const fn is_fpu_call(func: u16) -> bool {
+    func >= FPU_OP && func <= FPU_CONDITION
+}
 
 /// [`TLB`] commands.
 pub mod tlb {

@@ -3,17 +3,191 @@
 //!
 //! Images come in three byte orders (`.z64`, `.v64`, `.n64`); the build
 //! reads any of them and works on, and embeds, the console's own (`.z64`).
-//! Nothing is compiled yet: a module runs its game on the interpreter.
+//!
+//! Games run their code from RDRAM, where they copy it from the cart, and
+//! the RSP's microcode from IMEM. The build boots the game on the
+//! interpreter, and replays recordings, keeping the pages of RDRAM code ran
+//! from and the copies of IMEM ([`trace`]); modules keep the pages their
+//! interpreter ran too. It finds the code in each page ([`discovery`]) and
+//! compiles it, guarded by the words it came from ([`codegen`]); code that
+//! may be loaded elsewhere is compiled to run wherever it is ([`moved`]).
 
-use hoist_core::files::Recording;
-use hoist_discovery::play::{Play, RamRoutine, Trace};
-use hoist_discovery::{CodeMap, Loc};
+pub mod codegen;
+pub mod discovery;
+pub mod moved;
+pub mod trace;
+
+use hoist_core::files::{CodePage, Recording};
+use hoist_discovery::play::{Play, RamImage, RamRoutine, Trace};
+use hoist_discovery::{CodeMap, Loc, Platform, RAM_SPACE};
 use hoist_ir::{Inst, Isa};
 use hoist_isa_vr4300::Vr4300;
 use hoist_n64::cart::{Cic, Header, Order, Region, normalize};
-use hoist_n64::core::N64Core;
 use hoist_toolchain::{Console, Generated, HeaderField, Inspection, Loaded, Plan};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+/// Frames the build runs the game for from power-on, with no buttons pressed.
+const BOOT_FRAMES: u32 = 600;
+
+/// What booting shows, once per image (it is the same every time).
+struct Boot {
+    key: (usize, u64),
+    images: Vec<RamImage>,
+    /// The copies of each page, by its address.
+    pages: HashMap<u32, Vec<usize>>,
+}
+
+impl Boot {
+    /// The copies booting kept that hold the code `image` ran at `addr`
+    /// (it and its delay slot), so a build finds it without replaying.
+    fn holding<'a>(&'a self, image: &'a RamImage, addr: u32) -> impl Iterator<Item = usize> + 'a {
+        let code = code_at(image, addr);
+        self.pages
+            .get(&image.base)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(move |&k| code.is_some() && code_at(&self.images[k], addr) == code)
+    }
+}
+
+/// The 8 bytes at `addr` in `image`.
+fn code_at(image: &RamImage, addr: u32) -> Option<&[u8]> {
+    let off = addr.wrapping_sub(image.base) as usize;
+    image.bytes.get(off..off + 8)
+}
+
+/// Whether `addr` in `image` holds code only a replay brings back: not
+/// what booting leaves there, nor in a page modules kept.
+fn replay_only(b: &Boot, image: &RamImage, addr: u32, pages: &[RamImage]) -> bool {
+    let code = code_at(image, addr);
+    b.holding(image, addr).next().is_none()
+        && !pages
+            .iter()
+            .any(|p| p.base == image.base && code_at(p, addr) == code)
+}
+
+/// Rounds of finding what play ran beyond the labels.
+const LEARN_ROUNDS: usize = 4;
+
+/// Code play ran in pages booting leaves as they were, that discovery from
+/// the labels does not find: where each run of it starts.
+fn learnable(
+    rom: &[u8],
+    symbols: &[Loc],
+    learned: &[Loc],
+    play: &[RamImage],
+) -> Result<Vec<Loc>, String> {
+    let b = boot(rom)?;
+    // Each address play ran there, with the copies holding it.
+    let mut ran: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for image in play {
+        for &a in &image.ran {
+            let held: Vec<usize> = b.holding(image, a).collect();
+            if !held.is_empty() {
+                let at = ran.entry(a).or_default();
+                at.extend(held);
+                at.sort_unstable();
+                at.dedup();
+            }
+        }
+    }
+    let platform = |k: usize| discovery::PagePlatform::new(&b.images[k], k as u16 + 1);
+    // Whether the instruction `len` bytes before `addr` runs on into it, in
+    // every copy holding `addr`.
+    let runs_into = |addr: u32, len: u32, copies: &[usize]| {
+        copies.iter().all(|&k| {
+            let p = platform(k);
+            p.local(addr.wrapping_sub(len))
+                .and_then(|addr| {
+                    p.lift(Loc {
+                        space: k as u16 + 1,
+                        addr,
+                    })
+                })
+                .is_some_and(|i| i.len == len && i.exit.falls_through())
+        })
+    };
+    let mut seeds: Vec<Loc> = symbols.iter().chain(learned).copied().collect();
+    let mut new = Vec::new();
+    for _ in 0..LEARN_ROUNDS {
+        let map = discovery::discover(&b.images, &seeds);
+        let missing: BTreeMap<u32, &Vec<usize>> = ran
+            .iter()
+            .filter(|(a, copies)| {
+                !copies.iter().any(|&k| {
+                    platform(k).local(**a).is_some_and(|addr| {
+                        map.contains(Loc {
+                            space: k as u16 + 1,
+                            addr,
+                        })
+                    })
+                })
+            })
+            .map(|(&a, c)| (a, c))
+            .collect();
+        let starts: Vec<Loc> = missing
+            .iter()
+            .filter(|&(&a, copies)| {
+                !(missing.contains_key(&a.wrapping_sub(4)) && runs_into(a, 4, copies)
+                    || missing.contains_key(&a.wrapping_sub(8)) && runs_into(a, 8, copies))
+            })
+            .map(|(&addr, _)| Loc {
+                space: RAM_SPACE,
+                addr,
+            })
+            .filter(|l| !seeds.contains(l))
+            .collect();
+        if starts.is_empty() {
+            break;
+        }
+        seeds.extend(&starts);
+        new.extend(starts);
+    }
+    Ok(new)
+}
+
+static BOOT: Mutex<Option<Arc<Boot>>> = Mutex::new(None);
+
+/// A cheap fingerprint of the image, to tell builds' images apart.
+fn key(rom: &[u8]) -> (usize, u64) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for chunk in rom.chunks(4096).step_by(64) {
+        for &b in &chunk[..chunk.len().min(64)] {
+            h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    (rom.len(), h)
+}
+
+fn boot(rom: &[u8]) -> Result<Arc<Boot>, String> {
+    let k = key(rom);
+    let mut cache = BOOT.lock().map_err(|_| "boot cache poisoned")?;
+    if let Some(b) = cache.as_ref().filter(|b| b.key == k) {
+        return Ok(b.clone());
+    }
+    let (images, _) = trace::boot(rom, BOOT_FRAMES)?;
+    let mut pages: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (k, image) in images.iter().enumerate() {
+        pages.entry(image.base).or_default().push(k);
+    }
+    let b = Arc::new(Boot {
+        key: k,
+        images,
+        pages,
+    });
+    *cache = Some(b.clone());
+    Ok(b)
+}
+
+/// Every page copy the build compiles from: booting's, then play's.
+fn all_images(rom: &[u8], play: &[RamImage]) -> Result<Vec<RamImage>, String> {
+    let mut images = boot(rom)?.images.clone();
+    images.extend(play.iter().cloned());
+    Ok(images)
+}
 
 /// Nintendo 64.
 pub struct N64Console;
@@ -87,46 +261,51 @@ impl Console for N64Console {
     }
 
     fn record(&self, rom: &[u8], recording: &Recording) -> Result<Trace, String> {
-        let rom: &'static [u8] = rom.to_vec().leak();
-        let mut core = N64Core::new(rom, None)?;
-        use hoist_core::GameCore;
-        let mut buttons = recording.replay();
-        let mut axes = recording.replay_axes();
-        let mut plugs = recording.replay_plugs();
-        let mut stopped = None;
-        for f in 0..recording.frames {
-            for &(_, port, connected) in plugs(f) {
-                core.connect(port, connected);
-            }
-            for (port, mask) in buttons(f).iter().enumerate() {
-                core.set_buttons(port as u32, *mask);
-            }
-            for &(_, axis, value, port) in axes(f) {
-                core.set_axis(port, axis, value);
-            }
-            if let Err(e) = core.run_frame() {
-                stopped = Some(format!("frame {f}: {e}"));
-                break;
-            }
-        }
-        Ok(Trace {
-            executed: core.misses().into_iter().collect(),
-            stopped,
-            ram_code: Vec::new(),
-            rom_words: Default::default(),
-            images: Vec::new(),
-        })
+        trace::record(rom, recording)
     }
 
-    /// Nothing is compiled yet.
     fn discover(
         &self,
-        _rom: &[u8],
-        _symbols: &[Loc],
-        _learned: &[Loc],
-        _play: &Play,
+        rom: &[u8],
+        symbols: &[Loc],
+        learned: &[Loc],
+        play: &Play,
     ) -> Result<CodeMap, String> {
-        Ok(CodeMap::default())
+        let images = all_images(rom, &play.images)?;
+        let seeds: Vec<Loc> = symbols.iter().chain(learned).copied().collect();
+        Ok(discovery::discover(&images, &seeds))
+    }
+
+    fn learn_ram(
+        &self,
+        rom: &[u8],
+        symbols: &[Loc],
+        learned: &[Loc],
+        play: &Play,
+    ) -> Result<Vec<Loc>, String> {
+        learnable(rom, symbols, learned, &play.images)
+    }
+
+    fn page_images(&self, pages: &[CodePage]) -> Vec<RamImage> {
+        pages.iter().map(trace::page_image).collect()
+    }
+
+    fn replay_only(&self, rom: &[u8], trace: &Trace, pages: &[RamImage]) -> usize {
+        let Ok(b) = boot(rom) else {
+            return trace.executed.len();
+        };
+        let only: std::collections::HashSet<u32> = trace
+            .images
+            .iter()
+            .flat_map(|image| {
+                image
+                    .ran
+                    .iter()
+                    .copied()
+                    .filter(|&a| replay_only(&b, image, a, pages))
+            })
+            .collect();
+        only.len()
     }
 
     /// Code in the cart (space 0), read at its address there.
@@ -155,13 +334,9 @@ impl Console for N64Console {
             .collect()
     }
 
-    /// A program with nothing in it: `run` hands every address back to the interpreter.
-    fn generate(&self, _rom: &[u8], _plan: &Plan, dir: &Path) -> Result<Generated, String> {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let path = dir.join("root.rs");
-        let text = "/// Compiled code: none yet, so every address goes to the interpreter.\n\
-                    pub fn run(pc: u32) -> u32 {\n    pc\n}\n";
-        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Generated::default())
+    fn generate(&self, rom: &[u8], plan: &Plan, dir: &Path) -> Result<Generated, String> {
+        let images = all_images(rom, &plan.images)?;
+        let boot = boot(rom)?.images.len();
+        codegen::generate(&images, boot, &plan.map, dir)
     }
 }
