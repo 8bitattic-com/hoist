@@ -58,8 +58,62 @@ host changes discs with `hoist_media_insert`.
 | `hoist_misses() -> ptr`, `hoist_misses_len()` | JSON: every instruction that was not compiled and ran through the interpreter, which builds learn from, and (`pages`) the pages of RAM they ran from, in base64: 4 KiB on the PlayStation and Nintendo 64, 256 bytes on the Game Boy, NES and Super NES. Each page's `ran` lists where its instructions started, as the console numbers code: on the Super NES, the CPU's mode (M, X and E) above the 24-bit address, as code in RAM decodes by it. Call `hoist_misses` first |
 | `hoist_misses_version() -> u32` | Changes whenever the misses do, so a host need only call `hoist_misses` then |
 | `hoist_error() -> ptr`, `hoist_error_len()` | Last error text |
+| `hoist_gpu(level) -> u32` | Optional. Draw through the host's GPU at up to `level` (below); returns the level the module uses. Call before `hoist_init` |
+| `hoist_gpu_ring() -> ptr`, `hoist_gpu_ring_len()` | Where the module writes its GPU work, at a level above 0 |
+| `hoist_gpu_shaders() -> ptr`, `hoist_gpu_shaders_len()` | JSON: the module's shaders, for its GPU work |
 
 :::caution
 A call can grow the module's memory, which detaches existing JavaScript
 views of it. Hosts should call first, then create views.
 :::
+
+## Drawing on the GPU
+
+A host offers a module a level, by what it can draw with, and the module
+takes the highest it can use, up to that:
+
+| Level | The host has | The module |
+| --- | --- | --- |
+| 0 | Anything | Draws each picture itself, and hands it over through `hoist_video` |
+| 1 | WebGL2 or WebGPU | May draw with passes of its own vertex and fragment shaders |
+| 2 | WebGPU | May use compute shaders as well (no module does yet) |
+
+A module without `hoist_gpu` is at level 0. Above it, `hoist_video` may
+still hold the picture as the module makes it itself (the Nintendo 64's
+does, for checking against), or be empty.
+
+**Shaders.** `hoist_gpu_shaders` lists them (`shaders`), in the order
+draw commands number them. Each has its `name`, its `wgsl` and entry
+points (`vertex`, `fragment`), and `glsl`: the same as GLSL ES 3.00 for
+WebGL2, the two stages' source, and `bindings`, each binding's number,
+`kind` (`uniform` or `texture`) and the GLSL `names` it has (GLSL in
+WebGL2 has no binding numbers). A shader is one pass over a whole target:
+its vertex entry point covers it from `vertex_index` alone (three
+vertices), and its inputs are bound in group 0, from 0, in the order a
+draw command lists them. Its clip space is the same in both languages, so
+a pass draws a texture's first row at the top.
+
+**The ring.** The module writes its GPU work into the ring, in its shared
+memory, a frame at a time; the host reads it there. It is `u32` words: a
+header of four (the module's write position, the host's read position,
+the data's size in words, and how many frames were dropped), then the
+data. Positions are word offsets into the data; equal ones mean the ring
+is empty, and the host moves its read position on past what it has run.
+A frame goes in whole, or, when the ring has no room, not at all: it
+stands alone, declaring the textures it uses, so the next one draws
+correctly without it. Records are `[op, words, ...]`, `words` counting
+the whole record; one never wraps, and op 0 in its place means the next
+record is at the start.
+
+| Op | Record | Meaning |
+| --- | --- | --- |
+| 1 | `id, width, height, format` | A texture, made or remade at this size: 1 RGBA 8 bits each (the only kind a pass draws into), 2 one 16-bit unsigned integer, 3 one 32-bit |
+| 2 | `id, x, y, width, height, texels...` | Texels for an area, row by row, packed little-endian (2 or 4 bytes each), padded to a word |
+| 3 | `id, words...` | A uniform buffer's contents |
+| 4 | `shader, target, count, ids...` | A pass of `shader` over texture `target`, with bindings 0, 1, ... the textures and uniform buffers `ids` |
+| 5 | `id` | Show texture `id` as the frame's picture |
+| 6 | `number` | The frame's end, and its number, counting every frame from 1, dropped ones included |
+
+Ids name textures and uniform buffers alike. `web/js/screen.js` is a host
+that runs the ring on WebGPU or WebGL2.
+

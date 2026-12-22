@@ -1,7 +1,8 @@
 //! What every game module and console runtime share: the [`GameCore`] a
 //! runtime implements, the [`Runtime`] that starts it, and the [`GameInfo`]
 //! a module describes itself with; code locations ([`Loc`]); the
-//! [`files`] the test host, modules and builds pass between them; the
+//! [`files`] the test host, modules and builds pass between them; drawing
+//! on the host's GPU ([`gpu`]); the
 //! pages of RAM code a module keeps for builds ([`pages`]); and the pool
 //! runtimes run parallel work on ([`jobs`]).
 //!
@@ -9,6 +10,7 @@
 
 pub mod files;
 pub mod game;
+pub mod gpu;
 pub mod jobs;
 pub mod loc;
 pub mod pages;

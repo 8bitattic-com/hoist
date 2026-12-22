@@ -180,6 +180,16 @@ class GameModule {
     return { pixels: new Uint8Array(this.memory.buffer, p, width * height * 4), width, height };
   }
 
+  // Draw through the host's GPU at up to `level`: the level the module uses
+  // (0 for modules that never do).
+  gpu(level) { return this.w.hoist_gpu?.(level) ?? 0; }
+
+  // Where the module writes its GPU work: { ptr, bytes } in its memory.
+  gpuRing() { return { ptr: this.w.hoist_gpu_ring(), bytes: this.w.hoist_gpu_ring_len() }; }
+
+  // The module's shaders (JSON), for its GPU work.
+  gpuShaders() { return this.text(this.w.hoist_gpu_shaders(), this.w.hoist_gpu_shaders_len()); }
+
   // This frame's interleaved samples, in the module's memory (valid until
   // the next frame), or null if there are none.
   audioView() {

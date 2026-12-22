@@ -20,6 +20,7 @@ members = [
     "crates/build/discovery",
     "crates/build/codegen",
     "crates/build/toolchain",
+    "crates/build/shaders",
     "crates/build/consoles/gb",
     "crates/build/consoles/nes",
     "crates/build/consoles/snes",
@@ -42,6 +43,7 @@ hoist-interp = { path = "crates/common/interp" }
 hoist-discovery = { path = "crates/build/discovery" }
 hoist-codegen = { path = "crates/build/codegen" }
 hoist-toolchain = { path = "crates/build/toolchain" }
+hoist-shaders = { path = "crates/build/shaders" }
 hoist-isa-sm83 = { path = "crates/common/isa/sm83" }
 hoist-isa-6502 = { path = "crates/common/isa/6502" }
 hoist-isa-65816 = { path = "crates/common/isa/65816" }

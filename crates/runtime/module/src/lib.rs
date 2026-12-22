@@ -289,6 +289,35 @@ pub extern "C" fn hoist_rumble(port: u32) -> f32 {
     with_core(0.0, |c| c.rumble(port))
 }
 
+/// Draw through the host's GPU, at up to level `offered`: returns the level
+/// the module uses. Call before `hoist_init`.
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_gpu(offered: u32) -> u32 {
+    with_core(0, |c| c.gpu(offered))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_gpu_ring() -> *const u8 {
+    with_core(std::ptr::null(), |c| {
+        c.gpu_ring().map_or(std::ptr::null(), |r| r.as_ptr())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_gpu_ring_len() -> u32 {
+    with_core(0, |c| c.gpu_ring().map_or(0, |r| r.bytes() as u32))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_gpu_shaders() -> *const u8 {
+    with_core(std::ptr::null(), |c| c.gpu_shaders().as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_gpu_shaders_len() -> u32 {
+    with_core(0, |c| c.gpu_shaders().len() as u32)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn hoist_misses() -> *const u8 {
     with(|s| {

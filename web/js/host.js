@@ -25,13 +25,18 @@ else showStatus("This browser can't draw from a worker (OffscreenCanvas): use a 
 const MAX_IN_FLIGHT = 3;
 
 // One running module, in its worker (a RemoteGame).
+// `?gpu=0` keeps modules off the GPU; `?check` has the screen compare the
+// pictures a module draws on the GPU with the ones it makes itself.
+const params = new URLSearchParams(location.search);
+
 class Session {
   static async start(game, discs) {
     const audio = await AudioOut.create(game.info.audio.sample_rate, game.info.audio.channels);
-    return new Session(game, audio, discs);
+    const gpu = params.get("gpu") === "0" ? 0 : await screen.ready;
+    return new Session(game, audio, discs, gpu);
   }
 
-  constructor(game, audio, discs) {
+  constructor(game, audio, discs, gpu) {
     const { info } = game;
     this.game = game;
     this.audio = audio;
@@ -59,8 +64,10 @@ class Session {
     const port = screen.connect(info.video.width, info.video.height);
     game.post({
       type: "init", saves: this.saves.stored(), threads: RemoteGame.threads(), audio: audio.ring.shared,
-      input: this.input.shared, screen: port,
+      input: this.input.shared, screen: port, gpu, check: params.has("check"),
     }, [port]);
+    // The GPU level the module draws at, once it says.
+    this.gpu = 0;
 
     document.title = info.title;
     this.showTitle();
@@ -94,7 +101,8 @@ class Session {
 
   showTitle() {
     const { info } = this.game;
-    const drawn = screen?.backend ? `, ${screen.backend}` : "";
+    const level = this.gpu ? ` level ${this.gpu}` : "";
+    const drawn = screen?.backend ? `, ${screen.backend}${level}` : "";
     $("title").textContent = `${info.title} (${info.console}/${info.model}${drawn})`;
   }
 
@@ -178,6 +186,8 @@ class Session {
     switch (msg.type) {
       case "ready":
         this.disc = msg.disc;
+        this.gpu = msg.gpu;
+        this.showTitle();
         this.ready = true;
         this.pump();
         break;

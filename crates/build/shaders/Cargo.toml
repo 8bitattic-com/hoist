@@ -1,0 +1,11 @@
+[package]
+name = "hoist-shaders"
+description = "Build-time shader translation: a runtime's WGSL, checked, and as GLSL ES 3.00 for WebGL2, for its module's GPU work."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hoist-util.workspace = true
+naga = { version = "31", features = ["wgsl-in", "glsl-out"] }

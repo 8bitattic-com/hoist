@@ -227,6 +227,21 @@ pub trait GameCore {
     /// The CPU's state after the last frame, for development tools that
     /// compare compiled code with the interpreter.
     fn cpu_state(&self) -> CpuState;
+    /// Draw through the host's GPU, at up to the level `offered`
+    /// ([`crate::gpu`]): returns the level used from then on. Called before
+    /// the first frame. By default, none.
+    fn gpu(&mut self, _offered: u32) -> u32 {
+        crate::gpu::NONE
+    }
+    /// Where the module writes its GPU work, at a level above none.
+    fn gpu_ring(&self) -> Option<&crate::gpu::Ring> {
+        None
+    }
+    /// The module's shaders, as `hoist_shaders` writes them (JSON), or
+    /// empty without any.
+    fn gpu_shaders(&self) -> &'static str {
+        ""
+    }
 }
 
 /// A CPU's architectural state, as compared between compiled code and the interpreter.

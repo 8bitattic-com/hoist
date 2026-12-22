@@ -5,8 +5,13 @@
 //! and vertical video ranges show at the scale registers' scale, without
 //! the VI's filters (anti-aliasing, divot, dither filter) and without
 //! moving an interlaced picture's fields apart.
+//!
+//! On a host that draws on its GPU ([`hoist_core::gpu`]), the VI also
+//! hands each picture to it ([`Vi::draw`]): the pixels the picture shows,
+//! which `vi.wgsl` turns into the same picture.
 
 use crate::cart::Region;
+use hoist_core::gpu::{self, Batch, Ring};
 
 /// The VI's clock, which counts out lines.
 pub const NTSC_HZ: u64 = 48_681_812;
@@ -56,6 +61,49 @@ pub struct Vi {
     pub pixels: Vec<u8>,
     pub width: u32,
     pub height: u32,
+    /// Where the VI hands its pictures to the host's GPU, when it draws on it.
+    pub gpu: Option<Gpu>,
+}
+
+/// The VI's work for the host's GPU.
+pub struct Gpu {
+    pub ring: Ring,
+    batch: Batch,
+}
+
+impl Default for Gpu {
+    fn default() -> Self {
+        Gpu {
+            // Several of the largest pictures (640 by 576, 32-bit).
+            ring: Ring::new(8 << 20),
+            batch: Batch::default(),
+        }
+    }
+}
+
+/// The GPU's textures and uniforms: the framebuffer's pixels the picture
+/// shows, the picture, and `vi.wgsl`'s parameters.
+const PIXELS: u32 = 1;
+const PICTURE: u32 = 2;
+const PARAMS: u32 = 3;
+/// `vi.wgsl`, the first of the runtime's shaders.
+const SHADER: u32 = 0;
+
+/// What the registers show: the framebuffer's pixels at `origin`, `stride`
+/// pixels a line, of `bytes` each, `width` by `height` of them.
+struct Picture {
+    origin: usize,
+    stride: usize,
+    bytes: usize,
+    width: u32,
+    height: u32,
+}
+
+impl Picture {
+    /// Where pixel `x`, `y` is in RDRAM.
+    fn at(&self, x: usize, y: usize) -> usize {
+        (self.origin + (y * self.stride + x) * self.bytes) & 0x7F_FFFF & !(self.bytes - 1)
+    }
 }
 
 impl Vi {
@@ -68,6 +116,7 @@ impl Vi {
             pixels: vec![0; 320 * 240 * 4],
             width: 320,
             height: 240,
+            gpu: None,
         }
     }
 
@@ -151,9 +200,8 @@ impl Vi {
         self.regs[i] = v & MASKS[i];
     }
 
-    /// Draw the picture from `rdram`: as many of the framebuffer's pixels
-    /// and lines as the video ranges cover at the scale registers' scale.
-    pub fn render(&mut self, rdram: &[u8]) {
+    /// The picture the registers show, or `None` for black.
+    fn picture(&self) -> Option<Picture> {
         let depth = self.regs[CONTROL] & 3;
         let (h0, h1) = (self.regs[H_VIDEO] >> 16 & 0x3FF, self.regs[H_VIDEO] & 0x3FF);
         let (v0, v1) = (self.regs[V_VIDEO] >> 16 & 0x3FF, self.regs[V_VIDEO] & 0x3FF);
@@ -161,28 +209,40 @@ impl Vi {
         let y_scale = self.regs[Y_SCALE] & 0xFFF;
         let stride = self.regs[WIDTH] as usize;
         if depth < 2 || h1 <= h0 || v1 <= v0 || x_scale == 0 || y_scale == 0 || stride == 0 {
-            // Blank: keep the size, show black.
-            for p in self.pixels.as_chunks_mut::<4>().0 {
-                p.copy_from_slice(&[0, 0, 0, 0xFF]);
-            }
-            return;
+            return None;
         }
         // The vertical range counts half-lines.
-        let w = ((h1 - h0) * x_scale / 1024).clamp(1, 1024);
-        let h = ((v1 - v0) / 2 * y_scale / 1024).clamp(1, 1024);
+        Some(Picture {
+            origin: self.regs[ORIGIN] as usize,
+            stride,
+            bytes: if depth == 3 { 4 } else { 2 },
+            width: ((h1 - h0) * x_scale / 1024).clamp(1, 1024),
+            height: ((v1 - v0) / 2 * y_scale / 1024).clamp(1, 1024),
+        })
+    }
+
+    /// Draw the picture from `rdram`: as many of the framebuffer's pixels
+    /// and lines as the video ranges cover at the scale registers' scale.
+    pub fn render(&mut self, rdram: &[u8]) {
+        let Some(p) = self.picture() else {
+            // Blank: keep the size, show black.
+            for px in self.pixels.as_chunks_mut::<4>().0 {
+                px.copy_from_slice(&[0, 0, 0, 0xFF]);
+            }
+            return;
+        };
+        let (w, h) = (p.width, p.height);
         if (w, h) != (self.width, self.height) {
             self.width = w;
             self.height = h;
             self.pixels = vec![0; (w * h * 4) as usize];
         }
-        let origin = self.regs[ORIGIN] as usize;
-        let bytes = if depth == 3 { 4 } else { 2 };
         for y in 0..h as usize {
             for x in 0..w as usize {
-                let a = (origin + (y * stride + x) * bytes) & 0x7F_FFFF & !(bytes - 1);
+                let a = p.at(x, y);
                 let px = &mut self.pixels[(y * w as usize + x) * 4..][..4];
                 let read = |o: usize| rdram.get(a + o).copied().unwrap_or(0);
-                if bytes == 4 {
+                if p.bytes == 4 {
                     px.copy_from_slice(&[read(0), read(1), read(2), 0xFF]);
                 } else {
                     let v = u16::from_be_bytes([read(0), read(1)]);
@@ -193,6 +253,135 @@ impl Vi {
                     px.copy_from_slice(&[c5(11), c5(6), c5(1), 0xFF]);
                 }
             }
+        }
+    }
+
+    /// Hand the picture [`Vi::render`] just made to the host's GPU, if the
+    /// VI draws on it: the pixels it shows, as numbers, for `vi.wgsl`.
+    pub fn draw(&mut self, rdram: &[u8]) {
+        let picture = self.picture();
+        let (w, h) = (self.width, self.height);
+        let Some(g) = &mut self.gpu else { return };
+        let b = &mut g.batch;
+        b.clear();
+        b.texture(PICTURE, w, h, gpu::RGBA8);
+        match picture {
+            None => {
+                b.texture(PIXELS, 1, 1, gpu::R16UI);
+                b.uniforms(PARAMS, &[2, 1, w, h]);
+            }
+            Some(p) => {
+                let format = if p.bytes == 4 { gpu::R32UI } else { gpu::R16UI };
+                b.texture(PIXELS, w, h, format);
+                b.write_texture(PIXELS, format, [0, 0, w, h], |out| {
+                    let read = |a: usize| rdram.get(a).copied().unwrap_or(0);
+                    let mut texels = out.chunks_exact_mut(p.bytes);
+                    for y in 0..h as usize {
+                        for x in 0..w as usize {
+                            let a = p.at(x, y);
+                            let t = texels.next().expect("w by h texels");
+                            // Big-endian in RDRAM, little-endian numbers here.
+                            for (k, byte) in t.iter_mut().enumerate() {
+                                *byte = read(a + p.bytes - 1 - k);
+                            }
+                        }
+                    }
+                });
+                b.uniforms(PARAMS, &[if p.bytes == 4 { 3 } else { 2 }, 0, w, h]);
+            }
+        }
+        b.draw(SHADER, PICTURE, &[PARAMS, PIXELS]);
+        b.present(PICTURE);
+        g.ring.push(b);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The records of the last batch in `ring`, read as a host reads them.
+    fn last_batch(ring: &Ring) -> Vec<Vec<u32>> {
+        let words = ring.bytes() / 4;
+        // SAFETY: the ring is `words` initialised u32s, and nothing writes it here.
+        let w = unsafe { std::slice::from_raw_parts(ring.as_ptr().cast::<u32>(), words) };
+        let size = w[2] as usize;
+        let mut at = 0;
+        let mut batch = Vec::new();
+        while at < w[0] as usize {
+            let i = gpu::HEADER + at % size;
+            let len = w[i + 1] as usize;
+            let record = w[i..i + len].to_vec();
+            at += len;
+            if record[0] == gpu::FRAME && at < w[0] as usize {
+                batch.clear();
+            } else if record[0] != gpu::FRAME {
+                batch.push(record);
+            }
+        }
+        batch
+    }
+
+    /// What `vi.wgsl` draws from the batch, worked out as it does.
+    fn shade(batch: &[Vec<u32>]) -> (Vec<u8>, u32, u32) {
+        let uniforms = batch.iter().find(|r| r[0] == gpu::UNIFORMS).unwrap();
+        let [depth, blank, w, h] = [uniforms[3], uniforms[4], uniforms[5], uniforms[6]];
+        let mut out = Vec::new();
+        if blank != 0 {
+            for _ in 0..w * h {
+                out.extend([0, 0, 0, 255]);
+            }
+            return (out, w, h);
+        }
+        let texels = batch.iter().find(|r| r[0] == gpu::WRITE_TEXTURE).unwrap();
+        let data: Vec<u8> = texels[7..].iter().flat_map(|t| t.to_le_bytes()).collect();
+        let c5 = |v: u32, s: u32| {
+            let c = (v >> s) & 31;
+            (c << 3 | c >> 2) as u8
+        };
+        for i in 0..(w * h) as usize {
+            if depth == 3 {
+                let p = u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
+                out.extend([(p >> 24) as u8, (p >> 16) as u8, (p >> 8) as u8, 255]);
+            } else {
+                let p = u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]) as u32;
+                out.extend([c5(p, 11), c5(p, 6), c5(p, 1), 255]);
+            }
+        }
+        (out, w, h)
+    }
+
+    #[test]
+    fn the_gpu_gets_the_picture_render_makes() {
+        let mut rdram = vec![0u8; 8 << 20];
+        let mut x = 0x1234_5678u32;
+        for b in &mut rdram {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        for depth in [2, 3, 0] {
+            let mut vi = Vi::new(Region::Ntsc);
+            vi.gpu = Some(Gpu::default());
+            vi.regs[CONTROL] = depth;
+            // 300 by 230 from near the end of RDRAM, so addresses wrap.
+            vi.regs[ORIGIN] = 0x7F_F000;
+            vi.regs[WIDTH] = 320;
+            vi.regs[H_VIDEO] = 108 << 16 | 408;
+            vi.regs[V_VIDEO] = 35 << 16 | 495;
+            vi.regs[X_SCALE] = 1024;
+            vi.regs[Y_SCALE] = 1024;
+            vi.render(&rdram);
+            vi.draw(&rdram);
+            let batch = last_batch(&vi.gpu.as_ref().unwrap().ring);
+            let (pixels, w, h) = shade(&batch);
+            assert_eq!((w, h), (vi.width, vi.height), "depth {depth}");
+            assert!(
+                pixels == vi.pixels,
+                "depth {depth}: the GPU's picture differs"
+            );
+            assert_eq!(batch.last().unwrap(), &[gpu::PRESENT, 3, PICTURE]);
         }
     }
 }

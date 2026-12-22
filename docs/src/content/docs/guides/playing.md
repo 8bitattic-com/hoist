@@ -48,6 +48,12 @@ Linux offers WebGPU only on some GPUs without flags, so there it usually
 draws with WebGL2, which looks the same. `?screen=webgl2` (or `2d`)
 after the page's address tries that one first.
 
+With WebGPU or WebGL2, a module can do some of its own drawing on the GPU
+(level 1; the title line says so). The Nintendo 64's VI does. `?gpu=0`
+keeps modules off the GPU, and `?check` compares each picture a module
+draws on the GPU with the one it makes itself, warning in the console of
+any that differ (`screen.checks` counts them).
+
 For a game on several discs, open the first disc's files, and the others'
 at the same time or later. *Disc*, beside the speed, changes discs at any
 time: the lid opens for a few seconds, then closes on the disc picked, as

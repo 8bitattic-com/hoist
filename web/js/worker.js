@@ -17,6 +17,10 @@ function hoistWorker() {
   let input = null;
   let screen = null;
   let frames = null;
+  // The GPU level the module draws at, and whether the screen checks its
+  // GPU's pictures against the module's own (so wants those too).
+  let gpuLevel = 0;
+  let check = false;
   // Running frames on its own (see "auto"): the next frame's number, how
   // much sound to keep queued (in frames), when the next is due by the
   // clock while the game is silent, and a disc change for the next frame.
@@ -62,14 +66,19 @@ function hoistWorker() {
       if (samples) ring.write(samples);
       sounding = samples?.length > 0;
     }
-    const { pixels, width, height } = game.videoView();
-    if (!frames?.fits(pixels.length)) {
-      // Room for a frame four times this one's size, so a change of
-      // resolution rarely needs another.
-      frames = FrameShare.create(pixels.length * 4);
-      screen.postMessage({ share: frames.buffer });
+    // The picture: shared with the screen, unless the module drew it on the
+    // GPU (when it is shared only to check that against).
+    if (gpuLevel === 0 || check) {
+      const { pixels, width, height } = game.videoView();
+      if (!frames?.fits(pixels.length)) {
+        // Room for a frame four times this one's size, so a change of
+        // resolution rarely needs another.
+        frames = FrameShare.create(pixels.length * 4);
+        screen.postMessage({ type: "share", share: frames.buffer });
+      }
+      frames.write(pixels, width, height);
     }
-    frames.write(pixels, width, height);
+    if (gpuLevel > 0) screen.postMessage({ type: "kick" });
     postMessage(out);
   };
 
@@ -84,10 +93,17 @@ function hoistWorker() {
         ring = new AudioRing(msg.audio);
         input = new SharedInput(msg.input);
         screen = msg.screen;
+        gpuLevel = game.gpu(msg.gpu);
+        check = msg.check && gpuLevel > 0;
+        if (gpuLevel > 0) {
+          screen.postMessage({
+            type: "gpu", memory: game.memory, ring: game.gpuRing(), shaders: game.gpuShaders(), check,
+          });
+        }
         for (const [slot, data] of msg.saves) game.loadSave(slot, data);
         game.setThreads(msg.threads);
         game.init();
-        postMessage({ type: "ready", disc: game.mediaDisc() });
+        postMessage({ type: "ready", disc: game.mediaDisc(), gpu: gpuLevel });
         break;
       case "frame":
         current = msg;

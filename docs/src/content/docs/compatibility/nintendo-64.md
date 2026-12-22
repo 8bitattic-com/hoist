@@ -114,6 +114,15 @@ Not implemented:
 Implemented: the VI's timing and interrupt, and its picture: the
 framebuffer's pixels the video ranges cover, in 16 or 32 bits.
 
+Where the host draws with WebGPU or WebGL2 (level 1, see the [module
+interface](../reference/module-interface.md#drawing-on-the-gpu)), the VI
+runs on the GPU: the module hands over the framebuffer's pixels the
+picture shows, and a fragment shader (`vi.wgsl`) turns them into the
+picture. It still makes the picture itself as well, so the player's
+`?check` mode can compare the two; they are the same on WebGPU and WebGL2,
+pixel for pixel. It is the first part of the console on the GPU, and the
+groundwork for the RDP there (level 2, with compute shaders).
+
 Not implemented:
 
 | Gap | Why not |

@@ -9,7 +9,7 @@ use crate::rec::{Compiled, Program};
 use crate::si::{AXES, BUTTONS, PORTS};
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, VideoInfo};
-use hoist_core::{CpuState, GameCore, Loc, Runtime};
+use hoist_core::{CpuState, GameCore, Loc, Runtime, gpu};
 use std::collections::HashSet;
 
 pub struct N64Core {
@@ -79,11 +79,14 @@ impl GameCore for N64Core {
     fn reset(&mut self) {
         let trace = self.n64.trace.take();
         let pages = self.n64.machine.page_log.take();
+        // The host reads the GPU ring where it is: it outlives the console.
+        let gpu = self.n64.machine.vi.gpu.take();
         if let Ok(m) = Machine::new(self.rom) {
             self.n64 = N64::new(m);
         }
         self.n64.trace = trace;
         self.n64.machine.page_log = pages;
+        self.n64.machine.vi.gpu = gpu;
         self.compiled = self.compiled.take().map(|c| c.restart(&mut self.n64));
     }
 
@@ -152,6 +155,27 @@ impl GameCore for N64Core {
     fn misses_version(&self) -> u64 {
         let misses = self.n64.trace.as_ref().map_or(0, |t| t.len() as u64);
         misses + self.n64.machine.page_log.as_ref().map_or(0, |l| l.changes)
+    }
+
+    fn gpu(&mut self, offered: u32) -> u32 {
+        // The VI, as a pass of `vi.wgsl`. It still renders each picture
+        // itself too, so `video` keeps it, for checking the GPU's against.
+        let vi = &mut self.n64.machine.vi;
+        if offered >= gpu::DRAW {
+            vi.gpu.get_or_insert_with(Default::default);
+            gpu::DRAW
+        } else {
+            vi.gpu = None;
+            gpu::NONE
+        }
+    }
+
+    fn gpu_ring(&self) -> Option<&gpu::Ring> {
+        self.n64.machine.vi.gpu.as_ref().map(|g| &g.ring)
+    }
+
+    fn gpu_shaders(&self) -> &'static str {
+        include_str!(concat!(env!("OUT_DIR"), "/shaders.json"))
     }
 
     fn cpu_state(&self) -> CpuState {
