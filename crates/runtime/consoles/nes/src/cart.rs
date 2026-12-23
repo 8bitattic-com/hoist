@@ -496,6 +496,17 @@ impl Cartridge {
         }
     }
 
+    /// The bank the window after `window` holds for certain while `window`
+    /// holds `bank`, if that alone tells.
+    pub fn next_bank(&self, window: usize, bank: u16) -> Option<u16> {
+        match (&self.mapper, window) {
+            (_, 3) => None,
+            // 16 KiB (or 32 KiB) banking switches both 8 KiB halves together.
+            (Mapper::Uxrom { .. } | Mapper::Mmc1 { .. }, 0 | 2) => Some(bank | 1),
+            _ => self.never_switched(window + 1),
+        }
+    }
+
     /// Whether the board can put PRG `bank` (8 KiB) in `window`.
     pub fn can_map(&self, bank: u16, window: usize) -> bool {
         let last = (self.prg.len() / 0x2000 - 1) as u16;

@@ -324,18 +324,23 @@ impl Nes {
                 addr: self.pc as u32,
             });
         }
+        // The bytes of an instruction that may run past its bank can change
+        // with the bank after it.
+        let in_bank = (self.pc ^ self.pc.wrapping_add(2)) & 0xE000 == 0;
         let lifted;
         let inst = match key {
-            Some(key) => {
+            Some(key) if in_bank => {
                 if !self.cache.contains_key(&key) {
                     let inst = lift_at(&self.machine, self.pc);
                     self.cache.insert(key, inst);
                 }
                 &self.cache[&key]
             }
-            None => {
+            _ => {
                 lifted = lift_at(&self.machine, self.pc);
-                if let Some(log) = &mut self.pages {
+                if key.is_none()
+                    && let Some(log) = &mut self.pages
+                {
                     // A build reads RAM code's operands as it runs, so only
                     // the opcode (and a branch's offset) decide its code.
                     let fixed = cpu::fixed_len(self.machine.peek(self.pc));
@@ -409,6 +414,31 @@ fn lift_at(m: &Machine, pc: u16) -> Inst {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_operand_in_the_next_bank_is_read_as_mapped() {
+        #[rustfmt::skip]
+        let start = [
+            0xA2, 0x07, 0x8E, 0x00, 0x80, // $A000 holds...
+            0xA0, 0x01, 0x8C, 0x01, 0x80, // ...bank 1
+            0x20, 0xFF, 0x9F, 0x85, 0x10, // jsr $9FFF; sta $10
+            0xC8, 0x8C, 0x01, 0x80, // bank 2
+            0x20, 0xFF, 0x9F, 0x85, 0x11, // jsr $9FFF; sta $11
+        ];
+        let mut rom = b"NES\x1a\x04\x01\x40".to_vec(); // MMC3, 64 KiB
+        rom.resize(16 + 0x10000 + 0x2000, 0);
+        rom[16 + 0x1FFF] = 0xA9; // bank 0 ends in `lda #n`
+        for bank in 1..3 {
+            rom[16 + bank * 0x2000..][..2].copy_from_slice(&[bank as u8, 0x60]); // n; rts
+        }
+        rom[16 + 0xE000..][..start.len()].copy_from_slice(&start);
+        rom[16 + 0xFFFC..][..2].copy_from_slice(&[0x00, 0xE0]);
+        let mut nes = Nes::new(&rom).unwrap();
+        for _ in 0..14 {
+            nes.step().unwrap();
+        }
+        assert_eq!(nes.machine.ram[0x10..0x12], [1, 2]);
+    }
 
     #[test]
     fn an_empty_port_reads_zeros() {

@@ -81,7 +81,22 @@ impl Platform for NesPlatform<'_> {
         if !self.cart.can_map(loc.space, window) {
             return None;
         }
-        Some(lift_prg(self.cart, loc))
+        let inst = lift_prg(self.cart, loc);
+        // All of it must be there, not run on into a bank that may change.
+        bank_seen(self.cart, loc, inst.next_addr() - 1)?;
+        Some(inst)
+    }
+
+    fn straight_on(&self, loc: Loc, inst: &Inst) -> Option<Loc> {
+        let addr = inst.next_addr();
+        if addr > 0xFFFF {
+            return Some(Loc { addr, ..loc }); // where there is no code
+        }
+        let space = bank_seen(self.cart, loc, addr)?;
+        let next = Loc { space, addr };
+        // Code can run up to an instruction that ends in a bank that can't
+        // be told.
+        self.lift(next).is_some().then_some(next)
     }
 
     fn fall(&self, loc: Loc, addr: u32, _state: &NesState) -> Option<Loc> {
@@ -111,27 +126,27 @@ impl Platform for NesPlatform<'_> {
     }
 }
 
-/// Lift the instruction at `loc` from its PRG bank. Bytes past the end of
-/// the bank's window come from the next window only where the board never
-/// switches it; otherwise they are unknown, and the instruction is illegal.
-pub fn lift_prg(cart: &Cartridge, loc: Loc) -> Inst {
+/// The bank that holds `addr`, in or just past the window of the code at
+/// `loc`, if that alone tells.
+fn bank_seen(cart: &Cartridge, loc: Loc, addr: u32) -> Option<u16> {
     let window = (loc.addr as usize - 0x8000) >> 13;
-    let prg = cart.prg();
-    let mut fetch = |a: u32| {
-        let a = a as usize & 0xFFFF;
-        if a < 0x8000 {
-            return 0x02;
-        }
-        let w = (a - 0x8000) >> 13;
-        let bank = if w == window {
-            Some(loc.space)
-        } else {
-            cart.never_switched(w)
-        };
-        bank.and_then(|b| prg.get(b as usize * 0x2000 + (a & 0x1FFF)).copied())
-            .unwrap_or(0x02) // an illegal opcode
-    };
-    Mos6502.lift(loc.addr, &mut fetch)
+    if (addr as usize).checked_sub(0x8000)? >> 13 == window {
+        Some(loc.space)
+    } else {
+        cart.next_bank(window, loc.space)
+    }
+}
+
+/// Lift the instruction at `loc` from its PRG bank. Operand bytes in a bank
+/// that can't be told read as 0x02: discovery leaves such instructions out,
+/// for the interpreter to run.
+pub fn lift_prg(cart: &Cartridge, loc: Loc) -> Inst {
+    Mos6502.lift(loc.addr, &mut |a| {
+        bank_seen(cart, loc, a)
+            .and_then(|b| cart.prg().get(b as usize * 0x2000 + (a as usize & 0x1FFF)))
+            .copied()
+            .unwrap_or(0x02)
+    })
 }
 
 /// The reset, NMI and IRQ entry points, in the banks mapped at power-on.
@@ -311,6 +326,58 @@ const TABLE_MAX: i64 = 256;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 64 KiB of PRG ROM on `mapper`, with `code` at the end of the bank
+    /// `loc` is in, and each bank starting with its number, then `rts`.
+    fn across_the_end(mapper: u8, loc: Loc, code: &[u8]) -> Vec<u8> {
+        let mut rom = vec![b'N', b'E', b'S', 0x1A, 4, 0, mapper << 4];
+        rom.resize(16 + 0x10000, 0x60);
+        for bank in 0..8 {
+            rom[16 + bank * 0x2000] = bank as u8;
+        }
+        rom[16 + loc.space as usize * 0x2000 + (loc.addr as usize & 0x1FFF)..][..code.len()]
+            .copy_from_slice(code);
+        rom
+    }
+
+    #[test]
+    fn an_instruction_across_banks_is_compiled_only_if_they_stay() {
+        const MMC1: u8 = 1;
+        const UXROM: u8 = 2;
+        const MMC3: u8 = 4;
+        for (mapper, space, addr, next) in [
+            // 16 KiB banks: both halves switch together.
+            (UXROM, 2, 0x9FFE, Some(3)),
+            (UXROM, 3, 0xBFFE, Some(6)),
+            (MMC1, 2, 0x9FFE, Some(3)),
+            (MMC1, 3, 0xBFFE, None),
+            (MMC1, 6, 0xDFFE, Some(7)),
+            (MMC3, 2, 0x9FFE, None),
+            (MMC3, 2, 0xBFFE, None),
+            (MMC3, 6, 0xDFFE, Some(7)),
+        ] {
+            // `clc; lda #n`, with n in the other bank.
+            let start = Loc { space, addr };
+            let rom = across_the_end(mapper, start, &[0x18, 0xA9]);
+            let map = discover(&rom, &[start], &[], &Play::default()).unwrap();
+            let case = format!("mapper {mapper} at {addr:x}");
+            // Code up to it isn't taken for data.
+            assert!(map.contains(start), "{case}");
+            let cut = Loc {
+                space,
+                addr: addr + 1,
+            };
+            assert_eq!(map.contains(cut), next.is_some(), "{case}");
+            if let Some(next) = next {
+                let cart = Cartridge::new(&rom).unwrap();
+                assert_eq!(
+                    lift_prg(&cart, cut).asm,
+                    format!("lda #${next:02x}"),
+                    "{case}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn mmc1_code_calls_the_last_bank_of_its_own_half() {

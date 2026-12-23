@@ -144,14 +144,12 @@ Not compiled, so run on the interpreter:
   into windows the board keeps fixed.
 - Code in games that set the fixed windows up unusually. MMC1 is assumed to
   keep the last bank at `$C000`, and MMC3 to be in PRG mode 0.
+- An instruction whose operand runs past the end of an 8 KiB window into one
+  that switches separately, whose bytes can change: at `$BFFF` on MMC1, and at
+  `$9FFF` and `$BFFF` on MMC3.
 
 Also: MMC1 code never reads other windows straight from the ROM, which costs
 speed only.
-
-**Known issue**: an instruction whose operand runs past the end of an 8 KiB
-window into a switchable one is compiled with `0x02` in place of the operand
-bytes. This can happen at `$9FFF` on UxROM and MMC1, `$DFFF` on MMC1, and
-`$9FFF` and `$BFFF` on MMC3. The interpreter is unaffected.
 
 ## Testing
 
