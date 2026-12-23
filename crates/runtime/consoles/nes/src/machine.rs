@@ -311,6 +311,11 @@ impl Nes {
         if self.poll() {
             return Ok(());
         }
+        self.run_instruction()
+    }
+
+    /// Run the instruction at `pc`, without looking for an interrupt first.
+    pub fn run_instruction(&mut self) -> Result<(), CpuError> {
         let i_before = self.regs.get(cpu::FI) != 0;
         let key = self.machine.cart.code_bank(self.pc).map(|b| (b, self.pc));
         if let Some(trace) = &mut self.trace {

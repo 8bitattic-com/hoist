@@ -159,16 +159,16 @@ impl Compiled {
     }
 
     /// Run the instruction at `pc` through the interpreter. The dispatcher has
-    /// just caught the hardware up and polled at this boundary (finding
-    /// nothing, or it would not be here), and the interpreter's own poll at
-    /// the same moment finds the same, so timing is the interpreter's exactly.
+    /// polled at this boundary if a poll could find anything, so this must
+    /// not: a sample the first poll fetched stalls the CPU, and a second
+    /// would see an interrupt that came during the stall, an instruction early.
     fn interpret_one(&mut self, nes: &mut Nes) -> Result<(), RecError> {
         for (i, v) in self.regs[..nes.regs.values().len()].iter().enumerate() {
             nes.regs.set(Reg(i as u16), *v);
         }
         nes.pc = self.pc;
         nes.set_irq_mask(self.irq_mask);
-        let r = nes.step();
+        let r = nes.run_instruction();
         for (i, v) in nes.regs.values().iter().enumerate() {
             self.regs[i] = *v;
         }
@@ -233,5 +233,46 @@ impl Compiled {
                 cx.budget = 0;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Samples play in a loop with NMIs on, so that some NMIs come while a
+    /// fetch stalls the CPU.
+    #[test]
+    fn code_not_compiled_keeps_the_interpreters_timing() {
+        #[rustfmt::skip]
+        let start = [
+            0x78, // sei
+            0xA9, 0x4F, 0x8D, 0x10, 0x40, // $4010: loop, the fastest rate
+            0xA9, 0x00, 0x8D, 0x12, 0x40, // $4012: from $C000
+            0xA9, 0xFF, 0x8D, 0x13, 0x40, // $4013: the longest sample
+            0xA9, 0x10, 0x8D, 0x15, 0x40, // $4015: play it
+            0xA9, 0x40, 0x8D, 0x17, 0x40, // $4017: no frame IRQ
+            0xA9, 0x80, 0x8D, 0x00, 0x20, // $2000: NMI on
+            0xEA, 0xEA, 0xEA, 0x4C, 0x1F, 0xC0, // nop * 3; jmp to them
+        ];
+        let mut rom = b"NES\x1a\x01\x01".to_vec();
+        rom.resize(16 + 0x4000 + 0x2000, 0);
+        rom[16..][..start.len()].copy_from_slice(&start);
+        rom[16 + 0x100..][..3].copy_from_slice(&[0xE6, 0x20, 0x40]); // inc $20; rti
+        rom[16 + 0x3FFA..][..6].copy_from_slice(&[0x00, 0xC1, 0x00, 0xC0, 0x02, 0xC1]);
+
+        let mut interpreter = Nes::new(&rom).unwrap();
+        let mut nes = Nes::new(&rom).unwrap();
+        let mut nothing = Compiled::new(|_, _, pc| pc, &nes);
+        for frame in 0..600 {
+            interpreter.run_frame().unwrap();
+            nothing.run_frame(&mut nes).unwrap();
+            assert_eq!(
+                (nothing.pc, nes.machine.cycles),
+                (interpreter.pc, interpreter.machine.cycles),
+                "frame {frame}"
+            );
+        }
+        assert_ne!(nes.machine.ram[0x20], 0, "no NMI came");
     }
 }
