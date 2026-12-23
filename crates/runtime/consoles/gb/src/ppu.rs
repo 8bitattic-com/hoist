@@ -101,8 +101,8 @@ struct Line {
     x: usize,
     /// The fine scroll (SCX's low bits), taken when drawing starts.
     fine: u8,
-    /// The sprites on the line (OAM indices), in priority order.
-    sprites: [u8; 10],
+    /// The sprites on the line, in priority order.
+    sprites: [Sprite; 10],
     sprite_count: usize,
     /// While the window shows, WX when it started: it starts when drawing
     /// reaches WX - 7, and stops if LCDC switches it off.
@@ -111,6 +111,17 @@ struct Line {
     /// Where drawing stalls: before pixel `.0`, for `.1` dots, by pixel.
     stalls: [(u32, u32); 11],
     stall_count: usize,
+}
+
+/// A sprite on the line. Where it is was read by the OAM scan, so moving it
+/// in OAM while the line draws has no effect on the line. Its tile and
+/// attributes are read as it is drawn.
+#[derive(Clone, Copy, Default)]
+struct Sprite {
+    /// Its index in OAM.
+    index: u8,
+    x: u8,
+    y: u8,
 }
 
 impl Ppu {
@@ -149,7 +160,7 @@ impl Ppu {
                 owned: [false; WIDTH],
                 x: WIDTH,
                 fine: 0,
-                sprites: [0; 10],
+                sprites: [Sprite::default(); 10],
                 sprite_count: 0,
                 window_wx: None,
                 window_drawn: false,
@@ -418,27 +429,30 @@ impl Ppu {
         let ly = self.ly as i32;
         line.sprite_count = 0;
         for i in 0..40 {
-            let y = self.oam[i * 4] as i32 - 16;
-            if ly >= y && ly < y + height {
-                line.sprites[line.sprite_count] = i as u8;
+            let (y, x) = (self.oam[i * 4], self.oam[i * 4 + 1]);
+            let top = y as i32 - 16;
+            if ly >= top && ly < top + height {
+                line.sprites[line.sprite_count] = Sprite {
+                    index: i as u8,
+                    x,
+                    y,
+                };
                 line.sprite_count += 1;
                 if line.sprite_count == 10 {
                     break;
                 }
             }
         }
-        let oam = &self.oam;
-        let x_of = |i: u8| oam[i as usize * 4 + 1];
         if !self.cgb {
             // DMG: lower X wins, then lower OAM index (stable sort keeps index order).
-            line.sprites[..line.sprite_count].sort_by_key(|&i| x_of(i));
+            line.sprites[..line.sprite_count].sort_by_key(|s| s.x);
         }
 
         // Stalls: each sprite fetch, more when the background tile it lands
         // on is mid-fetch, and the window starting.
         let mut xs = [0u8; 10];
-        for (x, &i) in xs.iter_mut().zip(&line.sprites[..line.sprite_count]) {
-            *x = x_of(i);
+        for (x, s) in xs.iter_mut().zip(&line.sprites[..line.sprite_count]) {
+            *x = s.x;
         }
         let xs = &mut xs[..line.sprite_count];
         xs.sort_unstable();
@@ -690,20 +704,18 @@ impl Ppu {
 
         // In priority order, the first opaque sprite pixel owns the screen
         // pixel, even if the background then hides it.
-        for &i in &line.sprites[..line.sprite_count] {
-            let i = i as usize;
-            let sx = self.oam[i * 4 + 1] as i32 - 8;
-            let sy = self.oam[i * 4] as i32 - 16;
+        for &Sprite { index, x, y } in &line.sprites[..line.sprite_count] {
+            let i = index as usize;
+            let sx = x as i32 - 8;
+            let sy = y as i32 - 16;
             let attr = self.oam[i * 4 + 3];
             let mut tile = self.oam[i * 4 + 2];
             if height == 16 {
                 tile &= 0xFE;
             }
-            let mut row = ly - sy;
-            if row >= height {
-                // The sprite size shrank since the line started.
-                continue;
-            }
+            // The low bits only, as on hardware: the sprite size may have
+            // shrunk since the line started.
+            let mut row = (ly - sy) & (height - 1);
             if attr & 0x40 != 0 {
                 row = height - 1 - row;
             }
@@ -765,4 +777,40 @@ fn blank_screen(cgb: bool) -> Vec<u8> {
 
 fn rgba(c: [u8; 3]) -> u32 {
     u32::from_le_bytes([c[0], c[1], c[2], 0xFF])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Line 0 on the Game Boy with one 8x8 sprite at its left edge: a tile
+    /// whose rows are all black. `change` runs as drawing starts. Returns
+    /// how many of the line's pixels are black.
+    fn sprite_line(change: impl FnOnce(&mut Ppu)) -> usize {
+        let mut p = Ppu::new(false);
+        p.vram[0x10..0x20].fill(0xFF);
+        p.oam[..4].copy_from_slice(&[16, 8, 1, 0]);
+        p.write_reg(0xFF40, 0x93);
+        // The frame after the screen turns on is blank.
+        p.step(FRAME_CYCLES + 84);
+        assert_eq!((p.ly, p.mode), (0, 3));
+        change(&mut p);
+        p.step(456);
+        let black = rgba(DMG_SHADES[3]).to_le_bytes();
+        let line = &p.framebuffer[..WIDTH * 4];
+        line.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|&&c| c == black)
+            .count()
+    }
+
+    #[test]
+    fn a_sprite_moved_while_its_line_draws_stays() {
+        assert_eq!(sprite_line(|_| ()), 8);
+        for y in 0..=255 {
+            assert_eq!(sprite_line(|p| p.oam[0] = y), 8, "moved to y {y}");
+        }
+        assert_eq!(sprite_line(|p| p.oam[1] = 80), 8);
+    }
 }
