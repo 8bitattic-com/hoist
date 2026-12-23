@@ -538,13 +538,14 @@ impl Machine {
     }
 
     /// A PIF DMA of its 64 bytes: from RDRAM to the PIF (`to_pif`), which
-    /// then acts on them, or back.
+    /// then acts on them, or back, once the PIF has run the joybus.
     fn si_dma(&mut self, to_pif: bool) {
         let a = self.si.dram_addr as usize;
         if to_pif {
             self.si.ram.copy_from_slice(&self.rdram[a..a + 64]);
-            self.si.run();
+            self.si.written();
         } else {
+            self.si.exchange();
             self.rdram[a..a + 64].copy_from_slice(&self.si.ram);
             self.code.written_range(a as u32, 64);
         }
@@ -634,7 +635,7 @@ impl Machine {
             }
             0x1FC0_07C0..=0x1FC0_07FF => {
                 put(&mut self.si.ram, pu & 0x3F);
-                self.si.run();
+                self.si.written();
             }
             _ => {
                 // A narrower write to a register is shifted into place in a word.

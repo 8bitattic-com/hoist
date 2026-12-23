@@ -13,6 +13,9 @@ pub const BUTTONS: [&str; 14] = [
 /// The stick, from -32767 (left or up) to 32767.
 pub const AXES: [&str; 2] = ["lx", "ly"];
 
+/// Joybus channels: the controller ports, then the cart's EEPROM.
+const CHANNELS: usize = PORTS + 1;
+
 /// The stick's reach at full deflection, as a controller reports it.
 const STICK: i32 = 85;
 
@@ -50,6 +53,9 @@ pub struct Eeprom {
 
 pub struct Si {
     pub ram: [u8; 64],
+    /// Where in `ram` each channel's exchange starts, as the last joybus
+    /// frame written has them.
+    exchanges: [Option<u8>; CHANNELS],
     pub pads: [Pad; PORTS],
     pub eeprom: Option<Eeprom>,
     pub dram_addr: u32,
@@ -70,6 +76,7 @@ impl Si {
         }
         Si {
             ram: [0; 64],
+            exchanges: [None; CHANNELS],
             pads,
             eeprom: None,
             dram_addr: 0,
@@ -84,17 +91,21 @@ impl Si {
     }
 
     /// The PIF acts on its RAM's command byte, as it does once the CPU has
-    /// written the RAM.
-    pub fn run(&mut self) {
+    /// written the RAM. A joybus frame is only parsed here: its exchanges
+    /// run on each read DMA ([`Si::exchange`]).
+    pub fn written(&mut self) {
         let cmd = self.ram[63];
         if cmd & 0x01 != 0 {
-            self.joybus();
+            self.parse();
         }
+        // The challenge's bytes, and cleared RAM, are not a frame to run.
         if cmd & 0x02 != 0 {
+            self.exchanges = [None; CHANNELS];
             self.challenge();
         }
         // Clear RAM (0x40), and the boot's bits: done at once.
         if cmd & 0x40 != 0 {
+            self.exchanges = [None; CHANNELS];
             self.ram = [0; 64];
         }
         // The PIF clears each bit it acted on; an acquired checksum sets 0x80.
@@ -119,52 +130,69 @@ impl Si {
         }
     }
 
-    /// Run the joybus frame at the start of PIF RAM: per channel, a
-    /// transmit length, a receive length, the command and room for the reply.
-    fn joybus(&mut self) {
+    /// Find each channel's exchange in the joybus frame at the start of PIF
+    /// RAM: a transmit length, a receive length, the command and room for
+    /// the reply. One that doesn't fit ends the frame.
+    fn parse(&mut self) {
+        self.exchanges = [None; CHANNELS];
         let mut i = 0;
         let mut channel = 0;
-        while i < 63 && channel < 5 {
-            let tx = self.ram[i];
-            match tx {
-                // Skip this channel.
-                0x00 => {
+        while i < 63 && channel < CHANNELS {
+            match self.ram[i] {
+                // Skip this channel, or reset its device.
+                0x00 | 0xFD => {
                     channel += 1;
                     i += 1;
-                    continue;
                 }
                 // End of the frame.
                 0xFE => break,
                 // Padding.
-                0xFF | 0xFD => {
-                    i += 1;
-                    continue;
+                0xFF => i += 1,
+                tx => {
+                    let rx = self.ram[i + 1];
+                    let end = i + 2 + (tx & 0x3F) as usize + (rx & 0x3F) as usize;
+                    if end > 63 {
+                        break;
+                    }
+                    self.exchanges[channel] = Some(i as u8);
+                    channel += 1;
+                    i = end;
                 }
-                _ => {}
             }
-            let tx = (tx & 0x3F) as usize;
-            if i + 1 >= 63 {
-                break;
+        }
+    }
+
+    /// Run the exchanges of the last joybus frame written, leaving the
+    /// replies in PIF RAM. The PIF does so before each read DMA, so a game
+    /// can write a frame once and poll the controllers by reading alone.
+    pub fn exchange(&mut self) {
+        for channel in (0..CHANNELS).rev() {
+            let Some(at) = self.exchanges[channel] else {
+                continue;
+            };
+            let at = at as usize;
+            let tx = self.ram[at];
+            // Skip this channel, or reset its device.
+            if tx & 0xC0 != 0 {
+                continue;
             }
-            let rx_at = i + 1;
-            let rx = (self.ram[rx_at] & 0x3F) as usize;
-            let cmd_at = i + 2;
-            let reply_at = cmd_at + tx;
+            // The errors of the last run are cleared.
+            self.ram[at + 1] &= 0x3F;
+            let rx = self.ram[at + 1] as usize;
+            let reply_at = at + 2 + tx as usize;
+            // The RAM may have been written since the frame was parsed.
             if reply_at + rx > 63 {
-                break;
+                continue;
             }
-            let command = self.ram[cmd_at..reply_at].to_vec();
-            let reply = self.device(channel, &command);
-            match reply {
+            let command = self.ram[at + 2..reply_at].to_vec();
+            match self.device(channel, &command) {
                 Some(r) => {
                     let n = rx.min(r.len());
                     self.ram[reply_at..reply_at + n].copy_from_slice(&r[..n]);
                 }
                 // Nothing there: the receive length says no reply.
-                None => self.ram[rx_at] |= 0x80,
+                None => self.ram[at + 1] |= 0x80,
             }
-            i = reply_at + rx;
-            channel += 1;
         }
     }
 
@@ -249,10 +277,38 @@ mod tests {
         si.ram[63] = 1;
         si.pads[0].buttons = 1 | 1 << 3 | 1 << 8; // A, Start, L
         si.pads[0].axes = [32767, -32767];
-        si.run();
+        si.written();
+        si.exchange();
         // Right, and up (the host's -32767).
         assert_eq!(si.ram[3..7], [0x90, 0x20, 85, 85]);
         assert_eq!(si.ram[63], 0);
+    }
+
+    #[test]
+    fn a_frame_written_once_runs_on_every_read() {
+        let mut si = Si::new(false);
+        // Port 1 reset, port 2 read, port 3 left alone (its skip bit is set).
+        let frame = [
+            0xFD, 0x01, 0x04, 0x01, 0, 0, 0, 0, 0x81, 0x04, 0x01, 9, 9, 9, 9, 0xFE,
+        ];
+        si.ram[..frame.len()].copy_from_slice(&frame);
+        si.ram[63] = 1;
+        si.written();
+        assert_eq!(si.ram[..frame.len()], frame, "writing runs nothing");
+        si.exchange();
+        assert_eq!(si.ram[4..8], [0, 0, 0, 0]);
+        si.pads[1].buttons = 1 << 3; // Start
+        si.exchange();
+        assert_eq!(si.ram[4..8], [0x10, 0, 0, 0]);
+        // Unplugged, then plugged back in.
+        si.pads[1].connected = false;
+        si.exchange();
+        assert_eq!(si.ram[2], 0x84);
+        si.pads[1].connected = true;
+        si.pads[1].buttons = 1;
+        si.exchange();
+        assert_eq!(si.ram[2..8], [0x04, 0x01, 0x80, 0, 0, 0]);
+        assert_eq!(si.ram[11..15], [9, 9, 9, 9]);
     }
 
     #[test]
@@ -263,7 +319,8 @@ mod tests {
         si.ram[..6].copy_from_slice(&[0x00, 0x01, 0x03, 0x00, 0, 0]);
         si.ram[6] = 0xFE;
         si.ram[63] = 1;
-        si.run();
+        si.written();
+        si.exchange();
         assert_eq!(si.ram[2], 0x83);
     }
 
@@ -280,14 +337,16 @@ mod tests {
         frame.extend([0, 0xFE]);
         si.ram[..frame.len()].copy_from_slice(&frame);
         si.ram[63] = 1;
-        si.run();
+        si.written();
+        si.exchange();
         assert!(si.eeprom.as_ref().unwrap().dirty);
         let frame = [0, 0, 0, 0, 2, 8, 0x04, 2];
         si.ram = [0; 64];
         si.ram[..8].copy_from_slice(&frame);
         si.ram[16] = 0xFE;
         si.ram[63] = 1;
-        si.run();
+        si.written();
+        si.exchange();
         assert_eq!(si.ram[8..16], [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 }
