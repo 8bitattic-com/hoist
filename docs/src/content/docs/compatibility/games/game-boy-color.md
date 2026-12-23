@@ -1,11 +1,11 @@
 ---
 title: Game Boy Color
-description: How playable each Game Boy Color game in the library is.
+description: How playable each Game Boy Color game tried so far is.
 sidebar:
   order: 1
 ---
 
-The Game Boy Color games in the library, judged by playing them. The states are
+The Game Boy Color games tried so far, judged by playing them. The states are
 defined in the [overview](../index.md#games). Hardware
 support is on the [console page](../game-boy-color.md).
 

@@ -23,7 +23,7 @@ description, and is what a module falls back to for code the build missed.
 
 ## Games
 
-"Games complete" counts the games in the library played to the end. Each
+"Games complete" counts the games tried that were played to the end. Each
 console's page under Games lists them, with the date each was last
 checked:
 

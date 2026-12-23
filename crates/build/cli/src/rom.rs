@@ -55,7 +55,7 @@ impl Rom {
         self.data.len()
     }
 
-    /// Whether this is the ROM a library entry names by `sha1` and `size`.
+    /// Whether this is the ROM a labels file names by `sha1` and `size`.
     pub fn is(&self, sha1: &str, size: Option<usize>) -> bool {
         self.sha1.eq_ignore_ascii_case(sha1.trim()) && size.is_none_or(|n| n == self.data_len())
     }

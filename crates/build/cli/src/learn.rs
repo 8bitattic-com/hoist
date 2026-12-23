@@ -2,14 +2,13 @@
 //!
 //! A game module notes the code it had to interpret, and the test host saves
 //! that as a misses file. Each is checked to be this game's and possible for
-//! it, then its code goes into the game's library entry: ROM code as labels,
-//! RAM code as pages. The file itself is then no longer needed.
+//! it, then its code goes into the game's library folder: ROM code as
+//! labels, RAM code as pages. The file itself is then no longer needed.
 
 use crate::library::Profile;
-use crate::{bios_arg, entry_of, read_rom, rom_args};
+use crate::{needed, open, option, read_rom, rom_args};
 use hoist_core::files::{self, CodePage, MAX_FILE, MISSES_FORMAT};
 use hoist_discovery::{Loc, RAM_SPACE};
-
 use hoist_toolchain::SavedPlay;
 use hoist_util::json;
 use std::collections::HashSet;
@@ -17,17 +16,19 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 pub fn learn(args: &[String]) -> Result<ExitCode, String> {
-    let (bios, mut args) = bios_arg(args)?;
+    let mut args = args.to_vec();
+    let library = needed(&mut args, "--library")?;
+    let bios = option(&mut args, "--bios")?;
     let given = args.len();
     args.retain(|a| a != "--delete");
     let delete = args.len() != given;
     let dir = args
         .pop()
         .ok_or("missing the ROM and the folder of misses")?;
-    let rom_paths = rom_args(args.into_iter())?;
+    let rom_paths = rom_args(args)?;
     let found = misses_files(Path::new(&dir))?;
     let rom = read_rom(&rom_paths, bios.as_deref())?;
-    let (entry, console) = entry_of(&rom, &rom_paths[0])?;
+    let (entry, console) = open(&library, &rom, &rom_paths[0])?;
     let runs_at = console.runs_at(rom.bytes())?;
 
     let mut used = Vec::new();

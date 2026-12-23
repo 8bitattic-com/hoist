@@ -1,7 +1,6 @@
 //! The consoles this build of the toolchain supports. Adding a console means
 //! adding it here (and as a feature of `hoist-module`).
 
-use crate::library::Entry;
 use crate::rom::Rom;
 use hoist_toolchain::Console;
 
@@ -14,14 +13,11 @@ pub const ALL: [&dyn Console; 5] = [
     &hoist_n64_build::N64Console,
 ];
 
-/// The console a ROM is for: its library entry's, or else judged from the
-/// image itself.
-pub fn of(rom: &Rom, entry: Option<&Entry>) -> Result<&'static dyn Console, String> {
-    let console = match entry {
-        Some(e) => ALL.into_iter().find(|c| c.id() == e.meta.console),
-        None => ALL.into_iter().find(|c| c.detect(rom.bytes())),
-    };
-    console.ok_or_else(|| "not a ROM for any supported console".into())
+/// The console a ROM is for, judged from the image itself.
+pub fn of(rom: &Rom) -> Result<&'static dyn Console, String> {
+    ALL.into_iter()
+        .find(|c| c.detect(rom.bytes()))
+        .ok_or_else(|| "not a ROM for any supported console".into())
 }
 
 #[cfg(test)]
@@ -30,7 +26,7 @@ mod tests {
 
     #[test]
     fn unknown_data_is_reported() {
-        assert!(of(&Rom::new(vec![0; 64]), None).is_err());
+        assert!(of(&Rom::new(vec![0; 64])).is_err());
     }
 
     #[test]

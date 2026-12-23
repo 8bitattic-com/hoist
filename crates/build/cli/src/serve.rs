@@ -2,26 +2,22 @@
 //! that let a page share memory between threads (cross-origin isolation),
 //! which a page opened from disk can't.
 
+use crate::option;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 pub fn serve(args: &[String]) -> Result<ExitCode, String> {
-    let mut port = 8064u16;
-    let mut dir = super::repo_root().join("web");
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--port" => {
-                port = it
-                    .next()
-                    .and_then(|p| p.parse().ok())
-                    .ok_or("--port takes a number")?;
-            }
-            _ => dir = PathBuf::from(a),
-        }
-    }
+    let mut args = args.to_vec();
+    let port: u16 = match option(&mut args, "--port")? {
+        Some(p) => p.parse().map_err(|_| "--port takes a number")?,
+        None => 8064,
+    };
+    let [dir] = &args[..] else {
+        return Err("give the player's folder".into());
+    };
+    let dir = PathBuf::from(dir);
     let dir = std::fs::canonicalize(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let listener =
         TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("port {port}: {e}"))?;

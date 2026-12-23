@@ -131,7 +131,7 @@ Not implemented:
 ## Compiled code
 
 The build finds code from the entry point, the interrupt and `RST` vectors,
-the library's labels, and the misses modules report. It follows ROM bank
+the game's labels, and the misses modules report. It follows ROM bank
 switches (including short routines that set the bank) and reads jump
 tables. Code in RAM, such as the routine games copy to high RAM for OAM
 DMA, is compiled from the 256-byte pages of RAM modules keep of it, a

@@ -28,7 +28,7 @@ pub struct Game<'a> {
     pub console: &'a str,
     /// For people: games can share one.
     pub title: &'a str,
-    /// The ROM's SHA-1, as the library has it, which says which game it is.
+    /// The ROM's SHA-1, as `hoist info` gives it, which says which game it is.
     pub sha1: &'a str,
 }
 

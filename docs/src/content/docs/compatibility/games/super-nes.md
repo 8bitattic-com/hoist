@@ -1,11 +1,11 @@
 ---
 title: Super NES
-description: How playable each Super NES game in the library is.
+description: How playable each Super NES game tried so far is.
 sidebar:
   order: 3
 ---
 
-The Super NES games in the library, judged by playing them. The states are
+The Super NES games tried so far, judged by playing them. The states are
 defined in the [overview](../index.md#games). Hardware
 support is on the [console page](../super-nes.md).
 

@@ -23,8 +23,7 @@ may use runtime crates, never the other way round.
 | `crates/build/toolchain` | The build pipeline: the `Console` trait each console implements, and build planning |
 | `crates/build/shaders` | Shader translation for runtimes' build scripts: their WGSL, checked, and as GLSL ES 3.00 for WebGL2 |
 | `crates/build/consoles/{gb,nes,snes,ps1,n64}` | Each console's part of the build: discovery, booting (PlayStation, Nintendo 64), code generation and its `Console` |
-| `crates/build/cli` | The `hoist` command, the game library and its labels format, and the list of supported consoles |
-| `library/` | The game library. No ROM data, except the pages of RAM code that git ignores (`code.pages`) |
+| `crates/build/cli` | The `hoist` command, library folders and the labels format, and the list of supported consoles |
 | `web/` | Test host page, served by `hoist serve` (development only) |
 | `scripts/` | Test ROM download |
 | `docs/` | This documentation site (Astro and Starlight) |

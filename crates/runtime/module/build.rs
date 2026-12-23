@@ -1,8 +1,8 @@
 //! Embeds the game chosen by `hoist build` into the module.
 //!
 //! `HOIST_ROM` is the path of the ROM; `HOIST_TITLE` and `HOIST_SHA1` (the
-//! ROM's, as the library has it) are optional. `HOIST_GEN`
-//! is the directory `hoist build` generated: its `root.rs` names the console
+//! ROM's, as `hoist info` gives it) are optional. `HOIST_GEN` is the
+//! directory `hoist build` generated: its `root.rs` names the console
 //! runtime and holds the compiled program. Without `HOIST_GEN` the module
 //! builds with no game and `hoist_init` reports an error, so
 //! `cargo build --workspace` still works.

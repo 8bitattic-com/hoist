@@ -470,7 +470,7 @@ $("issuesDownload").addEventListener("click", () => {
   if (!session) return;
   session.issues.download();
   session.handOver();
-  showStatus(`Downloaded, and the list is cleared. Run hoist learn on their folder before the next hoist build.`);
+  showStatus(`Downloaded, and the list is cleared. Run hoist learn on them before the next hoist build.`);
 });
 $("issuesClear").addEventListener("click", () => session?.handOver());
 

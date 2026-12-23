@@ -123,7 +123,7 @@ Not implemented:
 ## Compiled code
 
 The build finds code from the NMI, reset and IRQ vectors in the banks
-mapped at power-on, from the library's labels and from the misses modules
+mapped at power-on, from the game's labels and from the misses modules
 report. It resolves indirect jumps whose targets are constant, and reads
 jump tables after dispatch routines (like Super Mario Bros.'
 `JumpEngine`). Code in RAM is compiled from the 256-byte pages of RAM

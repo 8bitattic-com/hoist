@@ -1,10 +1,10 @@
-//! `hoist-labels`: a game in the library, and where its code is, in one
-//! text format for every console.
+//! `hoist-labels`: which ROM a game is, and where its code is, in one text
+//! format for every console.
 //!
-//! The game library holds one such file per game: which ROM it is, notes
-//! from its header, and every location known to hold code. Locations come
-//! from a disassembly (converted into this format once, outside hoist) or
-//! from play, which builds add.
+//! A game's library folder holds one such file: which ROM it is, notes from
+//! its header, and every location known to hold code. Locations come from a
+//! disassembly (converted into this format once, outside hoist) or from
+//! play.
 //!
 //! ```text
 //! # hoist-labels 1
@@ -21,15 +21,15 @@
 //!   starting with `#` are comments; `# platform <name>` says which console
 //!   the file is for.
 //! - `title <text>` is the game's name: the ROM's file name when it was
-//!   added. Misses files are checked against it.
+//!   first learned from.
 //! - `game sha1=<hex> [size=<bytes>]` says which exact ROM the file
 //!   describes: the SHA-1 and size of the game's own bytes.
 //! - `note <text>` lines describe the ROM's header, for people reading the
-//!   file; builds rewrite them.
+//!   file.
 //! - `code <space>:<address>` marks where an instruction starts. Both are
 //!   hex; the space is the ROM bank on the Game Boy and NES (`00` for the
 //!   fixed bank), and on the Super NES the CPU mode the code runs in, with
-//!   the bank in the address. `from=play` marks code a build learned from
+//!   the bank in the address. `from=play` marks code learned from
 //!   play.
 
 use hoist_core::Loc;
@@ -46,14 +46,14 @@ pub struct Label {
 }
 
 /// Which exact ROM a file describes.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Game {
     /// SHA-1 of the game's own bytes, lowercase hex.
     pub sha1: String,
     pub size: Option<u64>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LabelFile {
     pub platform: Option<String>,
     /// Comment lines written after the header (without the leading `# `).

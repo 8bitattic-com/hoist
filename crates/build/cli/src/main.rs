@@ -14,20 +14,26 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 usage:
-  hoist build [--bios <file>] -o <out.wasm> <rom>
-      Build a game module from what the library knows of the game.
-  hoist learn [--bios <file>] [--delete] <rom> <dir>
-      Merge the game's misses files, anywhere in a folder, into the
-      library. Prints the files it used, one to a line, which are no
-      longer needed; --delete deletes them.
-  hoist add [--bios <file>] [--labels <file>] <rom>
-      Add a ROM to the library, merging in the code locations of a
-      hoist-labels file.
+  hoist build --library <dir> --work <dir> [--bios <file>] -o <out.wasm> <rom>
+      Build a game module from what the game's library folder has. The work
+      folder, made if need be, is for the build's own files: keep it to
+      build the game faster next time. Builds in one folder take turns.
+  hoist learn --library <dir> [--bios <file>] [--delete] <rom> <misses dir>
+      Merge the game's misses files, anywhere in a folder, into its
+      library folder. Prints the files it used, one to a line, which are
+      no longer needed; --delete deletes them.
+  hoist add --library <dir> --labels <file> [--bios <file>] <rom>
+      Merge the code locations of a hoist-labels file into the game's
+      library folder.
   hoist info [--bios <file>] <rom>
-      Identify a ROM and check it against the library.
-  hoist serve [--port <n>] [<dir>]
-      Serve the player (web/, or <dir>) at http://localhost:8064/, with
-      the headers that let modules run on several threads.
+      Identify a ROM.
+  hoist serve [--port <n>] <dir>
+      Serve the player in a folder (this repository's web/) at
+      http://localhost:8064/, with the headers that let modules run on
+      several threads.
+
+A library folder is one game's: it holds code.labels and code.pages, and
+is empty for a new game.
 
 A PlayStation game is its disc's cue sheet (.cue) and needs the console's
 BIOS (--bios). A game on several discs is every disc's cue sheet in
@@ -57,18 +63,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// The repository this binary was built from: the library and the
-/// module crate live here.
+/// The repository this binary was built from, which has the module crate.
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
-}
-
-/// Cargo's target directory: `CARGO_TARGET_DIR`, or the repository's `target/`.
-fn target_dir() -> PathBuf {
-    std::env::var_os("CARGO_TARGET_DIR")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root().join("target"))
 }
 
 /// Read a ROM, or a game a console reads itself (a disc's cue sheet, or
@@ -93,39 +90,38 @@ fn read_rom(paths: &[String], bios: Option<&str>) -> Result<Rom, String> {
     ))
 }
 
-/// Take `--bios <file>` out of `args`.
-fn bios_arg(args: &[String]) -> Result<(Option<String>, Vec<String>), String> {
-    let mut bios = None;
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--bios" {
-            bios = Some(it.next().ok_or("--bios needs a file")?.clone());
-        } else {
-            rest.push(a.clone());
-        }
+/// Take the option `name` and its value out of `args`.
+fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, String> {
+    let Some(i) = args.iter().position(|a| a == name) else {
+        return Ok(None);
+    };
+    if i + 1 == args.len() {
+        return Err(format!("{name} needs a value"));
     }
-    Ok((bios, rest))
+    let value = args.remove(i + 1);
+    args.remove(i);
+    Ok(Some(value))
+}
+
+/// [`option`], for one that must be given.
+fn needed(args: &mut Vec<String>, name: &str) -> Result<String, String> {
+    option(args, name)?.ok_or_else(|| format!("missing {name}"))
 }
 
 /// The arguments that are not options: the ROM's path, or every disc's.
-fn rom_args(rest: impl Iterator<Item = String>) -> Result<Vec<String>, String> {
-    let mut roms = Vec::new();
-    for a in rest {
-        if a.starts_with('-') {
-            return Err(format!("unknown option {a}"));
-        }
-        roms.push(a);
+fn rom_args(args: Vec<String>) -> Result<Vec<String>, String> {
+    if let Some(a) = args.iter().find(|a| a.starts_with('-')) {
+        return Err(format!("unknown option {a}, or given twice"));
     }
-    if roms.is_empty() {
+    if args.is_empty() {
         return Err("missing ROM path".into());
     }
-    Ok(roms)
+    Ok(args)
 }
 
-/// A new library entry's title: the ROM's file name, which for No-Intro
+/// A new game's title: the ROM's file name, which for No-Intro
 /// dumps is the game's full name, without a `(Disc 1)` tag. Header titles
-/// are short internal names (`ZELDA NAYRU`) and stay in the entry's notes.
+/// are short internal names (`ZELDA NAYRU`) and stay in the labels' notes.
 fn file_title(path: &str) -> Option<String> {
     let stem = Path::new(path).file_stem()?.to_string_lossy().into_owned();
     Some(without_disc_tag(&stem))
@@ -143,22 +139,18 @@ fn without_disc_tag(name: &str) -> String {
 }
 
 fn info(args: &[String]) -> Result<ExitCode, String> {
-    let (bios, args) = bios_arg(args)?;
-    let rom_paths = rom_args(args.iter().cloned())?;
+    let mut args = args.to_vec();
+    let bios = option(&mut args, "--bios")?;
+    let rom_paths = rom_args(args)?;
     let rom = read_rom(&rom_paths, bios.as_deref())?;
-    let entry = library::find(&rom)?;
     println!("File      {}", rom_paths.join(", "));
     println!("Size      {} bytes", rom.data_len());
     println!("SHA-1     {}", rom.sha1());
-    let Ok(console) = consoles::of(&rom, entry.as_ref()) else {
+    let Ok(console) = consoles::of(&rom) else {
         println!("Console   unknown");
         return Ok(ExitCode::from(1));
     };
     println!("Console   {}", console.name());
-    match &entry {
-        Some(e) => println!("Library   {} ({})", e.meta.title, e.meta.id),
-        None => println!("Library   not in the library (hoist add)"),
-    }
     let inspection = console.inspect(rom.bytes());
     for f in &inspection.header {
         println!("  {:<16} {}", f.label, f.value);
@@ -173,49 +165,36 @@ fn info(args: &[String]) -> Result<ExitCode, String> {
     })
 }
 
-/// A ROM's library entry, made if it has none, and its console.
-fn entry_of(rom: &Rom, path: &str) -> Result<(library::Entry, &'static dyn Console), String> {
-    let found = library::find(rom)?;
-    let console = consoles::of(rom, found.as_ref())?;
-    let entry = match found {
-        Some(e) => e,
-        None => {
-            let e = library::add(rom, console, file_title(path))?;
-            eprintln!("library: added this ROM as {}", e.dir.display());
-            e
-        }
-    };
-    eprintln!("library: {} ({})", entry.meta.title, entry.meta.id);
+/// The library folder at `dir` for a ROM, and its console.
+fn open(
+    dir: &str,
+    rom: &Rom,
+    path: &str,
+) -> Result<(library::Entry, &'static dyn Console), String> {
+    let console = consoles::of(rom)?;
+    let entry = library::Entry::open(Path::new(dir), rom, console, file_title(path))?;
+    eprintln!("library: {} in {dir}", entry.meta.title);
     Ok((entry, console))
 }
 
 fn build(args: &[String]) -> Result<ExitCode, String> {
-    let (bios, args) = bios_arg(args)?;
-    let mut out = None;
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "-o" | "--out" => out = Some(it.next().ok_or("-o needs a path")?.clone()),
-            _ => rest.push(a.clone()),
-        }
-    }
-    let rom_paths = rom_args(rest.into_iter())?;
+    let mut args = args.to_vec();
+    let library = needed(&mut args, "--library")?;
+    let work = needed(&mut args, "--work")?;
+    let out = needed(&mut args, "-o")?;
+    let bios = option(&mut args, "--bios")?;
+    let rom_paths = rom_args(args)?;
     let rom_path = &rom_paths[0];
-    let out = out.ok_or("missing -o <out.wasm>")?;
     let rom = read_rom(&rom_paths, bios.as_deref())?;
-    let (entry, console) = entry_of(&rom, rom_path)?;
+    let (entry, console) = open(&library, &rom, rom_path)?;
 
-    let root = repo_root();
-    let target = std::path::absolute(target_dir()).map_err(|e| format!("target folder: {e}"))?;
-    let game = Path::new(console.id()).join(&entry.meta.id);
-    // Cargo builds in a folder of the game's own, so that different games
-    // build at the same time. Builds of one game take turns.
-    let cargo_dir = target.join("hoist-build").join(&game);
-    let _lock = lock::dir(&cargo_dir, || {
-        eprintln!("waiting for another build of this game to finish");
+    // Builds in different folders run at the same time.
+    let work = std::path::absolute(&work).map_err(|e| format!("{work}: {e}"))?;
+    let _lock = lock::dir(&work, || {
+        eprintln!("waiting for another build in this folder to finish");
     })?;
-    let gen_dir = target.join("hoist-gen").join(&game);
+    let cargo_dir = work.join("hoist-build");
+    let gen_dir = work.join("hoist-gen");
     if gen_dir.exists() {
         std::fs::remove_dir_all(&gen_dir).map_err(|e| format!("{}: {e}", gen_dir.display()))?;
     }
@@ -233,7 +212,7 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
     };
     let status =
         std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-            .current_dir(&root)
+            .current_dir(repo_root())
             .args([
                 "build",
                 "--release",
@@ -317,27 +296,15 @@ fn generate_program(
 }
 
 fn add_cmd(args: &[String]) -> Result<ExitCode, String> {
-    let (bios, args) = bios_arg(args)?;
-    let args = &args[..];
-    let mut labels_file = None;
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--labels" => labels_file = Some(it.next().ok_or("--labels needs a file")?.clone()),
-            _ => rest.push(a.clone()),
-        }
-    }
-    let rom_paths = rom_args(rest.into_iter())?;
+    let mut args = args.to_vec();
+    let library = needed(&mut args, "--library")?;
+    let file = needed(&mut args, "--labels")?;
+    let bios = option(&mut args, "--bios")?;
+    let rom_paths = rom_args(args)?;
     let rom = read_rom(&rom_paths, bios.as_deref())?;
-    let existing = library::find(&rom)?;
-    let console = consoles::of(&rom, existing.as_ref())?;
-    let entry = library::add(&rom, console, file_title(&rom_paths[0]))?;
-    eprintln!("library: {} ({})", entry.meta.title, entry.dir.display());
-    if let Some(f) = labels_file {
-        let new = entry.add_code(&read_code_labels(&f, &rom, console)?, false)?;
-        eprintln!("library: {new} code labels imported from {f}");
-    }
+    let (entry, console) = open(&library, &rom, &rom_paths[0])?;
+    let new = entry.add_code(&read_code_labels(&file, &rom, console)?, false)?;
+    eprintln!("library: {new} code labels imported from {file}");
     Ok(ExitCode::SUCCESS)
 }
 
@@ -358,6 +325,17 @@ fn read_code_labels(path: &str, rom: &Rom, console: &dyn Console) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn options_are_taken_out() {
+        let mut args: Vec<String> = ["--work", "w", "rom", "-o"].map(String::from).into();
+        assert_eq!(needed(&mut args, "--work").as_deref(), Ok("w"));
+        assert!(needed(&mut args, "--library").is_err());
+        assert!(option(&mut args, "-o").is_err());
+        assert_eq!(option(&mut args, "--bios"), Ok(None));
+        assert_eq!(args, ["rom", "-o"]);
+        assert!(rom_args(args).is_err());
+    }
 
     #[test]
     fn titles_drop_the_disc() {

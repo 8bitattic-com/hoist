@@ -45,8 +45,8 @@ pub struct Inspection {
 
 /// One console's part of the toolchain.
 pub trait Console: Sync {
-    /// Short id: the library folder, the labels' `# platform`, and the
-    /// `hoist-module` feature that links the console's runtime.
+    /// Short id: the labels' `# platform`, and the `hoist-module` feature
+    /// that links the console's runtime.
     fn id(&self) -> &'static str;
     /// Human-readable name.
     fn name(&self) -> &'static str;

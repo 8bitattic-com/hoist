@@ -62,7 +62,7 @@ pub fn start(compiled: bool) -> Result<Box<dyn GameCore>, String> {
     <game::Runtime as Runtime>::create(ROM, title, program)
 }
 
-/// The SHA-1 the library knows the ROM by; empty if the build gave none.
+/// The ROM's SHA-1, as `hoist info` gives it; empty if the build gave none.
 pub fn sha1() -> &'static str {
     SHA1.trim()
 }

@@ -1,11 +1,11 @@
 ---
 title: Nintendo 64
-description: How playable each Nintendo 64 game in the library is.
+description: How playable each Nintendo 64 game tried so far is.
 sidebar:
   order: 5
 ---
 
-The Nintendo 64 games in the library, judged by playing them. The states
+The Nintendo 64 games tried so far, judged by playing them. The states
 are defined in the [overview](../index.md#games). Hardware support is on
 the [console page](../nintendo-64.md).
 

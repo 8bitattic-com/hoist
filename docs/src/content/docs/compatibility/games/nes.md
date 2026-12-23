@@ -1,11 +1,11 @@
 ---
 title: NES
-description: How playable each NES game in the library is.
+description: How playable each NES game tried so far is.
 sidebar:
   order: 2
 ---
 
-The NES games in the library, judged by playing them. The states are
+The NES games tried so far, judged by playing them. The states are
 defined in the [overview](../index.md#games). Hardware
 support is on the [console page](../nes.md).
 

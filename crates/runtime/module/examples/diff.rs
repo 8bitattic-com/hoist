@@ -13,8 +13,8 @@
 //! `hoist_input_buttons` numbers them) for 5 frames from each frame given;
 //! without it no buttons are pressed.
 //! `HOIST_MISSES=<file.json>` writes the compiled run's misses, as the test
-//! host downloads them; build with `HOIST_SHA1`, the ROM's in the library,
-//! for `hoist build` to take them. A second argument
+//! host downloads them; build with `HOIST_SHA1`, the ROM's as `hoist info`
+//! gives it, for `hoist learn` to take them. A second argument
 //! skips the comparison and times only that engine. For a game on a disc,
 //! `HOIST_MEDIA=<dir>` is the folder with the disc's files (every disc's,
 //! for a game on several).

@@ -1,13 +1,15 @@
 ---
-title: Game library and labels
-description: The hoist-labels format the game library is stored in.
+title: Library folders and labels
+description: What a library folder holds, and the hoist-labels format.
 sidebar:
   order: 1
 ---
 
-Each game is one file, `library/<console>/<id>/code.labels`, in one format
-for every console: which ROM it is, its title, notes from its header, and
-every location known to hold code.
+A library folder is one game's, wherever you keep it, and holds two files.
+`code.labels` is in one format for every console: which ROM it is, its title,
+notes from its header, and every location known to hold code. `code.pages`
+has the pages of RAM code ran from, in the misses files' format. It holds the
+game's own code, so don't share it.
 
 The SHA-1 names the exact ROM; it leaves out a NES dump's 16-byte header and
 a Super NES copier's 512-byte header, so a dump matches whichever header it
