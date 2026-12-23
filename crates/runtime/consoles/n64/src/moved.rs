@@ -95,8 +95,10 @@ struct Instance {
 }
 
 /// The blocks found in RDRAM so far.
-#[derive(Default)]
 pub struct Found {
+    /// The words each block can be entered at, a bit each, from the index.
+    /// Blocks have gaps, which another block may have the code of.
+    entries: Vec<Vec<u64>>,
     instances: Vec<Instance>,
     /// Instances by the CPU's page each spans.
     by_page: HashMap<u32, Vec<usize>>,
@@ -119,6 +121,24 @@ fn read(rdram: &[u8], addr: u32) -> Option<u32> {
 }
 
 impl Found {
+    pub fn new(code: &MovedCode) -> Self {
+        let mut entries: Vec<Vec<u64>> = code
+            .blocks
+            .iter()
+            .map(|b| vec![0; (b.len() as usize / 4).div_ceil(64)])
+            .collect();
+        for &(_, block, at) in code.index {
+            entries[block as usize][at as usize >> 6] |= 1 << (at & 63);
+        }
+        Found {
+            entries,
+            instances: Vec::new(),
+            by_page: HashMap::new(),
+            free: Vec::new(),
+            absent: HashMap::new(),
+        }
+    }
+
     /// The block holding the code at `pc` (the CPU's), and how far it
     /// moved: one found before, or found now.
     pub fn at(
@@ -158,8 +178,8 @@ impl Found {
         None
     }
 
-    /// An instance holding `pc`, still unwritten (or written but checked
-    /// again and unchanged).
+    /// An instance with an instruction at `pc`, still unwritten (or written
+    /// but checked again and unchanged).
     fn known(
         &mut self,
         code: &MovedCode,
@@ -167,25 +187,31 @@ impl Found {
         watch: &mut crate::code::CodeWatch,
         pc: u32,
     ) -> Option<(u16, u32)> {
-        let ids = self.by_page.get(&(pc >> PAGE_BITS))?;
-        let id = ids
-            .iter()
-            .copied()
-            .find(|&i| (self.instances[i].start..self.instances[i].end).contains(&pc))?;
-        let inst = &self.instances[id];
-        let (block, delta) = (inst.block, inst.delta);
-        if inst.pages.iter().all(|&(p, g)| watch.generation[p] == g) {
-            return Some((block, delta));
-        }
-        if self.check(&code.blocks[block as usize], block, delta, rdram) {
-            let inst = &mut self.instances[id];
-            for (p, g) in &mut inst.pages {
-                *g = watch.generation[*p];
+        loop {
+            let ids = self.by_page.get(&(pc >> PAGE_BITS))?;
+            let id = ids.iter().copied().find(|&i| self.enters(i, pc))?;
+            let inst = &self.instances[id];
+            let (block, delta) = (inst.block, inst.delta);
+            if inst.pages.iter().all(|&(p, g)| watch.generation[p] == g) {
+                return Some((block, delta));
             }
-            return Some((block, delta));
+            if self.check(&code.blocks[block as usize], block, delta, rdram) {
+                let inst = &mut self.instances[id];
+                for (p, g) in &mut inst.pages {
+                    *g = watch.generation[*p];
+                }
+                return Some((block, delta));
+            }
+            self.remove(id);
         }
-        self.remove(id);
-        None
+    }
+
+    /// Whether instance `id` has an instruction at `pc`.
+    fn enters(&self, id: usize, pc: u32) -> bool {
+        let inst = &self.instances[id];
+        let at = pc.wrapping_sub(inst.start) / 4;
+        (inst.start..inst.end).contains(&pc)
+            && self.entries[inst.block as usize][at as usize >> 6] >> (at & 63) & 1 != 0
     }
 
     /// Whether RDRAM holds `b` moved by `delta`.
@@ -272,34 +298,32 @@ mod tests {
     use super::*;
     use crate::code::CodeWatch;
 
-    /// A block at 0x8010_0000: lui t0 and addiu t0 of an address in it,
-    /// then two plain words.
-    fn code() -> MovedCode {
-        let words: &'static [(u16, u32, u8, u32)] = &[
-            (0, 0x3C08_8010, 2, 0x8010_0100),
-            (1, 0x2508_0100, 3, 0x8010_0100),
-            (2, 0x0085_4821, 0, 0),
-            (3, 0x03E0_0008, 0, 0),
-        ];
-        let blocks: &'static [Block] = Box::leak(Box::new([Block {
-            base: 0x8010_0000,
-            words,
-        }]));
-        let mut index: Vec<(u64, u16, u16)> = (0..4u16)
-            .map(|at| {
-                let ws: Vec<u32> = words[at as usize..]
-                    .iter()
+    type Words = &'static [(u16, u32, u8, u32)];
+
+    /// Blocks at 0x8010_0000 of `words`, each entered at `entries`.
+    fn code(blocks: &[(Words, &[u16])]) -> MovedCode {
+        let mut index = Vec::new();
+        for (id, &(words, entries)) in blocks.iter().enumerate() {
+            for &at in entries {
+                let ws: Vec<u32> = (at..)
+                    .map_while(|i| words.iter().find(|w| w.0 == i).map(|w| w.1))
                     .take(KEY_WORDS)
-                    .map(|w| w.1)
                     .collect();
-                (key(&ws), 0, at)
+                index.push((key(&ws), id as u16, at));
+            }
+        }
+        index.sort_unstable();
+        let blocks: Vec<Block> = blocks
+            .iter()
+            .map(|&(words, _)| Block {
+                base: 0x8010_0000,
+                words,
             })
             .collect();
-        index.sort_unstable();
         MovedCode {
             run: |_, _, _, pc| pc,
-            blocks,
-            index: Box::leak(index.into_boxed_slice()),
+            blocks: blocks.leak(),
+            index: index.leak(),
         }
     }
 
@@ -312,10 +336,19 @@ mod tests {
 
     #[test]
     fn finds_a_block_where_it_moved_to() {
-        let code = code();
+        // lui t0 and addiu t0 of an address in it, then two plain words.
+        let code = code(&[(
+            &[
+                (0, 0x3C08_8010, 2, 0x8010_0100),
+                (1, 0x2508_0100, 3, 0x8010_0100),
+                (2, 0x0085_4821, 0, 0),
+                (3, 0x03E0_0008, 0, 0),
+            ],
+            &[0, 1, 2, 3],
+        )]);
         let mut rdram = vec![0u8; RDRAM_SIZE];
         let mut watch = CodeWatch::default();
-        let mut found = Found::default();
+        let mut found = Found::new(&code);
         // Loaded 0x1_2340 further on, and relocated.
         let at = 0x8011_2340;
         put(
@@ -338,5 +371,40 @@ mod tests {
         // Not relocated as the block says: not the block.
         put(&mut rdram, at + 4, &[0x2508_0100]);
         assert_eq!(found.at(&code, &rdram, &mut watch, at), None);
+    }
+
+    #[test]
+    fn code_in_a_blocks_gap_is_found_in_another() {
+        const A: u32 = 0x2408_0001;
+        const B: u32 = 0x2408_0002;
+        const C: u32 = 0x1000_0003;
+        const D: u32 = 0x2408_0004;
+        const E: u32 = 0x2408_0005;
+        // The first block has a gap at 1, and 3 only as the delay slot of 2.
+        // The second has both.
+        let code = code(&[
+            (&[(0, A, 0, 0), (2, C, 0, 0), (3, D, 0, 0)], &[0, 2]),
+            (&[(1, B, 0, 0), (2, C, 0, 0), (3, D, 0, 0)], &[1, 2, 3]),
+        ]);
+        let mut rdram = vec![0u8; RDRAM_SIZE];
+        let mut watch = CodeWatch::default();
+        let mut found = Found::new(&code);
+        let at = 0x8011_0000;
+        put(&mut rdram, at, &[A, B, C, D]);
+        let mut block = |rdram: &[u8], watch: &mut CodeWatch, word: u32| {
+            found
+                .at(&code, rdram, watch, at + word * 4)
+                .map(|(block, _)| block)
+        };
+        assert_eq!(block(&rdram, &mut watch, 0), Some(0));
+        assert_eq!(block(&rdram, &mut watch, 1), Some(1));
+        assert_eq!(block(&rdram, &mut watch, 3), Some(1));
+        assert_eq!(block(&rdram, &mut watch, 0), Some(0));
+        // Other code in the gap: the first block is still there.
+        put(&mut rdram, at + 4, &[E]);
+        watch.written(phys(at + 4).unwrap() as u32);
+        assert_eq!(block(&rdram, &mut watch, 1), None);
+        assert_eq!(block(&rdram, &mut watch, 0), Some(0));
+        assert_eq!(block(&rdram, &mut watch, 2), Some(0));
     }
 }

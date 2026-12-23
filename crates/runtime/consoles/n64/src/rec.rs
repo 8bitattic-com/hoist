@@ -273,7 +273,7 @@ impl Compiled {
             program,
             words: word_sets(program.variants),
             checked: vec![(0, 0); program.variants.len()],
-            found: Found::default(),
+            found: Found::new(&program.moved),
         }
     }
 
