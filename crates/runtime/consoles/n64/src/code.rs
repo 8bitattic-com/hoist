@@ -4,7 +4,7 @@
 
 use crate::machine::RDRAM_SIZE;
 use hoist_core::files::CodePage;
-use std::collections::HashMap;
+use hoist_core::pages::Copies;
 
 /// Code is watched, and kept, in pages of this many bytes.
 pub const PAGE_BITS: u32 = 12;
@@ -80,115 +80,124 @@ pub const IMEM_BASE: u32 = 0x0400_1000;
 
 /// Pages of RDRAM that code ran from, as they were then, with the word
 /// after each (a delay slot on the next page), and IMEM as the RSP ran it.
-/// A page is kept again when code runs from it whose bytes differ from the
-/// last copy (an overlay).
-#[derive(Default)]
 pub struct PageLog {
-    pub pages: Vec<CodePage>,
+    copies: Copies,
     /// Which words of each kept page ran, a bit each.
     seen: Vec<[u64; 16]>,
-    /// The latest copy of each physical page.
-    latest: HashMap<u32, usize>,
-    /// The page last noted, and its latest copy: most code runs on in it.
-    last: Option<(u32, usize)>,
-    /// The copies of IMEM, by a hash of all of it: microcode comes and goes
-    /// (a graphics task's, then an audio task's), so each content is kept once.
-    imem: HashMap<u64, Vec<usize>>,
-    /// The IMEM generation last noted, and its copy.
-    imem_at: Option<(u32, usize)>,
     /// Pages kept and instructions noted so far: a cheap sign of change.
     pub changes: u64,
+}
+
+impl Default for PageLog {
+    fn default() -> Self {
+        PageLog {
+            copies: Copies::new(Self::LIMIT, Self::COPIES),
+            seen: Vec::new(),
+            changes: 0,
+        }
+    }
 }
 
 impl PageLog {
     /// Most pages kept: 16 MiB, twice RDRAM.
     const LIMIT: usize = 4096;
+    /// Most copies kept of one page.
+    const COPIES: usize = 32;
+
+    pub fn pages(&self) -> &[CodePage] {
+        &self.copies.pages
+    }
 
     /// The CPU's code of `len` bytes ran at `pc`, at `phys` in `rdram`.
     pub fn note(&mut self, rdram: &[u8], phys: Option<u32>, pc: u32, len: u32) {
         let Some(phys) = phys.filter(|&p| (p as usize) < RDRAM_SIZE) else {
             return;
         };
-        let page = phys >> PAGE_BITS;
-        let base = (page << PAGE_BITS) as usize;
-        let end = (base + PAGE as usize + 4).min(RDRAM_SIZE);
+        let base = (phys & !(PAGE - 1)) as usize;
         let off = phys as usize - base;
-        self.note_in(page, pc & !(PAGE - 1), &rdram[base..end], off, pc, len);
+        let bytes = &rdram[base..(base + PAGE as usize + 4).min(RDRAM_SIZE)];
+        // By the CPU's address: a page the TLB maps can be anywhere in RDRAM.
+        self.note_in(bytes, off, pc, len);
     }
 
-    /// The RSP's code ran at `pc` in `imem`, as it is at `generation`
-    /// ([`crate::rsp::Sp::imem_generation`]).
-    pub fn note_imem(&mut self, imem: &[u8], generation: u32, pc: u32) {
-        let i = match self.imem_at {
-            Some((g, i)) if g == generation => i,
-            _ => {
-                let h = imem.chunks(8).fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
-                    let w = u64::from_be_bytes(c.try_into().unwrap_or([0; 8]));
-                    (h ^ w).wrapping_mul(0x100_0000_01b3).rotate_left(29)
-                });
-                let copies = self.imem.entry(h).or_default();
-                let i = match copies.iter().find(|&&i| self.pages[i].bytes == imem) {
-                    Some(&i) => i,
-                    None => {
-                        if self.pages.len() >= Self::LIMIT {
-                            return;
-                        }
-                        self.pages.push(CodePage {
-                            addr: IMEM_BASE,
-                            bytes: imem.to_vec(),
-                            ran: Vec::new(),
-                        });
-                        self.seen.push([0; 16]);
-                        self.changes += 1;
-                        copies.push(self.pages.len() - 1);
-                        self.pages.len() - 1
-                    }
-                };
-                self.imem_at = Some((generation, i));
-                i
-            }
-        };
+    /// The RSP's code of `len` bytes ran at `pc` in `imem`. What it runs
+    /// none of, such as data loaded after the microcode, can change with
+    /// every task.
+    pub fn note_imem(&mut self, imem: &[u8], pc: u32, len: u32) {
         let pc = pc & 0xFFC;
-        self.mark(i, pc as usize >> 2, IMEM_BASE | pc);
+        self.note_in(imem, pc as usize, IMEM_BASE | pc, len);
     }
 
-    /// Word `w` of copy `i` ran, noted to have run at `at`.
-    fn mark(&mut self, i: usize, w: usize, at: u32) {
-        let bits = &mut self.seen[i][w >> 6];
-        if *bits >> (w & 63) & 1 == 0 {
-            *bits |= 1 << (w & 63);
-            self.pages[i].ran.push(at);
+    /// Code of `len` bytes ran at offset `off` of the page `bytes`, noted
+    /// to have run at `at`.
+    fn note_in(&mut self, bytes: &[u8], off: usize, at: u32, len: u32) {
+        let addr = at & !(PAGE - 1);
+        let (word, bit) = (off >> 8, 1 << (off >> 2 & 63));
+        if let Some(code) = bytes.get(off..off + len as usize)
+            && let Some(i) = self.copies.last(addr, off, code)
+            && self.seen[i][word] & bit != 0
+        {
+            return;
+        }
+        let page = || CodePage {
+            addr,
+            bytes: bytes.to_vec(),
+            ran: Vec::new(),
+        };
+        let now = |b: usize| bytes.get(b).copied();
+        let Some(i) = self.copies.copy(addr, off, len as usize, now, page) else {
+            return;
+        };
+        if i == self.seen.len() {
+            self.seen.push([0; 16]);
+            self.changes += 1;
+        }
+        if self.seen[i][word] & bit == 0 {
+            self.seen[i][word] |= bit;
+            self.copies.pages[i].ran.push(at);
             self.changes += 1;
         }
     }
+}
 
-    /// Code of `len` bytes ran at offset `off` of the page `bytes`, numbered
-    /// `page` and at `addr`; `at` is where it is noted to have run.
-    fn note_in(&mut self, page: u32, addr: u32, bytes: &[u8], off: usize, at: u32, len: u32) {
-        let same =
-            |p: &CodePage| (0..len as usize).all(|i| p.bytes.get(off + i) == bytes.get(off + i));
-        let latest = match self.last {
-            Some((p, i)) if p == page => Some(i),
-            _ => self.latest.get(&page).copied(),
-        };
-        let i = match latest {
-            Some(i) if same(&self.pages[i]) => i,
-            _ => {
-                if self.pages.len() >= Self::LIMIT {
-                    return;
-                }
-                self.pages.push(CodePage {
-                    addr,
-                    bytes: bytes.to_vec(),
-                    ran: Vec::new(),
-                });
-                self.seen.push([0; 16]);
-                self.latest.insert(page, self.pages.len() - 1);
-                self.changes += 1;
-                self.pages.len() - 1
-            }
-        };
-        self.last = Some((page, i));
-        self.mark(i, off >> 2, at);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_that_change_back_are_kept_once() {
+        let mut rdram = vec![0u8; RDRAM_SIZE];
+        let mut log = PageLog::default();
+        let mut note = |rdram: &[u8], phys: u32, pc| log.note(rdram, Some(phys), pc, 4);
+        // Two overlays that take turns.
+        for turn in 0..5000 {
+            rdram[0x1000] = turn as u8 & 1;
+            note(&rdram, 0x1000, 0x8000_1000);
+        }
+        // A page the TLB maps, loaded in different places.
+        for phys in [0x2000, 0x5000, 0x2000, 0x7000] {
+            rdram[0x2000..0x8000].fill(0);
+            rdram[phys as usize] = 3;
+            note(&rdram, phys, 0x7F00_1000);
+        }
+        // Code that rewrites itself leaves room for the rest.
+        for v in 0..100_000u32 {
+            rdram[0x9000..0x9004].copy_from_slice(&v.to_be_bytes());
+            note(&rdram, 0x9000, 0x8000_9000);
+        }
+        note(&rdram, 0xA000, 0x8000_A000);
+        // Two tasks' microcode, with other data after it each time.
+        let mut imem = vec![0u8; PAGE as usize];
+        for task in 0..5000u32 {
+            imem[0] = task as u8 & 1;
+            imem[0xF00..0xF04].copy_from_slice(&task.to_be_bytes());
+            log.note_imem(&imem, 0, 8);
+        }
+        let copies = |addr| log.pages().iter().filter(|p| p.addr == addr).count();
+        assert_eq!(copies(0x8000_1000), 2);
+        assert_eq!(copies(0x7F00_1000), 1);
+        assert_eq!(copies(0x8000_9000), PageLog::COPIES);
+        assert_eq!(copies(0x8000_A000), 1);
+        assert_eq!(copies(IMEM_BASE), 2);
     }
 }

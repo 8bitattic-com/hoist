@@ -205,7 +205,7 @@ impl GameCore for Ps1Core {
     }
 
     fn miss_pages(&self) -> Option<&[CodePage]> {
-        Some(self.ps1.page_log.as_ref().map_or(&[], |l| &l.pages))
+        Some(self.ps1.page_log.as_ref().map_or(&[], |l| l.pages()))
     }
 
     fn misses_version(&self) -> u64 {

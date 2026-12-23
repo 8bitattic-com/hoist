@@ -224,7 +224,7 @@ impl GameCore for GbCore {
     }
 
     fn miss_pages(&self) -> Option<&[CodePage]> {
-        Some(self.gb.cpu.pages.as_ref().map_or(&[], |l| &l.pages))
+        Some(self.gb.cpu.pages.as_ref().map_or(&[], |l| l.pages()))
     }
 
     fn misses_version(&self) -> u64 {

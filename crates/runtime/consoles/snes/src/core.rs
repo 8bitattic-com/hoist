@@ -140,7 +140,7 @@ impl GameCore for SnesCore {
     }
 
     fn miss_pages(&self) -> Option<&[CodePage]> {
-        Some(self.snes.pages.as_ref().map_or(&[], |l| &l.pages))
+        Some(self.snes.pages.as_ref().map_or(&[], |l| l.pages()))
     }
 
     fn misses_version(&self) -> u64 {

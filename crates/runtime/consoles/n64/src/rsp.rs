@@ -388,7 +388,7 @@ impl RspCore {
         let pc = sp.pc;
         let inst = self.lifted(&sp.imem, pc);
         if let Some(log) = log {
-            log.note_imem(&sp.imem, sp.imem_generation, pc);
+            log.note_imem(&sp.imem, pc, inst.len);
         }
         let mut bus = RspBus {
             sp: &mut *sp,

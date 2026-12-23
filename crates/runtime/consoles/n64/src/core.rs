@@ -150,7 +150,13 @@ impl GameCore for N64Core {
     }
 
     fn miss_pages(&self) -> Option<&[CodePage]> {
-        Some(self.n64.machine.page_log.as_ref().map_or(&[], |l| &l.pages))
+        Some(
+            self.n64
+                .machine
+                .page_log
+                .as_ref()
+                .map_or(&[], |l| l.pages()),
+        )
     }
 
     fn misses_version(&self) -> u64 {

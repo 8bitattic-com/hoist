@@ -205,6 +205,8 @@ Not compiled, so run on the interpreter:
 - Code a jump reaches from another page through a register, until play
   shows it.
 - Code run from the cart.
+- Code that rewrites itself: a module keeps at most 32 copies of a page,
+  and at most 32 of IMEM.
 
 The RDP, drawing in software, is now about half of a frame's time.
 

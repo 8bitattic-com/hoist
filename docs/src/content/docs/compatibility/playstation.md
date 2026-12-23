@@ -200,6 +200,7 @@ Not compiled, so run on the interpreter:
 - Code reached only through jumps the build couldn't resolve.
 - Code in the scratchpad, or run through a different address mirror than
   the build saw.
+- Code that rewrites itself: a module keeps at most 32 copies of a page.
 
 Limits: 48 snapshots of booting (code after that is checked against the
 last one, and usually interpreted), 3000 frames of boot (600 after the

@@ -19,7 +19,11 @@ fn start(rom: &[u8]) -> Result<N64, String> {
 
 fn finish(n64: &mut N64) -> (Vec<RamImage>, HashSet<Loc>) {
     let log = n64.machine.page_log.take().unwrap_or_default();
-    let images = log.pages.iter().map(hoist_toolchain::page_image).collect();
+    let images = log
+        .pages()
+        .iter()
+        .map(hoist_toolchain::page_image)
+        .collect();
     (images, n64.trace.take().unwrap_or_default())
 }
 

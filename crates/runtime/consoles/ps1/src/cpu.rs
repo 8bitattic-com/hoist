@@ -2,8 +2,9 @@
 //! fetching costs, interrupts, the interpreter, and loading a program
 //! (`PS-X EXE`) straight into RAM for tests.
 
-use crate::machine::{Machine, PAGE, PAGE_BITS, PAGES, RAM_SIZE};
+use crate::machine::{Machine, PAGE, RAM_SIZE};
 use hoist_core::files::CodePage;
+use hoist_core::pages::Copies;
 use hoist_core::{Loc, RAM_SPACE};
 use hoist_interp::{Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa, Reg};
@@ -192,65 +193,79 @@ impl CodeLog {
 
 /// Pages of RAM that code ran from, as they were then: a module keeps them
 /// for the code its interpreter runs, so a build can compile that code.
-/// A page is kept again when code runs from it
-/// whose bytes differ from the last copy (another overlay).
-#[derive(Default)]
 pub struct PageLog {
-    pub pages: Vec<CodePage>,
+    copies: Copies,
     /// Which words of each kept page ran, a bit each, so `ran` lists each once.
     seen: Vec<[u64; 16]>,
-    /// The latest copy of each page plus one (0: none), by physical page.
-    latest: Vec<u32>,
     /// Pages kept and instructions noted so far: a cheap sign of change.
     pub changes: u64,
+}
+
+impl Default for PageLog {
+    fn default() -> Self {
+        PageLog {
+            copies: Copies::new(Self::LIMIT, Self::COPIES),
+            seen: Vec::new(),
+            changes: 0,
+        }
+    }
 }
 
 impl PageLog {
     /// Most pages kept: 4 MiB, twice RAM.
     const LIMIT: usize = 1024;
+    /// Most copies kept of one page.
+    const COPIES: usize = 32;
+
+    pub fn pages(&self) -> &[CodePage] {
+        &self.copies.pages
+    }
 
     fn note(&mut self, m: &Machine, pc: u32, len: u32) {
-        let Some(i) = self.keep(m, pc) else { return };
+        let here = len.min(PAGE - (pc & (PAGE - 1)));
+        let Some(i) = self.keep(m, pc, here) else {
+            return;
+        };
         // A delay slot on the next page: keep that page too.
         let last = pc.wrapping_add(len - 4);
-        if (last ^ pc) & !(PAGE - 1) != 0 && self.keep(m, last).is_none() {
+        if (last ^ pc) & !(PAGE - 1) != 0 && self.keep(m, last, 4).is_none() {
             return;
         }
         let w = ((pc & (PAGE - 1)) >> 2) as usize;
         let bits = &mut self.seen[i][w >> 6];
         if *bits >> (w & 63) & 1 == 0 {
             *bits |= 1 << (w & 63);
-            self.pages[i].ran.push(pc);
+            self.copies.pages[i].ran.push(pc);
             self.changes += 1;
         }
     }
 
-    /// The latest copy of the page holding the word at `addr`, taken again
-    /// if that word has changed since. `None` once full.
-    fn keep(&mut self, m: &Machine, addr: u32) -> Option<usize> {
+    /// The copy of the page holding the `len` bytes of code at `addr`, by
+    /// where it is in RAM. `None` once there are too many.
+    fn keep(&mut self, m: &Machine, addr: u32, len: u32) -> Option<usize> {
         let phys = (addr as usize & (RAM_SIZE - 1)) & !3;
-        let page = phys >> PAGE_BITS;
-        let base = page << PAGE_BITS;
-        if self.latest.is_empty() {
-            self.latest = vec![0; PAGES];
-        }
-        if let Some(i) = (self.latest[page] as usize).checked_sub(1)
-            && self.pages[i].bytes[phys - base..phys - base + 4] == m.ram[phys..phys + 4]
+        let base = phys & !(PAGE as usize - 1);
+        let bytes = &m.ram[base..base + PAGE as usize];
+        let page = || CodePage {
+            addr: addr & !(PAGE - 1),
+            bytes: bytes.to_vec(),
+            ran: Vec::new(),
+        };
+        let off = phys - base;
+        if let Some(code) = bytes.get(off..off + len as usize)
+            && let Some(i) = self.copies.last(base as u32, off, code)
         {
             return Some(i);
         }
-        if self.pages.len() >= Self::LIMIT {
-            return None;
+        let now = |b: usize| bytes.get(b).copied();
+        let i = self
+            .copies
+            .copy(base as u32, off, len as usize, now, page)?;
+        if i == self.seen.len() {
+            self.seen.push([0; 16]);
+            self.changes += 1;
         }
-        self.pages.push(CodePage {
-            addr: addr & !(PAGE - 1),
-            bytes: m.ram[base..base + PAGE as usize].to_vec(),
-            ran: Vec::new(),
-        });
-        self.seen.push([0; 16]);
-        self.latest[page] = self.pages.len() as u32;
-        self.changes += 1;
-        Some(self.pages.len() - 1)
+        Some(i)
     }
 }
 
