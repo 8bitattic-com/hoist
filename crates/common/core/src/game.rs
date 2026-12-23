@@ -199,7 +199,8 @@ pub trait GameCore {
     /// as the console sees it. Every port starts with one plugged in.
     /// Consoles whose controls are built in ignore it.
     fn connect(&mut self, _port: u32, _connected: bool) {}
-    /// Save slot memory, readable and writable by the host.
+    /// Save slot memory, readable and writable by the host. It must stay at
+    /// one address: hosts write through a pointer from an earlier call.
     fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]>;
     /// Whether the slot changed since the last call (the flag is cleared by reading it).
     fn take_save_dirty(&mut self, slot: u32) -> bool;

@@ -201,14 +201,16 @@ class GameModule {
   // Strength of each port's rumble, 0 to 1.
   rumble() { return this.info.ports.map((_, port) => this.w.hoist_rumble?.(port) ?? 0); }
 
-  // A copy of a save slot, or null if the slot is empty.
+  // A copy of a save slot, or null if the slot is empty. The size comes
+  // first here and below: in Game Boy modules built before 2026-12-23,
+  // asking for it moves the clock's slot.
   save(slot) {
-    const p = this.w.hoist_save(slot), n = this.w.hoist_save_size(slot);
+    const n = this.w.hoist_save_size(slot), p = this.w.hoist_save(slot);
     return n ? this.bytes(p, n).slice() : null;
   }
 
   loadSave(slot, data) {
-    const p = this.w.hoist_save(slot), n = this.w.hoist_save_size(slot);
+    const n = this.w.hoist_save_size(slot), p = this.w.hoist_save(slot);
     this.bytes(p, n).set(data.subarray(0, n));
   }
 

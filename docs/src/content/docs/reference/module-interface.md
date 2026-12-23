@@ -52,7 +52,7 @@ host changes discs with `hoist_media_insert`.
 | `hoist_audio() -> ptr`, `hoist_audio_frames()` | Interleaved `f32` samples from the last frame |
 | `hoist_input_buttons(port, mask)`, `hoist_input_axis(port, axis, value)` | Controller input; button bit order and axis numbers from the port's `buttons` and `axes` in `hoist_info`. An axis value of ±32767 is full deflection |
 | `hoist_input_connect(port, connected)` | Optional. Plug a controller into the port (1) or unplug it (0), leaving the port empty as the console sees it. Every port starts with one plugged in; consoles with built-in controls ignore it |
-| `hoist_save(slot) -> ptr`, `hoist_save_size(slot)`, `hoist_save_dirty(slot)` | Save memory; `dirty` returns 1 once per change |
+| `hoist_save(slot) -> ptr`, `hoist_save_size(slot)`, `hoist_save_dirty(slot)` | Save memory, which stays at one address; `dirty` returns 1 once per change |
 | `hoist_set_time(unix_seconds)` | Wall-clock time for real-time clocks: call after filling save slots, before `hoist_init` |
 | `hoist_rumble(port) -> f32` | Controller vibration over the last frame, 0 to 1 |
 | `hoist_misses() -> ptr`, `hoist_misses_len()` | JSON: every instruction that was not compiled and ran through the interpreter, which builds learn from, and (`pages`) the pages of RAM they ran from, in base64: 4 KiB on the PlayStation and Nintendo 64, 256 bytes on the Game Boy, NES and Super NES. Each page's `ran` lists where its instructions started, as the console numbers code: on the Super NES, the CPU's mode (M, X and E) above the 24-bit address, as code in RAM decodes by it. Call `hoist_misses` first |

@@ -73,8 +73,10 @@ pub struct Rtc {
     pub live: [u8; 5],
     /// Cycles into the current second.
     pub sub: u32,
-    /// Wall-clock time (Unix seconds) this state corresponds to, if known.
+    /// Wall-clock time (Unix seconds) this state corresponds to, if known,
+    /// and cycles into that second: it moves on while the clock is halted.
     pub unix: u64,
+    unix_sub: u32,
     latch_armed: bool,
     /// Set when the game sets the clock, or with every cart RAM save.
     pub dirty: bool,
@@ -91,13 +93,17 @@ impl Rtc {
     }
 
     pub fn tick(&mut self, cycles: u32) {
+        self.unix_sub += cycles;
+        while self.unix_sub >= CYCLES_PER_SECOND {
+            self.unix_sub -= CYCLES_PER_SECOND;
+            self.unix += 1;
+        }
         if self.halted() {
             return;
         }
         self.sub += cycles;
         while self.sub >= CYCLES_PER_SECOND {
             self.sub -= CYCLES_PER_SECOND;
-            self.unix += 1;
             self.second();
         }
     }
@@ -1085,5 +1091,18 @@ mod tests {
         r.catch_up(1_000 + 2 * 86_400 + 3_661);
         assert_eq!(r.live, [1, 1, 1, 2, 0]);
         assert_eq!(Rtc::from_bytes(&r.to_bytes()).unwrap().live, r.live);
+    }
+
+    #[test]
+    fn halted_time_is_not_caught_up() {
+        let mut r = Rtc::default();
+        r.catch_up(1_000);
+        r.live[4] |= 0x40;
+        r.tick(600 * CYCLES_PER_SECOND);
+        r.live[4] &= !0x40;
+        // Saved, and loaded again five seconds later.
+        let mut r = Rtc::from_bytes(&r.to_bytes()).unwrap();
+        r.catch_up(1_605);
+        assert_eq!(r.live, [5, 0, 0, 0, 0]);
     }
 }

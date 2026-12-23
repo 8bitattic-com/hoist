@@ -1,7 +1,7 @@
 //! [`GameCore`] for the Game Boy.
 
 use crate::machine::{BUTTONS, GameBoy, Model};
-use crate::mbc::CYCLES_PER_SECOND;
+use crate::mbc::{CYCLES_PER_SECOND, RTC_STATE_SIZE};
 use crate::ppu::{FRAME_CYCLES, HEIGHT, WIDTH};
 use crate::rec::{Compiled, RunFn};
 use hoist_core::files::CodePage;
@@ -16,10 +16,10 @@ pub struct GbCore {
     gb: GameBoy,
     /// Compiled code; without it the interpreter runs everything.
     compiled: Option<Compiled>,
-    /// Save slot 1, the clock's state, as last handed to the host; the host
-    /// may write into it to restore a saved clock.
-    rtc_slot: Vec<u8>,
-    rtc_handed: Vec<u8>,
+    /// Save slot 1, the clock's state, which the host may write into to
+    /// restore a saved clock, and what it held when last handed to the host.
+    rtc_slot: [u8; RTC_STATE_SIZE],
+    rtc_handed: [u8; RTC_STATE_SIZE],
     /// Vibration strength over the last frame.
     rumble: f32,
 }
@@ -43,8 +43,8 @@ impl GbCore {
             title,
             gb,
             compiled: None,
-            rtc_slot: Vec::new(),
-            rtc_handed: Vec::new(),
+            rtc_slot: [0; RTC_STATE_SIZE],
+            rtc_handed: [0; RTC_STATE_SIZE],
             rumble: 0.0,
         })
     }
@@ -65,7 +65,7 @@ impl GbCore {
             if let Some(clock) = &mut self.gb.machine.cart.clock {
                 clock.load(&self.rtc_slot);
             }
-            self.rtc_handed = self.rtc_slot.clone();
+            self.rtc_handed = self.rtc_slot;
         }
     }
 }
@@ -116,7 +116,7 @@ impl GameCore for GbCore {
                     v.push(SaveInfo {
                         slot: RTC_SLOT,
                         kind: "rtc",
-                        size: crate::mbc::RTC_STATE_SIZE as u32,
+                        size: RTC_STATE_SIZE as u32,
                         battery: true,
                     });
                 }
@@ -180,9 +180,9 @@ impl GameCore for GbCore {
         if slot == RTC_SLOT {
             self.import_rtc();
             let clock = self.gb.machine.cart.clock.as_ref()?;
-            self.rtc_slot = clock.to_bytes().to_vec();
-            self.rtc_handed = self.rtc_slot.clone();
-            return Some(self.rtc_slot.as_mut_slice());
+            self.rtc_slot = clock.to_bytes();
+            self.rtc_handed = self.rtc_slot;
+            return Some(&mut self.rtc_slot);
         }
         let ram = &mut self.gb.machine.cart.ram;
         (slot == 0 && !ram.is_empty()).then_some(ram.as_mut_slice())
@@ -271,5 +271,41 @@ impl Runtime for GbRuntime {
             Some(run) => core.with_program(run),
             None => core,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A game with an MBC3 clock that loops where it starts.
+    fn core() -> GbCore {
+        let mut rom = vec![0; 0x8000];
+        rom[0x100..0x102].copy_from_slice(&[0x18, 0xFE]);
+        // MBC3 with a timer, RAM and a battery; 8 KiB of RAM.
+        rom[0x147] = 0x10;
+        rom[0x149] = 0x02;
+        rom[0x14D] = rom[0x134..0x14D]
+            .iter()
+            .fold(0u8, |c, b| c.wrapping_sub(*b).wrapping_sub(1));
+        GbCore::new(rom.leak(), None).unwrap()
+    }
+
+    #[test]
+    fn a_saved_clock_loads() {
+        let mut old = core();
+        old.set_time(1_000.0);
+        let saved = old.save_mut(RTC_SLOT).unwrap().to_vec();
+
+        // As a host does it: a pointer from one call, the size from another.
+        let mut new = core();
+        let at = new.save_mut(RTC_SLOT).unwrap().as_mut_ptr();
+        let slot = new.save_mut(RTC_SLOT).unwrap();
+        assert_eq!(slot.as_mut_ptr(), at, "the slot moved");
+        slot.copy_from_slice(&saved);
+        // An hour, a minute and a second later.
+        new.set_time(1_000.0 + 3_661.0);
+        new.run_frame().unwrap();
+        assert_eq!(new.save_mut(RTC_SLOT).unwrap()[..5], [1, 1, 1, 0, 0]);
     }
 }
