@@ -14,6 +14,9 @@ use std::collections::VecDeque;
 pub const CYCLES_PER_SAMPLE: u64 = 768;
 pub const SAMPLE_RATE: u32 = 44_100;
 const RAM: usize = 512 * 1024;
+/// Keeps the part of an address that picks a 16-byte ADPCM block. Voices'
+/// address registers count 8 bytes, but the hardware ignores the last bit.
+const BLOCK: u32 = !0xF;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum Phase {
@@ -357,7 +360,7 @@ impl Spu {
                 if vo.flags & 1 != 0 {
                     self.endx |= 1 << v;
                     if vo.flags & 2 != 0 {
-                        vo.addr = vo.repeat;
+                        vo.addr = vo.repeat & BLOCK;
                     } else {
                         vo.phase = Phase::Release;
                         vo.level = 0;
@@ -527,7 +530,7 @@ impl Spu {
         for v in 0..24 {
             if bits & (1 << v) != 0 {
                 let vo = &mut self.voices[v];
-                vo.addr = vo.start;
+                vo.addr = vo.start & BLOCK;
                 vo.repeat_written = false;
                 vo.phase = Phase::Attack;
                 vo.level = 0;
@@ -738,6 +741,28 @@ mod tests {
         assert_eq!(out.len(), 200);
         assert!(out[150] > 0.1, "{}", out[150]);
         assert_eq!(s.read(0x1F80_1D9C) & 1, 1);
+    }
+
+    #[test]
+    fn a_voice_starts_and_loops_on_a_whole_block() {
+        let start = |start: u16, repeat: u16| {
+            let mut s = Spu::new();
+            // The last block of sound RAM ends a loop.
+            s.ram[RAM - 16..].copy_from_slice(&[0x77; 16]);
+            s.ram[RAM - 15] = 3;
+            s.write(0x1F80_1C04, 0x1000);
+            s.write(0x1F80_1C06, start);
+            s.write(0x1F80_1D88, 1);
+            s.write(0x1F80_1C0E, repeat);
+            let first = s.voices[0].buf;
+            s.run(CYCLES_PER_SAMPLE * 100, &mut VecDeque::new());
+            assert_eq!(s.endx & 1, 1);
+            assert_eq!(s.regs[7], repeat);
+            (first, s.voices[0].addr, s.voices[0].buf)
+        };
+        let even = start(0xFFFE, 0xFFFE);
+        assert_eq!(even.1, RAM as u32 - 16);
+        assert_eq!(start(0xFFFF, 0xFFFF), even);
     }
 
     #[test]
