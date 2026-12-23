@@ -73,15 +73,9 @@ impl N64 {
         }
     }
 
-    fn words(&self, pc: u32) -> u64 {
-        let w =
-            |a: u32| u32::from_be_bytes([0, 1, 2, 3].map(|i| self.machine.peek(a.wrapping_add(i))));
-        (w(pc) as u64) << 32 | w(pc.wrapping_add(4)) as u64
-    }
-
     /// The instruction at `pc`, and the two words it was lifted from.
     fn lifted(&mut self, pc: u32) -> (Rc<Inst>, u64) {
-        let key = self.words(pc);
+        let key = self.machine.words(pc);
         if let Some((k, inst)) = self.cache.get(&pc)
             && *k == key
         {
@@ -93,10 +87,25 @@ impl N64 {
         (inst, key)
     }
 
+    /// The code at `vaddr` (`pc`, or its delay slot) isn't mapped: go to the
+    /// game's handler.
+    fn fetch_miss(&mut self, vaddr: u32) -> Result<(), CpuError> {
+        self.machine.clock += 1;
+        self.pc = self.machine.cop0.fetch_miss(vaddr, self.pc);
+        Ok(())
+    }
+
     /// Run one instruction (a branch with its delay slot).
     pub fn step(&mut self) -> Result<(), CpuError> {
         let pc = self.pc;
+        if self.machine.phys(pc).is_none() {
+            return self.fetch_miss(pc);
+        }
         let (inst, words) = self.lifted(pc);
+        let slot = pc.wrapping_add(4);
+        if inst.len == 8 && slot & 0xFFF == 0 && self.machine.phys(slot).is_none() {
+            return self.fetch_miss(slot);
+        }
         if !self.machine.cop0.fpu_usable() {
             // The FPU is unusable: an instruction using it (or its delay
             // slot) raises the exception before it runs, so it isn't noted
@@ -128,7 +137,7 @@ impl N64 {
         self.machine.clock += inst.cycles as u64;
         let out = execute(&inst, &mut self.regs, &mut self.machine, &mut self.scratch);
         if out.event == Event::Illegal {
-            let word = (self.words(pc) >> 32) as u32;
+            let word = (self.machine.words(pc) >> 32) as u32;
             return Err(CpuError::Illegal { pc, word });
         }
         self.pc = out.next_pc;

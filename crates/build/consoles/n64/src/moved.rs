@@ -21,6 +21,7 @@ use hoist_discovery::play::RamImage;
 use hoist_discovery::{CodeMap, Loc, Platform};
 use hoist_ir::Inst;
 use hoist_isa_vr4300::{self as isa, Moved};
+use hoist_n64::code::mapped;
 use hoist_n64::cpu::is_idle_loop;
 use hoist_n64::moved::{KEY_WORDS, key};
 use std::collections::{BTreeMap, HashMap};
@@ -79,7 +80,8 @@ fn code_at(image: &RamImage, addr: u32) -> Option<&[u8]> {
 
 /// Which code stays where it is: for copy `k` and an address in it,
 /// whether booting (the first `boot` copies) left the same code there,
-/// and every copy of the page has it.
+/// and every copy of the page has it. Code the TLB maps always does: it
+/// moves in RDRAM, not from its address.
 pub fn fixed(images: &[RamImage], boot: usize) -> impl Fn(usize, u32) -> bool + '_ {
     let mut by_page: HashMap<u32, Vec<usize>> = HashMap::new();
     for (k, image) in images.iter().enumerate() {
@@ -89,11 +91,12 @@ pub fn fixed(images: &[RamImage], boot: usize) -> impl Fn(usize, u32) -> bool + 
         let image = &images[k];
         let code = code_at(image, addr);
         let copies = &by_page[&image.base];
-        copies.iter().any(|&j| j < boot)
-            && copies.iter().all(|&j| {
-                let other = code_at(&images[j], addr);
-                other.is_none() || other == code
-            })
+        mapped(addr)
+            || copies.iter().any(|&j| j < boot)
+                && copies.iter().all(|&j| {
+                    let other = code_at(&images[j], addr);
+                    other.is_none() || other == code
+                })
     }
 }
 
@@ -294,6 +297,29 @@ mod tests {
         // Where it was compiled, each word stays as it is.
         for (a, f) in &m {
             assert_eq!(f.word(words[a], 0), words[a]);
+        }
+    }
+
+    #[test]
+    fn code_the_tlb_maps_stays_at_its_address() {
+        let image = |base: u32, first: u8| RamImage {
+            base,
+            bytes: (0..0x1004)
+                .map(|i| if i < 4 { first } else { 0x24 })
+                .collect(),
+            ran: vec![base],
+        };
+        // Copies play kept, none from booting, with other code in each.
+        for (base, stays) in [(0x7F00_2000, true), (0x8020_0000, false)] {
+            let images = [image(base, 1), image(base, 2)];
+            assert_eq!(fixed(&images, 0)(0, base), stays);
+            // A delay slot on the next page, which could be any page.
+            let p = PagePlatform::new(&images[0], 1);
+            let next = Loc {
+                space: 1,
+                addr: base + 0x1000,
+            };
+            assert_eq!(p.word(next).is_none(), stays);
         }
     }
 }

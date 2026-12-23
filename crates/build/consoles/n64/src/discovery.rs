@@ -15,7 +15,7 @@ use hoist_discovery::play::RamImage;
 use hoist_discovery::{CodeMap, Discovery, Loc, Origin, Platform, RAM_SPACE, State};
 use hoist_ir::Inst;
 use hoist_isa_vr4300::{self as isa, Vr4300};
-use hoist_n64::code::{IMEM_BASE, PAGE};
+use hoist_n64::code::{IMEM_BASE, PAGE, mapped};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Regs(Consts);
@@ -70,7 +70,13 @@ impl<'a> PagePlatform<'a> {
         let off = if self.rsp {
             addr as usize & 0xFFF
         } else {
-            addr.wrapping_sub(self.image.base) as usize
+            // The next page's first word isn't known to follow a page the
+            // TLB maps.
+            let off = addr.wrapping_sub(self.image.base);
+            if off >= PAGE && mapped(self.image.base) {
+                return None;
+            }
+            off as usize
         };
         self.image.bytes.get(off).copied()
     }

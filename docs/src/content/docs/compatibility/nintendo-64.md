@@ -38,14 +38,16 @@ works in both register modes, with conversions in every rounding mode and
 the compares. Coprocessor 0 has the timer and its interrupt, the TLB, and
 exceptions, among them coprocessor unusable: libultra waits for a thread's
 first FPU instruction to raise it before it saves that thread's FPU
-registers when switching threads. Every test in PeterLemon's CPU, FPU and COP0 suites shows what
+registers when switching threads. Code at an address the TLB doesn't map
+raises a TLB miss, which GoldenEye answers by loading the page of code
+from the cart. Every test in PeterLemon's CPU, FPU and COP0 suites shows what
 a console does.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| TLB miss, address error and overflow exceptions | Compiled code can't fault on a load or store yet. Games that page code through the TLB (GoldenEye) don't start |
+| TLB misses on loads and stores, address error and overflow exceptions | Compiled code can't fault on a load or store yet. An unmapped load reads 0, and an unmapped store does nothing |
 | Exceptions in a delay slot | Not done yet. A SYSCALL, BREAK or trap there stops the game |
 | The FPU's exceptions and rounding modes in arithmetic | Arithmetic rounds to nearest. Results that are NaN are the VR4300's quiet NaN |
 | Caches and memory timing | Every instruction costs a cycle, plus multiply, divide and FPU latencies |
@@ -166,6 +168,12 @@ and the interpreter alike. Anything the build missed runs on the
 interpreter: slower, never wrong. Compiled Ocarina of Time matches the
 interpreter frame for frame.
 
+Code the TLB maps is compiled the same way, as pages at the addresses the
+CPU runs them at. The module looks up where in RDRAM a page is when it
+runs, so a game can load it anywhere (GoldenEye keeps most of its code on
+the cart and loads pages of it as they are needed). A branch whose delay
+slot is on the next page runs on the interpreter.
+
 Code that isn't where booting left it, such as overlays loaded into
 memory used for other things too, is compiled to run wherever it is
 loaded. Games that load code wherever there is room relocate it there, as
@@ -196,7 +204,7 @@ Not compiled, so run on the interpreter:
 - Code no boot or kept page saw, at any address.
 - Code a jump reaches from another page through a register, until play
   shows it.
-- Code run through TLB-mapped addresses, or from the cart.
+- Code run from the cart.
 
 The RDP, drawing in software, is now about half of a frame's time.
 

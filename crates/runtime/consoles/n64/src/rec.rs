@@ -18,7 +18,7 @@
 //!
 //! [`CodeWatch`]: crate::code::CodeWatch
 
-use crate::code::PAGE_BITS;
+use crate::code::{PAGE_BITS, mapped};
 use crate::cpu::{CpuError, N64, is_idle_loop};
 use crate::machine::{Machine, RDRAM_SIZE};
 use crate::moved::{Found, MovedCode};
@@ -38,7 +38,7 @@ pub type RunFn = fn(&mut Ctx, &mut [u64; SLOTS], u32) -> u32;
 /// One page's code as a build compiled it: the page's address (as the CPU
 /// runs it, or [`crate::code::IMEM_BASE`]), and every word of its
 /// instructions, by index in the page (1024 is the next RDRAM page's first
-/// word, a delay slot; IMEM's wraps to 0).
+/// word, a delay slot; IMEM's wraps to 0, and a page the TLB maps has none).
 pub struct Variant {
     pub page: u32,
     pub words: &'static [(u16, u32)],
@@ -88,8 +88,9 @@ pub struct Ctx<'a> {
     variants: &'static [Variant],
     /// Each variant's words.
     words: &'a [Words],
-    /// The page generation each variant was last found good at (0: never).
-    checked: &'a mut [u32],
+    /// The physical page each variant was last found good in, and the
+    /// page's generation then (0: never).
+    checked: &'a mut [(u32, u32)],
 }
 
 /// The RDRAM offset of `addr` when it is unmapped RDRAM (KSEG0 or KSEG1).
@@ -202,16 +203,19 @@ impl Ctx<'_> {
     /// code at `pc` and is what RDRAM holds now.
     #[inline(never)]
     pub fn variant(&mut self, pc: u32, ids: &[u16]) -> Option<u16> {
-        let phys = direct(pc)? as u32;
-        let page = (phys >> PAGE_BITS) as usize;
-        let generation = self.m.code.generation[page];
+        let phys = match direct(pc) {
+            Some(p) => p as u32,
+            None => self.m.phys(pc)?,
+        };
+        let page = phys >> PAGE_BITS;
+        let good = (page, *self.m.code.generation.get(page as usize)?);
         let index = ((pc >> 2) & ((1 << (PAGE_BITS - 2)) - 1)) as u16;
         let variants = self.variants;
         let words = self.words;
         let has = |id: u16| has_word(&words[id as usize], index);
         if let Some(&id) = ids
             .iter()
-            .find(|&&id| self.checked[id as usize] == generation && has(id))
+            .find(|&&id| self.checked[id as usize] == good && has(id))
         {
             return Some(id);
         }
@@ -227,7 +231,13 @@ impl Ctx<'_> {
                 .iter()
                 .all(|&(i, w)| word(base + i as u32 * 4) == w)
         })?;
-        self.checked[found as usize] = generation;
+        if mapped(pc) {
+            // Where it is wasn't known when the program started.
+            for &(i, _) in variants[found as usize].words {
+                self.m.code.watch(base + i as u32 * 4);
+            }
+        }
+        self.checked[found as usize] = good;
         Some(found)
     }
 }
@@ -238,7 +248,7 @@ pub struct Compiled {
     pub pc: u32,
     program: Program,
     words: Vec<Words>,
-    checked: Vec<u32>,
+    checked: Vec<(u32, u32)>,
     /// Moved code found in RDRAM.
     found: Found,
 }
@@ -262,7 +272,7 @@ impl Compiled {
             pc: n64.pc,
             program,
             words: word_sets(program.variants),
-            checked: vec![0; program.variants.len()],
+            checked: vec![(0, 0); program.variants.len()],
             found: Found::default(),
         }
     }
@@ -310,12 +320,7 @@ impl Compiled {
             // An idle loop: nothing changes until the hardware's next event.
             let words = match direct(entry).filter(|&p| p + 8 <= RDRAM_SIZE) {
                 Some(p) => u64::from_be_bytes(m.rdram[p..p + 8].try_into().expect("8 bytes")),
-                None => {
-                    let w = |a: u32| {
-                        u32::from_be_bytes([0, 1, 2, 3].map(|i| m.peek(a.wrapping_add(i))))
-                    };
-                    (w(entry) as u64) << 32 | w(entry.wrapping_add(4)) as u64
-                }
+                None => m.words(entry),
             };
             if is_idle_loop(entry, words) {
                 m.clock = m.clock.max(budget);
@@ -366,5 +371,65 @@ impl Compiled {
             }
             self.pc = out;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Point the page at `virt` (even) at the RDRAM page at `phys`.
+    fn map(m: &mut Machine, virt: u32, phys: u32) {
+        use isa::cop0 as reg;
+        for (r, v) in [
+            (reg::INDEX, 0),
+            (reg::PAGE_MASK, 0),
+            (reg::ENTRY_HI, virt),
+            (reg::ENTRY_LO0, phys >> 6 | 3),
+            (reg::ENTRY_LO1, 1),
+        ] {
+            m.cop0.write(r, v as u64, 0);
+        }
+        m.cop0.tlb_command(isa::tlb::WRITE_INDEXED, 0);
+    }
+
+    /// GoldenEye loads its code a page at a time to wherever there is room.
+    #[test]
+    fn compiled_code_runs_where_the_tlb_maps_it() {
+        const CODE: u32 = 0x2408_0001;
+        const PC: u32 = 0x7F00_2004;
+        static VARIANTS: [Variant; 1] = [Variant {
+            page: 0x7F00_2000,
+            words: &[(1, CODE)],
+        }];
+        let mut rom = vec![0; 0x1000];
+        rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        rom[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        let mut m = Machine::new(rom.leak()).unwrap();
+        let words = word_sets(&VARIANTS);
+        let mut cx = Ctx {
+            m: &mut m,
+            budget: 0,
+            variants: &VARIANTS,
+            words: &words,
+            checked: &mut [(0, 0)],
+        };
+        cx.store32(0x8001_0004, CODE);
+        assert_eq!(cx.variant(PC, &[0]), None, "not mapped");
+        map(cx.m, 0x7F00_2000, 0x1_0000);
+        assert_eq!(cx.variant(PC, &[0]), Some(0));
+        // Other code at the same address, in a page written as often.
+        map(cx.m, 0x7F00_2000, 0x2_0000);
+        assert_eq!(cx.variant(PC, &[0]), None);
+        cx.store32(0x8002_0004, CODE);
+        assert_eq!(cx.variant(PC, &[0]), Some(0));
+        // A store to it goes back to the dispatcher, and it is checked again.
+        cx.budget = 1;
+        cx.store32(0x8002_0004, 0);
+        assert_eq!(cx.budget, 0);
+        assert_eq!(cx.variant(PC, &[0]), None);
+        // Mapped, but not to RDRAM.
+        map(cx.m, 0x7F00_2000, 0x1000_0000);
+        assert_eq!(cx.variant(PC, &[0]), None);
     }
 }

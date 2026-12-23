@@ -11,6 +11,13 @@ pub const PAGE_BITS: u32 = 12;
 pub const PAGE: u32 = 1 << PAGE_BITS;
 pub const PAGES: usize = RDRAM_SIZE >> PAGE_BITS;
 
+/// Whether the TLB maps the CPU's `addr`, rather than it always being the
+/// same RDRAM (KSEG0 and KSEG1). A page of such code can be anywhere in
+/// RDRAM, and the next one anywhere else, but it always runs at `addr`.
+pub fn mapped(addr: u32) -> bool {
+    addr >> 30 != 2
+}
+
 /// Which RDRAM words hold compiled code, and how often each page of them
 /// has been written: compiled code for a page is good while the page's
 /// count is the one it was checked at.

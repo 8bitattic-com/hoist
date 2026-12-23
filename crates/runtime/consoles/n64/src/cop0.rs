@@ -199,6 +199,26 @@ impl Cop0 {
         vector
     }
 
+    /// The exception for code at `vaddr` the TLB doesn't map, giving the
+    /// vector: the refill's when no entry matches, for the game to write
+    /// one. In a delay slot, `pc` is the branch's.
+    pub fn fetch_miss(&mut self, vaddr: u32, pc: u32) -> u32 {
+        let refill = self.entry(vaddr).is_none() && self.status() & status::EXL == 0;
+        let v = vaddr as i32 as u64;
+        let mut set = |n: u32, bits: u64, v: u64| {
+            let r = &mut self.r[n as usize];
+            *r = *r & !bits | v & bits;
+        };
+        set(reg::BAD_VADDR, u64::MAX, v);
+        set(reg::ENTRY_HI, 0xC000_00FF_FFFF_E000, v);
+        set(reg::CONTEXT, 0x7F_FFF0, v >> 9);
+        // The page, and the region (bits 62 and 63) above it.
+        set(reg::XCONTEXT, 0x7FFF_FFF0, v >> 9);
+        set(reg::XCONTEXT, 3 << 31, v >> 31);
+        let vector = self.exception(exc::TLB_LOAD, pc, vaddr != pc);
+        vector - if refill { 0x180 } else { 0 }
+    }
+
     /// Whether the FPU may be used.
     pub fn fpu_usable(&self) -> bool {
         self.status() & status::CU1 != 0
@@ -285,26 +305,23 @@ impl Cop0 {
         }
     }
 
+    /// The TLB entry for `vaddr`, which may still not map it.
+    fn entry(&self, vaddr: u32) -> Option<&Entry> {
+        let asid = self.r[reg::ENTRY_HI as usize] & 0xFF;
+        let v = vaddr as i32 as u64;
+        self.tlb.iter().find(|e| {
+            let page = !(e.page_mask as u64 | 0x1FFF) & 0xFF_FFFF_E000;
+            e.entry_hi & page == v & page && (e.global() || e.entry_hi & 0xFF == asid)
+        })
+    }
+
     /// The physical address the TLB maps `vaddr` to, if it does.
     pub fn translate(&self, vaddr: u32) -> Option<u32> {
-        let asid = self.r[reg::ENTRY_HI as usize] & 0xFF;
-        let v = vaddr as i32 as i64 as u64;
-        for e in &self.tlb {
-            let mask = e.page_mask as u64 | 0x1FFF;
-            if (e.entry_hi & !mask & 0xFF_FFFF_E000) != (v & !mask & 0xFF_FFFF_E000)
-                || !(e.global() || e.entry_hi & 0xFF == asid)
-            {
-                continue;
-            }
-            let page = (mask + 1) >> 1;
-            let lo = e.lo[(v & page != 0) as usize];
-            if lo & 2 == 0 {
-                return None;
-            }
-            let pfn = ((lo >> 6) & 0xF_FFFF) as u64;
-            return Some(((pfn << 12) + (v & (page - 1))) as u32);
-        }
-        None
+        let e = self.entry(vaddr)?;
+        let page = (e.page_mask | 0x1FFF).div_ceil(2);
+        let lo = e.lo[(vaddr & page != 0) as usize];
+        let frame = ((lo >> 6) & 0xF_FFFF) << 12;
+        (lo & 2 != 0).then(|| frame.wrapping_add(vaddr & (page - 1)))
     }
 }
 
@@ -352,5 +369,35 @@ mod tests {
         c.write(reg::ENTRY_HI, 0x0040_1000, 0);
         c.tlb_command(hoist_isa_vr4300::tlb::PROBE, 0);
         assert_eq!(c.read(reg::INDEX, 0), 3);
+    }
+
+    /// GoldenEye loads the page of code it jumped to in its handler.
+    #[test]
+    fn code_the_tlb_does_not_map_raises_an_exception() {
+        let mut c = Cop0::new();
+        c.write(reg::STATUS, 0x3400_0001, 0);
+        c.write(reg::ENTRY_HI, 0x12, 0);
+        c.write(reg::CONTEXT, 0x8000_0000, 0);
+        // No entry: a refill.
+        assert_eq!(c.fetch_miss(0x7F0D_0A3C, 0x7F0D_0A3C), 0x8000_0000);
+        assert_eq!(c.read(reg::BAD_VADDR, 0), 0x7F0D_0A3C);
+        assert_eq!(c.read(reg::EPC, 0), 0x7F0D_0A3C);
+        assert_eq!(c.read(reg::ENTRY_HI, 0), 0x7F0D_0012);
+        assert_eq!(
+            c.read(reg::CONTEXT, 0),
+            0x8000_0000 | (0x7F0D_0A3C >> 13) << 4
+        );
+        assert_eq!(c.read(reg::XCONTEXT, 0), (0x7F0D_0A3C >> 13) << 4);
+        assert_eq!((c.read(reg::CAUSE, 0) >> 2) & 31, exc::TLB_LOAD as u64);
+        // Another in the handler: the common vector, and EPC stays.
+        assert_eq!(c.fetch_miss(0x7F00_0000, 0x7F00_0000), 0x8000_0180);
+        assert_eq!(c.eret(), 0x7F0D_0A3C);
+        // An entry that isn't valid, reached in a delay slot.
+        c.write(reg::ENTRY_HI, 0x7F0D_0012, 0);
+        c.tlb_command(hoist_isa_vr4300::tlb::WRITE_INDEXED, 0);
+        assert_eq!(c.fetch_miss(0x7F0D_1000, 0x7F0D_0FFC), 0x8000_0180);
+        assert_eq!(c.read(reg::BAD_VADDR, 0), 0x7F0D_1000);
+        assert_eq!(c.read(reg::EPC, 0), 0x7F0D_0FFC);
+        assert_ne!(c.read(reg::CAUSE, 0) & cause::BD, 0);
     }
 }

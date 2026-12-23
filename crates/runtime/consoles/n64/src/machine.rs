@@ -241,6 +241,18 @@ impl Machine {
         }
     }
 
+    /// The two words of code at `pc`, as [`Machine::peek`] reads them.
+    pub fn words(&self, pc: u32) -> u64 {
+        // In one page, the TLB is only looked up once.
+        if pc & 0xFFF <= 0xFF8
+            && let Some(p) = self.phys(pc)
+            && let Some(b) = self.rdram.get(p as usize..p as usize + 8)
+        {
+            return u64::from_be_bytes(b.try_into().expect("8 bytes"));
+        }
+        (0..8).fold(0, |v, i| v << 8 | self.peek(pc.wrapping_add(i)) as u64)
+    }
+
     /// The next clock any device needs a look at.
     pub fn due(&self) -> u64 {
         let mut t = self.vi.field_due(CPU_HZ).min(self.vi_intr_due);
