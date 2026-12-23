@@ -76,7 +76,9 @@ compare, the blender, and the compressed depth buffer.
 
 Triangles are drawn in the RDP's own fixed point. The edge walker steps
 each edge a quarter line at a time, and each pixel's coverage of its
-eight samples decides whether it is drawn. Attributes step by addition
+eight samples decides whether it is drawn. Alpha can scale the coverage,
+which is how games cut the clear parts out of a texture, and the coverage
+can stand in for the alpha. Attributes step by addition
 as the RDP's do. Perspective divides through the RDP's reciprocal table,
 and the level of detail is worked out as the RDP works it out. A partly
 covered pixel takes its shade and depth at a sample it covers, so they

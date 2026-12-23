@@ -25,6 +25,8 @@ struct Fragment {
     /// Depth, 18 bits, and its slope.
     z: u32,
     dz: u32,
+    /// How many of the pixel's eight samples the primitive covers.
+    cvg: i32,
 }
 
 /// A colour combiner input: a constant for the primitive, or what the pixel brings.
@@ -183,6 +185,12 @@ struct Setup {
     alpha_compare: bool,
     /// With alpha compare, a pixel with no alpha is dropped.
     alpha_zero: bool,
+    /// With anti-aliasing, a pixel left with no coverage is dropped.
+    antialias: bool,
+    /// The pixel's alpha scales its coverage: how cutout textures are drawn.
+    cvg_x_alpha: bool,
+    /// The pixel's coverage is its alpha.
+    alpha_cvg: bool,
     z_prim: bool,
     z_compare: bool,
     z_update: bool,
@@ -215,6 +223,24 @@ impl Setup {
     fn sample(&self, st: &State, tile: usize, s: i32, t: i32) -> [u8; 4] {
         self.samplers[tile].sample(&st.tmem, &st.palette, s, t)
     }
+}
+
+/// A pixel's alpha once its coverage (0 to 8 samples) and alpha have been
+/// put together as the modes ask, or `None` if that leaves it no coverage.
+#[inline(always)]
+fn cover(su: &Setup, alpha: i32, cvg: i32) -> Option<i32> {
+    // Full alpha counts as 256, so that it leaves the coverage as it is.
+    let full = if alpha == 255 { 256 } else { alpha };
+    let scaled = if su.cvg_x_alpha {
+        (full * cvg + 4) >> 3
+    } else {
+        cvg << 5
+    };
+    // Without anti-aliasing one sample has already decided the pixel.
+    if su.antialias && scaled >> 5 == 0 {
+        return None;
+    }
+    Some(if su.alpha_cvg { scaled.min(255) } else { alpha })
 }
 
 /// The decompressed value of each depth exponent, and its mantissa's shift.
@@ -365,6 +391,7 @@ impl State {
                 } else {
                     let frag = Fragment {
                         z: (self.prim_z as u32) << 3,
+                        cvg: 8,
                         lod_frac: if su.lod { 0 } else { 255 },
                         ..Fragment::default()
                     };
@@ -435,6 +462,7 @@ impl State {
                     let frag = Fragment {
                         st: Some((s, t)),
                         z: (self.prim_z as u32) << 3,
+                        cvg: 8,
                         tile0: tile as usize,
                         tile1: tile as usize + 1,
                         // Without mipmapping the fraction reads as all ones.
@@ -652,6 +680,9 @@ impl State {
             pass,
             alpha_compare: m & 1 != 0,
             alpha_zero: m >> 1 & 1 == 0,
+            antialias: m >> 3 & 1 != 0,
+            cvg_x_alpha: m >> 12 & 1 != 0,
+            alpha_cvg: m >> 13 & 1 != 0,
             z_prim: m >> 2 & 1 != 0,
             z_compare: m >> 4 & 1 != 0,
             z_update: m >> 5 & 1 != 0,
@@ -765,7 +796,7 @@ impl State {
         // One cycle uses the combiner's second cycle; two run both, the
         // first's result being the second's combined input. The combined
         // input reads as nothing before then.
-        let combined = if two {
+        let mut combined = if two {
             if read(row::COMBINED) || read(row::COMBINED_A) {
                 r[row::COMBINED] = [0; 4];
                 r[row::COMBINED_A] = [0; 4];
@@ -781,6 +812,12 @@ impl State {
         } else {
             su.combine(1)
         };
+        if su.cvg_x_alpha || su.alpha_cvg {
+            let Some(alpha) = cover(su, combined[3], frag.cvg) else {
+                return;
+            };
+            combined[3] = alpha;
+        }
         // Alpha compare: against the blend colour's alpha.
         if su.alpha_compare && (combined[3] < su.blend[3] || combined[3] == 0 && su.alpha_zero) {
             return;
@@ -1014,6 +1051,7 @@ impl State {
                         let mut frag = Fragment {
                             z,
                             dz,
+                            cvg: c.count_ones() as i32,
                             tile0: tile,
                             tile1: tile_next,
                             ..Fragment::default()
@@ -1110,6 +1148,62 @@ mod tests {
             assert!(back <= z && z - back < 64, "{z:#x} -> {back:#x}");
         }
         assert!(z_compress(0x3_FFFF) > z_compress(0x2_0000));
+    }
+
+    /// Whether a one-cycle rectangle of the primitive colour, with `alpha`,
+    /// draws its pixel in `modes`.
+    fn draws(modes: u64, alpha: u8) -> bool {
+        let mut st = State {
+            modes,
+            // The combiner's second cycle: nothing times nothing, plus the
+            // primitive colour.
+            combine: 31 << 32 | 7 << 18 | 3 << 6 | 3,
+            prim: [255, 255, 255, alpha],
+            blend: [0, 0, 0, 128],
+            scissor: [0, 0, 4, 4],
+            color: crate::rdp::Image {
+                size: 2,
+                width: 1,
+                ..Default::default()
+            },
+            ..State::default()
+        };
+        let mut rdram = [0; 8];
+        st.fill_rectangle([0, 0, 4, 4], &mut rdram);
+        rdram[0] != 0
+    }
+
+    #[test]
+    fn cutouts_drop_pixels_left_without_coverage() {
+        const COMPARE: u64 = 1;
+        const AA: u64 = 1 << 3;
+        const CVG_X_ALPHA: u64 = 1 << 12;
+        const ALPHA_CVG: u64 = 1 << 13;
+        assert!(draws(AA, 0));
+        assert!(!draws(AA | CVG_X_ALPHA, 0));
+        // An eighth of the coverage is the least that is drawn.
+        assert!(!draws(AA | CVG_X_ALPHA, 31));
+        assert!(draws(AA | CVG_X_ALPHA, 32));
+        assert!(draws(AA | CVG_X_ALPHA, 255));
+        // Without anti-aliasing the coverage left doesn't matter.
+        assert!(draws(CVG_X_ALPHA, 0));
+        // Alpha compare takes the coverage for the alpha.
+        assert!(!draws(AA | COMPARE, 64));
+        assert!(draws(AA | COMPARE | ALPHA_CVG, 64));
+        assert!(!draws(AA | COMPARE | ALPHA_CVG | CVG_X_ALPHA, 64));
+    }
+
+    #[test]
+    fn partial_coverage_scales_with_alpha() {
+        let mut st = State {
+            modes: 1 << 3 | 1 << 12 | 1 << 13,
+            ..State::default()
+        };
+        let su = st.setup();
+        assert_eq!(cover(&su, 255, 8), Some(255));
+        assert_eq!(cover(&su, 255, 4), Some(128));
+        assert_eq!(cover(&su, 128, 2), Some(32));
+        assert_eq!(cover(&su, 128, 1), None);
     }
 
     #[test]
