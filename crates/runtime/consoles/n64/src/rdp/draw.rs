@@ -8,8 +8,8 @@ use super::tex::Sampler;
 
 /// The cycle types of the other modes.
 const TWO_CYCLE: u32 = 1;
-const COPY: u32 = 2;
-const FILL: u32 = 3;
+pub(super) const COPY: u32 = 2;
+pub(super) const FILL: u32 = 3;
 
 /// What a pixel brings to the pipeline.
 #[derive(Clone, Copy, Default)]
@@ -286,14 +286,6 @@ impl State {
         (self.modes >> 52 & 3) as u32
     }
 
-    fn pixel_bytes(&self) -> u32 {
-        match self.color.size {
-            3 => 4,
-            2 => 2,
-            _ => 1,
-        }
-    }
-
     /// The scissor as whole pixels: left, top, right and bottom (exclusive).
     fn clip(&self) -> [i32; 4] {
         let [xh, yh, xl, yl] = self.scissor.map(|v| v as i32);
@@ -317,7 +309,7 @@ impl State {
     }
 
     fn get_color(&self, rdram: &[u8], x: i32, y: i32) -> [i32; 4] {
-        let n = self.pixel_bytes();
+        let n = self.color.pixel_bytes();
         let a = (self.color.addr + (y as u32 * self.color.width + x as u32) * n) as usize;
         let at = a & 0x7F_FFFF;
         if n == 2
@@ -347,7 +339,7 @@ impl State {
 
     fn put_color(&self, rdram: &mut [u8], x: i32, y: i32, c: [i32; 4]) {
         let c = c.map(|v| v.clamp(0, 255) as u32);
-        match self.pixel_bytes() {
+        match self.color.pixel_bytes() {
             4 => self.put_raw(rdram, x, y, &[c[0] as u8, c[1] as u8, c[2] as u8, 0xFF]),
             2 => {
                 let v = (c[0] >> 3) << 11 | (c[1] >> 3) << 6 | (c[2] >> 3) << 1 | 1;
@@ -403,7 +395,7 @@ impl State {
 
     fn fill_pixel(&self, rdram: &mut [u8], x: i32, y: i32) {
         let f = self.fill;
-        match self.pixel_bytes() {
+        match self.color.pixel_bytes() {
             4 => self.put_raw(rdram, x, y, &f.to_be_bytes()),
             2 => {
                 let v = if x & 1 == 0 { f >> 16 } else { f } as u16;
@@ -493,7 +485,7 @@ impl State {
         if self.modes & 1 != 0 && texel[3] == 0 {
             return;
         }
-        if self.pixel_bytes() == 2 && tl.size == 2 && self.modes >> 47 & 1 == 0 {
+        if self.color.pixel_bytes() == 2 && tl.size == 2 && self.modes >> 47 & 1 == 0 {
             // A 16-bit texel is written as it is.
             let st = |v: i32, shift: u32, lo: u32| {
                 let v = match shift {

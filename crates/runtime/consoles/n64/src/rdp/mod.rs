@@ -37,6 +37,17 @@ pub struct Image {
     pub addr: u32,
 }
 
+impl Image {
+    /// Bytes a pixel takes when drawn to.
+    fn pixel_bytes(&self) -> u32 {
+        match self.size {
+            3 => 4,
+            2 => 2,
+            _ => 1,
+        }
+    }
+}
+
 /// What the commands have set up for drawing.
 pub struct State {
     pub tmem: Box<Tmem>,
@@ -121,43 +132,155 @@ pub struct Dp {
     lanes: Vec<State>,
 }
 
-/// What the pending commands write, so a texture load from it waits for
-/// them: the images as they set them, and the bytes they may draw to.
+/// What the pending commands read and write, so that a command whose order
+/// against them matters waits for them. Jobs run the commands side by
+/// side, each on its own lines ([`State::owns`]), so between two commands
+/// only bytes that are on the same line of the same image keep their order.
 #[derive(Default)]
 struct Track {
+    /// The state that says where commands draw, as they set it.
     color: Image,
     z: u32,
     texture: Image,
-    /// Lines down to the scissor's bottom.
-    lines: u32,
-    drawn: Vec<(u32, u32)>,
+    modes: u64,
+    /// The scissor's right and bottom, in quarter pixels.
+    right: u32,
+    bottom: u32,
+    /// What may be drawn to, an entry for each way its lines are laid out,
+    /// and what is loaded from.
+    drawn: Vec<Lines>,
+    loaded: Vec<Bytes>,
+    /// The pending draws can't be split into lines: one job runs them.
+    alone: bool,
 }
 
-/// Bytes in `pixels` pixels of `size` (0 to 3: 4 to 32 bits).
-fn bytes(pixels: u32, size: u32) -> u32 {
-    (pixels << size) >> 1
+/// A run of bytes in RDRAM: its start and end.
+type Bytes = (u32, u32);
+
+fn overlap(a: Bytes, b: Bytes) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
+/// `len` bytes of RDRAM at `addr`, which wraps at its 8 MiB.
+fn ram(addr: u32, len: u32) -> Bytes {
+    let at = addr & 0x7F_FFFF;
+    if at + len > 0x80_0000 {
+        return (0, 0x80_0000);
+    }
+    (at, at + len)
+}
+
+/// Lines of an image that commands may draw to.
+#[derive(Clone, Copy, PartialEq)]
+struct Lines {
+    /// Where line 0 is, and how far apart lines are.
+    addr: u32,
+    stride: u32,
+    bytes: Bytes,
+}
+
+impl Lines {
+    /// Whether the same memory is on other lines of `o`, so that different
+    /// jobs may draw it.
+    fn clashes(&self, o: &Lines) -> bool {
+        (self.addr, self.stride) != (o.addr, o.stride) && overlap(self.bytes, o.bytes)
+    }
+}
+
+/// What one command may draw to: the colour image, and the depth image if
+/// its modes use it.
+struct Target {
+    color: Lines,
+    z: Option<Lines>,
+    /// Its own lines share memory.
+    alone: bool,
 }
 
 impl Track {
-    /// The pending commands may draw to the colour and depth images, down
-    /// to the scissor's bottom.
-    fn draws(&mut self) {
-        let c = self.color;
-        let stride = bytes(c.width, c.size);
-        for (at, stride) in [(c.addr, stride), (self.z, c.width * 2)] {
-            let range = (at, at + stride * self.lines);
-            if !self.drawn.contains(&range) {
-                self.drawn.push(range);
+    /// What draw command `id` may draw to, within the scissor.
+    fn target(&self, id: u32) -> Target {
+        let cycle = (self.modes >> 52 & 3) as u32;
+        // Triangles in copy and fill modes draw the pixel at the scissor.
+        let right = if id < 0x10 && cycle >= draw::COPY {
+            (self.right >> 2) + 1
+        } else {
+            self.right.div_ceil(4)
+        };
+        let lines = |addr: u32, pixel: u32| {
+            let stride = self.color.width * pixel;
+            Lines {
+                addr,
+                stride,
+                bytes: ram(addr, (self.bottom >> 2) * stride + right * pixel),
+            }
+        };
+        let color = lines(self.color.addr, self.color.pixel_bytes());
+        // The depth test and update, which filling doesn't do.
+        let fills = cycle == draw::FILL && !matches!(id, 0x24 | 0x25);
+        let z = (!fills && self.modes & 0x30 != 0).then(|| lines(self.z & !1, 2));
+        // Past the image's width a line runs into the next.
+        let alone = right > self.color.width || z.is_some_and(|z| z.clashes(&color));
+        Target { color, z, alone }
+    }
+
+    /// Whether the pending commands must be drawn before one drawing to `t`.
+    fn clashes(&self, t: &Target) -> bool {
+        if !self.drawn.is_empty() && self.alone != t.alone {
+            return true;
+        }
+        [Some(t.color), t.z].iter().flatten().any(|l| {
+            // What is drawn to already was checked when it was first.
+            let known =
+                |d: &Lines| (d.addr, d.stride) == (l.addr, l.stride) && l.bytes.1 <= d.bytes.1;
+            !self.drawn.iter().any(known)
+                && (self.drawn.iter().any(|d| d.clashes(l))
+                    || self.loaded.iter().any(|&b| overlap(b, l.bytes)))
+        })
+    }
+
+    /// A command drawing to `t` is queued.
+    fn draws(&mut self, t: &Target) {
+        self.alone = t.alone;
+        for l in [Some(t.color), t.z].into_iter().flatten() {
+            match self
+                .drawn
+                .iter_mut()
+                .find(|d| (d.addr, d.stride) == (l.addr, l.stride))
+            {
+                Some(d) => d.bytes.1 = d.bytes.1.max(l.bytes.1),
+                None => self.drawn.push(l),
             }
         }
     }
 
-    /// Whether a load of rows up to `row` (and `bytes` into it) of the
-    /// texture image reads what the pending commands may draw.
-    fn reads_drawn(&self, row: u32, extra: u32) -> bool {
+    /// The bytes of the texture image a load command reads, if any.
+    fn load(&self, id: u32, c: u64) -> Option<Bytes> {
+        let f = |shift: u32| (c >> shift) as u32 & 0xFFF;
+        let (sl, tl, sh, th) = (f(44), f(32), f(12), f(0));
         let t = self.texture;
-        let (start, end) = (t.addr, t.addr + bytes(t.width, t.size) * (row + 1) + extra);
-        self.drawn.iter().any(|&(a, b)| start < b && a < end)
+        // Bytes to `n` texels, or to the end of the last of them.
+        let to = |n: u32| (n << t.size) >> 1;
+        let past = |n: u32| (n << t.size).div_ceil(2);
+        let (start, end) = match id {
+            // A palette, always of 16-bit entries.
+            0x30 => ((sl >> 2) * 2, ((sh >> 2) + 1) * 2),
+            // One run, in whole 64-bit words.
+            0x33 => {
+                let start = to(tl * t.width + sl);
+                let len = past((sh + 1).saturating_sub(sl)).next_multiple_of(8);
+                (start, start + len)
+            }
+            // Rows of a tile.
+            _ => {
+                let [sl, tl, sh, th] = [sl, tl, sh, th].map(|v| v >> 2);
+                if th < tl {
+                    return None;
+                }
+                let len = past((sh + 1).saturating_sub(sl));
+                (to(tl * t.width + sl), to(th * t.width + sl) + len)
+            }
+        };
+        (start < end).then(|| ram(t.addr + start, end - start))
     }
 }
 
@@ -231,8 +354,8 @@ impl Dp {
     }
 
     /// Take the commands from the current address to the end. They are
-    /// drawn at a full sync, when the frame is shown, or before a texture
-    /// load from what they draw ([`Dp::flush`]).
+    /// drawn at a full sync, when the frame is shown, or before a command
+    /// whose order against them matters ([`Dp::flush`]).
     fn run(&mut self, rdram: &mut [u8], dmem: &[u8]) -> bool {
         let mut sync = false;
         let mut words = [0u64; 22];
@@ -258,21 +381,29 @@ impl Dp {
         sync
     }
 
-    /// Queue a command, drawing what is queued first if it loads a
-    /// texture from what that draws.
+    /// Queue a command, drawing what is queued first if side by side they
+    /// could touch the same memory out of order ([`Track`]).
     fn take(&mut self, id: u32, w: &[u64], rdram: &mut [u8]) {
         let c = w[0];
         let f = |shift: u32, bits: u32| ((c >> shift) & ((1 << bits) - 1)) as u32;
-        let t = &mut self.track;
-        let hazard = match id {
+        match id {
             0x08..=0x0F | 0x24 | 0x25 | 0x36 => {
-                t.draws();
-                false
+                let target = self.track.target(id);
+                if self.track.clashes(&target) {
+                    self.flush(rdram);
+                }
+                self.track.draws(&target);
             }
-            0x2D => {
-                t.lines = (f(0, 12) >> 2) + 1;
-                false
+            0x30 | 0x33 | 0x34 => {
+                if let Some(read) = self.track.load(id, c) {
+                    if self.track.drawn.iter().any(|d| overlap(d.bytes, read)) {
+                        self.flush(rdram);
+                    }
+                    self.track.loaded.push(read);
+                }
             }
+            0x2D => (self.track.right, self.track.bottom) = (f(12, 12), f(0, 12)),
+            0x2F => self.track.modes = c,
             0x3D | 0x3F => {
                 let image = Image {
                     format: f(53, 3),
@@ -281,24 +412,13 @@ impl Dp {
                     addr: f(0, 26),
                 };
                 if id == 0x3D {
-                    t.texture = image;
+                    self.track.texture = image;
                 } else {
-                    t.color = image;
+                    self.track.color = image;
                 }
-                false
             }
-            0x3E => {
-                t.z = f(0, 26);
-                false
-            }
-            // Loads: rows to the bottom of the tile, and texels along it.
-            0x30 => t.reads_drawn(f(0, 12) >> 2, bytes(f(12, 12) >> 2, 3) + 8),
-            0x33 => t.reads_drawn(f(32, 12), bytes(f(12, 12) + 1, 3) + 8),
-            0x34 => t.reads_drawn(f(0, 12) >> 2, bytes(f(12, 12) >> 2, 3) + 8),
-            _ => false,
-        };
-        if hazard {
-            self.flush(rdram);
+            0x3E => self.track.z = f(0, 26),
+            _ => {}
         }
         self.pending.extend_from_slice(w);
     }
@@ -310,7 +430,11 @@ impl Dp {
         if self.pending.is_empty() {
             return;
         }
-        let jobs = hoist_core::jobs::threads().min(MAX_JOBS);
+        let jobs = if self.track.alone {
+            1
+        } else {
+            hoist_core::jobs::threads().min(MAX_JOBS)
+        };
         let pending = std::mem::take(&mut self.pending);
         if jobs == 1 {
             self.state.band = (0, 1);
@@ -332,6 +456,7 @@ impl Dp {
             });
         }
         self.track.drawn.clear();
+        self.track.loaded.clear();
         let mut pending = pending;
         pending.clear();
         self.pending = pending;
@@ -350,10 +475,10 @@ unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
 impl Shared {
-    /// RDRAM, for one job. Jobs draw disjoint lines of the colour and
-    /// depth images, and load textures only from memory no queued command
-    /// draws to (`Dp::take` draws first otherwise); other reads are of
-    /// memory the job itself writes.
+    /// RDRAM, for one job. Jobs draw disjoint lines, of images that don't
+    /// overlap on other lines, and load textures only from memory no queued
+    /// command draws to (`Dp::take` draws first otherwise); other reads are
+    /// of memory the job itself writes.
     #[allow(clippy::mut_from_ref)]
     fn slice(&self) -> &mut [u8] {
         // SAFETY: as above, no byte is written by one job and touched by another.
@@ -488,5 +613,153 @@ impl State {
             // Syncs, keys, and no-ops.
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RAM: usize = 0x80_0000;
+    const SYNC: u64 = 0x29 << 56;
+
+    fn image(id: u64, size: u64, width: u64, addr: u64) -> u64 {
+        id << 56 | size << 51 | (width - 1) << 32 | addr
+    }
+
+    /// Bounds in whole pixels, as rectangles and tiles have them.
+    fn bounds(x0: u64, y0: u64, x1: u64, y1: u64) -> u64 {
+        (x1 * 4) << 44 | (y1 * 4) << 32 | (x0 * 4) << 12 | (y0 * 4)
+    }
+
+    fn scissor(w: u64, h: u64) -> u64 {
+        0x2D << 56 | (w * 4) << 12 | (h * 4)
+    }
+
+    fn modes(cycle: u32, low: u64) -> u64 {
+        0x2F << 56 | (cycle as u64) << 52 | low
+    }
+
+    /// Run `commands` over `rdram`: on the pool's threads, or drawn one by
+    /// one on this one.
+    fn draw(commands: &[Vec<u64>], serial: bool, rdram: &mut [u8]) {
+        let mut dp = Dp::default();
+        for w in commands {
+            let id = (w[0] >> 56) as u32 & 0x3F;
+            if serial {
+                dp.state.execute(id, w, rdram);
+            } else {
+                dp.take(id, w, rdram);
+            }
+        }
+        dp.flush(rdram);
+    }
+
+    /// Small images, textures and depth buffers in a few KiB, so that they
+    /// often overlap: whatever they are, threads must not change the picture.
+    #[test]
+    fn threads_draw_what_one_does() {
+        hoist_core::jobs::set_threads(8);
+        const AT: u64 = 0x1_0000;
+        const WINDOW: std::ops::Range<usize> = 0xF000..0x1_8000;
+        let mut seed = 1u64;
+        let mut rng = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) % n
+        };
+        let mut one = vec![0u8; RAM];
+        let mut many = vec![0u8; RAM];
+        for round in 0..2000 {
+            let mut list = vec![
+                vec![scissor(16, 16)],
+                vec![image(0x3F, 2, 16, AT)],
+                vec![image(0x3D, 2, 16, AT)],
+            ];
+            for _ in 0..60 {
+                let addr = AT + rng(48) * 32;
+                let width = [16, 16, 16, 24, 32][rng(5) as usize];
+                let size = [2, 2, 2, 1, 3][rng(5) as usize];
+                let (x, y) = (rng(12), rng(12));
+                let area = bounds(x, y, x + rng(20), y + rng(20));
+                let command = match rng(12) {
+                    0 => vec![image(0x3F, size, width, addr)],
+                    1 => vec![image(0x3D, size, width, addr)],
+                    2 => vec![0x3E << 56 | addr],
+                    3 => vec![scissor(8 + rng(12), 8 + rng(12))],
+                    // Depth, coverage and blending with memory, or none.
+                    4 => vec![
+                        modes(rng(4) as u32, rng(4) << 4 | rng(2) << 6 | rng(2) << 14) | 0x50 << 16,
+                    ],
+                    5 => vec![0x37 << 56 | rng(1 << 32)],
+                    6 => vec![0x2E << 56 | rng(1 << 15) << 16],
+                    7 => {
+                        list.push(vec![0x35 << 56 | size << 51 | 4 << 41]);
+                        vec![0x34 << 56 | rng(8) << 46 | rng(8) << 34 | 15 << 14 | rng(16) << 2]
+                    }
+                    8 => vec![0x33 << 56 | rng(4) << 32 | rng(256) << 12],
+                    9 => vec![0x24 << 56 | area, 4 << 26 | 1 << 10],
+                    10 => {
+                        // Straight down on the left, sloping in on the right.
+                        let (top, end) = (y * 4, (y + 4 + rng(12)) * 4);
+                        vec![
+                            0x08 << 56 | 1 << 55 | end << 32 | end << 16 | top,
+                            (x + 16) << 48,
+                            x << 48,
+                            (x + 16) << 48 | (rng(1 << 16) | 0xFFFF_0000),
+                        ]
+                    }
+                    _ => vec![0x36 << 56 | area],
+                };
+                list.push(command);
+            }
+            list.push(vec![SYNC]);
+            for (i, b) in one[WINDOW].iter_mut().enumerate() {
+                *b = (i as u64 * 7 + round) as u8;
+            }
+            many[WINDOW].copy_from_slice(&one[WINDOW]);
+            draw(&list, true, &mut one);
+            draw(&list, false, &mut many);
+            let wrong = WINDOW.filter(|&i| one[i] != many[i]).count();
+            assert_eq!(wrong, 0, "round {round}: {list:x?}");
+        }
+        assert!(one == many, "drawn outside the window");
+    }
+
+    /// Whether queuing `commands` draws some before the rest.
+    fn waits(commands: &[u64]) -> bool {
+        let mut dp = Dp::default();
+        let mut rdram = vec![0; RAM];
+        let mut before = 0;
+        for &c in commands {
+            dp.take((c >> 56) as u32 & 0x3F, &[c], &mut rdram);
+            if dp.pending.len() < before {
+                return true;
+            }
+            before = dp.pending.len();
+        }
+        false
+    }
+
+    #[test]
+    fn draws_wait_only_for_what_they_touch() {
+        let fill = 0x36 << 56 | bounds(0, 0, 319, 199);
+        let start = [scissor(320, 200), modes(draw::FILL, 0)];
+        let list = |rest: &[u64]| waits(&[&start[..], rest].concat());
+        let screen = |addr: u64| image(0x3F, 2, 320, addr);
+        // Another buffer, then the first again.
+        let (a, b) = (0x10_0000, 0x20_0000);
+        assert!(!list(&[screen(a), fill, screen(b), fill, screen(a), fill]));
+        // The same memory, three lines down.
+        assert!(list(&[screen(a), fill, screen(a + 640 * 3), fill]));
+        // A texture next to what is drawn, and one in it, loaded before.
+        let load = 0x33 << 56 | 1023 << 12;
+        let texture = |addr: u64| image(0x3D, 2, 1, addr);
+        assert!(!list(&[texture(a - 2048), load, screen(a), fill]));
+        assert!(list(&[texture(a - 2040), load, screen(a), fill]));
+        // And after.
+        assert!(!list(&[screen(a), fill, texture(a - 2048), load]));
+        assert!(list(&[screen(a), fill, texture(a), load]));
     }
 }

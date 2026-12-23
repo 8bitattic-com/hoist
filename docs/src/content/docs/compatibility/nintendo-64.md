@@ -95,10 +95,12 @@ test comes first, so a hidden pixel's texels and colour aren't worked
 out.
 
 The RDP draws on all the module's threads. Commands are queued, and
-drawn at a full sync, when a field is shown, or before a texture load
-from memory the queue draws to. Each thread then runs the whole queue on
-its own copy of the RDP's state and draws every nth line, so the
-picture is the same on any number of threads. Ocarina of Time's file
+drawn at a full sync, when a field is shown, or before a command that
+would touch the queue's memory out of order: a texture load from what it
+draws to, or a draw over a texture it loads or over its lines at another
+offset. Each thread then runs the whole queue on its own copy of the
+RDP's state and draws every nth line, so the picture is the same on any
+number of threads. Ocarina of Time's file
 select, the heaviest screen measured, runs at about 54 frames a second
 on one thread and 123 on four.
 
