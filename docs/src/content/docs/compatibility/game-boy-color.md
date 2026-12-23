@@ -144,6 +144,8 @@ Not compiled, so run on the interpreter:
   be complete.
 - Calls into a bank the build can't work out: one set from a computed value
   or an unrecognised routine, or above MBC1 bank 0x1F or MBC5 bank 0xFF.
+- An instruction that starts in bank 0 and ends in the switchable bank,
+  unless the cartridge has no mapper: its bytes change with the bank.
 - Code in RAM no module has kept a page of.
 - Code that rewrites itself: a module keeps at most 16 copies of a page,
   and the build compiles at most 8 versions of a routine at one place.

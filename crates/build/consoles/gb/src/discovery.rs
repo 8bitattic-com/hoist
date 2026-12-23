@@ -11,6 +11,10 @@
 //! - Code in bank 0 tracks the mapped bank through writes to the MBC bank
 //!   register and through calls to small "bank setter" routines (such as
 //!   Pokémon's `BankswitchCommon`), and assumes other calls leave it unchanged.
+//! - Without a mapper, bank 1 is always mapped.
+//! - Code that runs on from bank 0 past 0x3FFF is in the mapped bank from
+//!   there. An instruction across that boundary has bytes that change with
+//!   the bank, so it is left to the interpreter, unless there is no mapper.
 
 use hoist_discovery::RAM_SPACE;
 use hoist_discovery::eval::{self, Consts};
@@ -54,9 +58,11 @@ fn rom_byte(rom: &[u8], space: u16, addr: u32) -> Option<u8> {
 }
 
 /// Decode the instruction at `loc` in the ROM (bytes past it read as 0xFF).
+/// One that starts in bank 0 and ends past it is read with bank 1 mapped:
+/// discovery finds those only where it always is.
 pub fn lift_rom(rom: &[u8], loc: Loc) -> Inst {
     Sm83.lift(loc.addr, &mut |a| {
-        rom_byte(rom, loc.space, a & 0xFFFF).unwrap_or(0xFF)
+        rom_byte(rom, loc.space.max(1), a & 0xFFFF).unwrap_or(0xFF)
     })
 }
 
@@ -77,22 +83,42 @@ impl<'a> GbPlatform<'a> {
         }
     }
 
-    fn rom_byte(&self, space: u16, addr: u32) -> Option<u8> {
-        rom_byte(self.rom, space, addr)
+    /// The bank at 0x4000..=0x7FFF, on a cartridge that can't change it.
+    fn fixed_bank(&self) -> Option<u16> {
+        (self.mapper == Mapper::RomOnly).then_some(1)
     }
 
-    /// Location of a CPU address in 0x0000..=0x7FFF for a given mapped bank.
-    pub fn loc(&self, addr: u16, bank: u16) -> Loc {
-        if addr < 0x4000 {
-            Loc {
-                space: 0,
-                addr: addr as u32,
-            }
+    /// The bank at 0x4000..=0x7FFF for code in bank `space`, if that alone tells.
+    fn high_bank(&self, space: u16) -> Option<u16> {
+        if space != 0 {
+            Some(space)
         } else {
-            Loc {
-                space: bank,
-                addr: addr as u32,
-            }
+            self.fixed_bank()
+        }
+    }
+
+    /// The byte at CPU address `addr` as code in bank `space` sees it, if
+    /// that alone tells.
+    fn rom_byte(&self, space: u16, addr: u32) -> Option<u8> {
+        let bank = if addr < 0x4000 {
+            0
+        } else {
+            self.high_bank(space)?
+        };
+        rom_byte(self.rom, bank, addr)
+    }
+
+    /// Location of a CPU address in 0x0000..=0x7FFF for code in bank `space`.
+    /// Where that doesn't tell which bank is mapped, the location is in bank
+    /// 0 past its end, where [`Platform::lift`] finds no code.
+    pub fn loc(&self, addr: u16, space: u16) -> Loc {
+        Loc {
+            space: if addr < 0x4000 {
+                0
+            } else {
+                self.high_bank(space).unwrap_or(0)
+            },
+            addr: addr as u32,
         }
     }
 
@@ -128,10 +154,7 @@ impl<'a> GbPlatform<'a> {
                 }
                 match inst.exit {
                     Exit::Next => {
-                        at = Loc {
-                            space: at.space,
-                            addr: inst.next_addr(),
-                        }
+                        at = self.loc(inst.next_addr() as u16, at.space);
                     }
                     Exit::Jump {
                         kind: JumpKind::Return,
@@ -164,17 +187,32 @@ impl Platform for GbPlatform<'_> {
     }
 
     fn lift(&self, loc: Loc) -> Option<Inst> {
-        if loc.space == RAM_SPACE || loc.addr >= 0x8000 {
+        // Bank 0 runs at 0x0000..=0x3FFF and the others at 0x4000..=0x7FFF.
+        if loc.space == RAM_SPACE || (loc.space == 0) != (loc.addr < 0x4000) {
             return None;
         }
         self.rom_byte(loc.space, loc.addr)?;
-        Some(lift_rom(self.rom, loc))
+        let inst = lift_rom(self.rom, loc);
+        // All of it must be there, not run on into a bank that may change or
+        // into video RAM.
+        self.rom_byte(loc.space, inst.next_addr() - 1)?;
+        Some(inst)
+    }
+
+    fn fall(&self, loc: Loc, addr: u32, state: &GbState) -> Option<Loc> {
+        self.locate(loc, addr, state)
+    }
+
+    fn straight_on(&self, loc: Loc, inst: &Inst) -> Option<Loc> {
+        let next = self.loc(inst.next_addr() as u16, loc.space);
+        // Bank 0 has code all the way up to a bank that can't be told.
+        (next.space != 0 || self.lift(next).is_some()).then_some(next)
     }
 
     fn seed_state(&self, loc: Loc) -> GbState {
         GbState {
             consts: Consts::unknown(REGISTERS),
-            bank: (loc.space != 0).then_some(loc.space),
+            bank: self.high_bank(loc.space),
         }
     }
 
@@ -366,10 +404,7 @@ fn jump_table_entries(
                 }
                 indexes |= matches!(byte(loc, loc.addr), Some(0x09 | 0x19 | 0x29));
                 let Some(inst) = p.lift(loc) else { break };
-                let next = Loc {
-                    space: loc.space,
-                    addr: inst.next_addr(),
-                };
+                let next = p.loc(inst.next_addr() as u16, loc.space);
                 let target = match byte(loc, loc.addr) {
                     Some(0xC3 | 0xCD) => word(loc, loc.addr + 1).map(|t| p.loc(t, loc.space)),
                     Some(op) if op & 0xC7 == 0xC7 => Some(Loc {
@@ -418,10 +453,7 @@ fn jump_table_entries(
             if !matches!(inst.exit, Exit::Next | Exit::Branch { .. }) {
                 return false;
             }
-            loc = Loc {
-                space: loc.space,
-                addr: inst.next_addr(),
-            };
+            loc = p.loc(inst.next_addr() as u16, loc.space);
         }
         false
     };
@@ -629,10 +661,7 @@ fn plausible(p: &GbPlatform, mut loc: Loc) -> bool {
             | Exit::Stop => {}
             Exit::Jump { .. } => return true,
         }
-        loc = Loc {
-            space: loc.space,
-            addr: inst.next_addr(),
-        };
+        loc = p.loc(inst.next_addr() as u16, loc.space);
     }
     true
 }
@@ -687,6 +716,73 @@ mod tests {
             addr: 0x4000
         }));
         assert!(map.unresolved.is_empty(), "{:?}", map.unresolved);
+    }
+
+    /// A 64 KiB ROM that maps bank 3 and jumps to `code`, which ends bank 0;
+    /// each other bank starts with its number, then `ret`.
+    fn across_the_end(cart: u8, code: &[u8]) -> (Vec<u8>, Header) {
+        let mut rom = vec![0u8; 0x10000];
+        rom[0x147] = cart;
+        rom[0x148] = 0x01; // 64 KiB
+        let at = 0x4000 - code.len();
+        rom[at..0x4000].copy_from_slice(code);
+        let start = [
+            0x3E, 0x03, // ld a,3
+            0xEA, 0x00, 0x20, // ld [$2000],a
+            0xC3, at as u8, 0x3F, // jp code
+        ];
+        rom[0x100..0x108].copy_from_slice(&start);
+        for bank in 1..4 {
+            rom[bank * 0x4000] = bank as u8;
+            rom[bank * 0x4000 + 1..bank * 0x4000 + 4].fill(0xC9); // ret
+        }
+        let header = Header::parse(&rom).unwrap();
+        (rom, header)
+    }
+
+    /// The banks code was found in at `addr`.
+    fn banks_at(map: &CodeMap, addr: u32) -> Vec<u16> {
+        let at = |&space: &u16| map.contains(Loc { space, addr });
+        (0..4).filter(at).collect()
+    }
+
+    #[test]
+    fn code_runs_on_into_the_mapped_bank() {
+        for (cart, bank) in [(0x19, 3), (0x00, 1)] {
+            let (rom, header) = across_the_end(cart, &[0x00, 0x00]);
+            let map = discover(&rom, &header, &[], &[]);
+            assert_eq!(banks_at(&map, 0x3FFF), [0]);
+            assert_eq!(banks_at(&map, 0x4000), [bank]);
+        }
+    }
+
+    #[test]
+    fn an_instruction_across_banks_is_compiled_only_if_they_stay() {
+        // `ld a,n`, with n in the other bank.
+        let (rom, header) = across_the_end(0x19, &[0x00, 0x3E]);
+        let label = Loc {
+            space: 0,
+            addr: 0x3FFE,
+        };
+        let map = discover(&rom, &header, &[label], &[]);
+        assert_eq!(banks_at(&map, 0x3FFE), [0]);
+        assert_eq!(banks_at(&map, 0x3FFF), []);
+        assert_eq!(banks_at(&map, 0x4001), []);
+        // Code up to it isn't taken for data.
+        assert!(map.rejected_seeds.is_empty());
+
+        let (rom, header) = across_the_end(0x00, &[0x00, 0x3E]);
+        let map = discover(&rom, &header, &[], &[]);
+        assert_eq!(banks_at(&map, 0x3FFF), [0]);
+        assert_eq!(banks_at(&map, 0x4001), [1]);
+        let inst = lift_rom(
+            &rom,
+            Loc {
+                space: 0,
+                addr: 0x3FFF,
+            },
+        );
+        assert_eq!(inst.asm, "ld a,$01");
     }
 
     #[test]

@@ -171,18 +171,23 @@ impl Cpu {
                 addr: self.pc as u32,
             });
         }
+        // The bytes of an instruction that may run past its bank can change
+        // with the bank after it.
+        let in_bank = (self.pc ^ self.pc.wrapping_add(2)) & 0xC000 == 0;
         let uncached;
         let inst = match key {
-            Some(key) => {
+            Some(key) if in_bank => {
                 if !self.cache.contains_key(&key) {
                     let inst = self.lift_at(bus);
                     self.cache.insert(key, inst);
                 }
                 &self.cache[&key]
             }
-            None => {
+            _ => {
                 uncached = self.lift_at(bus);
-                if let Some(log) = &mut self.pages {
+                if key.is_none()
+                    && let Some(log) = &mut self.pages
+                {
                     log.note(self.pc as u32, self.pc as u32, uncached.len, |a| {
                         bus.peek(a as u16)
                     });
@@ -224,5 +229,33 @@ impl Cpu {
             bus.stop();
         }
         Ok(outcome.cycles)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::GameBoy;
+    use hoist_isa_sm83 as sm83;
+
+    #[test]
+    fn an_instruction_across_banks_is_read_from_the_mapped_one() {
+        let mut rom = vec![0u8; 0x10000];
+        rom[0x147] = 0x19; // MBC5
+        rom[0x148] = 0x01; // 64 KiB
+        rom[0x3FFF] = 0x06; // ld b,n, with n in the other bank
+        for bank in 1..4 {
+            rom[bank * 0x4000] = bank as u8;
+            rom[bank * 0x4000 + 1] = 0xC9; // ret
+        }
+        let mut code = Vec::new();
+        for bank in [1, 2] {
+            code.extend([0x3E, bank, 0xEA, 0x00, 0x20]); // ld a,bank ; ld [$2000],a
+            code.extend([0xCD, 0xFF, 0x3F]); // call $3FFF
+        }
+        code.extend([0x18, 0xFE]); // jr -2
+        rom[0x100..0x100 + code.len()].copy_from_slice(&code);
+        let mut gb = GameBoy::new(&rom).unwrap();
+        gb.run_frame().unwrap();
+        assert_eq!(gb.cpu.regs.get(sm83::B), 2);
     }
 }
