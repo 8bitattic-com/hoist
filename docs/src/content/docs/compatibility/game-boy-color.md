@@ -148,7 +148,8 @@ Not compiled, so run on the interpreter:
   unless the cartridge has no mapper: its bytes change with the bank.
 - Code in RAM no module has kept a page of.
 - Code that rewrites itself: a module keeps at most 16 copies of a page,
-  and the build compiles at most 8 versions of a routine at one place.
+  and where more than 8 versions of a routine were at one place, the build
+  compiles only the instructions they agree on.
 - Code at `0x0000–0x3FFF` while MBC1's mode 1 maps another bank there, as
   multi-game carts do for every game but the first.
 

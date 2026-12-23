@@ -9,7 +9,8 @@
 
 use crate::{CodeMap, Loc, Platform, RAM_SPACE};
 use hoist_ir::{Exit, Inst};
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashSet};
 
 /// RAM as it was while code ran from it: its bytes from `base`, and the
 /// addresses (as the CPU ran them) of the instructions run while it held them,
@@ -63,69 +64,179 @@ impl RamRoutine {
     /// instructions that ran in the same space at most `max_inst` bytes apart
     /// (the longest an instruction can be), cut after the last of them, as
     /// what follows may be data. An image's `ran` holds the space above each
-    /// 24-bit address. `lift` decodes a routine. A routine several copies of
-    /// a page hold alike is listed once. Where more than
-    /// [`RamRoutine::VERSIONS`] routines start at one place (in one space),
-    /// the code there rewrites itself: none of them is listed, so it runs on
-    /// the interpreter rather than through a long list of checks.
+    /// 24-bit address. `lift` decodes a routine.
+    ///
+    /// A copy of a page shows only the code that ran while it was kept, so
+    /// copies of the same code differ in how much of it they show: a routine
+    /// is left out when a longer one has all of it, and its own copy holds
+    /// that one too. Where more than [`RamRoutine::VERSIONS`] routines still
+    /// start at one place (in one space), the code there rewrites itself:
+    /// only the instructions they agree on are listed, so the ones that
+    /// change run on the interpreter rather than through a long list of checks.
     pub fn found(
         images: &[RamImage],
         max_inst: u32,
         lift: impl Fn(&RamRoutine) -> Vec<Inst>,
     ) -> Vec<RamRoutine> {
-        let mut found: Vec<RamRoutine> = Vec::new();
+        let mut found: Vec<Seen> = Vec::new();
         for image in images {
             // By space, then address.
             let mut ran = image.ran.clone();
             ran.sort_unstable();
             ran.dedup();
-            let space = |r: u32| (r >> 24) as u16;
-            let mut i = 0;
-            while i < ran.len() {
-                let here = space(ran[i]);
-                let start = ran[i] & 0xFF_FFFF;
-                let mut last = start;
-                while i < ran.len()
-                    && space(ran[i]) == here
-                    && ran[i] & 0xFF_FFFF <= last + max_inst
-                {
-                    last = ran[i] & 0xFF_FFFF;
-                    i += 1;
-                }
-                let from = start.wrapping_sub(image.base) as usize;
-                let to = (last.wrapping_sub(image.base) + max_inst) as usize;
-                let Some(bytes) = image.bytes.get(from..to.min(image.bytes.len())) else {
+            let apart = |a: &u32, b: &u32| a >> 24 == b >> 24 && b - a <= max_inst;
+            for run in ran.chunk_by(apart) {
+                let (start, last) = (run[0], run[run.len() - 1]);
+                let from = start as usize & 0xFF_FFFF;
+                let to = (last & 0xFF_FFFF).wrapping_add(max_inst);
+                let end = to.min(image.base + image.bytes.len() as u32);
+                let Some(routine) = image.routine((start >> 24) as u16, from as u32, end) else {
                     continue;
                 };
-                let mut routine = RamRoutine {
-                    space: here,
-                    addr: start,
-                    bytes: bytes.to_vec(),
-                };
-                let end = lift(&routine)
+                let mut insts = lift(&routine);
+                let last = last & 0xFF_FFFF;
+                let end = insts
                     .iter()
                     .find(|inst| inst.addr == last)
                     .map_or(last + 1, |inst| inst.next_addr());
-                routine.bytes.truncate((end - start) as usize);
-                if !found.contains(&routine) {
-                    found.push(routine);
-                }
+                insts.retain(|inst| inst.addr <= last);
+                found.push(Seen {
+                    routine: routine.part(from as u32, end),
+                    insts,
+                    image,
+                });
             }
         }
-        let versions = |r: &RamRoutine| {
-            found
-                .iter()
-                .filter(|o| o.space == r.space && o.addr == r.addr)
-                .count()
-        };
-        let keep: Vec<bool> = found
-            .iter()
-            .map(|r| versions(r) <= Self::VERSIONS)
-            .collect();
-        let mut keep = keep.into_iter();
-        found.retain(|_| keep.next().unwrap_or(false));
-        found
+        let mut found = longest(found, &lift);
+        for rewritten in crowded(&found) {
+            let (group, mut rest): (Vec<Seen>, Vec<Seen>) =
+                found.into_iter().partition(|s| s.place() == rewritten);
+            rest.extend(agreed(&group));
+            found = rest;
+        }
+        let mut found = longest(found, &lift);
+        for rewritten in crowded(&found) {
+            found.retain(|s| s.place() != rewritten);
+        }
+        found.sort_by_key(|s| (s.place(), Reverse(s.routine.bytes.len())));
+        found.into_iter().map(|s| s.routine).collect()
     }
+
+    /// The part of it from `start` to `end`.
+    fn part(&self, start: u32, end: u32) -> RamRoutine {
+        let at = |a: u32| ((a - self.addr) as usize).min(self.bytes.len());
+        RamRoutine {
+            space: self.space,
+            addr: start,
+            bytes: self.bytes[at(start)..at(end)].to_vec(),
+        }
+    }
+
+    fn end(&self) -> u32 {
+        self.addr + self.bytes.len() as u32
+    }
+}
+
+impl RamImage {
+    /// The code from `start` to `end`, if the image has all of it.
+    fn routine(&self, space: u16, start: u32, end: u32) -> Option<RamRoutine> {
+        let at = |a: u32| a.checked_sub(self.base).map(|o| o as usize);
+        let bytes = self.bytes.get(at(start)?..at(end)?)?;
+        Some(RamRoutine {
+            space,
+            addr: start,
+            bytes: bytes.to_vec(),
+        })
+    }
+}
+
+/// A routine as one copy of its page showed it, decoded.
+struct Seen<'a> {
+    routine: RamRoutine,
+    insts: Vec<Inst>,
+    image: &'a RamImage,
+}
+
+impl Seen<'_> {
+    fn place(&self) -> (u16, u32) {
+        (self.routine.space, self.routine.addr)
+    }
+
+    /// Its instruction at `addr`.
+    fn at(&self, addr: u32) -> Option<&Inst> {
+        let i = self.insts.binary_search_by_key(&addr, |i| i.addr).ok()?;
+        Some(&self.insts[i])
+    }
+
+    /// Whether `other`'s code has all of its, and is in its copy of the page.
+    fn within(&self, other: &Seen, lift: impl Fn(&RamRoutine) -> Vec<Inst>) -> bool {
+        let (r, o) = (&self.routine, &other.routine);
+        if r.space != o.space || o.addr > r.addr || o.end() < r.end() || other.at(r.addr).is_none()
+        {
+            return false;
+        }
+        self.image
+            .routine(o.space, o.addr, o.end())
+            .is_some_and(|here| {
+                let here = lift(&here);
+                here.len() == other.insts.len()
+                    && here.iter().zip(&other.insts).all(|(a, b)| same(a, b))
+            })
+    }
+}
+
+/// Whether `a` and `b` compile to the same code. Bytes that are read as the
+/// code runs, such as operands a routine patches, can differ.
+fn same(a: &Inst, b: &Inst) -> bool {
+    let key = |i: &Inst| (i.addr, i.len, i.cycles, i.exit.clone());
+    key(a) == key(b) && a.ops == b.ops
+}
+
+/// The routines of `seen` that aren't within another.
+fn longest<'a>(mut seen: Vec<Seen<'a>>, lift: impl Fn(&RamRoutine) -> Vec<Inst>) -> Vec<Seen<'a>> {
+    seen.sort_by_key(|s| Reverse(s.routine.bytes.len()));
+    let mut out: Vec<Seen> = Vec::new();
+    for s in seen {
+        if !out.iter().any(|o| s.within(o, &lift)) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Where more than [`RamRoutine::VERSIONS`] routines start.
+fn crowded(seen: &[Seen]) -> Vec<(u16, u32)> {
+    let mut count: BTreeMap<(u16, u32), usize> = BTreeMap::new();
+    for s in seen {
+        *count.entry(s.place()).or_default() += 1;
+    }
+    count.retain(|_, &mut n| n > RamRoutine::VERSIONS);
+    count.into_keys().collect()
+}
+
+/// The parts of the longest of `versions` where all that reach them have the
+/// same instructions.
+fn agreed<'a>(versions: &[Seen<'a>]) -> Vec<Seen<'a>> {
+    let Some(long) = versions.iter().max_by_key(|s| s.routine.bytes.len()) else {
+        return Vec::new();
+    };
+    let agree = |i: &Inst| {
+        versions
+            .iter()
+            .filter(|v| i.addr < v.routine.end())
+            .all(|v| v.at(i.addr).is_some_and(|j| same(i, j)))
+    };
+    long.insts
+        .chunk_by(|a, b| agree(a) == agree(b))
+        .filter(|run| agree(&run[0]))
+        .map(|run| Seen {
+            routine: long
+                .routine
+                .part(run[0].addr, run[run.len() - 1].next_addr()),
+            insts: run.to_vec(),
+            image: long.image,
+        })
+        .collect()
 }
 
 /// What play showed: every instruction modules ran through their
@@ -213,5 +324,101 @@ impl CodeLikeness {
         } else {
             sum / n as f64
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hoist_ir::{Op, Temp};
+
+    const BASE: u32 = 0xC000;
+
+    /// A made up CPU: opcodes from 0x80 take an operand, which 0x90 and up
+    /// read as they run.
+    fn lift(r: &RamRoutine) -> Vec<Inst> {
+        r.lift(0, |addr, fetch| {
+            let op = fetch(addr);
+            let len = 1 + (op >= 0x80) as u32;
+            let operand = if (0x80..0x90).contains(&op) {
+                fetch(addr + 1)
+            } else {
+                0
+            };
+            let value = (op as u32) << 8 | operand as u32;
+            Inst {
+                addr,
+                len,
+                cycles: 1,
+                asm: String::new(),
+                ops: vec![Op::Const {
+                    dst: Temp(0),
+                    value,
+                }],
+                exit: Exit::Next,
+                temps: 1,
+            }
+        })
+    }
+
+    /// A copy of the page holding `code`, of which what is at `ran` ran.
+    fn copy(code: &[u8], ran: impl IntoIterator<Item = u32>) -> RamImage {
+        let mut bytes = code.to_vec();
+        bytes.resize(0x103, 0);
+        RamImage {
+            base: BASE,
+            bytes,
+            ran: ran.into_iter().map(|a| BASE + a).collect(),
+        }
+    }
+
+    /// Each routine found: where it is in the page, and its bytes.
+    fn found(images: &[RamImage]) -> Vec<(u32, Vec<u8>)> {
+        RamRoutine::found(images, 3, lift)
+            .into_iter()
+            .map(|r| (r.addr - BASE, r.bytes))
+            .collect()
+    }
+
+    #[test]
+    fn copies_of_the_same_code_make_one_routine() {
+        let code: Vec<u8> = (1..=20).collect();
+        // Each session ran further into it, or started later.
+        let mut images: Vec<_> = (1..=20).map(|n| copy(&code, 0..n)).collect();
+        images.extend((1..20).map(|n| copy(&code, n..20)));
+        assert_eq!(found(&images), [(0, code)]);
+    }
+
+    #[test]
+    fn code_beside_code_that_rewrites_itself_is_kept() {
+        // An operand that counts, in the middle of what ran.
+        let image = |n: u8| copy(&[1, 2, 0x80, n, 3, 4], [0, 1, 2, 4, 5]);
+        let images: Vec<_> = (0..16).map(image).collect();
+        assert_eq!(found(&images[..8]).len(), 8);
+        assert_eq!(found(&images), [(0, vec![1, 2]), (4, vec![3, 4])]);
+        // Read as the code runs, it is all the same code.
+        let image = |n: u8| copy(&[1, 2, 0x90, n, 3, 4], [0, 1, 2, 4, 5]);
+        let images: Vec<_> = (0..16).map(image).collect();
+        assert_eq!(found(&images), [(0, vec![1, 2, 0x90, 0, 3, 4])]);
+    }
+
+    #[test]
+    fn overlays_that_start_alike_are_kept_apart() {
+        let images = [
+            copy(&[1, 2, 3, 4, 5], 0..5),
+            // Only the shared start ran, with other code after it.
+            copy(&[1, 2, 3, 9, 9], 0..3),
+        ];
+        assert_eq!(
+            found(&images),
+            [(0, vec![1, 2, 3, 4, 5]), (0, vec![1, 2, 3])]
+        );
+    }
+
+    #[test]
+    fn code_that_is_never_the_same_is_not_listed() {
+        let images: Vec<_> = (1..=9).map(|n| copy(&[n; 4], 0..4)).collect();
+        assert_eq!(found(&images[..8]).len(), 8);
+        assert_eq!(found(&images), []);
     }
 }

@@ -137,7 +137,8 @@ Not compiled, so run on the interpreter:
 - Code in RAM no module has kept a page of.
 - Code whose opcodes rewrite themselves (patched operands are read as the
   code runs, so they don't count): a module keeps at most 16 copies of a page,
-  and the build compiles at most 8 versions of a routine at one place.
+  and where more than 8 versions of a routine were at one place, the build
+  compiles only the instructions they agree on.
 - Code in switchable banks that no miss or label reached. There is no
   bank tracking: discovery follows code within its own 8 KiB window and
   into windows the board keeps fixed.

@@ -143,7 +143,8 @@ Not compiled, so run on the interpreter:
 
 - Code in RAM no module has kept a page of.
 - Code that rewrites itself: a module keeps at most 16 copies of a page,
-  and the build compiles at most 8 versions of a routine at one place.
+  and where more than 8 versions of a routine were at one place, the build
+  compiles only the instructions they agree on.
 - Code run through a ROM mirror beyond the ROM's own extent.
 - Code discovery can't reach on its own: where it can't tell the CPU mode,
   behind pointers built at run time, after `BRK`, `COP`, `WDM` or `STP`, and
