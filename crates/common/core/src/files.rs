@@ -22,10 +22,30 @@ const MAX_COPIES: usize = 8 * 32;
 /// The longest page, with the word some have after it.
 const MAX_PAGE: usize = 4096 + 4;
 
-/// Which game a file is for: its `console` and `title` fields.
-pub fn game_of(doc: &Value) -> (&str, &str) {
+/// Which game a file is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Game<'a> {
+    pub console: &'a str,
+    /// For people: games can share one.
+    pub title: &'a str,
+    /// The ROM's SHA-1, as the library has it, which says which game it is.
+    pub sha1: &'a str,
+}
+
+impl std::fmt::Display for Game<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({}, SHA-1 {})", self.title, self.console, self.sha1)
+    }
+}
+
+/// A file's `console`, `title` and `sha1` fields.
+pub fn game_of(doc: &Value) -> Game<'_> {
     let field = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or_default();
-    (field("console"), field("title"))
+    Game {
+        console: field("console"),
+        title: field("title"),
+        sha1: field("sha1"),
+    }
 }
 
 /// The `format` field of a file.
@@ -67,18 +87,14 @@ impl CodePage {
 /// A misses document: which game, every location the module ran through
 /// its interpreter, and the pages of RAM code it ran from, for consoles
 /// that keep them (`None` for the others).
-pub fn write_misses(
-    console: &str,
-    title: &str,
-    locations: &[Loc],
-    pages: Option<&[CodePage]>,
-) -> String {
+pub fn write_misses(game: Game, locations: &[Loc], pages: Option<&[CodePage]>) -> String {
     let hex = |a: &u32| format!("{a:08x}");
     let locations: Vec<String> = locations.iter().map(Loc::to_string).collect();
     let mut fields = vec![
         ("format", MISSES_FORMAT.into()),
-        ("console", console.into()),
-        ("title", title.into()),
+        ("console", game.console.into()),
+        ("title", game.title.into()),
+        ("sha1", game.sha1.into()),
         ("locations", locations.into()),
     ];
     if let Some(pages) = pages {
@@ -172,6 +188,14 @@ mod tests {
     use super::*;
     use hoist_util::json;
 
+    fn game(console: &'static str) -> Game<'static> {
+        Game {
+            console,
+            title: "T",
+            sha1: "abc",
+        }
+    }
+
     #[test]
     fn misses_round_trip() {
         let locs = [
@@ -184,8 +208,8 @@ mod tests {
                 addr: 0xff80,
             },
         ];
-        let doc = json::parse(&write_misses("gb", "T", &locs, None)).unwrap();
-        assert_eq!(game_of(&doc), ("gb", "T"));
+        let doc = json::parse(&write_misses(game("gb"), &locs, None)).unwrap();
+        assert_eq!(game_of(&doc), game("gb"));
         assert_eq!(read_misses(&doc).unwrap(), locs);
         assert_eq!(read_miss_pages(&doc).unwrap(), []);
         let pages = [CodePage {
@@ -193,7 +217,7 @@ mod tests {
             bytes: vec![1, 2, 3, 4, 5],
             ran: vec![0x8002_9000],
         }];
-        let doc = json::parse(&write_misses("ps1", "T", &locs, Some(&pages))).unwrap();
+        let doc = json::parse(&write_misses(game("ps1"), &locs, Some(&pages))).unwrap();
         assert_eq!(read_misses(&doc).unwrap(), locs);
         assert_eq!(read_miss_pages(&doc).unwrap(), pages);
         assert!(read_misses(&json::parse(r#"{"format":"x"}"#).unwrap()).is_err());
@@ -207,7 +231,7 @@ mod tests {
             ran: ran.to_vec(),
         };
         let read = |pages: &[CodePage]| {
-            let text = write_misses("snes", "T", &[], Some(pages));
+            let text = write_misses(game("snes"), &[], Some(pages));
             read_miss_pages(&json::parse(&text).unwrap())
         };
         // Code that ran in mode 1, and the last instruction on a page.

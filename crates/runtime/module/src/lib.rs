@@ -36,6 +36,7 @@ pub mod game {
 /// The game's ROM. Compiled code reads it directly, so reads at constant addresses fold.
 pub static ROM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rom.bin"));
 static TITLE: &str = include_str!(concat!(env!("OUT_DIR"), "/title.txt"));
+static SHA1: &str = include_str!(concat!(env!("OUT_DIR"), "/sha1.txt"));
 
 /// The runtime of a module built without a game.
 pub struct NoGame;
@@ -59,6 +60,11 @@ pub fn start(compiled: bool) -> Result<Box<dyn GameCore>, String> {
         .map(str::to_string);
     let program = if compiled { game::PROGRAM } else { None };
     <game::Runtime as Runtime>::create(ROM, title, program)
+}
+
+/// The SHA-1 the library knows the ROM by; empty if the build gave none.
+pub fn sha1() -> &'static str {
+    SHA1.trim()
 }
 
 /// Whether the module holds compiled code (not only the interpreter).
@@ -101,7 +107,7 @@ impl State {
     fn set_core(&mut self, core: Box<dyn GameCore>) {
         let info = core.info();
         self.channels = info.audio.channels.max(1);
-        self.info = info.to_json().to_string().into_bytes();
+        self.info = info.to_json(sha1()).to_string().into_bytes();
         self.core = Some(core);
     }
 }
@@ -324,13 +330,12 @@ pub extern "C" fn hoist_misses() -> *const u8 {
         s.misses = match s.core.as_deref() {
             Some(c) => {
                 let info = c.info();
-                hoist_core::files::write_misses(
-                    info.console,
-                    &info.title,
-                    &c.misses(),
-                    c.miss_pages(),
-                )
-                .into_bytes()
+                let game = hoist_core::files::Game {
+                    console: info.console,
+                    title: &info.title,
+                    sha1: sha1(),
+                };
+                hoist_core::files::write_misses(game, &c.misses(), c.miss_pages()).into_bytes()
             }
             None => Vec::new(),
         };

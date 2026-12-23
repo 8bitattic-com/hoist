@@ -67,8 +67,8 @@ pub struct SaveInfo {
 }
 
 impl GameInfo {
-    /// The `hoist_info` document.
-    pub fn to_json(&self) -> Value {
+    /// The `hoist_info` document, of the ROM with this SHA-1.
+    pub fn to_json(&self, sha1: &str) -> Value {
         let v = &self.video;
         let a = &self.audio;
         Value::object([
@@ -76,6 +76,7 @@ impl GameInfo {
             ("console", self.console.into()),
             ("model", self.model.into()),
             ("title", (&self.title).into()),
+            ("sha1", sha1.into()),
             (
                 "video",
                 Value::object([

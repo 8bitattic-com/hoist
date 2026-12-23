@@ -21,15 +21,15 @@ class Saves {
     this.changed = new Map();
   }
 
-  key(slot) {
-    const { info } = this;
-    return `hoist:${info.console}:${info.title}:save${slot}`;
+  key(slot, game = this.info.sha1) {
+    return `hoist:${this.info.console}:${game}:save${slot}`;
   }
 
   // The stored saves, as [slot, bytes] pairs, to load before init.
   stored() {
     return this.slots.flatMap((slot) => {
-      const stored = localStorage.getItem(this.key(slot));
+      // Saves from before modules had their ROM's SHA-1 are under the title.
+      const stored = localStorage.getItem(this.key(slot)) ?? localStorage.getItem(this.key(slot, this.info.title));
       return stored ? [[slot, base64.decode(stored)]] : [];
     });
   }

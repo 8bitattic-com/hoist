@@ -8,6 +8,7 @@
 use crate::labels::{self, Game, Label, LabelFile};
 use crate::lock;
 use crate::rom::Rom;
+use hoist_core::files;
 use hoist_discovery::Loc;
 use hoist_toolchain::Console;
 use std::io::Write as _;
@@ -37,6 +38,22 @@ impl Profile {
             sha1: game.sha1.clone(),
             size: game.size.map(|n| n as usize),
         })
+    }
+}
+
+impl Profile {
+    /// The game, as its misses files name it.
+    pub fn game(&self) -> files::Game<'_> {
+        files::Game {
+            console: &self.console,
+            title: &self.title,
+            sha1: &self.sha1,
+        }
+    }
+
+    /// Whether a misses file of `game` is this ROM's, whatever its title.
+    pub fn is_game(&self, game: &files::Game) -> bool {
+        game.console == self.console && game.sha1.eq_ignore_ascii_case(self.sha1.trim())
     }
 }
 
@@ -344,6 +361,28 @@ mod tests {
         };
         entry.save(&f).unwrap();
         entry
+    }
+
+    #[test]
+    fn misses_are_matched_by_hash() {
+        let rom = Rom::new(b"game".to_vec());
+        let meta = Profile::of("game".into(), &file(&rom, "Game")).unwrap();
+        let upper = rom.sha1().to_uppercase();
+        let other = Rom::new(b"other".to_vec());
+        for (console, title, sha1, same) in [
+            ("gb", "Game", rom.sha1(), true),
+            ("gb", "Renamed", upper.as_str(), true),
+            ("gb", "Game", other.sha1(), false),
+            ("nes", "Game", rom.sha1(), false),
+            ("gb", "Game", "", false),
+        ] {
+            let game = files::Game {
+                console,
+                title,
+                sha1,
+            };
+            assert_eq!(meta.is_game(&game), same, "{game}");
+        }
     }
 
     #[test]

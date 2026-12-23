@@ -30,7 +30,7 @@ const pageKey = (p) => `${p.addr}:${p.bytes}`;
 class Issues {
   constructor(info) {
     this.info = info;
-    this.key = `hoist-issues:${info.console}:${info.title}`;
+    this.key = `hoist-issues:${info.console}:${info.sha1}`;
     let stored = null;
     try {
       stored = JSON.parse(localStorage.getItem(this.key));
@@ -77,7 +77,7 @@ class Issues {
     const { info } = this;
     if (this.empty) return;
     const doc = {
-      format: MISSES_FORMAT, console: info.console, title: info.title,
+      format: MISSES_FORMAT, console: info.console, title: info.title, sha1: info.sha1,
       locations: [...this.misses].sort(),
     };
     if (this.pages.size) doc.pages = this.pageList();

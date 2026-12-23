@@ -1,6 +1,7 @@
 //! Embeds the game chosen by `hoist build` into the module.
 //!
-//! `HOIST_ROM` is the path of the ROM; `HOIST_TITLE` is optional. `HOIST_GEN`
+//! `HOIST_ROM` is the path of the ROM; `HOIST_TITLE` and `HOIST_SHA1` (the
+//! ROM's, as the library has it) are optional. `HOIST_GEN`
 //! is the directory `hoist build` generated: its `root.rs` names the console
 //! runtime and holds the compiled program. Without `HOIST_GEN` the module
 //! builds with no game and `hoist_init` reports an error, so
@@ -9,7 +10,7 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
-    for var in ["HOIST_ROM", "HOIST_TITLE", "HOIST_GEN"] {
+    for var in ["HOIST_ROM", "HOIST_TITLE", "HOIST_SHA1", "HOIST_GEN"] {
         println!("cargo:rerun-if-env-changed={var}");
     }
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -22,11 +23,9 @@ fn main() {
         None => Vec::new(),
     };
     fs::write(out.join("rom.bin"), rom).unwrap();
-    fs::write(
-        out.join("title.txt"),
-        var("HOIST_TITLE").unwrap_or_default(),
-    )
-    .unwrap();
+    for (file, name) in [("title.txt", "HOIST_TITLE"), ("sha1.txt", "HOIST_SHA1")] {
+        fs::write(out.join(file), var(name).unwrap_or_default()).unwrap();
+    }
     let game = match var("HOIST_GEN") {
         Some(dir) => {
             let dir = fs::canonicalize(&dir).unwrap_or_else(|e| panic!("HOIST_GEN={dir}: {e}"));

@@ -13,7 +13,8 @@
 //! `hoist_input_buttons` numbers them) for 5 frames from each frame given;
 //! without it no buttons are pressed.
 //! `HOIST_MISSES=<file.json>` writes the compiled run's misses, as the test
-//! host downloads them. A second argument
+//! host downloads them; build with `HOIST_SHA1`, the ROM's in the library,
+//! for `hoist build` to take them. A second argument
 //! skips the comparison and times only that engine. For a game on a disc,
 //! `HOIST_MEDIA=<dir>` is the folder with the disc's files (every disc's,
 //! for a game on several).
@@ -89,8 +90,11 @@ fn main() -> ExitCode {
         if let Some(path) = std::env::var_os("HOIST_MISSES") {
             let info = comp.info();
             let doc = hoist_core::files::write_misses(
-                info.console,
-                &info.title,
+                hoist_core::files::Game {
+                    console: info.console,
+                    title: &info.title,
+                    sha1: hoist_module::sha1(),
+                },
                 &misses,
                 comp.miss_pages(),
             );

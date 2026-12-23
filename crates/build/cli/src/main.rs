@@ -240,6 +240,7 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
             .arg(&cargo_dir)
             .env("HOIST_ROM", &rom_abs)
             .env("HOIST_TITLE", &entry.meta.title)
+            .env("HOIST_SHA1", rom.sha1())
             .env("HOIST_GEN", &gen_dir)
             .status()
             .map_err(|e| format!("running cargo: {e}"))?;
@@ -360,13 +361,9 @@ fn load_play(
         }
         let text = std::fs::read_to_string(&p).map_err(|e| err(&e))?;
         let doc = json::parse(&text).map_err(|e| err(&e))?;
-        let (from_console, title) = files::game_of(&doc);
-        if from_console != console.id() || title != entry.meta.title {
-            return Err(err(&format!(
-                "from {title} ({from_console}), not {} ({})",
-                entry.meta.title,
-                console.id()
-            )));
+        let from = files::game_of(&doc);
+        if !entry.meta.is_game(&from) {
+            return Err(err(&format!("from {from}, not {}", entry.meta.game())));
         }
         match files::format_of(&doc) {
             MISSES_FORMAT => {
