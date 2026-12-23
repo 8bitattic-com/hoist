@@ -1,6 +1,7 @@
 mod consoles;
 mod labels;
 mod library;
+mod lock;
 mod rom;
 mod serve;
 
@@ -189,7 +190,7 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
     let entry = match found {
         Some(e) => e,
         None => {
-            let e = library::add(&rom, console, None, file_title(rom_path))?;
+            let e = library::add(&rom, console, file_title(rom_path))?;
             eprintln!("library: added this ROM as {}", e.dir.display());
             e
         }
@@ -197,8 +198,15 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
     eprintln!("library: {} ({})", entry.meta.title, entry.meta.id);
 
     let root = repo_root();
-    let target = target_dir();
-    let gen_dir = target.join("hoist-gen").join(&entry.meta.id);
+    let target = std::path::absolute(target_dir()).map_err(|e| format!("target folder: {e}"))?;
+    let game = Path::new(console.id()).join(&entry.meta.id);
+    // Cargo builds in a folder of the game's own, so that different games
+    // build at the same time. Builds of one game take turns.
+    let cargo_dir = target.join("hoist-build").join(&game);
+    let _lock = lock::dir(&cargo_dir, || {
+        eprintln!("waiting for another build of this game to finish");
+    })?;
+    let gen_dir = target.join("hoist-gen").join(&game);
     if gen_dir.exists() {
         std::fs::remove_dir_all(&gen_dir).map_err(|e| format!("{}: {e}", gen_dir.display()))?;
     }
@@ -227,7 +235,9 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
                 "hoist-module",
                 "--features",
                 console.id(),
+                "--target-dir",
             ])
+            .arg(&cargo_dir)
             .env("HOIST_ROM", &rom_abs)
             .env("HOIST_TITLE", &entry.meta.title)
             .env("HOIST_GEN", &gen_dir)
@@ -236,7 +246,7 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
     if !status.success() {
         return Err("cargo build failed".into());
     }
-    let built = target.join("wasm32-wasip1-threads/release/hoist_module.wasm");
+    let built = cargo_dir.join("wasm32-wasip1-threads/release/hoist_module.wasm");
     std::fs::copy(&built, &out).map_err(|e| format!("copying {}: {e}", built.display()))?;
     let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
     eprintln!("wrote {out} ({size} bytes)");
@@ -384,7 +394,7 @@ fn add_cmd(args: &[String]) -> Result<ExitCode, String> {
     let rom = read_rom(&rom_paths, bios.as_deref())?;
     let existing = library::find(&rom)?;
     let console = consoles::of(&rom, existing.as_ref())?;
-    let entry = library::add(&rom, console, existing, file_title(&rom_paths[0]))?;
+    let entry = library::add(&rom, console, file_title(&rom_paths[0]))?;
     eprintln!("library: {} ({})", entry.meta.title, entry.dir.display());
     if let Some(f) = labels_file {
         let new = entry.add_code(&read_code_labels(&f, &rom, console)?, false)?;

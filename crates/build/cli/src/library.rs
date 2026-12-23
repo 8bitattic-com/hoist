@@ -6,6 +6,7 @@
 //! The ROM itself is never part of the library.
 
 use crate::labels::{self, Game, Label, LabelFile};
+use crate::lock;
 use crate::rom::Rom;
 use hoist_discovery::Loc;
 use hoist_toolchain::Console;
@@ -80,6 +81,8 @@ impl Entry {
     /// Add code locations the file does not have yet, and save it. Returns
     /// how many were new.
     pub fn add_code(&self, locs: &[Loc], learned: bool) -> Result<usize, String> {
+        // Another build may be adding to the file too.
+        let _lock = lock::dir(&self.dir, || {})?;
         let mut f = self.labels()?;
         let known: std::collections::HashSet<Loc> = f.labels.iter().map(|l| l.loc).collect();
         let new: Vec<Label> = locs
@@ -216,16 +219,28 @@ fn without_moved_article(title: &str) -> String {
     out
 }
 
-/// Add a ROM to the library, or refresh `existing`, its entry: its header
-/// notes and which ROM it is. A new entry is named from `title` (the
+/// Add a ROM to the library, or refresh its entry: its header notes and
+/// which ROM it is. A new entry is named from `title` (the
 /// caller passes the file name), or else the cartridge title; an existing
 /// entry keeps its id and title, which misses files are checked against.
-pub fn add(
+pub fn add(rom: &Rom, console: &dyn Console, title: Option<String>) -> Result<Entry, String> {
+    add_in(&library_dir(), rom, console, title)
+}
+
+/// [`add`] to the library at `library`.
+fn add_in(
+    library: &Path,
     rom: &Rom,
     console: &dyn Console,
-    existing: Option<Entry>,
     title: Option<String>,
 ) -> Result<Entry, String> {
+    // Only one at a time looks for the ROM and picks a new entry's name.
+    let _lock = lock::dir(library, || {})?;
+    let existing = find_in(library, rom)?;
+    let _entry_lock = match &existing {
+        Some(e) => Some(lock::dir(&e.dir, || {})?),
+        None => None,
+    };
     let header = console.inspect(rom.bytes()).header;
     let (dir, id, mut file) = match existing {
         Some(e) => {
@@ -249,7 +264,7 @@ pub fn add(
             }
             // Another image with the same name (another version or region)
             // gets the start of its hash added.
-            let console_dir = library_dir().join(console.id());
+            let console_dir = library.join(console.id());
             if console_dir.join(&id).join("code.labels").exists() {
                 id = format!("{id}-{}", &rom.sha1()[..8]);
             }
@@ -356,6 +371,46 @@ mod tests {
         assert_eq!(entry.add_code(&[at(0x5000)], true), Ok(1));
         assert_eq!(entry.labels().unwrap().labels.len(), 2);
         assert_eq!(std::fs::read_dir(&entry.dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(library).unwrap();
+    }
+
+    #[test]
+    fn builds_at_once_keep_each_others_labels() {
+        let library = scratch("labels-at-once");
+        let rom = Rom::new(b"game".to_vec());
+        entry(&library, "game", &rom);
+        std::thread::scope(|s| {
+            for space in 0..4 {
+                let (library, rom) = (&library, &rom);
+                s.spawn(move || {
+                    let entry = find_in(library, rom).unwrap().unwrap();
+                    for addr in 0..20 {
+                        assert_eq!(entry.add_code(&[Loc { space, addr }], true), Ok(1));
+                    }
+                });
+            }
+        });
+        let entry = find_in(&library, &rom).unwrap().unwrap();
+        assert_eq!(entry.labels().unwrap().labels.len(), 4 * 20);
+        std::fs::remove_dir_all(library).unwrap();
+    }
+
+    #[test]
+    fn a_game_added_twice_at_once_is_one_entry() {
+        let library = scratch("added-at-once");
+        let mut bytes = b"NES\x1a\x01\x01".to_vec();
+        bytes.resize(16 + 0x4000 + 0x2000, 0);
+        let rom = Rom::new(bytes);
+        let console = crate::consoles::of(&rom, None).unwrap();
+        let ids: Vec<String> = std::thread::scope(|s| {
+            let add = || {
+                let title = Some("Game (USA)".to_string());
+                add_in(&library, &rom, console, title).unwrap().meta.id
+            };
+            let threads: Vec<_> = (0..8).map(|_| s.spawn(add)).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(ids, ["game"; 8]);
         std::fs::remove_dir_all(library).unwrap();
     }
 

@@ -5,7 +5,7 @@
 //! Build natively with the game, its generated code and its console's feature:
 //!
 //! ```text
-//! HOIST_ROM=game.gbc HOIST_GEN=target/hoist-gen/<id> \
+//! HOIST_ROM=game.gbc HOIST_GEN=target/hoist-gen/<console>/<id> \
 //!     cargo run --release -p hoist-module --features gb --example diff -- [frames] [compiled|interpreter]
 //! ```
 //!
