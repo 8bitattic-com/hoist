@@ -8,10 +8,18 @@
 /recordings/
 /out/
 *.wasm
-*.gb
-*.gbc
-*.nes
-*.sfc
-*.smc
-*.bin
-*.cue
+# Dumps' extensions come in either case, and Git tells them apart on Linux.
+*.[gG][bB]
+*.[gG][bB][cC]
+*.[nN][eE][sS]
+*.[sS][fF][cC]
+*.[sS][mM][cC]
+*.[zZ]64
+*.[nN]64
+*.[vV]64
+*.[bB][iI][nN]
+*.[cC][uU][eE]
+*.[mM]3[uU]
+*.[iI][sS][oO]
+*.[iI][mM][gG]
+*.[cC][hH][dD]
