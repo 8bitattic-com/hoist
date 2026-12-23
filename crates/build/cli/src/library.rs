@@ -9,6 +9,7 @@ use crate::labels::{self, Game, Label, LabelFile};
 use crate::rom::Rom;
 use hoist_discovery::Loc;
 use hoist_toolchain::Console;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Which exact ROM a library entry describes.
@@ -52,9 +53,19 @@ impl Entry {
         read(&self.labels_path())
     }
 
+    /// Save the file, whole or not at all: labels learned from play can't
+    /// be had again.
     fn save(&self, f: &LabelFile) -> Result<(), String> {
         let path = self.labels_path();
-        std::fs::write(&path, labels::write(f)).map_err(|e| format!("{}: {e}", path.display()))
+        let err = |e: &dyn std::fmt::Display| format!("{}: not saved: {e}", path.display());
+        let text = labels::write(f);
+        let back = labels::parse(&text).map_err(|e| err(&e))?;
+        let kept = |f: &LabelFile| (f.platform.clone(), f.title.clone());
+        if kept(&back) != kept(f) || back.game != f.game || back.labels != f.labels {
+            return Err(err(&"it would not read back the same"));
+        }
+        std::fs::create_dir_all(&self.dir).map_err(|e| err(&e))?;
+        replace(&path, &text).map_err(|e| err(&e))
     }
 
     /// Code locations: `(imported, learned)`. Imported labels (a disassembly's)
@@ -84,6 +95,27 @@ impl Entry {
     }
 }
 
+/// Make `text` the contents of the file at `path`. It is written beside it
+/// and moved into place, so that stopping part way (a crash, a full disk)
+/// leaves the file as it was.
+fn replace(path: &Path, text: &str) -> std::io::Result<()> {
+    if std::fs::read(path).is_ok_and(|old| old == text.as_bytes()) {
+        return Ok(());
+    }
+    let new = path.with_extension(format!("labels.{}.new", std::process::id()));
+    let written = std::fs::File::create(&new).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        // On the disk before its name is, or a power cut could leave the
+        // name on an empty file.
+        f.sync_all()?;
+        std::fs::rename(&new, path)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    written
+}
+
 fn read(path: &Path) -> Result<LabelFile, String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     let text = std::fs::read_to_string(path).map_err(|e| err(&e))?;
@@ -96,9 +128,16 @@ fn library_dir() -> PathBuf {
 
 /// The library entry for a ROM, found by hash.
 pub fn find(rom: &Rom) -> Result<Option<Entry>, String> {
-    let Ok(consoles) = std::fs::read_dir(library_dir()) else {
+    find_in(&library_dir(), rom)
+}
+
+/// [`find`] in the library at `library`. An entry that can't be read is an
+/// error only if no other is the ROM's: it may be.
+fn find_in(library: &Path, rom: &Rom) -> Result<Option<Entry>, String> {
+    let Ok(consoles) = std::fs::read_dir(library) else {
         return Ok(None);
     };
+    let mut unread = None;
     for c in consoles.filter_map(Result::ok) {
         let Ok(games) = std::fs::read_dir(c.path()) else {
             continue;
@@ -106,15 +145,20 @@ pub fn find(rom: &Rom) -> Result<Option<Entry>, String> {
         for g in games.filter_map(Result::ok) {
             let dir = g.path();
             let path = dir.join("code.labels");
+            if !path.exists() {
+                continue;
+            }
             let id = g.file_name().to_string_lossy().into_owned();
-            let meta =
-                Profile::of(id, &read(&path)?).map_err(|e| format!("{}: {e}", path.display()))?;
-            if rom.is(&meta.sha1, meta.size) {
-                return Ok(Some(Entry { dir, meta }));
+            let meta = read(&path)
+                .and_then(|f| Profile::of(id, &f).map_err(|e| format!("{}: {e}", path.display())));
+            match meta {
+                Ok(meta) if rom.is(&meta.sha1, meta.size) => return Ok(Some(Entry { dir, meta })),
+                Ok(_) => {}
+                Err(e) => unread = Some(e),
             }
         }
     }
-    Ok(None)
+    unread.map_or(Ok(None), Err)
 }
 
 /// The game's name as a slug, used as its id and folder name: tags in
@@ -197,6 +241,8 @@ pub fn add(
             let title = title
                 .or(header_title)
                 .unwrap_or_else(|| rom.sha1().to_string());
+            // On one line, as the file has it.
+            let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
             let mut id = slug(&title);
             if id.is_empty() {
                 id = rom.sha1().to_string();
@@ -204,7 +250,7 @@ pub fn add(
             // Another image with the same name (another version or region)
             // gets the start of its hash added.
             let console_dir = library_dir().join(console.id());
-            if console_dir.join(&id).exists() {
+            if console_dir.join(&id).join("code.labels").exists() {
                 id = format!("{id}-{}", &rom.sha1()[..8]);
             }
             let file = LabelFile {
@@ -223,7 +269,6 @@ pub fn add(
         .iter()
         .map(|f| format!("{}: {}", f.label, f.value))
         .collect();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let meta = Profile::of(id, &file)?;
     let entry = Entry { dir, meta };
     entry.save(&file)?;
@@ -254,5 +299,84 @@ mod tests {
             slug("Super Mario Bros. Deluxe [!]"),
             "super-mario-bros-deluxe"
         );
+    }
+
+    /// An empty folder for one test's library.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hoist-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn file(rom: &Rom, title: &str) -> LabelFile {
+        LabelFile {
+            platform: Some("gb".into()),
+            title: Some(title.into()),
+            game: Some(Game {
+                sha1: rom.sha1().into(),
+                size: Some(rom.data_len() as u64),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn entry(library: &Path, id: &str, rom: &Rom) -> Entry {
+        let f = file(rom, id);
+        let entry = Entry {
+            dir: library.join("gb").join(id),
+            meta: Profile::of(id.into(), &f).unwrap(),
+        };
+        entry.save(&f).unwrap();
+        entry
+    }
+
+    #[test]
+    fn a_failed_save_leaves_the_file() {
+        let library = scratch("failed-save");
+        let rom = Rom::new(b"game".to_vec());
+        let entry = entry(&library, "game", &rom);
+        let at = |addr| Loc { space: 1, addr };
+        assert_eq!(entry.add_code(&[at(0x4000)], true), Ok(1));
+        let before = std::fs::read(entry.labels_path()).unwrap();
+
+        // A folder where the new file would be written.
+        let new = entry
+            .dir
+            .join(format!("code.labels.{}.new", std::process::id()));
+        std::fs::create_dir(&new).unwrap();
+        assert!(entry.add_code(&[at(0x5000)], true).is_err());
+        assert_eq!(std::fs::read(entry.labels_path()).unwrap(), before);
+
+        // A file that would not read back.
+        std::fs::remove_dir(&new).unwrap();
+        assert!(entry.save(&file(&rom, "two\nlines")).is_err());
+        assert_eq!(std::fs::read(entry.labels_path()).unwrap(), before);
+
+        assert_eq!(entry.add_code(&[at(0x5000)], true), Ok(1));
+        assert_eq!(entry.labels().unwrap().labels.len(), 2);
+        assert_eq!(std::fs::read_dir(&entry.dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(library).unwrap();
+    }
+
+    #[test]
+    fn finds_a_game_past_broken_entries() {
+        let library = scratch("broken-entries");
+        let rom = Rom::new(b"game".to_vec());
+        let other = Rom::new(b"other".to_vec());
+        std::fs::create_dir_all(library.join("gb/empty")).unwrap();
+        entry(&library, "game", &rom);
+        assert!(find_in(&library, &other).unwrap().is_none());
+
+        for id in ["a-broken", "z-broken"] {
+            let broken = library.join("gb").join(id);
+            std::fs::create_dir_all(&broken).unwrap();
+            std::fs::write(broken.join("code.labels"), "").unwrap();
+        }
+        let found = find_in(&library, &rom).unwrap().unwrap();
+        assert_eq!(found.meta.id, "game");
+        // One of the broken ones may be this game's.
+        assert!(find_in(&library, &other).is_err());
+        std::fs::remove_dir_all(library).unwrap();
     }
 }
