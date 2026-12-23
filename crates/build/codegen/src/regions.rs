@@ -379,9 +379,32 @@ fn emit_space<S: Space>(space: &S, items: &[Inst]) -> (String, usize) {
     (out, ranges.len())
 }
 
+/// Addresses inside `routine`, with instructions `items`, where only other
+/// `routines` of its space have an instruction, such as code that starts in
+/// the middle of one of its own.
+fn entered_elsewhere(
+    routine: &RamRoutine,
+    items: &[Inst],
+    routines: &[(RamRoutine, Vec<Inst>)],
+) -> BTreeSet<u32> {
+    let inside = routine.addr..routine.addr + routine.bytes.len() as u32;
+    let mut others: BTreeSet<u32> = routines
+        .iter()
+        .filter(|(o, _)| o.space == routine.space)
+        .flat_map(|(_, insts)| insts)
+        .map(|i| i.addr)
+        .filter(|a| inside.contains(a))
+        .collect();
+    for i in items {
+        others.remove(&i.addr);
+    }
+    others
+}
+
 /// The file of RAM routines: one region each, run only where RAM holds the
 /// routine's bytes. Routines at the same place (code loaded there at
-/// different times) are tried in turn.
+/// different times) are tried in turn, but for those with no instruction at
+/// the address, which would only hand it back.
 fn emit_ram<S: Space>(space: &S, routines: &[(RamRoutine, Vec<Inst>)]) -> (String, usize) {
     let mut text = String::from(
         "use super::*;
@@ -419,9 +442,19 @@ fn {name}_here(cx: &Ctx) -> bool {{
             out: &mut text,
         }
         .region(&name, items, &none);
-        let entry = space
+        let mut entry = space
             .ram_entry(r)
             .map_or(String::new(), |c| format!("{c} && "));
+        let others = entered_elsewhere(r, items, routines);
+        if !others.is_empty() {
+            let others: Vec<String> = others.iter().map(|a| format!("{a:#x}")).collect();
+            let _ = write!(
+                entry,
+                "!matches!(pc & {:#x}, {}) && ",
+                space.pc_mask(),
+                others.join(" | ")
+            );
+        }
         let _ = writeln!(
             arms,
             "        {:#x}..={:#x} if {entry}{name}_here(cx) => {name}(cx, r, pc),",

@@ -10,7 +10,7 @@
 use crate::{CodeMap, Loc, Platform, RAM_SPACE};
 use hoist_ir::{Exit, Inst};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// RAM as it was while code ran from it: its bytes from `base`, and the
 /// addresses (as the CPU ran them) of the instructions run while it held them,
@@ -63,8 +63,10 @@ impl RamRoutine {
     /// The routines code ran in RAM as `images` held it: each run of
     /// instructions that ran in the same space at most `max_inst` bytes apart
     /// (the longest an instruction can be), cut after the last of them, as
-    /// what follows may be data. An image's `ran` holds the space above each
-    /// 24-bit address. `lift` decodes a routine.
+    /// what follows may be data. A run is cut wherever decoding on from one
+    /// instruction that ran would miss the next, as past a byte of data. An
+    /// image's `ran` holds the space above each 24-bit address. `lift`
+    /// decodes a routine.
     ///
     /// A copy of a page shows only the code that ran while it was kept, so
     /// copies of the same code differ in how much of it they show: a routine
@@ -86,25 +88,9 @@ impl RamRoutine {
             ran.dedup();
             let apart = |a: &u32, b: &u32| a >> 24 == b >> 24 && b - a <= max_inst;
             for run in ran.chunk_by(apart) {
-                let (start, last) = (run[0], run[run.len() - 1]);
-                let from = start as usize & 0xFF_FFFF;
-                let to = (last & 0xFF_FFFF).wrapping_add(max_inst);
-                let end = to.min(image.base + image.bytes.len() as u32);
-                let Some(routine) = image.routine((start >> 24) as u16, from as u32, end) else {
-                    continue;
-                };
-                let mut insts = lift(&routine);
-                let last = last & 0xFF_FFFF;
-                let end = insts
-                    .iter()
-                    .find(|inst| inst.addr == last)
-                    .map_or(last + 1, |inst| inst.next_addr());
-                insts.retain(|inst| inst.addr <= last);
-                found.push(Seen {
-                    routine: routine.part(from as u32, end),
-                    insts,
-                    image,
-                });
+                let space = (run[0] >> 24) as u16;
+                let run: BTreeSet<u32> = run.iter().map(|a| a & 0xFF_FFFF).collect();
+                image.decode(space, &run, max_inst, &lift, &mut found);
             }
         }
         let mut found = longest(found, &lift);
@@ -147,6 +133,55 @@ impl RamImage {
             addr: start,
             bytes: bytes.to_vec(),
         })
+    }
+
+    /// Add the routines of `run`, instructions that ran close together, to
+    /// `found`. Each has at least one that no other has, and between them
+    /// they have them all: code that jumps into the middle of an instruction
+    /// that also ran is a routine of its own.
+    fn decode<'a>(
+        &'a self,
+        space: u16,
+        run: &BTreeSet<u32>,
+        max_inst: u32,
+        lift: impl Fn(&RamRoutine) -> Vec<Inst>,
+        found: &mut Vec<Seen<'a>>,
+    ) {
+        let last = run.last().map_or(0, |a| a + max_inst);
+        let end = last.min(self.base + self.bytes.len() as u32);
+        let mut decoded: BTreeSet<u32> = BTreeSet::new();
+        for &start in run {
+            if decoded.contains(&start) {
+                continue;
+            }
+            let Some(routine) = self.routine(space, start, end) else {
+                continue;
+            };
+            let mut insts = lift(&routine);
+            // How many there are up to the last that ran.
+            let mut len = 0;
+            for (i, inst) in insts.iter().enumerate() {
+                if decoded.contains(&inst.addr) {
+                    break;
+                }
+                if run.contains(&inst.addr) {
+                    len = i + 1;
+                } else if run.range(inst.addr..inst.next_addr()).next().is_some() {
+                    // Not code: an instruction that ran starts inside it.
+                    break;
+                }
+            }
+            insts.truncate(len);
+            let Some(last) = insts.last() else {
+                continue;
+            };
+            decoded.extend(insts.iter().map(|i| i.addr));
+            found.push(Seen {
+                routine: routine.part(start, last.next_addr()),
+                insts,
+                image: self,
+            });
+        }
     }
 }
 
@@ -400,6 +435,35 @@ mod tests {
         let image = |n: u8| copy(&[1, 2, 0x90, n, 3, 4], [0, 1, 2, 4, 5]);
         let images: Vec<_> = (0..16).map(image).collect();
         assert_eq!(found(&images), [(0, vec![1, 2, 0x90, 0, 3, 4])]);
+    }
+
+    #[test]
+    fn code_after_data_is_a_routine_of_its_own() {
+        // A byte of data at 1, which would take the code at 2 as its operand.
+        let code = [1, 0x80, 2, 3, 4];
+        assert_eq!(
+            found(&[copy(&code, [0, 2, 3, 4])]),
+            [(0, vec![1]), (2, vec![2, 3, 4])]
+        );
+        // An instruction that hasn't run yet is no reason to cut.
+        let code = [1, 5, 2, 3, 4];
+        assert_eq!(
+            found(&[copy(&code, [0, 2, 3, 4])]),
+            [(0, vec![1, 5, 2, 3, 4])]
+        );
+    }
+
+    #[test]
+    fn code_inside_an_instruction_is_a_routine_of_its_own() {
+        // Run from 0, the 2 is an operand; a jump to it runs it as code.
+        let code = [1, 0x80, 2, 3, 4];
+        let whole = (0, code.to_vec());
+        assert_eq!(found(&[copy(&code, 0..5)]), [whole.clone(), (2, vec![2])]);
+        // The same seen in two sessions.
+        assert_eq!(
+            found(&[copy(&code, [0, 1, 3, 4]), copy(&code, [2, 3, 4])]),
+            [whole, (2, vec![2, 3, 4])]
+        );
     }
 
     #[test]
