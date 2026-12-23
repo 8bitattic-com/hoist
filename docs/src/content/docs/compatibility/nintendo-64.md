@@ -17,16 +17,16 @@ Each section below lists what is implemented, then what isn't and why.
 
 Implemented: the state the PIF and the cart's boot code leave, without
 running either: the game's first MiB at its entry point (lower for the
-6103 and 6106), the variables libultra reads from low RDRAM, and
-coprocessor 0 and the PI as a console has them after booting. The boot
-chip is the one whose seed reproduces the header's check, and the PIF
-answers the 6105's challenge.
+6103 and 6106), the variables libultra reads from low RDRAM, what the boot
+code fills DMEM and IMEM with, and coprocessor 0 and the PI as a console
+has them after booting. The boot chip is the one whose seed reproduces
+the header's check, and the PIF answers the 6105's challenge.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Running the boot code (IPL3) itself | Not done yet. A game that checks what the boot code left beyond the above may behave differently; Banjo-Kazooie starts its RSP on an empty boot microcode |
+| Running the boot code (IPL3) itself | Not done yet. A game that checks what the boot code left beyond the above may behave differently |
 | The 64DD | Not done yet |
 
 ## CPU
@@ -111,7 +111,7 @@ Not implemented:
 | Rectangles on the edge walker | Rectangles are still drawn pixel by pixel from their corner, so a filtered texture can sit a pixel apart at their edges |
 | Coverage in the framebuffer, anti-aliased edges and dither | Coverage decides which pixels are drawn, but isn't stored or blended into edges, and there is no dither |
 | YUV textures | Not done yet |
-| Drawing taking time | Commands are drawn as soon as they arrive |
+| Drawing taking time | Commands are drawn as soon as they arrive, or when the game ends a freeze |
 
 ## Video
 

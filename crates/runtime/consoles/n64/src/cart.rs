@@ -71,6 +71,16 @@ impl Cic {
         }
     }
 
+    /// The word the cart's boot code fills DMEM and IMEM with before it
+    /// starts the game, and IMEM's first word. Banjo-Kazooie checks them.
+    pub const fn sp_memory(self) -> (u32, u32) {
+        match self {
+            Cic::X102 | Cic::X106 => (0, 0),
+            Cic::X103 => (0xFFFF_FFFF, 6103),
+            Cic::X105 => (0xA400_2000, 0xA400_2000),
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Cic::X102 => "6102",
@@ -236,6 +246,24 @@ mod tests {
             let c = cic.check(&rom);
             rom[0x10..0x18].copy_from_slice(&c.to_be_bytes());
             assert_eq!(Cic::detect(&rom), Some(cic));
+        }
+    }
+
+    #[test]
+    fn boot_fills_the_rsps_memory() {
+        for (cic, dmem, imem) in [
+            (Cic::X102, 0, 0),
+            (Cic::X103, 0xFFFF_FFFF, 0x17D7),
+            (Cic::X105, 0xA400_2000, 0xA400_2000),
+        ] {
+            let mut rom = image();
+            rom[8..12].copy_from_slice(&0x8030_0000u32.to_be_bytes());
+            let check = cic.check(&rom);
+            rom[0x10..0x18].copy_from_slice(&check.to_be_bytes());
+            let mut m = crate::machine::Machine::new(rom.leak()).unwrap();
+            let mut word = |a| hoist_interp::Bus::read(&mut m, a, hoist_ir::Size::Word);
+            assert_eq!([word(0xA400_0000), word(0xA400_1000)], [dmem, imem]);
+            assert_eq!([word(0xA400_0FFC), word(0xA400_1FFC)], [dmem, dmem]);
         }
     }
 }

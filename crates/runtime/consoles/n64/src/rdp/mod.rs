@@ -1,7 +1,8 @@
 //! The RDP: its command registers, its command lists in RDRAM or DMEM,
 //! and what it draws.
 //!
-//! A command list is taken as soon as its end is written. Drawing is a
+//! A command list is taken as soon as its end is written, unless the RDP
+//! is frozen: then it waits, and one more after it. Drawing is a
 //! software rasteriser ([`draw`]) with the RDP's texture memory and loads
 //! ([`tex`]), its colour combiner, blender and depth buffer. Triangles go
 //! through the RDP's own edge walker, coverage and fixed point
@@ -22,9 +23,14 @@ pub type Tmem = [u8; 0x1000];
 pub mod status {
     /// Commands come from DMEM (the XBUS), not RDRAM.
     pub const XBUS: u32 = 1 << 0;
+    /// Commands wait until it is cleared.
     pub const FREEZE: u32 = 1 << 1;
     pub const FLUSH: u32 = 1 << 2;
     pub const CBUF_READY: u32 = 1 << 7;
+    /// The list after the one being taken has its end.
+    pub const END_VALID: u32 = 1 << 9;
+    /// The list after the one being taken has its start.
+    pub const START_VALID: u32 = 1 << 10;
 }
 
 /// An image in RDRAM: the framebuffer, the depth buffer, or a texture to load.
@@ -121,6 +127,8 @@ pub struct Dp {
     pub end: u32,
     pub current: u32,
     pub status: u32,
+    /// The start and end of the list waiting for a frozen one.
+    next: (u32, u32),
     /// Commands taken so far, for tests.
     pub commands: u64,
     pub state: State,
@@ -311,15 +319,25 @@ impl Dp {
     }
 
     /// Write a register. Writing the end runs the commands up to it from
-    /// `rdram` or `dmem`; returns whether they held a full sync.
+    /// `rdram` or `dmem`, and so does ending a freeze; returns whether they
+    /// held a full sync.
     pub fn write(&mut self, reg: u32, v: u32, rdram: &mut [u8], dmem: &[u8]) -> bool {
         match reg {
             0x00 => {
                 self.start = v & 0xFF_FFF8;
-                self.current = self.start;
+                self.status |= status::START_VALID;
             }
             0x04 => {
-                self.end = v & 0xFF_FFF8;
+                let end = v & 0xFF_FFF8;
+                if self.status & status::START_VALID == 0 {
+                    self.end = end;
+                } else if self.status & status::FREEZE != 0 && self.current < self.end {
+                    self.next = (self.start, end);
+                    self.status |= status::END_VALID;
+                } else {
+                    (self.current, self.end) = (self.start, end);
+                    self.status &= !status::START_VALID;
+                }
                 return self.run(rdram, dmem);
             }
             0x0C => {
@@ -333,6 +351,7 @@ impl Dp {
                     }
                 }
                 self.status = s;
+                return self.run(rdram, dmem);
             }
             _ => {}
         }
@@ -353,10 +372,25 @@ impl Dp {
         (0..8).fold(0u64, |v, i| v << 8 | b(i) as u64)
     }
 
+    /// Take the lists written, unless frozen. Returns whether they held a
+    /// full sync.
+    fn run(&mut self, rdram: &mut [u8], dmem: &[u8]) -> bool {
+        if self.status & status::FREEZE != 0 {
+            return false;
+        }
+        let mut sync = self.take_list(rdram, dmem);
+        if self.status & status::END_VALID != 0 {
+            self.status &= !(status::START_VALID | status::END_VALID);
+            (self.current, self.end) = self.next;
+            sync |= self.take_list(rdram, dmem);
+        }
+        sync
+    }
+
     /// Take the commands from the current address to the end. They are
     /// drawn at a full sync, when the frame is shown, or before a command
     /// whose order against them matters ([`Dp::flush`]).
-    fn run(&mut self, rdram: &mut [u8], dmem: &[u8]) -> bool {
+    fn take_list(&mut self, rdram: &mut [u8], dmem: &[u8]) -> bool {
         let mut sync = false;
         let mut words = [0u64; 22];
         while self.current < self.end {
@@ -725,6 +759,41 @@ mod tests {
             assert_eq!(wrong, 0, "round {round}: {list:x?}");
         }
         assert!(one == many, "drawn outside the window");
+    }
+
+    /// Banjo-Kazooie freezes the RDP until the picture it drew last is
+    /// shown, and its scheduler stops if a frame is done before that.
+    #[test]
+    fn a_freeze_holds_commands() {
+        let mut dp = Dp::default();
+        let mut rdram = vec![0; RAM];
+        for at in (0x1000..0x4000).step_by(8) {
+            rdram[at..at + 8].copy_from_slice(&SYNC.to_be_bytes());
+        }
+        let mut write = |dp: &mut Dp, reg, v| dp.write(reg, v, &mut rdram, &[]);
+        let valid = |dp: &Dp| dp.read(0x0C) & (status::START_VALID | status::END_VALID);
+        write(&mut dp, 0x00, 0x1000);
+        assert!(write(&mut dp, 0x04, 0x1010));
+        assert_eq!((dp.commands, dp.current, valid(&dp)), (2, 0x1010, 0));
+        // Frozen: a list, more of it, and the one after it.
+        write(&mut dp, 0x0C, 1 << 3);
+        write(&mut dp, 0x00, 0x2000);
+        assert!(!write(&mut dp, 0x04, 0x2008));
+        assert!(!write(&mut dp, 0x04, 0x2010));
+        assert_eq!((dp.commands, dp.current, valid(&dp)), (2, 0x2000, 0));
+        write(&mut dp, 0x00, 0x3000);
+        assert_eq!(valid(&dp), status::START_VALID);
+        assert!(!write(&mut dp, 0x04, 0x3018));
+        assert_eq!((dp.commands, dp.current), (2, 0x2000));
+        assert_eq!(valid(&dp), status::START_VALID | status::END_VALID);
+        // All of them once it ends, and nothing twice.
+        assert!(write(&mut dp, 0x0C, 1 << 2));
+        assert_eq!((dp.commands, dp.current, valid(&dp)), (7, 0x3018, 0));
+        assert!(!write(&mut dp, 0x0C, 1 << 2));
+        // A start without its end isn't a list yet.
+        write(&mut dp, 0x00, 0x1000);
+        assert!(!write(&mut dp, 0x0C, 1 << 2));
+        assert_eq!(dp.commands, 7);
     }
 
     /// Whether queuing `commands` draws some before the rest.

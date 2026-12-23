@@ -176,6 +176,13 @@ impl Machine {
         c[isa::cop0::BAD_VADDR as usize] = u64::MAX;
         c[isa::cop0::CONTEXT as usize] = 0x007F_FFF0;
         self.fpu.fr = true;
+        let (fill, first) = self.cic.sp_memory();
+        for memory in [&mut self.sp.dmem, &mut self.sp.imem] {
+            for w in memory.as_chunks_mut::<4>().0 {
+                *w = fill.to_be_bytes();
+            }
+        }
+        self.sp.imem[..4].copy_from_slice(&first.to_be_bytes());
         // The boot code's last DMA (the game) and read (the header's entry).
         self.pi.dram_addr = dst as u32 + 0x10_0000;
         self.pi.cart_addr = 0x1000_000C;
