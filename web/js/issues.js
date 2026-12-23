@@ -1,10 +1,8 @@
-// What the next build should learn from, per game, kept in local storage
-// until it is downloaded into recordings/<console>/<library id>/: the
-// misses, every instruction a module ran through its interpreter because
-// the build did not compile it. The build adds them to the game's labels.
-// Modules also give the pages of RAM that code ran from, so the build
-// compiles it. Each download
-// is its own file: its pages are the only copy of that code.
+// What `hoist learn` should learn from, per game, kept in local storage
+// until it is downloaded: the misses, every instruction a module ran
+// through its interpreter because the build did not compile it, and the
+// pages of RAM that code ran from. Each download is its own file: its pages
+// are the only copy of that code until it is learned from.
 
 // Downloads `doc` as `<name>.json`.
 const downloadJson = (doc, name) => {

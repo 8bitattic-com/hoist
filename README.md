@@ -7,8 +7,9 @@ hardware, and every module, for every console, exposes the same `hoist_*`
 interface. It runs Game Boy, Game Boy Color, NES, Super NES and PlayStation
 games, and is starting on the Nintendo 64.
 
-**ROMs, built modules and misses files never go in this repository** (they
-contain or derive from the game). `.gitignore` excludes them.
+**ROMs, built modules, misses files and the library's `code.pages` never go
+in this repository** (they contain or derive from the game). `.gitignore`
+excludes them.
 
 ## Documentation
 

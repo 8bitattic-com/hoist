@@ -3,9 +3,10 @@
 # Downloaded by scripts/fetch-test-roms.sh.
 /test-roms/
 
-# Game data never goes in the repository: test-host misses files,
-# built modules and ROMs.
+# Game data never goes in the repository: test-host misses files, the
+# library's pages of RAM code, built modules and ROMs.
 /recordings/
+code.pages
 /out/
 *.wasm
 # Dumps' extensions come in either case, and Git tells them apart on Linux.

@@ -51,9 +51,9 @@ impl Console for NesConsole {
         rom: &[u8],
         symbols: &[Loc],
         learned: &[Loc],
-        play: &Play,
+        _play: &Play,
     ) -> Result<CodeMap, String> {
-        discovery::discover(rom, symbols, learned, play)
+        discovery::discover(rom, symbols, learned)
     }
 
     fn runs_at<'a>(&self, rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> bool + 'a>, String> {

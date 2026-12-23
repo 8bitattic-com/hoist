@@ -33,5 +33,5 @@ A location is `<space>:<address>` in hex.
 | Super NES | CPU mode the code runs in: bit 0 for an 8-bit accumulator, bit 1 for 8-bit index registers, bit 2 for emulation mode (the same bytes decode differently by mode) | Includes the bank: `03:808000` |
 | PlayStation | `0` for the BIOS, `ffff` for RAM | The CPU's: `ffff:8003e018` |
 
-`from=play` marks what builds learned from play; the rest come from a
+`from=play` marks what `hoist learn` learned from play; the rest come from a
 disassembly, converted into this format once.

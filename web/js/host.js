@@ -81,7 +81,7 @@ class Session {
     // This session's misses (and pages, by pageKey) that were already
     // downloaded or cleared, and the module's misses as last sent.
     this.handedOver = new Set();
-    this.handedOverPages = new Set();
+    this.handedOverPages = new Map();
     this.misses = null;
     this.showIssues();
     this.paused = false;
@@ -343,7 +343,10 @@ class Session {
   noteMisses(doc) {
     this.misses = doc;
     const added = this.issues.noteMisses(doc.locations.filter((l) => !this.handedOver.has(l)));
-    const pages = doc.pages?.filter((p) => !this.handedOverPages.has(pageKey(p))) ?? [];
+    const pages = doc.pages?.filter((p) => {
+      const ran = this.handedOverPages.get(pageKey(p));
+      return !ran || p.ran.some((a) => !ran.has(a));
+    }) ?? [];
     this.issues.notePages(pages);
     if (added.length || pages.length) this.showIssues();
   }
@@ -354,7 +357,7 @@ class Session {
   handOver() {
     this.issues.clear();
     this.handedOver = new Set(this.misses?.locations ?? []);
-    this.handedOverPages = new Set((this.misses?.pages ?? []).map(pageKey));
+    this.handedOverPages = new Map((this.misses?.pages ?? []).map((p) => [pageKey(p), new Set(p.ran)]));
     this.showIssues();
   }
 
@@ -467,7 +470,7 @@ $("issuesDownload").addEventListener("click", () => {
   if (!session) return;
   session.issues.download();
   session.handOver();
-  showStatus(`Downloaded, and the list is cleared. Put the files in recordings/${session.game.info.console}/<library id>/; the next hoist build learns from them.`);
+  showStatus(`Downloaded, and the list is cleared. Run hoist learn on their folder before the next hoist build.`);
 });
 $("issuesClear").addEventListener("click", () => session?.handOver());
 

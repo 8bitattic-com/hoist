@@ -1,7 +1,7 @@
 //! The files the test host, game modules and builds pass between them:
 //! misses (code a module ran through its interpreter, and the pages of RAM
-//! it ran from). The host saves them into
-//! `recordings/<console>/<library id>/`, and `hoist build` learns from them.
+//! it ran from). `hoist learn` merges them into the library, which keeps the
+//! pages in a file of the same format, and `hoist build` compiles from it.
 
 use crate::{Loc, RAM_SPACE};
 use hoist_util::base64;
@@ -11,7 +11,7 @@ use std::collections::HashMap;
 /// Format of a module's `hoist_misses` document.
 pub const MISSES_FORMAT: &str = "hoist-misses-1";
 
-/// Most bytes of a misses file a build reads, about ten times what browsers
+/// Most bytes of a misses file that is read, about ten times what browsers
 /// store for a page.
 pub const MAX_FILE: u64 = 64 << 20;
 /// Most pages one has: four times what a module keeps, as the test host
@@ -165,6 +165,56 @@ pub fn read_miss_pages(doc: &Value) -> Result<Vec<CodePage>, String> {
         .collect()
 }
 
+/// What [`merge_pages`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Merged {
+    /// New pages.
+    pub pages: usize,
+    /// New instructions, in new pages and old.
+    pub instructions: usize,
+    /// Pages there was no room for.
+    pub left_out: usize,
+}
+
+/// Add `new` to `pages`, each page with the same bytes at the same place
+/// once. Pages over what a file may hold are left out.
+pub fn merge_pages(pages: &mut Vec<CodePage>, new: Vec<CodePage>) -> Merged {
+    let mut at: HashMap<(u32, Vec<u8>), usize> = HashMap::new();
+    let mut copies: HashMap<u32, usize> = HashMap::new();
+    for (i, p) in pages.iter().enumerate() {
+        at.insert((p.addr, p.bytes.clone()), i);
+        *copies.entry(p.addr).or_default() += 1;
+    }
+    let mut merged = Merged::default();
+    for p in new {
+        let i = match at.get(&(p.addr, p.bytes.clone())) {
+            Some(&i) => i,
+            None => {
+                let n = copies.entry(p.addr).or_default();
+                if *n == MAX_COPIES || pages.len() == MAX_PAGES {
+                    merged.left_out += 1;
+                    continue;
+                }
+                *n += 1;
+                merged.pages += 1;
+                at.insert((p.addr, p.bytes.clone()), pages.len());
+                pages.push(CodePage {
+                    ran: Vec::new(),
+                    ..p.clone()
+                });
+                pages.len() - 1
+            }
+        };
+        let ran = &mut pages[i].ran;
+        let before = ran.len();
+        ran.extend(p.ran);
+        ran.sort_unstable();
+        ran.dedup();
+        merged.instructions += ran.len().saturating_sub(before);
+    }
+    merged
+}
+
 /// The locations in a parsed misses document.
 pub fn read_misses(doc: &Value) -> Result<Vec<Loc>, String> {
     match format_of(doc) {
@@ -221,6 +271,49 @@ mod tests {
         assert_eq!(read_misses(&doc).unwrap(), locs);
         assert_eq!(read_miss_pages(&doc).unwrap(), pages);
         assert!(read_misses(&json::parse(r#"{"format":"x"}"#).unwrap()).is_err());
+    }
+
+    #[test]
+    fn pages_merge_by_their_bytes() {
+        let page = |addr, byte, ran: &[u32]| CodePage {
+            addr,
+            bytes: vec![byte; 0x103],
+            ran: ran.to_vec(),
+        };
+        let mut pages = vec![page(0xC000, 1, &[0xC004])];
+        let new = vec![
+            page(0xC000, 1, &[0xC008, 0xC004, 0xC000]), // two new instructions
+            page(0xC000, 2, &[0xC004]),                 // other code there
+            page(0xC100, 1, &[0xC100]),
+        ];
+        let merged = Merged {
+            pages: 2,
+            instructions: 4,
+            left_out: 0,
+        };
+        assert_eq!(merge_pages(&mut pages, new.clone()), merged);
+        let all = [
+            page(0xC000, 1, &[0xC000, 0xC004, 0xC008]),
+            new[1].clone(),
+            new[2].clone(),
+        ];
+        assert_eq!(pages, all);
+        // Again, nothing is new.
+        assert_eq!(merge_pages(&mut pages, new), Merged::default());
+        assert_eq!(pages, all);
+        // Code that always changes stops at what a file may hold.
+        let many = (0..2 * MAX_COPIES as u32).map(|i| CodePage {
+            addr: 0xC200,
+            bytes: i.to_le_bytes().to_vec(),
+            ran: vec![0xC200],
+        });
+        let merged = merge_pages(&mut pages, many.collect());
+        assert_eq!((merged.pages, merged.left_out), (MAX_COPIES, MAX_COPIES));
+        let text = write_misses(game("gb"), &[], Some(&pages));
+        assert_eq!(
+            read_miss_pages(&json::parse(&text).unwrap()).unwrap(),
+            pages
+        );
     }
 
     #[test]

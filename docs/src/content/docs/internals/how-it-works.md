@@ -9,7 +9,7 @@ sidebar:
    labels in the game library, following jumps and tracked ROM banks and
    reading jump tables. (The NES build doesn't track banks: it follows code
    only into banks the board keeps fixed, and learns the rest from play.)
-   Builds also add the misses modules report (code they ran on their
+   `hoist learn` adds the misses modules report (code they ran on their
    interpreter) to the library. Code in RAM is compiled from the pages of
    RAM modules keep of it, on every console.
 2. **Code generation** turns each instruction into Rust through a shared IR,

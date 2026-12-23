@@ -1,14 +1,13 @@
 mod consoles;
 mod labels;
+mod learn;
 mod library;
 mod lock;
 mod rom;
 mod serve;
 
-use hoist_core::files::{self, CodePage, MAX_FILE, MISSES_FORMAT};
 use hoist_discovery::Loc;
-use hoist_toolchain::Console;
-use hoist_util::json;
+use hoist_toolchain::{Console, SavedPlay};
 use rom::Rom;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -16,8 +15,11 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage:
   hoist build [--bios <file>] -o <out.wasm> <rom>
-      Build a game module, learning from the misses files in
-      recordings/<console>/<library id>/.
+      Build a game module from what the library knows of the game.
+  hoist learn [--bios <file>] [--delete] <rom> <dir>
+      Merge the game's misses files, anywhere in a folder, into the
+      library. Prints the files it used, one to a line, which are no
+      longer needed; --delete deletes them.
   hoist add [--bios <file>] [--labels <file>] <rom>
       Add a ROM to the library, merging in the code locations of a
       hoist-labels file.
@@ -37,6 +39,7 @@ fn main() -> ExitCode {
     let command: fn(&[String]) -> Result<ExitCode, String> = match args.first().map(String::as_str)
     {
         Some("build") => build,
+        Some("learn") => learn::learn,
         Some("add") => add_cmd,
         Some("info") => info,
         Some("serve") => serve::serve,
@@ -54,8 +57,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// The repository this binary was built from: the library, the misses
-/// files and the module crate live here.
+/// The repository this binary was built from: the library and the
+/// module crate live here.
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
@@ -170,6 +173,22 @@ fn info(args: &[String]) -> Result<ExitCode, String> {
     })
 }
 
+/// A ROM's library entry, made if it has none, and its console.
+fn entry_of(rom: &Rom, path: &str) -> Result<(library::Entry, &'static dyn Console), String> {
+    let found = library::find(rom)?;
+    let console = consoles::of(rom, found.as_ref())?;
+    let entry = match found {
+        Some(e) => e,
+        None => {
+            let e = library::add(rom, console, file_title(path))?;
+            eprintln!("library: added this ROM as {}", e.dir.display());
+            e
+        }
+    };
+    eprintln!("library: {} ({})", entry.meta.title, entry.meta.id);
+    Ok((entry, console))
+}
+
 fn build(args: &[String]) -> Result<ExitCode, String> {
     let (bios, args) = bios_arg(args)?;
     let mut out = None;
@@ -185,17 +204,7 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
     let rom_path = &rom_paths[0];
     let out = out.ok_or("missing -o <out.wasm>")?;
     let rom = read_rom(&rom_paths, bios.as_deref())?;
-    let found = library::find(&rom)?;
-    let console = consoles::of(&rom, found.as_ref())?;
-    let entry = match found {
-        Some(e) => e,
-        None => {
-            let e = library::add(&rom, console, file_title(rom_path))?;
-            eprintln!("library: added this ROM as {}", e.dir.display());
-            e
-        }
-    };
-    eprintln!("library: {} ({})", entry.meta.title, entry.meta.id);
+    let (entry, console) = entry_of(&rom, rom_path)?;
 
     let root = repo_root();
     let target = std::path::absolute(target_dir()).map_err(|e| format!("target folder: {e}"))?;
@@ -210,8 +219,7 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
     if gen_dir.exists() {
         std::fs::remove_dir_all(&gen_dir).map_err(|e| format!("{}: {e}", gen_dir.display()))?;
     }
-    let play = load_play(&entry, console, rom.bytes())?;
-    generate_program(console, rom.bytes(), &entry, &play, &gen_dir)?;
+    generate_program(console, rom.bytes(), &entry, &gen_dir)?;
     hoist_toolchain::write_runtime(console, &gen_dir)?;
     // What the module embeds: the ROM, or what the console says (a disc's
     // boot pack, without the sectors the host supplies).
@@ -260,33 +268,22 @@ fn generate_program(
     console: &dyn Console,
     bytes: &[u8],
     entry: &library::Entry,
-    play: &SavedPlay,
     dir: &Path,
 ) -> Result<(), String> {
     let (symbols, learned) = entry.code()?;
+    let pages = entry.pages()?;
     eprintln!(
-        "library: {} imported code labels, {} learned from play",
+        "library: {} imported code labels, {} learned from play, {} pages of RAM code",
         symbols.len(),
-        learned.len()
+        learned.len(),
+        pages.len()
     );
     let t = std::time::Instant::now();
-    let plan = hoist_toolchain::plan(
-        console,
-        bytes,
-        symbols,
-        learned,
-        &hoist_toolchain::SavedPlay {
-            ran: &play.ran,
-            pages: &play.pages,
-        },
-    )?;
-    if plan.learned_new > 0 {
-        let new = entry.add_code(&plan.learned, true)?;
-        eprintln!(
-            "library: {new} new code locations from play saved to {}",
-            entry.labels_path().display()
-        );
-    }
+    let play = SavedPlay {
+        ran: &learn::ran_in(&pages),
+        pages: &pages,
+    };
+    let plan = hoist_toolchain::plan(console, bytes, symbols, learned, &play)?;
     eprintln!(
         "discovery: {} instructions; play ran {} ({:.1}s)",
         plan.map.insts.len(),
@@ -317,81 +314,6 @@ fn generate_program(
         dir.display()
     );
     Ok(())
-}
-
-/// What the test host saved about play (misses files): the instructions
-/// modules ran through their interpreter, with the pages of RAM they ran
-/// from.
-struct SavedPlay {
-    ran: Vec<Loc>,
-    pages: Vec<CodePage>,
-}
-
-/// Every `.json` in `recordings/<console>/<library id>/`: misses files from
-/// the test host, each checked to be for this game. One that isn't, or is
-/// damaged, is an error: what it says would be saved to the library.
-fn load_play(
-    entry: &library::Entry,
-    console: &dyn Console,
-    rom: &[u8],
-) -> Result<SavedPlay, String> {
-    let dir = repo_root()
-        .join("recordings")
-        .join(&entry.meta.console)
-        .join(&entry.meta.id);
-    let mut paths: Vec<PathBuf> = match std::fs::read_dir(&dir) {
-        Ok(files) => files
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "json"))
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-    paths.sort();
-    let mut play = SavedPlay {
-        ran: Vec::new(),
-        pages: Vec::new(),
-    };
-    let runs_at = console.runs_at(rom)?;
-    for p in paths {
-        let err = |e: &dyn std::fmt::Display| format!("{}: {e}", p.display());
-        let size = std::fs::metadata(&p).map_err(|e| err(&e))?.len();
-        if size > MAX_FILE {
-            return Err(err(&format!("{size} bytes is too large for a misses file")));
-        }
-        let text = std::fs::read_to_string(&p).map_err(|e| err(&e))?;
-        let doc = json::parse(&text).map_err(|e| err(&e))?;
-        let from = files::game_of(&doc);
-        if !entry.meta.is_game(&from) {
-            return Err(err(&format!("from {from}, not {}", entry.meta.game())));
-        }
-        match files::format_of(&doc) {
-            MISSES_FORMAT => {
-                // What a module ran through its interpreter fallback.
-                let locations = files::read_misses(&doc).map_err(|e| err(&e))?;
-                let pages = files::read_miss_pages(&doc).map_err(|e| err(&e))?;
-                let in_pages = pages.iter().flat_map(CodePage::places);
-                if let Some(l) = locations
-                    .iter()
-                    .copied()
-                    .chain(in_pages)
-                    .find(|l| !runs_at(*l))
-                {
-                    return Err(err(&format!("this game can't run code at {l}")));
-                }
-                eprintln!(
-                    "misses: {} ({} instructions, {} pages of RAM code)",
-                    p.display(),
-                    locations.len(),
-                    pages.len()
-                );
-                play.ran.extend(locations);
-                play.pages.extend(pages);
-            }
-            other => return Err(err(&format!("unknown format {other:?}"))),
-        }
-    }
-    Ok(play)
 }
 
 fn add_cmd(args: &[String]) -> Result<ExitCode, String> {

@@ -10,7 +10,6 @@
 
 use hoist_discovery::RAM_SPACE;
 use hoist_discovery::eval::{self, Consts};
-use hoist_discovery::play::Play;
 use hoist_discovery::{CodeMap, Discovery, Loc, Origin, Platform, State};
 use hoist_ir::{Inst, Isa};
 use hoist_isa_6502::{Mos6502, REGISTERS};
@@ -166,12 +165,7 @@ pub fn entry_points(cart: &Cartridge) -> Vec<Loc> {
 
 /// Everything reachable from the vectors, the disassembly's `symbols` and
 /// the `learned` locations (from play, including the jump tables it used).
-pub fn discover(
-    rom: &[u8],
-    symbols: &[Loc],
-    learned: &[Loc],
-    play: &Play,
-) -> Result<CodeMap, String> {
+pub fn discover(rom: &[u8], symbols: &[Loc], learned: &[Loc]) -> Result<CodeMap, String> {
     let cart = Cartridge::new(rom).map_err(|e| e.to_string())?;
     let platform = NesPlatform::new(&cart);
     let mut d = Discovery::new(&platform);
@@ -192,7 +186,7 @@ pub fn discover(
     // entries need only be plausible code: real entries can score low on
     // likeness (SMB's `bit` skip trick), and data taken for code costs only
     // size.
-    if symbols.is_empty() && !play.executed.is_empty() {
+    if symbols.is_empty() {
         let mut scanned = HashSet::new();
         loop {
             let mut added = false;
@@ -359,7 +353,7 @@ mod tests {
             // `clc; lda #n`, with n in the other bank.
             let start = Loc { space, addr };
             let rom = across_the_end(mapper, start, &[0x18, 0xA9]);
-            let map = discover(&rom, &[start], &[], &Play::default()).unwrap();
+            let map = discover(&rom, &[start], &[]).unwrap();
             let case = format!("mapper {mapper} at {addr:x}");
             // Code up to it isn't taken for data.
             assert!(map.contains(start), "{case}");
@@ -394,7 +388,7 @@ mod tests {
                 space: from,
                 addr: 0x8000,
             };
-            let map = discover(&rom, &[], &[start], &Play::default()).unwrap();
+            let map = discover(&rom, &[], &[start]).unwrap();
             let addr = 0xC010;
             let found: Vec<u16> = (0..64)
                 .filter(|&space| map.contains(Loc { space, addr }))

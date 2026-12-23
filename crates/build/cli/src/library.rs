@@ -1,16 +1,19 @@
 //! The game library: `library/<console>/<id>/code.labels`, one file per
 //! game, in the `hoist-labels` format: which ROM it is, its title, notes
 //! from its header, and every location known to hold code (from a
-//! disassembly, and learned from play). Builds add to it.
+//! disassembly, and learned from play). Beside it, `code.pages` holds the
+//! code games ran from RAM, which no address can stand for. It has the
+//! game's own bytes, so it is never committed. [`crate::learn`] adds to both.
 //!
 //! The ROM itself is never part of the library.
 
 use crate::labels::{self, Game, Label, LabelFile};
 use crate::lock;
 use crate::rom::Rom;
-use hoist_core::files;
+use hoist_core::files::{self, CodePage};
 use hoist_discovery::Loc;
 use hoist_toolchain::Console;
+use hoist_util::json;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -65,6 +68,39 @@ pub struct Entry {
 impl Entry {
     pub fn labels_path(&self) -> PathBuf {
         self.dir.join("code.labels")
+    }
+
+    fn pages_path(&self) -> PathBuf {
+        self.dir.join("code.pages")
+    }
+
+    /// The pages of RAM code the library has for the game.
+    pub fn pages(&self) -> Result<Vec<CodePage>, String> {
+        let path = self.pages_path();
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        let text = std::fs::read_to_string(&path).map_err(|e| err(&e))?;
+        let doc = json::parse(&text).map_err(|e| err(&e))?;
+        let from = files::game_of(&doc);
+        if !self.meta.is_game(&from) {
+            return Err(err(&format!("from {from}, not {}", self.meta.game())));
+        }
+        files::read_miss_pages(&doc).map_err(|e| err(&e))
+    }
+
+    /// Add pages of RAM code, and save them if anything in them is new.
+    pub fn add_pages(&self, new: Vec<CodePage>) -> Result<files::Merged, String> {
+        let _lock = lock::dir(&self.dir, || {})?;
+        let mut pages = self.pages()?;
+        let added = files::merge_pages(&mut pages, new);
+        if added.pages + added.instructions > 0 {
+            let path = self.pages_path();
+            let text = files::write_misses(self.meta.game(), &[], Some(&pages));
+            replace(&path, &text).map_err(|e| format!("{}: not saved: {e}", path.display()))?;
+        }
+        Ok(added)
     }
 
     fn labels(&self) -> Result<LabelFile, String> {
@@ -122,7 +158,7 @@ fn replace(path: &Path, text: &str) -> std::io::Result<()> {
     if std::fs::read(path).is_ok_and(|old| old == text.as_bytes()) {
         return Ok(());
     }
-    let new = path.with_extension(format!("labels.{}.new", std::process::id()));
+    let new = PathBuf::from(format!("{}.{}.new", path.display(), std::process::id()));
     let written = std::fs::File::create(&new).and_then(|mut f| {
         f.write_all(text.as_bytes())?;
         // On the disk before its name is, or a power cut could leave the
@@ -410,6 +446,28 @@ mod tests {
         assert_eq!(entry.add_code(&[at(0x5000)], true), Ok(1));
         assert_eq!(entry.labels().unwrap().labels.len(), 2);
         assert_eq!(std::fs::read_dir(&entry.dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(library).unwrap();
+    }
+
+    #[test]
+    fn pages_are_kept_beside_the_labels() {
+        let library = scratch("pages");
+        let rom = Rom::new(b"game".to_vec());
+        let entry = entry(&library, "game", &rom);
+        assert_eq!(entry.pages(), Ok(Vec::new()));
+        let page = CodePage {
+            addr: 0xC000,
+            bytes: vec![1; 0x103],
+            ran: vec![0xC000],
+        };
+        let added = |pages| entry.add_pages(pages).map(|m| (m.pages, m.instructions));
+        assert_eq!(added(vec![page.clone()]), Ok((1, 1)));
+        assert_eq!(added(vec![page.clone()]), Ok((0, 0)));
+        assert_eq!(entry.pages(), Ok(vec![page]));
+        // Another game's are not taken for this one's.
+        let text = std::fs::read_to_string(entry.pages_path()).unwrap();
+        std::fs::write(entry.pages_path(), text.replace(rom.sha1(), "0")).unwrap();
+        assert!(entry.pages().is_err());
         std::fs::remove_dir_all(library).unwrap();
     }
 

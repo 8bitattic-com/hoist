@@ -103,16 +103,28 @@ phone or tablet with a motion sensor.
 ## Misses
 
 When code the build did not compile runs, on the module's interpreter,
-the page lists these misses. *Download* saves them: put them in
-`recordings/<console>/<library id>/` and [build](./building.md) again.
+the page lists these misses. *Download* saves them as a misses file. Keep
+these in any folder, for any number of games (`recordings/` is there for
+it, and git ignores it), then add a game's to the library and
+[build](./building.md) it again:
 
-Modules also keep the pages of RAM their missed code ran from, in the
-misses file, so the build compiles that code from them: 4 KiB pages on
-the PlayStation and Nintendo 64, 256 bytes on the Game Boy, NES and Super
-NES. Each download is its own misses file, named by when
-its first miss happened. Keep them all: a file's pages are the only copy
-of that code.
+```sh
+cargo run --release -p hoist-cli -- learn --delete game.gbc recordings
+```
 
-A build checks each file before it learns from it, and stops at one that is
-damaged or from another game, naming it: move that file out of the folder
-and build again.
+`learn` looks for the game's files in the folder and every folder in it,
+matching them by the ROM's SHA-1. It checks each one, and refuses those that
+are damaged or name code the game can't run. Code in ROM goes into the
+library as labels, in `code.labels`. Code that ran from RAM needs its bytes,
+so modules keep the pages of RAM it ran from in the misses file (4 KiB pages
+on the PlayStation and Nintendo 64, 256 bytes on the Game Boy, NES and Super
+NES), and `learn` merges those into `code.pages` beside the labels.
+
+`code.pages` holds the game's own code, so git ignores it. Back it up: it is
+the only copy of that code once the misses files are gone.
+
+The files `learn` used are printed on standard output, one to a line, and
+everything else on standard error. They are no longer needed, and
+`--delete` deletes them once the library has what they held. Refused files
+and other games' are never deleted. The exit code is 0, or 1 if any file was
+refused.

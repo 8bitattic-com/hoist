@@ -396,7 +396,9 @@ impl Console for Ps1Console {
         let seeds: Vec<Loc> = symbols
             .iter()
             .chain(learned)
-            .chain(&play.executed)
+            // Not the BIOS code: it needs learning, for builds without the
+            // misses, and only code missing from the map is.
+            .chain(play.executed.iter().filter(|l| l.space == RAM_SPACE))
             .chain(&b.ran)
             .copied()
             .chain(entry_seeds(&pack.discs, data))

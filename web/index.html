@@ -35,8 +35,8 @@
     <p id="storage" class="warning" role="alert" hidden></p>
     <section id="issues" class="issues" hidden>
       <h2>For the next build</h2>
-      <p>Play ran code the build did not compile; the game kept going on its interpreter. Download these files into
-         <code>recordings/&lt;console&gt;/&lt;library id&gt;/</code> and the next <code>hoist build</code> learns from them.
+      <p>Play ran code the build did not compile; the game kept going on its interpreter. Download these files and
+         run <code>hoist learn</code> on their folder, and the next <code>hoist build</code> compiles it.
          The list is kept until you download (or clear) it, across reloads and rebuilds.</p>
       <ul id="issueFiles"></ul>
       <div class="toolbar">
@@ -64,8 +64,8 @@
          files, and the others' at the same time or later. <em>Disc</em> changes discs whenever you like: the lid opens
          for a few seconds, then closes on the disc you picked. <em>Lid open</em> leaves it open.</p>
       <p>Modules keep the pages of RAM that code the build did not compile ran from, in the
-         misses file, so the next build compiles it. Keep every misses file you download: each one's pages are the only
-         copy of that code. Saves, and the files for the next build until they are downloaded, are kept in this browser's local storage.</p>
+         misses file, so the next build compiles it. Keep every misses file you download until <code>hoist learn</code> has used
+         it: its pages are the only copy of that code. Saves, and the files for the next build until they are downloaded, are kept in this browser's local storage.</p>
     </details>
   </main>
   <!-- Classic scripts, not modules: the workers are made from their functions' source. -->

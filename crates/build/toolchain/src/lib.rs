@@ -130,8 +130,6 @@ pub struct Plan {
     /// that analysis alone did not find. Saving these lets later builds find
     /// the same code without the misses.
     pub learned: Vec<Loc>,
-    /// How many of `learned` are new in this build.
-    pub learned_new: usize,
     /// RAM as code ran from it in play ([`Console::page_images`]).
     pub images: Vec<RamImage>,
 }
@@ -143,7 +141,7 @@ const LEARN_ROUNDS: usize = 8;
 /// snapshots in 16 bits, with some to spare for ones of their own.
 const MAX_PAGES: usize = 60_000;
 
-/// What the test host saved about play, for [`plan`].
+/// What modules reported about play, for [`plan`].
 pub struct SavedPlay<'a> {
     /// Instructions modules ran through their interpreter fallback.
     pub ran: &'a [Loc],
@@ -165,7 +163,7 @@ pub fn plan(
     let SavedPlay { ran, pages } = *saved;
     if pages.len() > MAX_PAGES {
         return Err(format!(
-            "the misses files hold {} pages of RAM code, over {MAX_PAGES}",
+            "the game has {} pages of RAM code, over {MAX_PAGES}",
             pages.len()
         ));
     }
@@ -195,7 +193,6 @@ pub fn plan(
         let seeds: Vec<Loc> = all.iter().copied().collect();
         map = console.discover(rom, &symbols, &seeds, &seen)?;
     }
-    let learned_new = all.len() - known.len();
     let learned: Vec<Loc> = all.into_iter().collect();
     let cov = play::coverage(&map, &seen.executed);
     Ok(Plan {
@@ -203,7 +200,6 @@ pub fn plan(
         missing: cov.missing,
         traced: cov.executed,
         learned,
-        learned_new,
         images: seen.images,
     })
 }
