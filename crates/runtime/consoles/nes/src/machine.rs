@@ -132,7 +132,8 @@ impl Machine {
     /// without looking. A lower bound: polling early only costs time.
     pub fn due(&self, irq_mask: bool) -> u64 {
         // A PPU time `t` (dots) is seen by the poll once `cycles * 3 - 2 >= t`.
-        let seen = |t: u64| (t + 2).div_ceil(3);
+        // `u64::MAX`, for never, stays far off.
+        let seen = |t: u64| t.saturating_add(2).div_ceil(3);
         let vblank = self.ppu.next_vblank_dot();
         let mut due = vblank.div_ceil(3).min(self.apu.next_fetch());
         if let Some(t) = self.ppu.nmi_edge {
@@ -144,10 +145,8 @@ impl Machine {
             } else if let Some(n) = self.cart.clocks_to_irq() {
                 due = due.min(seen(self.ppu.scanline_clock_bound(n)));
             }
-            due = due.min(match self.apu.irq_at() {
-                Some(c) => c + 1,
-                None => self.apu.next_irq_bound() + 1,
-            });
+            let apu = self.apu.irq_at();
+            due = due.min(apu.unwrap_or(self.apu.next_irq_bound()).saturating_add(1));
         }
         due
     }
@@ -422,5 +421,22 @@ mod tests {
         // goes on sending 0s.
         let rest: Vec<u8> = (0..9).map(|_| m.read8(0x4017) & 1).collect();
         assert_eq!(rest, [0; 9]);
+    }
+
+    #[test]
+    fn nothing_is_due_while_nothing_can_interrupt() {
+        let mut rom = b"NES\x1a\x01\x01".to_vec();
+        rom.resize(16 + 0x4000 + 0x2000, 0);
+        for mapper in [0, 4] {
+            rom[6] = mapper << 4;
+            let mut m = Nes::new(&rom).unwrap().machine;
+            m.write8(0x4017, 0x40); // no frame IRQ
+            m.cycles += 100;
+            assert_eq!(m.poll(false), None);
+            // Not until vblank, about 27,000 cycles into the frame.
+            let due = m.due(false);
+            assert_eq!(due, m.due(true), "mapper {mapper}");
+            assert!((20_000..30_000).contains(&due), "mapper {mapper}: {due}");
+        }
     }
 }
