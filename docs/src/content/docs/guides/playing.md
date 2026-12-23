@@ -12,7 +12,10 @@ cargo run --release -p hoist-cli -- serve
 ```
 
 then open http://localhost:8064/ and open a module (for a PlayStation
-game, then the disc's `.bin` files). Saves stay in the browser.
+game, then the disc's `.bin` files). Saves stay in the browser's local
+storage, with the [misses](#misses) not yet downloaded. It holds about
+5 MB for all games together. When a save doesn't fit, the page says so and
+keeps trying until downloading misses makes room.
 
 The page has to be served, not opened from disk: modules run on several
 threads, which share memory, and a browser only lets a page share memory

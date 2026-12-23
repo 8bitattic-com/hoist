@@ -37,9 +37,16 @@ class Saves {
   // A slot the game changed.
   note(slot, data) { this.changed.set(slot, data); }
 
-  // Stores every slot changed since last time.
+  // Stores every slot changed since it was last stored. Local storage may
+  // be full: a slot that doesn't fit is kept to try again. Returns whether
+  // all are stored.
   persist() {
-    for (const [slot, data] of this.changed) localStorage.setItem(this.key(slot), base64.encode(data));
-    this.changed.clear();
+    for (const [slot, data] of this.changed) {
+      try {
+        localStorage.setItem(this.key(slot), base64.encode(data));
+        this.changed.delete(slot);
+      } catch { /* still in `changed` */ }
+    }
+    return this.changed.size === 0;
   }
 }

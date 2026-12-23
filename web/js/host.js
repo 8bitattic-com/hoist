@@ -76,6 +76,8 @@ class Session {
     // The number of the next frame to run, from power-on.
     this.next = 0;
     this.issues = new Issues(info);
+    // Whether local storage had room for the saves and for the issues.
+    this.stored = { saves: true, issues: true };
     // This session's misses (and pages, by pageKey) that were already
     // downloaded or cleared, and the module's misses as last sent.
     this.handedOver = new Set();
@@ -106,9 +108,23 @@ class Session {
     $("title").textContent = `${info.title} (${info.console}/${info.model}${drawn})`;
   }
 
+  // Stores changed saves. While they, or the files for the next build, don't
+  // fit in local storage, the page says so. Returns whether the saves are
+  // stored.
+  store() {
+    this.stored.saves = this.saves.persist();
+    const { saves, issues } = this.stored;
+    const room = this.issues.empty ? "open your other games and download their files to make room"
+      : "download the files below to make room";
+    $("storage").textContent = saves ? "Browser storage is full: download the files below, or closing this tab loses what is new in them."
+      : `Browser storage is full, and this game's latest save is not stored: ${room}. Until then, closing this tab loses it.`;
+    $("storage").hidden = saves && issues;
+    return saves;
+  }
+
   stop() {
     this.running = false;
-    this.saves.persist();
+    this.store();
     this.audio.close();
     this.game.terminate();
   }
@@ -117,6 +133,8 @@ class Session {
 
   tick = (now) => {
     if (!this.running) return;
+    // First, so that no error below ends the loop.
+    requestAnimationFrame(this.tick);
     const speed = this.speed;
     if (!this.loading) this.owed += Math.min(now - this.last, 100) * (speed === Infinity ? 1 : speed);
     // Don't save up more than a few frames to catch up with.
@@ -125,7 +143,6 @@ class Session {
     this.input.write(this.players.map((c) => c.mask()), this.players.map((c) => c.axes()));
     this.pump();
     if (now - this.reportAt > 1000) this.report(now, speed);
-    requestAnimationFrame(this.tick);
   };
 
   // Keeps frames coming. At normal speed with sound playing, the worker
@@ -230,7 +247,7 @@ class Session {
   // The game stopped: keep its misses, which may say why.
   failed(msg) {
     this.running = false;
-    this.saves.persist();
+    this.store();
     if (msg.misses) this.noteMisses(msg.misses);
     const where = msg.tag === undefined ? "" : ` at frame ${msg.tag}`;
     showStatus(`Stopped${where}: ${msg.message}.`);
@@ -316,7 +333,7 @@ class Session {
     this.showDiscs();
     this.frames = 0;
     this.reportAt = now;
-    this.saves.persist();
+    this.store();
     this.game.post({ type: "misses" });
   }
 
@@ -346,9 +363,11 @@ class Session {
     const { issues } = this;
     try {
       issues.persist();
+      this.stored.issues = true;
     } catch {
-      showStatus("Browser storage is full: download the files below now.");
+      this.stored.issues = false;
     }
+    this.store();
     $("issues").hidden = issues.empty;
     const files = [];
     if (issues.misses.size || issues.pages.size) {
@@ -392,6 +411,7 @@ let waitingForDisc = null;
 
 picked("file", async (file) => {
   if (!screen) return;
+  if (session && !session.store() && !confirm("Browser storage is full, so this game's latest save is not stored. Open another game and lose it?")) return;
   session?.stop();
   session = null;
   waitingForDisc?.terminate();
@@ -460,4 +480,5 @@ window.addEventListener("keydown", (e) => {
   else session?.key(e, true);
 });
 window.addEventListener("keyup", (e) => session?.key(e, false));
-window.addEventListener("beforeunload", () => session?.saves.persist());
+// Asks before leaving loses a save that doesn't fit in local storage.
+window.addEventListener("beforeunload", (e) => { if (session && !session.store()) e.preventDefault(); });
