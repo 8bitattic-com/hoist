@@ -214,9 +214,10 @@ impl Cartridge {
                 prg,
                 ..
             } => {
-                // 512 KiB boards (SUROM) use CHR bit 4 to pick the PRG half.
+                // 512 KiB boards (SUROM) use CHR bit 4 to pick the PRG half:
+                // 16 banks of 16 KiB.
                 let outer = if prg_len > 0x40000 {
-                    (*chr0 as usize & 0x10) << 1
+                    *chr0 as usize & 0x10
                 } else {
                     0
                 };
@@ -461,16 +462,20 @@ impl Cartridge {
 
     /// The bank a PRG window ($8000, $A000, $C000, $E000) holds whatever the
     /// game does, where the board fixes it: discovery can follow code across
-    /// windows only into these.
-    pub fn fixed_bank(&self, window: usize) -> Option<u16> {
+    /// windows only into these. `from` is the bank (8 KiB) the code is in, if
+    /// it is in ROM.
+    pub fn fixed_bank(&self, window: usize, from: Option<u16>) -> Option<u16> {
         let last = (self.prg.len() / 0x2000 - 1) as u16;
+        // An MMC1's 256 KiB halves (SUROM) switch whole, so code sees the
+        // last bank of its own.
+        let half_last = last.min(from.unwrap_or(0) | 0x1F);
         match (&self.mapper, window) {
             (Mapper::Nrom, w) => Some((self.prg_map[w] / 0x2000) as u16),
             (Mapper::Uxrom { .. }, 2) => Some(last - 1),
             (Mapper::Uxrom { .. }, 3) => Some(last),
             // MMC1 boards power on with the last 16 KiB at $C000, and most games keep it there.
-            (Mapper::Mmc1 { .. }, 2) => Some(((self.prg.len().min(0x40000) / 0x2000) - 2) as u16),
-            (Mapper::Mmc1 { .. }, 3) => Some(((self.prg.len().min(0x40000) / 0x2000) - 1) as u16),
+            (Mapper::Mmc1 { .. }, 2) => Some(half_last - 1),
+            (Mapper::Mmc1 { .. }, 3) => Some(half_last),
             // MMC3: $E000 is always the last bank; $C000 is the second-last in the usual mode.
             (Mapper::Mmc3 { .. }, 2) => Some(last - 1),
             (Mapper::Mmc3 { .. }, 3) => Some(last),
@@ -581,6 +586,32 @@ mod tests {
         assert_eq!(c.header.mirroring, Mirroring::Vertical);
         assert_eq!(c.nametable_index(0x2400), 0x400);
         assert_eq!(c.nametable_index(0x2800), 0);
+    }
+
+    #[test]
+    fn mmc1_reaches_both_halves_of_512k() {
+        let mut r = rom(0x10, 32, 0);
+        for bank in 0..32 {
+            r[16 + bank * 0x4000] = bank as u8;
+        }
+        let mut c = Cartridge::new(&r).unwrap();
+        let mut cycle = 0;
+        // A register takes its five bits one write at a time.
+        let mut set = |c: &mut Cartridge, addr: u16, v: u8| {
+            for bit in 0..5 {
+                cycle += 4;
+                c.cpu_write(addr, v >> bit & 1, cycle);
+            }
+        };
+        let banks = |c: &Cartridge| [0x8000, 0xC000].map(|a| c.cpu_read(a).unwrap());
+        assert_eq!(banks(&c), [0, 15]);
+        for (half, first) in [(0x10, 16), (0x00, 0)] {
+            set(&mut c, 0xA000, half);
+            for bank in 0..16 {
+                set(&mut c, 0xE000, bank);
+                assert_eq!(banks(&c), [first + bank, first + 15]);
+            }
+        }
     }
 
     #[test]

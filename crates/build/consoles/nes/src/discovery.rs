@@ -54,10 +54,11 @@ impl<'a> NesPlatform<'a> {
             return None;
         }
         let window = (addr as usize - 0x8000) >> 13;
-        if from.space != RAM_SPACE && (from.addr as usize).wrapping_sub(0x8000) >> 13 == window {
-            Some(from.space)
+        let bank = (from.space != RAM_SPACE).then_some(from.space);
+        if bank.is_some() && (from.addr as usize).wrapping_sub(0x8000) >> 13 == window {
+            bank
         } else {
-            self.cart.fixed_bank(window)
+            self.cart.fixed_bank(window, bank)
         }
     }
 }
@@ -306,3 +307,32 @@ fn inline_table_entries(
 }
 
 const TABLE_MAX: i64 = 256;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mmc1_code_calls_the_last_bank_of_its_own_half() {
+        let mut rom = b"NES\x1a\x20\x00\x10".to_vec(); // MMC1, 512 KiB
+        rom.resize(16 + 0x80000, 0);
+        // `jsr $C010 ; rts` in a bank of each half, and `rts` in every bank there.
+        for bank in 0..64 {
+            let at = 16 + bank * 0x2000;
+            rom[at..at + 4].copy_from_slice(&[0x20, 0x10, 0xC0, 0x60]);
+            rom[at + 0x10] = 0x60;
+        }
+        for (from, last) in [(4, 30), (36, 62)] {
+            let start = Loc {
+                space: from,
+                addr: 0x8000,
+            };
+            let map = discover(&rom, &[], &[start], &Play::default()).unwrap();
+            let addr = 0xC010;
+            let found: Vec<u16> = (0..64)
+                .filter(|&space| map.contains(Loc { space, addr }))
+                .collect();
+            assert_eq!(found, [last]);
+        }
+    }
+}
