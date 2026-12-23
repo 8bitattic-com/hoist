@@ -3,8 +3,9 @@
 use crate::{codegen, discovery};
 use hoist_core::files::CodePage;
 use hoist_discovery::play::{Play, RamImage, RamRoutine};
-use hoist_discovery::{CodeMap, Loc};
+use hoist_discovery::{CodeMap, Loc, RAM_SPACE};
 use hoist_ir::Inst;
+use hoist_isa_65816::Mode;
 use hoist_snes::cart::{self, Cartridge, Header, Mapping, Region};
 use hoist_toolchain::{Console, Generated, HeaderField, Inspection, Plan};
 use std::path::Path;
@@ -55,6 +56,17 @@ impl Console for SnesConsole {
         _play: &Play,
     ) -> Result<CodeMap, String> {
         discovery::discover(rom, symbols, learned)
+    }
+
+    fn runs_at<'a>(&self, rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> bool + 'a>, String> {
+        let cart = Cartridge::new(rom).map_err(|e| e.to_string())?;
+        Ok(Box::new(move |loc| {
+            let rom = loc.addr <= 0xFF_FFFF && cart.rom_offset(loc.addr).is_some();
+            match loc.space {
+                RAM_SPACE => loc.addr <= 0xFF_FFFF && !rom,
+                mode => rom && Mode::from_bits(mode).bits() == mode,
+            }
+        }))
     }
 
     fn lifter<'a>(&self, rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> Inst + 'a>, String> {

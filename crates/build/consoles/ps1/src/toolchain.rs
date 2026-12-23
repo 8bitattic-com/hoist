@@ -423,6 +423,12 @@ impl Console for Ps1Console {
         page_images(pages)
     }
 
+    fn runs_at<'a>(&self, _rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> bool + 'a>, String> {
+        Ok(Box::new(|loc| {
+            loc.addr & 3 == 0 && hoist_ps1::cpu::loc(loc.addr) == loc
+        }))
+    }
+
     fn lifter<'a>(&self, rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> Inst + 'a>, String> {
         let (pack, _) = parts(rom)?;
         let bios = pack.bios;

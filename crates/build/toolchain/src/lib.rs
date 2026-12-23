@@ -97,6 +97,9 @@ pub trait Console: Sync {
     fn page_images(&self, _pages: &[CodePage]) -> Vec<RamImage> {
         Vec::new()
     }
+    /// Whether a module of `rom` can run code at a location, as its misses
+    /// name it.
+    fn runs_at<'a>(&self, rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> bool + 'a>, String>;
     /// A decoder for the instructions in `rom`.
     fn lifter<'a>(&self, rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> Inst + 'a>, String>;
     /// Write the program into `dir`: a `root.rs` defining `run`, the entry
@@ -136,6 +139,10 @@ pub struct Plan {
 /// Most rounds of learning from play in one build; see [`plan`].
 const LEARN_ROUNDS: usize = 8;
 
+/// Most pages of RAM code a build takes: consoles number their code's
+/// snapshots in 16 bits, with some to spare for ones of their own.
+const MAX_PAGES: usize = 60_000;
+
 /// What the test host saved about play, for [`plan`].
 pub struct SavedPlay<'a> {
     /// Instructions modules ran through their interpreter fallback.
@@ -156,6 +163,12 @@ pub fn plan(
     saved: &SavedPlay,
 ) -> Result<Plan, String> {
     let SavedPlay { ran, pages } = *saved;
+    if pages.len() > MAX_PAGES {
+        return Err(format!(
+            "the misses files hold {} pages of RAM code, over {MAX_PAGES}",
+            pages.len()
+        ));
+    }
     let seen = Play {
         executed: ran.iter().copied().collect(),
         images: console.page_images(pages),

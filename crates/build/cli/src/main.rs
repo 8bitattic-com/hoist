@@ -5,7 +5,7 @@ mod lock;
 mod rom;
 mod serve;
 
-use hoist_core::files::{self, CodePage, MISSES_FORMAT};
+use hoist_core::files::{self, CodePage, MAX_FILE, MISSES_FORMAT};
 use hoist_discovery::Loc;
 use hoist_toolchain::Console;
 use hoist_util::json;
@@ -210,7 +210,7 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
     if gen_dir.exists() {
         std::fs::remove_dir_all(&gen_dir).map_err(|e| format!("{}: {e}", gen_dir.display()))?;
     }
-    let play = load_play(&entry, console)?;
+    let play = load_play(&entry, console, rom.bytes())?;
     generate_program(console, rom.bytes(), &entry, &play, &gen_dir)?;
     hoist_toolchain::write_runtime(console, &gen_dir)?;
     // What the module embeds: the ROM, or what the console says (a disc's
@@ -327,8 +327,13 @@ struct SavedPlay {
 }
 
 /// Every `.json` in `recordings/<console>/<library id>/`: misses files from
-/// the test host, each checked to be for this game.
-fn load_play(entry: &library::Entry, console: &dyn Console) -> Result<SavedPlay, String> {
+/// the test host, each checked to be for this game. One that isn't, or is
+/// damaged, is an error: what it says would be saved to the library.
+fn load_play(
+    entry: &library::Entry,
+    console: &dyn Console,
+    rom: &[u8],
+) -> Result<SavedPlay, String> {
     let dir = repo_root()
         .join("recordings")
         .join(&entry.meta.console)
@@ -346,8 +351,13 @@ fn load_play(entry: &library::Entry, console: &dyn Console) -> Result<SavedPlay,
         ran: Vec::new(),
         pages: Vec::new(),
     };
+    let runs_at = console.runs_at(rom)?;
     for p in paths {
         let err = |e: &dyn std::fmt::Display| format!("{}: {e}", p.display());
+        let size = std::fs::metadata(&p).map_err(|e| err(&e))?.len();
+        if size > MAX_FILE {
+            return Err(err(&format!("{size} bytes is too large for a misses file")));
+        }
         let text = std::fs::read_to_string(&p).map_err(|e| err(&e))?;
         let doc = json::parse(&text).map_err(|e| err(&e))?;
         let (from_console, title) = files::game_of(&doc);
@@ -363,6 +373,15 @@ fn load_play(entry: &library::Entry, console: &dyn Console) -> Result<SavedPlay,
                 // What a module ran through its interpreter fallback.
                 let locations = files::read_misses(&doc).map_err(|e| err(&e))?;
                 let pages = files::read_miss_pages(&doc).map_err(|e| err(&e))?;
+                let in_pages = pages.iter().flat_map(CodePage::places);
+                if let Some(l) = locations
+                    .iter()
+                    .copied()
+                    .chain(in_pages)
+                    .find(|l| !runs_at(*l))
+                {
+                    return Err(err(&format!("this game can't run code at {l}")));
+                }
                 eprintln!(
                     "misses: {} ({} instructions, {} pages of RAM code)",
                     p.display(),

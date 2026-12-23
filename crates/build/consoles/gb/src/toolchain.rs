@@ -3,7 +3,7 @@
 use crate::{codegen, discovery};
 use hoist_core::files::CodePage;
 use hoist_discovery::play::{Play, RamImage, RamRoutine};
-use hoist_discovery::{CodeMap, Loc};
+use hoist_discovery::{CodeMap, Loc, RAM_SPACE};
 use hoist_gb::header::{CgbSupport, Header};
 use hoist_ir::Inst;
 use hoist_toolchain::{Console, Generated, HeaderField, Inspection, Plan};
@@ -64,6 +64,14 @@ impl Console for GbConsole {
         _play: &Play,
     ) -> Result<CodeMap, String> {
         Ok(discovery::discover(rom, &header(rom)?, symbols, learned))
+    }
+
+    fn runs_at<'a>(&self, rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> bool + 'a>, String> {
+        let banks = (rom.len() / 0x4000).max(2);
+        Ok(Box::new(move |loc| match loc.space {
+            RAM_SPACE => (0x8000..=0xFFFF).contains(&loc.addr),
+            bank => (bank as usize) < banks && loc.addr < 0x8000,
+        }))
     }
 
     fn lifter<'a>(&self, rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> Inst + 'a>, String> {

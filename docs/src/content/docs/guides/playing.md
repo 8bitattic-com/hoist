@@ -112,3 +112,7 @@ the PlayStation and Nintendo 64, 256 bytes on the Game Boy, NES and Super
 NES. Each download is its own misses file, named by when
 its first miss happened. Keep them all: a file's pages are the only copy
 of that code.
+
+A build checks each file before it learns from it, and stops at one that is
+damaged or from another game, naming it: move that file out of the folder
+and build again.

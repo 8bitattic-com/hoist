@@ -3,7 +3,7 @@
 use crate::{codegen, discovery};
 use hoist_core::files::CodePage;
 use hoist_discovery::play::{Play, RamImage, RamRoutine};
-use hoist_discovery::{CodeMap, Loc};
+use hoist_discovery::{CodeMap, Loc, RAM_SPACE};
 use hoist_ir::Inst;
 use hoist_nes::cart::{Cartridge, Header};
 use hoist_toolchain::{Console, Generated, HeaderField, Inspection, Plan};
@@ -54,6 +54,15 @@ impl Console for NesConsole {
         play: &Play,
     ) -> Result<CodeMap, String> {
         discovery::discover(rom, symbols, learned, play)
+    }
+
+    fn runs_at<'a>(&self, rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> bool + 'a>, String> {
+        let cart = Cartridge::new(rom).map_err(|e| e.to_string())?;
+        Ok(Box::new(move |loc| match (loc.space, loc.addr) {
+            (RAM_SPACE, addr) => addr < 0x8000,
+            (bank, 0x8000..=0xFFFF) => cart.can_map(bank, (loc.addr as usize - 0x8000) >> 13),
+            _ => false,
+        }))
     }
 
     fn lifter<'a>(&self, rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> Inst + 'a>, String> {

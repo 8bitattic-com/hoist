@@ -190,7 +190,8 @@ struct Parser<'a> {
 
 impl Parser<'_> {
     fn located(&self, msg: String) -> String {
-        let before = &self.text[..self.i.min(self.text.len())];
+        // An error can be part way into a character.
+        let before = &self.text[..self.text.floor_char_boundary(self.i)];
         let line = before.matches('\n').count() + 1;
         let col = before.len() - before.rfind('\n').map_or(0, |n| n + 1) + 1;
         format!("line {line} column {col}: {msg}")
@@ -419,6 +420,7 @@ mod tests {
             "\"\\q\"",
             "[1] 2",
             "\"\\ud800\"",
+            "\"\\é\"",
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }

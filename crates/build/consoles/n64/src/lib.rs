@@ -275,6 +275,13 @@ impl Console for N64Console {
         pages.iter().map(hoist_toolchain::page_image).collect()
     }
 
+    fn runs_at<'a>(&self, _rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> bool + 'a>, String> {
+        // Any address: the TLB can map it.
+        Ok(Box::new(|loc| {
+            loc.addr & 3 == 0 && matches!(loc.space, 0 | RAM_SPACE)
+        }))
+    }
+
     /// Code in the cart (space 0), read at its address there.
     fn lifter<'a>(&self, rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> Inst + 'a>, String> {
         Ok(Box::new(move |loc: Loc| {

@@ -3,12 +3,24 @@
 //! it ran from). The host saves them into
 //! `recordings/<console>/<library id>/`, and `hoist build` learns from them.
 
-use crate::Loc;
+use crate::{Loc, RAM_SPACE};
 use hoist_util::base64;
 use hoist_util::json::Value;
+use std::collections::HashMap;
 
 /// Format of a module's `hoist_misses` document.
 pub const MISSES_FORMAT: &str = "hoist-misses-1";
+
+/// Most bytes of a misses file a build reads, about ten times what browsers
+/// store for a page.
+pub const MAX_FILE: u64 = 64 << 20;
+/// Most pages one has: four times what a module keeps, as the test host
+/// gathers several runs' in a file.
+const MAX_PAGES: usize = 4 * 4096;
+/// Most copies of one page it has: eight times what a module keeps.
+const MAX_COPIES: usize = 8 * 32;
+/// The longest page, with the word some have after it.
+const MAX_PAGE: usize = 4096 + 4;
 
 /// Which game a file is for: its `console` and `title` fields.
 pub fn game_of(doc: &Value) -> (&str, &str) {
@@ -32,6 +44,24 @@ pub struct CodePage {
     pub bytes: Vec<u8>,
     /// The instructions run from it while it held these bytes.
     pub ran: Vec<u32>,
+}
+
+impl CodePage {
+    /// Where the page is, and each instruction run from it, without the
+    /// mode it ran in.
+    pub fn places(&self) -> impl Iterator<Item = Loc> {
+        let offsets = self.ran.iter().map(|&a| self.offset(a));
+        std::iter::once(0).chain(offsets).map(|n| Loc {
+            space: RAM_SPACE,
+            addr: self.addr.saturating_add(n),
+        })
+    }
+
+    /// How far into the page an address in `ran` is. Its top 8 bits can
+    /// hold the mode the code ran in, on consoles with 24-bit addresses.
+    fn offset(&self, ran: u32) -> u32 {
+        ran.wrapping_sub(self.addr) & 0xFF_FFFF
+    }
 }
 
 /// A misses document: which game, every location the module ran through
@@ -65,7 +95,8 @@ pub fn write_misses(
 }
 
 /// The pages of RAM code in a parsed misses document; none in one written
-/// without them.
+/// without them. Anything no module writes is an error, as builds work on
+/// what the pages say.
 pub fn read_miss_pages(doc: &Value) -> Result<Vec<CodePage>, String> {
     let Some(pages) = doc.get("pages") else {
         return Ok(Vec::new());
@@ -75,12 +106,15 @@ pub fn read_miss_pages(doc: &Value) -> Result<Vec<CodePage>, String> {
             .and_then(|s| u32::from_str_radix(s, 16).ok())
             .ok_or_else(|| format!("bad address {v}"))
     };
+    let pages = pages.as_array().ok_or("pages is not a list")?;
+    if pages.len() > MAX_PAGES {
+        return Err(format!("{} pages, over {MAX_PAGES}", pages.len()));
+    }
+    let mut copies: HashMap<u32, usize> = HashMap::new();
     pages
-        .as_array()
-        .ok_or("pages is not a list")?
         .iter()
         .map(|p| {
-            Ok(CodePage {
+            let page = CodePage {
                 addr: hex(p.get("addr").ok_or("a page without addr")?)?,
                 bytes: p
                     .get("bytes")
@@ -94,7 +128,23 @@ pub fn read_miss_pages(doc: &Value) -> Result<Vec<CodePage>, String> {
                     .iter()
                     .map(hex)
                     .collect::<Result<_, _>>()?,
-            })
+            };
+            let CodePage { addr, bytes, ran } = &page;
+            if addr & 0xFF != 0 || !(4..=MAX_PAGE).contains(&bytes.len()) {
+                return Err(format!("bad page of {} bytes at {addr:08x}", bytes.len()));
+            }
+            let outside = |a: &&u32| page.offset(**a) as usize >= bytes.len();
+            if let Some(a) = ran.iter().find(outside) {
+                return Err(format!("{a:08x} is not in the page at {addr:08x}"));
+            }
+            let n = copies.entry(*addr).or_default();
+            *n += 1;
+            if *n > MAX_COPIES {
+                return Err(format!(
+                    "over {MAX_COPIES} copies of the page at {addr:08x}"
+                ));
+            }
+            Ok(page)
         })
         .collect()
 }
@@ -141,11 +191,47 @@ mod tests {
         let pages = [CodePage {
             addr: 0x8002_9000,
             bytes: vec![1, 2, 3, 4, 5],
-            ran: vec![0x8002_9dc8],
+            ran: vec![0x8002_9000],
         }];
         let doc = json::parse(&write_misses("ps1", "T", &locs, Some(&pages))).unwrap();
         assert_eq!(read_misses(&doc).unwrap(), locs);
         assert_eq!(read_miss_pages(&doc).unwrap(), pages);
         assert!(read_misses(&json::parse(r#"{"format":"x"}"#).unwrap()).is_err());
+    }
+
+    #[test]
+    fn pages_no_module_writes_are_refused() {
+        let page = |addr, len, ran: &[u32]| CodePage {
+            addr,
+            bytes: vec![0; len],
+            ran: ran.to_vec(),
+        };
+        let read = |pages: &[CodePage]| {
+            let text = write_misses("snes", "T", &[], Some(pages));
+            read_miss_pages(&json::parse(&text).unwrap())
+        };
+        // Code that ran in mode 1, and the last instruction on a page.
+        let good = page(0x7E_1000, 0x103, &[0x017E_1004, 0x7E_10FF]);
+        let places: Vec<u32> = good.places().map(|l| l.addr).collect();
+        assert_eq!(places, [0x7E_1000, 0x7E_1004, 0x7E_10FF]);
+        assert_eq!(
+            read(&vec![good.clone(); MAX_COPIES]).unwrap().len(),
+            MAX_COPIES
+        );
+        for bad in [
+            page(0x7E_1000, 0x103, &[0x7E_0FFF]),
+            page(0x7E_1000, 0x103, &[0x7E_1103]),
+            page(0x7E_1001, 0x103, &[]),
+            page(0x7E_1000, 0, &[]),
+            page(0x7E_1000, MAX_PAGE + 1, &[]),
+        ] {
+            assert!(read(std::slice::from_ref(&bad)).is_err(), "{bad:x?}");
+        }
+        assert!(read(&vec![good; MAX_COPIES + 1]).is_err());
+        let many: Vec<_> = (0..=MAX_PAGES as u32)
+            .map(|i| page(i << 8, 4, &[]))
+            .collect();
+        assert!(read(&many).is_err());
+        assert!(read(&many[1..]).is_ok());
     }
 }
