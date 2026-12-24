@@ -1,9 +1,8 @@
 //! Nintendo 64 code discovery.
 //!
 //! Games run from RDRAM, so code is found in copies of the pages it ran
-//! from ([`RamImage`]s, each a page and the word after it): the ones
-//! booting saw, the ones play saw, and the ones modules kept. Code in copy
-//! `k` is in space `k + 1`, and discovery stays in its page: a jump out of
+//! from ([`RamImage`]s, each a page and the word after it), which modules
+//! kept. Code in copy `k` is in space `k + 1`, and discovery stays in its page: a jump out of
 //! it goes back to the dispatcher. Seeds in each copy are what ran while
 //! the page held it, and labelled and learned locations in the page.
 //!

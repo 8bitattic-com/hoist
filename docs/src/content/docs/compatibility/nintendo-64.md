@@ -155,18 +155,16 @@ Not implemented:
 
 ## Compiled code
 
-Games run their code from RDRAM, where they copy it from the cart. The
-build boots the game on the interpreter for 600 frames, keeping the 4 KiB
-pages of RDRAM code ran from; modules keep
-the pages their interpreter ran, and report them with their misses. The
-build finds the code in each page and compiles it, one version per set of
-bytes, so overlays get a version each. Before a page's code runs, the
-module checks that RDRAM holds what it was compiled from, and trusts that
-until a store or a DMA writes one of those words. An idle loop (a branch
-to itself) skips the clock to the hardware's next event, in compiled code
-and the interpreter alike. Anything the build missed runs on the
-interpreter: slower, never wrong. Compiled Ocarina of Time matches the
-interpreter frame for frame.
+Games run their code from RDRAM, where they copy it from the cart. Modules
+keep the 4 KiB pages of RDRAM their interpreter ran code from, and report
+them with their misses. The build finds the code in each page and compiles
+it; it never runs the game, so a new game's first module runs wholly on the
+interpreter. Before compiled code runs, the module checks that RDRAM holds
+what it was compiled from, and trusts that until a store or a DMA writes
+one of those words. An idle loop (a branch to itself) skips the clock to
+the hardware's next event, in compiled code and the interpreter alike.
+Anything the build missed runs on the interpreter: slower, never wrong.
+Compiled Ocarina of Time matches the interpreter frame for frame.
 
 Code the TLB maps is compiled the same way, as pages at the addresses the
 CPU runs them at. The module looks up where in RDRAM a page is when it
@@ -174,18 +172,17 @@ runs, so a game can load it anywhere (GoldenEye keeps most of its code on
 the cart and loads pages of it as they are needed). A branch whose delay
 slot is on the next page runs on the interpreter.
 
-Code that isn't where booting left it, such as overlays loaded into
-memory used for other things too, is compiled to run wherever it is
-loaded. Games that load code wherever there is room relocate it there, as
-a linker would: jumps within it and addresses of its own code and data
-move with it (Ocarina of Time loads each actor's code this way). The build
-splits such code into blocks and works out from the code alone which
-words would move: jumps, and addresses built with `LUI` and an immediate,
-that land near the block. When the module meets code it has no page for,
-it looks the words there up in an index of the blocks, ignoring the
-fields that move, then checks every word of the block against memory as
-it would be moved that far. A block runs only where memory holds exactly
-its words, moved; a wrong guess only leaves code on the interpreter.
+All other code is compiled to run wherever it is loaded. Games that load
+code wherever there is room relocate it there, as a linker would: jumps
+within it and addresses of its own code and data move with it (Ocarina of
+Time loads each actor's code this way). The build splits such code into
+blocks and works out from the code alone which words would move: jumps, and
+addresses built with `LUI` and an immediate, that land near the block. When
+the module meets code it has no page for, it looks the words there up in an
+index of the blocks, ignoring the fields that move, then checks every word
+of the block against memory as it would be moved that far. A block runs
+only where memory holds exactly its words, moved; a wrong guess only leaves
+code on the interpreter.
 
 The RSP's microcode is compiled the same way as pages, with IMEM as one page: the
 build keeps a copy of IMEM for each set of microcode it held (a graphics
@@ -194,14 +191,9 @@ a version when something has written IMEM since. Compiled microcode goes
 back to the dispatcher after each write to the SP's or DP's registers,
 which can halt the RSP or load new microcode.
 
-Where play ran code in a page booting leaves as it was, the build saves
-where it started as a learned label, so later builds find it without the
-misses. Code booting does not leave in RDRAM, such as overlays loaded
-later, comes back only from a page a module kept.
-
 Not compiled, so run on the interpreter:
 
-- Code no boot or kept page saw, at any address.
+- Code no kept page holds, at any address.
 - Code a jump reaches from another page through a register, until play
   shows it.
 - Code run from the cart.

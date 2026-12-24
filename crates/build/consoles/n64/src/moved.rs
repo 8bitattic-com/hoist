@@ -2,10 +2,9 @@
 //! wherever the game loads it, in which blocks, and how each word of a
 //! block moves.
 //!
-//! Code stays fixed when booting left it at its address and every copy of
-//! its page has it there: the game's own code, loaded once. Anything else
-//! (code play loaded into memory used for other things too) is compiled as
-//! blocks: runs of one copy's code, split where it has gaps.
+//! Code the TLB maps stays fixed: it moves in RDRAM, not from its address.
+//! Anything else is compiled as blocks: runs of one copy's code, split where
+//! it has gaps.
 //!
 //! How a block's words move is worked out from the code alone, as a
 //! linker's relocations would move them: a jump to an address near the
@@ -69,34 +68,6 @@ impl Block {
                 (key(&words), id, ((inst.addr - self.base) / 4) as u16)
             })
             .collect()
-    }
-}
-
-/// The 8 bytes of code at `addr` in `image`.
-fn code_at(image: &RamImage, addr: u32) -> Option<&[u8]> {
-    let off = addr.wrapping_sub(image.base) as usize;
-    image.bytes.get(off..off + 8)
-}
-
-/// Which code stays where it is: for copy `k` and an address in it,
-/// whether booting (the first `boot` copies) left the same code there,
-/// and every copy of the page has it. Code the TLB maps always does: it
-/// moves in RDRAM, not from its address.
-pub fn fixed(images: &[RamImage], boot: usize) -> impl Fn(usize, u32) -> bool + '_ {
-    let mut by_page: HashMap<u32, Vec<usize>> = HashMap::new();
-    for (k, image) in images.iter().enumerate() {
-        by_page.entry(image.base).or_default().push(k);
-    }
-    move |k: usize, addr: u32| {
-        let image = &images[k];
-        let code = code_at(image, addr);
-        let copies = &by_page[&image.base];
-        mapped(addr)
-            || copies.iter().any(|&j| j < boot)
-                && copies.iter().all(|&j| {
-                    let other = code_at(&images[j], addr);
-                    other.is_none() || other == code
-                })
     }
 }
 
@@ -166,18 +137,14 @@ fn moves(words: &BTreeMap<u32, u32>) -> BTreeMap<u32, Moved> {
     out
 }
 
-/// The blocks of the code found that moves (`fixed` says what doesn't),
+/// The blocks of the code found that moves (all but what the TLB maps),
 /// leaving out blocks that are another moved, and idle loops (which the
 /// dispatcher runs).
-pub fn blocks(
-    images: &[RamImage],
-    map: &CodeMap,
-    fixed: &dyn Fn(usize, u32) -> bool,
-) -> Vec<Block> {
+pub fn blocks(images: &[RamImage], map: &CodeMap) -> Vec<Block> {
     let mut by_space: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
     for l in map.insts.keys().filter(|l| l.space != 0) {
         let k = l.space as usize - 1;
-        if !is_imem(&images[k]) && !fixed(k, l.addr) {
+        if !is_imem(&images[k]) && !mapped(l.addr) {
             by_space.entry(l.space).or_default().push(l.addr);
         }
     }
@@ -309,10 +276,10 @@ mod tests {
                 .collect(),
             ran: vec![base],
         };
-        // Copies play kept, none from booting, with other code in each.
         for (base, stays) in [(0x7F00_2000, true), (0x8020_0000, false)] {
             let images = [image(base, 1), image(base, 2)];
-            assert_eq!(fixed(&images, 0)(0, base), stays);
+            let map = crate::discovery::discover(&images, &[]);
+            assert_eq!(blocks(&images, &map).is_empty(), stays);
             // A delay slot on the next page, which could be any page.
             let p = PagePlatform::new(&images[0], 1);
             let next = Loc {

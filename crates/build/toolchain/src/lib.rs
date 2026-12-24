@@ -80,18 +80,6 @@ pub trait Console: Sync {
         learned: &[Loc],
         play: &Play,
     ) -> Result<CodeMap, String>;
-    /// Code play ran from RAM that later builds can find from labels
-    /// alone, without the pages: locations to keep as learned. By default
-    /// none.
-    fn learn_ram(
-        &self,
-        _rom: &[u8],
-        _symbols: &[Loc],
-        _learned: &[Loc],
-        _play: &Play,
-    ) -> Result<Vec<Loc>, String> {
-        Ok(Vec::new())
-    }
     /// RAM snapshots made from the pages of code modules ran through their
     /// interpreter, for consoles that compile code in RAM from snapshots.
     fn page_images(&self, _pages: &[CodePage]) -> Vec<RamImage> {
@@ -178,7 +166,6 @@ pub fn plan(
     // nothing more is.
     let known: BTreeSet<Loc> = learned.iter().copied().collect();
     let mut all = known.clone();
-    all.extend(console.learn_ram(rom, &symbols, &learned, &seen)?);
     let seeds: Vec<Loc> = all.iter().copied().collect();
     let mut map = console.discover(rom, &symbols, &seeds, &seen)?;
     for _ in 0..LEARN_ROUNDS {

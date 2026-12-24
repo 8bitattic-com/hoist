@@ -15,6 +15,7 @@ use hoist_discovery::{CodeMap, Platform};
 use hoist_ir::{Exit, Inst, Op, RegInfo, Size};
 use hoist_isa_rsp as rsp;
 use hoist_isa_vr4300::{self as isa, Moved};
+use hoist_n64::code::mapped;
 use hoist_n64::cpu::is_idle_loop;
 use hoist_n64::rec::{ILLEGAL, SLOTS};
 use hoist_n64::rsp_rec::HALTED;
@@ -219,17 +220,15 @@ fn image_word(image: &RamImage, index: u16) -> Option<u32> {
 /// and its instructions.
 type Seen = (usize, BTreeMap<u16, u32>, Vec<Inst>);
 
-/// Group the code found that stays where it is (`fixed`) into variants.
-fn variants(
-    images: &[RamImage],
-    map: &CodeMap,
-    fixed: &dyn Fn(usize, u32) -> bool,
-) -> Vec<Variant> {
+/// Group the code found that stays where it is (what the TLB maps, and
+/// microcode) into variants.
+fn variants(images: &[RamImage], map: &CodeMap) -> Vec<Variant> {
     let mut by_space: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
-    for l in map.insts.keys().filter(|l| {
-        l.space != 0
-            && (is_imem(&images[l.space as usize - 1]) || fixed(l.space as usize - 1, l.addr))
-    }) {
+    for l in map
+        .insts
+        .keys()
+        .filter(|l| l.space != 0 && (is_imem(&images[l.space as usize - 1]) || mapped(l.addr)))
+    {
         by_space.entry(l.space).or_default().push(l.addr);
     }
     // Per page: each copy's instructions there, with their words.
@@ -446,20 +445,13 @@ fn root_rs(dir: &Path, cpu: &[&Variant], microcode: &[&Variant], blocks: &[Block
     s
 }
 
-/// Write the program for `map`, found in `images` (booting's first
-/// `boot` of them), into `dir`.
-pub fn generate(
-    images: &[RamImage],
-    boot: usize,
-    map: &CodeMap,
-    dir: &Path,
-) -> Result<Generated, String> {
+/// Write the program for `map`, found in `images`, into `dir`.
+pub fn generate(images: &[RamImage], map: &CodeMap, dir: &Path) -> Result<Generated, String> {
     let io = |e: std::io::Error| format!("{}: {e}", dir.display());
     std::fs::create_dir_all(dir).map_err(io)?;
     let dir = std::fs::canonicalize(dir).map_err(io)?;
-    let fixed = moved::fixed(images, boot);
-    let variants = variants(images, map, &fixed);
-    let blocks = moved::blocks(images, map, &fixed);
+    let variants = variants(images, map);
+    let blocks = moved::blocks(images, map);
     if blocks.len() >= u16::MAX as usize {
         return Err(format!(
             "{} blocks of moved code: too many to compile",

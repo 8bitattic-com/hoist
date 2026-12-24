@@ -45,6 +45,7 @@ pub struct RspCtx<'a> {
     pub(crate) variants: &'static [Variant],
     pub(crate) words: &'a [Words],
     pub(crate) checked: &'a mut [u32],
+    pub(crate) unfound: &'a mut [u32],
 }
 
 impl RspCtx<'_> {
@@ -134,6 +135,9 @@ impl RspCtx<'_> {
     pub fn variant(&mut self, pc: u32, ids: &[u16]) -> Option<u16> {
         let generation = self.sp.imem_generation;
         let index = ((pc & 0xFFC) >> 2) as u16;
+        if self.unfound[index as usize] == generation {
+            return None;
+        }
         let variants = self.variants;
         let words = self.words;
         let has = |id: u16| has_word(&words[id as usize], index);
@@ -153,8 +157,11 @@ impl RspCtx<'_> {
                 .words
                 .iter()
                 .all(|&(i, w)| word(i) == w)
-        })?;
-        self.checked[found as usize] = generation;
-        Some(found)
+        });
+        match found {
+            Some(id) => self.checked[id as usize] = generation,
+            None => self.unfound[index as usize] = generation,
+        }
+        found
     }
 }

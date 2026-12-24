@@ -2,11 +2,11 @@
 //!
 //! The BIOS's code is found in ROM, from its reset vector. Everything else
 //! runs from RAM, so it is found in snapshots of RAM ([`RamImage`]s): the
-//! one the console boots to (the BIOS's kernel and the game's boot
-//! program), and the ones play saw. Code in snapshot `k` is in space
-//! `k + 1`; the BIOS's is in space 0. Seeds in each snapshot are the
-//! kernel's entry points, the boot program's entry, labelled and learned
-//! locations, and what play ran while that snapshot was current.
+//! game's boot program as it is on the disc, and the pages play ran code
+//! from (the BIOS's kernel too). Code in snapshot `k` is in space `k + 1`;
+//! the BIOS's is in space 0. Seeds in each snapshot are the kernel's entry
+//! points, labelled and learned locations, and what ran while RAM held it
+//! (the boot program's entry in its).
 
 use hoist_discovery::eval::{self, Consts};
 use hoist_discovery::play::RamImage;
@@ -162,8 +162,8 @@ fn function_start(p: &Ps1Platform, loc: Loc) -> bool {
 
 /// Find the code in the BIOS and every snapshot. `seeds` are locations
 /// from labels, learned ones and play (BIOS code in space 0, RAM code in
-/// [`RAM_SPACE`]); `entry` is the boot program's entry point.
-pub fn discover(bios: &[u8], images: &[RamImage], seeds: &[Loc], entry: Option<u32>) -> CodeMap {
+/// [`RAM_SPACE`]).
+pub fn discover(bios: &[u8], images: &[RamImage], seeds: &[Loc]) -> CodeMap {
     let mut map = CodeMap::default();
     let mut merge = |m: CodeMap| {
         map.insts.extend(m.insts);
@@ -205,7 +205,7 @@ pub fn discover(bios: &[u8], images: &[RamImage], seeds: &[Loc], entry: Option<u
         };
         let mut d = Discovery::new(&p);
         let at = |addr| Loc { space, addr };
-        for a in KERNEL.into_iter().chain(entry) {
+        for a in KERNEL {
             if p.word(at(a)).is_some_and(|w| w != 0) {
                 d.seed(at(a), Origin::Symbol);
             }

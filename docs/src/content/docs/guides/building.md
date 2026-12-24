@@ -92,8 +92,8 @@ game (Disc 2).cue
 cargo run --release -p hoist-cli -- build --bios SCPH-7502.BIN game.m3u
 ```
 
-The build boots each disc. The game's files have the playlist's name, so this
-one's module is `game.wasm`. In the test host, *Disc* changes discs while the
+The game's files have the playlist's name, so this one's module is
+`game.wasm`. In the test host, *Disc* changes discs while the
 game runs.
 
 ## Nintendo 64
@@ -105,6 +105,7 @@ A Nintendo 64 game is built from its ROM in any byte order (`.z64`,
 cargo run --release -p hoist-cli -- build game.z64
 ```
 
-The module holds the ROM in the console's own order. The build boots the
-game for 600 frames on the interpreter to find the code it runs, which
-takes most of a minute.
+The module holds the ROM in the console's own order. A new game's first module
+runs wholly on the interpreter, several times slower than the console, as a
+game's code can only be found once it is in memory. Play it a while, then
+[learn from the misses](./playing.md#misses) and build again.

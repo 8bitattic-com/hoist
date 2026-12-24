@@ -181,31 +181,25 @@ Not implemented:
 
 ## Compiled code
 
-Almost all of a game's code runs from RAM. The build boots the console on
-the interpreter until ten seconds after the game starts (long enough for it
-to set up its interrupt handlers and its hooks in the kernel),
-snapshotting RAM whenever code runs whose bytes have changed;
-modules keep the pages of RAM their missed code ran from, which serve as
-snapshots too. Every function in the kernel's A, B and C tables is
-compiled, as games call them through the tables. It finds the code in each snapshot and compiles it
-a 4 KiB page at a time, one version per set of bytes, so overlays get a
-version each. Before a page's code runs, the module checks that RAM holds
-what it was compiled from. The BIOS is compiled as ROM. Anything the build
-missed runs on the interpreter: slower, never wrong.
+Almost all of a game's code runs from RAM. The build reads the game's boot
+program from the disc, and takes the pages of RAM modules kept, which their
+missed code ran from (the BIOS's kernel and the game's overlays); it never
+runs the game. It finds the code in each and compiles it a 4 KiB page at a
+time, one version per set of bytes, so overlays get a version each. Before
+a page's code runs, the module checks that RAM holds what it was compiled
+from. The BIOS is compiled as ROM. Anything the build missed runs on the
+interpreter: slower, never wrong.
 
 Not compiled, so run on the interpreter:
 
-- Code no snapshot saw, especially overlays and video players before a
-  module has kept their pages.
+- Code neither in the boot program nor in a page a module kept: the kernel,
+  overlays and video players, before play has reached them.
 - Code reached only through jumps the build couldn't resolve.
 - Code in the scratchpad, or run through a different address mirror than
   the build saw.
 - Code that rewrites itself: a module keeps at most 32 copies of a page.
 
-Limits: 48 snapshots of booting (code after that is checked against the
-last one, and usually interpreted), 3000 frames of boot (600 after the
-game starts), and fewer than
-65,534 page versions.
+Limit: fewer than 65,534 page versions.
 
 ## Testing
 

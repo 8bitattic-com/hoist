@@ -5,7 +5,7 @@
 //! own code and data, move with it. A page of compiled code (a
 //! [`crate::rec::Variant`]) only matches the bytes it was compiled from at
 //! the address they were at, so code moved elsewhere would run on the
-//! interpreter. Code that isn't where booting left it is also compiled as
+//! interpreter. Code the TLB doesn't map is compiled as
 //! [`Block`]s, lifted with [`hoist_isa_vr4300::lift_moved`]: each word that
 //! may move says how ([`Moved`]), and the code runs with `DELTA` holding
 //! how far it moved.
@@ -25,6 +25,14 @@ use std::collections::HashMap;
 
 /// Words of code a key covers at most.
 pub const KEY_WORDS: usize = 4;
+
+/// An address no block was found at isn't looked up again this many times,
+/// while the words there are the same: code that isn't compiled must cost
+/// no more than interpreting it. The rest of a block can have been loaded
+/// since, so it is looked up again after that.
+const RETRY: u16 = 1024;
+/// How many such addresses are kept.
+const UNFOUND: usize = 1 << 14;
 
 /// A moved block's code: `fn(cx, regs, block, pc) -> pc`, with `pc` and
 /// the result where the block was compiled.
@@ -94,6 +102,15 @@ struct Instance {
     pages: Vec<(usize, u32)>,
 }
 
+/// An address no block was found at.
+#[derive(Clone, Copy, Default)]
+struct Unfound {
+    pc: u32,
+    words: [u32; KEY_WORDS],
+    /// How many more times it isn't looked up.
+    skip: u16,
+}
+
 /// The blocks found in RDRAM so far.
 pub struct Found {
     /// The words each block can be entered at, a bit each, from the index.
@@ -104,9 +121,8 @@ pub struct Found {
     by_page: HashMap<u32, Vec<usize>>,
     /// Slots of `instances` no longer used.
     free: Vec<usize>,
-    /// Blocks last found not to be there, by (block, delta): a word that
-    /// differed (its CPU address), and what it held.
-    absent: HashMap<(u16, u32), (u32, u32)>,
+    /// Where no block was found, by the low bits of the address.
+    unfound: Vec<Unfound>,
 }
 
 /// The RDRAM offset of `addr`, unmapped RDRAM (KSEG0 or KSEG1).
@@ -118,6 +134,14 @@ fn phys(addr: u32) -> Option<usize> {
 fn read(rdram: &[u8], addr: u32) -> Option<u32> {
     let p = phys(addr)?;
     Some(u32::from_be_bytes(rdram[p..p + 4].try_into().ok()?))
+}
+
+/// Whether RDRAM holds `b` moved by `delta`.
+fn holds(b: &Block, delta: u32, rdram: &[u8]) -> bool {
+    b.words.iter().all(|&(i, w, kind, addr)| {
+        let at = b.base.wrapping_add(i as u32 * 4).wrapping_add(delta);
+        read(rdram, at) == Some(Block::moved(kind, addr).word(w, delta))
+    })
 }
 
 impl Found {
@@ -135,7 +159,7 @@ impl Found {
             instances: Vec::new(),
             by_page: HashMap::new(),
             free: Vec::new(),
-            absent: HashMap::new(),
+            unfound: vec![Unfound::default(); UNFOUND],
         }
     }
 
@@ -151,10 +175,6 @@ impl Found {
         if code.blocks.is_empty() {
             return None;
         }
-        if let Some(found) = self.known(code, rdram, watch, pc) {
-            return Some(found);
-        }
-        // Look the words at `pc` up, longest key first.
         let mut words = [0u32; KEY_WORDS];
         let mut n = 0;
         while n < KEY_WORDS {
@@ -164,17 +184,32 @@ impl Found {
             }
             n += 1;
         }
+        let slot = (pc >> 2) as usize % UNFOUND;
+        let last = &mut self.unfound[slot];
+        if last.skip > 0 && last.pc == pc && last.words == words {
+            last.skip -= 1;
+            return None;
+        }
+        if let Some(found) = self.known(code, rdram, watch, pc) {
+            return Some(found);
+        }
+        // Look the words at `pc` up, longest key first.
         for len in (1..=n).rev() {
             let k = key(&words[..len]);
             let first = code.index.partition_point(|e| e.0 < k);
             for &(_, block, at) in code.index[first..].iter().take_while(|e| e.0 == k) {
                 let b = &code.blocks[block as usize];
                 let delta = pc.wrapping_sub(b.base.wrapping_add(at as u32 * 4));
-                if self.check(b, block, delta, rdram) {
+                if holds(b, delta, rdram) {
                     return Some(self.add(code, block, delta, watch));
                 }
             }
         }
+        self.unfound[slot] = Unfound {
+            pc,
+            words,
+            skip: RETRY,
+        };
         None
     }
 
@@ -195,7 +230,7 @@ impl Found {
             if inst.pages.iter().all(|&(p, g)| watch.generation[p] == g) {
                 return Some((block, delta));
             }
-            if self.check(&code.blocks[block as usize], block, delta, rdram) {
+            if holds(&code.blocks[block as usize], delta, rdram) {
                 let inst = &mut self.instances[id];
                 for (p, g) in &mut inst.pages {
                     *g = watch.generation[*p];
@@ -212,30 +247,6 @@ impl Found {
         let at = pc.wrapping_sub(inst.start) / 4;
         (inst.start..inst.end).contains(&pc)
             && self.entries[inst.block as usize][at as usize >> 6] >> (at & 63) & 1 != 0
-    }
-
-    /// Whether RDRAM holds `b` moved by `delta`.
-    fn check(&mut self, b: &Block, block: u16, delta: u32, rdram: &[u8]) -> bool {
-        // Not there last time: look at the word that differed first.
-        if let Some(&(addr, seen)) = self.absent.get(&(block, delta))
-            && read(rdram, addr) == Some(seen)
-        {
-            return false;
-        }
-        for &(i, w, kind, addr) in b.words {
-            let at = b.base.wrapping_add(i as u32 * 4).wrapping_add(delta);
-            let want = Block::moved(kind, addr).word(w, delta);
-            match read(rdram, at) {
-                Some(have) if have == want => {}
-                have => {
-                    self.absent
-                        .insert((block, delta), (at, have.unwrap_or(!want)));
-                    return false;
-                }
-            }
-        }
-        self.absent.remove(&(block, delta));
-        true
     }
 
     fn add(
@@ -371,6 +382,34 @@ mod tests {
         // Not relocated as the block says: not the block.
         put(&mut rdram, at + 4, &[0x2508_0100]);
         assert_eq!(found.at(&code, &rdram, &mut watch, at), None);
+    }
+
+    #[test]
+    fn a_block_loaded_after_its_start_is_found_later() {
+        const CODE: Words = &[
+            (0, 0x2408_0001, 0, 0),
+            (1, 0x2408_0002, 0, 0),
+            (2, 0x2408_0003, 0, 0),
+            (3, 0x2408_0004, 0, 0),
+            (4, 0x2408_0005, 0, 0),
+        ];
+        let code = code(&[(CODE, &[0, 1, 2, 3, 4])]);
+        let mut rdram = vec![0u8; RDRAM_SIZE];
+        let mut watch = CodeWatch::default();
+        let mut found = Found::new(&code);
+        let at = 0x8011_0000;
+        let words: Vec<u32> = CODE.iter().map(|w| w.1).collect();
+        // Other code: looked up again as soon as a word there changes.
+        assert_eq!(found.at(&code, &rdram, &mut watch, at), None);
+        put(&mut rdram, at, &words[..4]);
+        assert_eq!(found.at(&code, &rdram, &mut watch, at), None);
+        // The last word isn't among those looked at.
+        put(&mut rdram, at, &words);
+        let tries = (1..=RETRY as u32 + 1)
+            .find(|_| found.at(&code, &rdram, &mut watch, at).is_some())
+            .unwrap();
+        assert_eq!(tries, RETRY as u32 + 1);
+        assert_eq!(found.at(&code, &rdram, &mut watch, at), Some((0, 0x1_0000)));
     }
 
     #[test]

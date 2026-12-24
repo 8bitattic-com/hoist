@@ -161,36 +161,6 @@ impl Exe {
     }
 }
 
-/// RAM as it was while code ran, for a build: a new snapshot is taken
-/// whenever code runs whose bytes differ from the last one's.
-#[derive(Default)]
-pub struct CodeLog {
-    pub images: Vec<Vec<u8>>,
-    /// Instructions run in RAM while each image was current.
-    pub ran: Vec<HashSet<u32>>,
-    /// Most images kept; past it, code is noted against the last.
-    pub limit: usize,
-}
-
-impl CodeLog {
-    fn note(&mut self, m: &Machine, pc: u32, len: u32) {
-        let fresh = match self.images.last() {
-            None => true,
-            Some(img) => (0..len).step_by(4).any(|o| {
-                let a = (pc.wrapping_add(o) & 0x1F_FFFC) as usize;
-                img[a..a + 4] != m.ram[a..a + 4]
-            }),
-        };
-        if fresh && self.images.len() < self.limit.max(1) {
-            self.images.push(m.ram.clone());
-            self.ran.push(HashSet::new());
-        }
-        if let Some(r) = self.ran.last_mut() {
-            r.insert(pc);
-        }
-    }
-}
-
 /// Pages of RAM that code ran from, as they were then: a module keeps them
 /// for the code its interpreter runs, so a build can compile that code.
 pub struct PageLog {
@@ -278,8 +248,6 @@ pub struct Ps1 {
     scratch: Scratch,
     /// Every instruction the interpreter ran, when set.
     pub trace: Option<HashSet<Loc>>,
-    /// RAM snapshots for a build, when set.
-    pub code_log: Option<CodeLog>,
     /// Pages of the RAM code the interpreter ran, when set.
     pub page_log: Option<PageLog>,
     /// A program to start in place of the BIOS's shell.
@@ -299,7 +267,6 @@ impl Ps1 {
             cache: HashMap::new(),
             scratch: Scratch::default(),
             trace: None,
-            code_log: None,
             page_log: None,
             exe: None,
             tty: false,
@@ -367,11 +334,6 @@ impl Ps1 {
         let inst = self.lifted(pc);
         if let Some(t) = &mut self.trace {
             t.insert(loc(pc));
-        }
-        if let Some(log) = &mut self.code_log
-            && is_ram(pc)
-        {
-            log.note(&self.machine, pc, inst.len);
         }
         if let Some(log) = &mut self.page_log
             && is_ram(pc)

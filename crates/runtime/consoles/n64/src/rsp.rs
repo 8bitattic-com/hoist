@@ -282,6 +282,8 @@ pub struct RspCore {
     words: Vec<Words>,
     /// The IMEM generation each compiled variant was last found good at (0: never).
     checked: Vec<u32>,
+    /// The IMEM generation none was found good at, for each word of IMEM.
+    unfound: Vec<u32>,
 }
 
 impl Default for RspCore {
@@ -300,12 +302,14 @@ impl RspCore {
             program: None,
             words: Vec::new(),
             checked: Vec::new(),
+            unfound: vec![0; 0x400],
         }
     }
 
     /// Run `program` where it has code for what IMEM holds.
     pub fn set_program(&mut self, program: RspProgram) {
         self.checked = vec![0; program.variants.len()];
+        self.unfound = vec![0; 0x400];
         self.words = word_sets(program.variants);
         self.program = Some(program);
     }
@@ -353,6 +357,7 @@ impl RspCore {
                     variants: program.variants,
                     words: &self.words,
                     checked: &mut self.checked,
+                    unfound: &mut self.unfound,
                 };
                 let regs: &mut [u32; isa::COUNT] = self
                     .regs

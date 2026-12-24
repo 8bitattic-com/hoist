@@ -30,8 +30,10 @@ Every optimisation is a generic pass; nothing is specific to one game.
 ## Code in RAM (PlayStation)
 
 A PlayStation game runs almost all of its code from RAM, where it loads it
-from the disc. The build boots the console, snapshotting RAM whenever code runs whose bytes have changed, finds the code
-in each snapshot, and compiles it a 4 KiB page at a time. A page that held
+from the disc. The build reads the game's boot program from the disc, and has
+the pages of RAM modules kept, which their missed code ran from. It puts the
+pages into as few snapshots of RAM as hold them, finds the code in each, and
+compiles it a 4 KiB page at a time. A page that held
 different code at different times (overlays) gets a version for each. A
 branch in a page's last word takes the next page's first word, its delay
 slot, into the page's version.
@@ -39,9 +41,6 @@ slot, into the page's version.
 Before a page's compiled code runs, the module checks that RAM holds the
 words it was compiled from, and trusts that until a store hits one of them.
 
-Code play reached in RAM that booting already puts there (the game's boot
-program) is saved as labels, so later builds find it without
-the misses. Code loaded later (overlays) needs its bytes, from the pages a
-module keeps of the RAM its missed code ran from. The build puts those
-pages into as few snapshots as hold them, and finds the code there like
-any other.
+The build never runs the game. It costs a new game a slower first play, on the
+interpreter wherever its code isn't in the boot program, until `hoist learn`
+has the pages it ran.

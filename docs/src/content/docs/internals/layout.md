@@ -22,7 +22,7 @@ may use runtime crates, never the other way round.
 | `crates/build/codegen` | Generic code generator: IR to Rust, laid out as region functions |
 | `crates/build/toolchain` | The build pipeline: the `Console` trait each console implements, and build planning |
 | `crates/build/shaders` | Shader translation for runtimes' build scripts: their WGSL, checked, and as GLSL ES 3.00 for WebGL2 |
-| `crates/build/consoles/{gb,nes,snes,ps1,n64}` | Each console's part of the build: discovery, booting (PlayStation, Nintendo 64), code generation and its `Console` |
+| `crates/build/consoles/{gb,nes,snes,ps1,n64}` | Each console's part of the build: discovery, code generation and its `Console` |
 | `crates/build/cli` | The `hoist` command, games' libraries and the labels format, and the list of supported consoles |
 | `web/` | Test host page, served by `hoist serve` (development only) |
 | `scripts/` | Test ROM download |
