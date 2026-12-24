@@ -273,34 +273,30 @@ impl Vdp {
 
     /// The first slot after `t` in which the CPU's words can reach memory.
     fn slot(&self, t: u64) -> u64 {
-        let (mut start, mut line) = (self.line_start, self.line);
         let h40 = self.h40() as usize;
-        loop {
-            let at = t.saturating_sub(start);
-            if at < LINE {
-                if self.line_has_picture(line) {
-                    let slots = ACTIVE_SLOTS[h40];
-                    if let Some(s) = slots.iter().find(|&&s| s as u64 > at) {
-                        return start + *s as u64;
-                    }
-                } else {
-                    let n = at * BLANK_SLOTS[h40] / LINE + 1;
-                    let next = (n * LINE).div_ceil(BLANK_SLOTS[h40]);
-                    if next < LINE {
-                        return start + next;
-                    }
-                }
-                // The first of the next line, at its very start or later.
-                start += LINE;
-                line = (line + 1) % self.lines;
-                if !self.line_has_picture(line) {
-                    return start;
-                }
-                return start + ACTIVE_SLOTS[h40][0] as u64;
+        let past = t.saturating_sub(self.line_start);
+        let (lines, at) = (past / LINE, past % LINE);
+        let start = self.line_start + lines * LINE;
+        let line = |n: u64| ((self.line as u64 + n) % self.lines as u64) as u32;
+        if self.line_has_picture(line(lines)) {
+            let slots = ACTIVE_SLOTS[h40];
+            if let Some(s) = slots.iter().find(|&&s| s as u64 > at) {
+                return start + *s as u64;
             }
-            start += LINE;
-            line = (line + 1) % self.lines;
+        } else {
+            let n = at * BLANK_SLOTS[h40] / LINE + 1;
+            let next = (n * LINE).div_ceil(BLANK_SLOTS[h40]);
+            if next < LINE {
+                return start + next;
+            }
         }
+        // The first of the next line, at its very start or later.
+        let first = if self.line_has_picture(line(lines + 1)) {
+            ACTIVE_SLOTS[h40][0] as u64
+        } else {
+            0
+        };
+        start + LINE + first
     }
 
     /// When `n` slots after `t` are past.
@@ -815,7 +811,7 @@ impl Vdp {
             // Right of the window, the chip has fetched the next column's
             // cells for the one that hangs under it.
             let column = if hanging && from > 0 { n + 1 } else { n };
-            let cell = (column * 2 + 2 * wide - 2 - (across >> 4) * 2) & (wide - 1);
+            let cell = (column * 2 + 254 - (across >> 4) * 2) & (wide - 1);
             let start = table + (((row & row_mask) * wide) & 0xFFF) * 2;
             for i in 0..2 {
                 let entry = self.word(start + ((cell + i) & (wide - 1)) * 2);
