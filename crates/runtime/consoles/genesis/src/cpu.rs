@@ -110,3 +110,37 @@ impl PageLog {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_end_of_an_instruction_that_leaves_its_page() {
+        let mut log = PageLog::default();
+        // move.l #$12345678,($FF2000).l
+        let code = [0x23, 0xFC, 0x12, 0x34, 0x56, 0x78, 0x00, 0xFF, 0x20, 0x00];
+        log.note(0xFF_10FE, 10, |a| {
+            *code
+                .get(a.wrapping_sub(0xFF_10FE) as usize)
+                .unwrap_or(&0xEE)
+        });
+        let page = &log.pages()[0];
+        assert_eq!((page.addr, &page.ran[..]), (0xFF_1000, &[0xFF_10FE][..]));
+        assert_eq!(page.bytes[0xFE..], code);
+    }
+
+    #[test]
+    fn keeps_other_code_loaded_to_a_page_and_not_every_rewrite() {
+        let mut log = PageLog::default();
+        for _ in 0..2 {
+            log.note(0xFF_1000, 2, |_| 0x4E);
+            log.note(0xFF_1000, 2, |_| 0x70);
+        }
+        assert_eq!((log.pages().len(), log.changes), (2, 4));
+        for n in 0..100 {
+            log.note(0xFF_1000, 2, |_| n);
+        }
+        assert_eq!(log.pages().len(), 16);
+    }
+}

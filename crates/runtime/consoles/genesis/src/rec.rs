@@ -137,7 +137,8 @@ impl Compiled {
 
     /// Run the next frame, falling back to the interpreter for code that was
     /// not compiled, so the game keeps playing. `g` holds the machine; its
-    /// `trace`, when set, collects every instruction the interpreter ran.
+    /// `trace` and `pages`, when set, collect that code. They leave out
+    /// what the interpreter runs even if it is compiled.
     pub fn run_frame(&mut self, g: &mut Genesis) -> Result<(), CpuError> {
         const SYS: usize = isa::SYS.0 as usize;
         let mut budget = 0;
@@ -154,17 +155,28 @@ impl Compiled {
             let (entry, before) = (self.pc, m.clock);
             // Tracing stops after every instruction.
             if system & sys::T != 0 {
-                self.interpret_one(g)?;
+                self.interpret_unnoted(g)?;
                 continue;
             }
             let cx = &mut Ctx { m, budget };
             let out = (self.run)(cx, &mut self.regs, entry);
             self.pc = out & isa::ADDRESS;
-            if out & INTERPRET != 0 || out == entry && g.machine.clock == before {
+            if out & INTERPRET != 0 {
+                self.interpret_unnoted(g)?;
+            } else if out == entry && g.machine.clock == before {
                 self.interpret_one(g)?;
             }
             self.stopped |= out & WAIT != 0;
         }
+    }
+
+    /// Run the instruction at `pc` through the interpreter, which isn't a
+    /// miss: compiling it would change nothing.
+    fn interpret_unnoted(&mut self, g: &mut Genesis) -> Result<(), CpuError> {
+        let (trace, pages) = (g.trace.take(), g.pages.take());
+        let r = self.interpret_one(g);
+        (g.trace, g.pages) = (trace, pages);
+        r
     }
 
     /// Run the instruction at `pc` through the interpreter.
