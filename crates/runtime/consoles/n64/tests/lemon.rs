@@ -14,6 +14,8 @@ use hoist_n64::N64;
 use hoist_n64::cart::normalize;
 use hoist_n64::machine::Machine;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn dir() -> PathBuf {
     std::env::var_os("HOIST_TEST_ROMS")
@@ -53,36 +55,53 @@ fn colours<'a>(px: impl Iterator<Item = &'a [u8]>) -> (usize, usize) {
     (green, red)
 }
 
-/// Run `rom` for `frames` frames, and compare its green and red with
-/// `png`'s: `Ok` when they match, else both counts.
+/// Frames in a row that must match for a test to be done. Tests repeat,
+/// and some are only right the first time round.
+const SETTLED: u32 = 10;
+
+/// Run `rom` until its green and red have matched `png`'s for [`SETTLED`]
+/// frames, or for `frames` frames: `Ok` when the last one matches, else its
+/// counts and `png`'s.
 fn check(rom: &Path, png: &Path, frames: u32) -> Result<(), String> {
     let bytes = std::fs::read(rom).map_err(|e| e.to_string())?;
     let rom: &'static [u8] = normalize(&bytes).ok_or("not an N64 image")?.leak();
     let mut n64 = N64::new(Machine::new(rom)?);
+    let (want, w, h) = read_png(png);
+    let mut result = Err("no frames".into());
+    let mut matched = 0;
     for f in 0..frames {
         n64.run_frame().map_err(|e| format!("frame {f}: {e}"))?;
+        let vi = &n64.machine.vi;
+        // Until it is seen to match, below.
+        let before = std::mem::take(&mut matched);
+        if vi.width != w {
+            result = Err(format!(
+                "{}x{} frame, {w}x{h} screenshot",
+                vi.width, vi.height
+            ));
+            continue;
+        }
+        // A line-doubled screenshot has twice the lines.
+        let scale = ((h as f64 / vi.height as f64).round() as usize).max(1);
+        let (g, r) = colours(vi.pixels.as_chunks::<4>().0.iter().map(|p| &p[..]));
+        // Screenshots can show a few more lines than the video range does: count only ours.
+        let lines = (vi.height as usize * scale).min(h as usize);
+        let (wg, wr) = colours(want[..lines * w as usize].iter().map(|p| &p[..]));
+        if (g * scale, r * scale) != (wg, wr) {
+            result = Err(format!(
+                "green {g} and red {r} (x{scale}); the screenshot has {wg} and {wr}"
+            ));
+            continue;
+        }
+        result = Ok(());
+        matched = before + 1;
+        // A screenshot without results says nothing about when the test is
+        // done, so that one runs to the end.
+        if matched == SETTLED && wg + wr > 0 {
+            break;
+        }
     }
-    let vi = &n64.machine.vi;
-    let (want, w, h) = read_png(png);
-    if vi.width != w {
-        return Err(format!(
-            "{}x{} frame, {w}x{h} screenshot",
-            vi.width, vi.height
-        ));
-    }
-    // A line-doubled screenshot has twice the lines.
-    let scale = ((h as f64 / vi.height as f64).round() as usize).max(1);
-    let (g, r) = colours(vi.pixels.as_chunks::<4>().0.iter().map(|p| &p[..]));
-    // Screenshots can show a few more lines than the video range does: count only ours.
-    let lines = (vi.height as usize * scale).min(h as usize);
-    let (wg, wr) = colours(want[..lines * w as usize].iter().map(|p| &p[..]));
-    if (g * scale, r * scale) == (wg, wr) {
-        Ok(())
-    } else {
-        Err(format!(
-            "green {g} and red {r} (x{scale}); the screenshot has {wg} and {wr}"
-        ))
-    }
+    result
 }
 
 /// Run `rom` for `frames` frames, and compare its picture with `png`'s:
@@ -192,15 +211,25 @@ fn suite_with(
     for k in known {
         assert!(all.iter().any(|(n, ..)| n == k), "{sub}: {k} is not a test");
     }
-    let mut wrong = Vec::new();
-    for (name, rom, png) in &all {
-        let result = check(rom, png, frames);
-        let matched = result.is_ok();
-        eprintln!("{sub}/{name}: {result:?}");
-        if matched == known.contains(&name.as_str()) {
-            wrong.push(format!("{name}: {result:?}"));
+    // The tests don't depend on each other: run one on each core.
+    let next = AtomicUsize::new(0);
+    let wrong = Mutex::new(Vec::new());
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    std::thread::scope(|s| {
+        for _ in 0..threads.min(all.len()) {
+            s.spawn(|| {
+                while let Some((name, rom, png)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let result = check(rom, png, frames);
+                    eprintln!("{sub}/{name}: {result:?}");
+                    if result.is_ok() == known.contains(&name.as_str()) {
+                        wrong.lock().unwrap().push(format!("{name}: {result:?}"));
+                    }
+                }
+            });
         }
-    }
+    });
+    let mut wrong = wrong.into_inner().unwrap();
+    wrong.sort();
     assert!(
         wrong.is_empty(),
         "{sub}: {} wrong:\n{}",
@@ -287,7 +316,7 @@ fn rsp() {
             // registers after a DMA.
             "DMAAlignment-SP/DMAAlignment-SP-FROM.N64",
             "DMAAlignment-SP/DMAAlignment-SP-TO.N64",
-            // The RDP doesn't draw yet.
+            // Its picture, drawn over the XBUS, differs.
             "XBUS/RSPXBUSRDP.N64",
         ],
     );

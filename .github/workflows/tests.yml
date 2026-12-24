@@ -1,0 +1,48 @@
+# Runs the tests, a job for each console and one for the rest. Other
+# workflows call it.
+name: Tests
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Game Boy, roms: gb, crates: -p hoist-gb* }
+          # The 6502's own test is a NES ROM.
+          - { name: NES, roms: nes, crates: -p hoist-nes* -p hoist-isa-6502 }
+          - { name: Super NES, roms: snes, crates: -p hoist-snes* }
+          - { name: Nintendo 64, roms: n64, crates: -p hoist-n64* }
+          # The PlayStation's test ROMs need a BIOS, which can't be here.
+          - name: The rest
+            crates: >-
+              --workspace --exclude hoist-gb* --exclude hoist-nes* --exclude hoist-isa-6502
+              --exclude hoist-snes* --exclude hoist-n64*
+    env:
+      # The tests run nearly as fast without it, and compile much sooner.
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      ROMS: ${{ matrix.roms }}
+      CRATES: ${{ matrix.crates }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The Dockerfile's version of Rust.
+      - run: |
+          version=$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' Dockerfile)
+          rustup toolchain install "$version" --profile minimal
+          rustup default "$version"
+      - if: matrix.roms
+        run: scripts/fetch-test-roms.sh "$ROMS"
+      # Cargo matches the names' `*` itself.
+      - run: |
+          set -f
+          cargo test --release --locked $CRATES

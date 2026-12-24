@@ -10,9 +10,10 @@ scripts/fetch-test-roms.sh      # downloads free test ROMs into test-roms/<conso
 cargo test --release
 ```
 
-Tests that need the test ROMs are skipped when they are missing. The
-PlayStation's also need a BIOS, which can't be fetched: set `HOIST_PS1_BIOS` to
-a BIOS file to run them.
+Name consoles to fetch only theirs, as in `scripts/fetch-test-roms.sh gb n64`,
+and test one alone with `cargo test --release -p 'hoist-gb*'`. Tests that need
+the test ROMs are skipped when they are missing. The PlayStation's also need a
+BIOS, which can't be fetched: set `HOIST_PS1_BIOS` to a BIOS file to run them.
 
 Each [console's page](../compatibility/index.md) lists the suites it runs and
 what passes. A test known to fail is listed with the suite, which fails if

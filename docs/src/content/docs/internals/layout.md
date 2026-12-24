@@ -27,7 +27,7 @@ may use runtime crates, never the other way round.
 | `web/` | Test host page, served by `hoist serve` (development only) |
 | `scripts/` | Test ROM download |
 | `.cargo/config.toml` | How modules are compiled (SIMD, and a shared memory of up to 512 MiB), and a rule that new crate versions wait 7 days |
-| `Dockerfile` | An image with `hoist` and all it needs [to build games](../guides/docker.md). `.github/workflows/release.yml` publishes it when a version is tagged |
+| `Dockerfile` | An image with `hoist` and all it needs [to build games](../guides/docker.md). `.github/workflows/release.yml` tests hoist and publishes it when a version is tagged |
 | `docs/` | This documentation site (Astro and Starlight) |
 
 ## Adding a console

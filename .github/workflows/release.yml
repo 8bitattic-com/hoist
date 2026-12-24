@@ -15,7 +15,7 @@ env:
   IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
-  test:
+  version:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,18 +28,15 @@ jobs:
             echo "::error::the tag is $GITHUB_REF_NAME, but the version is $version"
             exit 1
           }
-      # The Dockerfile's version of Rust.
-      - run: |
-          version=$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' Dockerfile)
-          rustup toolchain install "$version" --profile minimal
-          rustup default "$version"
-      - run: scripts/fetch-test-roms.sh
-      - run: cargo test --release --locked
+
+  tests:
+    needs: version
+    uses: ./.github/workflows/tests.yml
 
   # The image's own build compiles a small game, so it can't be made
   # without working on its processor.
   image:
-    needs: test
+    needs: tests
     strategy:
       matrix:
         include:
