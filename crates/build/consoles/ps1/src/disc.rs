@@ -13,19 +13,13 @@ fn has_extension(path: &Path, ext: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
-/// The cue sheets of a game: `paths` themselves, or the ones an `.m3u`
-/// playlist lists, in order. `None` unless they are cue sheets or one
-/// playlist.
-pub fn cue_sheets(paths: &[&Path]) -> Option<Result<Vec<PathBuf>, String>> {
-    if let [m3u] = paths
-        && has_extension(m3u, "m3u")
-    {
-        return Some(read_m3u(m3u));
+/// The cue sheets of the game at `path`: itself, or the ones an `.m3u`
+/// playlist lists, in order. `None` when it is neither.
+pub fn cue_sheets(path: &Path) -> Option<Result<Vec<PathBuf>, String>> {
+    if has_extension(path, "m3u") {
+        return Some(read_m3u(path));
     }
-    if paths.is_empty() || !paths.iter().all(|p| has_extension(p, "cue")) {
-        return None;
-    }
-    Some(Ok(paths.iter().map(|p| p.to_path_buf()).collect()))
+    has_extension(path, "cue").then(|| Ok(vec![path.to_path_buf()]))
 }
 
 /// The cue sheets an `.m3u` playlist lists, relative to it.
@@ -290,6 +284,30 @@ pub fn boot_exe(data: &[u8]) -> Option<(String, Exe)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_playlist_lists_the_discs() {
+        let dir = std::env::temp_dir().join(format!("hoist-m3u-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m3u = dir.join("game.m3u");
+        let listed = |text: &str| {
+            std::fs::write(&m3u, text).unwrap();
+            cue_sheets(&m3u).unwrap()
+        };
+        assert_eq!(
+            listed("#EXTM3U\r\ngame (Disc 1).cue\r\n\r\ngame (Disc 2).cue\r\n"),
+            Ok(vec![
+                dir.join("game (Disc 1).cue"),
+                dir.join("game (Disc 2).cue")
+            ])
+        );
+        assert!(listed("").is_err());
+        assert!(listed("game (Disc 1).bin").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let cue = Path::new("game.cue");
+        assert_eq!(cue_sheets(cue), Some(Ok(vec![cue.to_path_buf()])));
+        assert_eq!(cue_sheets(Path::new("game.gb")), None);
+    }
 
     #[test]
     fn gaps_from_the_cue_sheet() {

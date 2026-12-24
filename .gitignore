@@ -3,11 +3,11 @@
 # Downloaded by scripts/fetch-test-roms.sh.
 /test-roms/
 
-# Game data never goes in the repository: test-host misses files, library
-# folders, built modules and ROMs.
+# Game data never goes in the repository: test-host misses files, libraries,
+# built modules and ROMs.
 *-misses-*.json
-code.labels
-code.pages
+*.labels
+*.pages
 /library/
 /out/
 *.wasm

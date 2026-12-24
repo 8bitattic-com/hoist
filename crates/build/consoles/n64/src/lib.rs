@@ -229,8 +229,7 @@ impl Console for N64Console {
     }
 
     /// Any of the three byte orders, as the console's own.
-    fn load(&self, paths: &[&Path], _firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
-        let [path] = paths else { return None };
+    fn load(&self, path: &Path, _firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         if !matches!(ext.as_str(), "z64" | "v64" | "n64") {
             return None;

@@ -360,8 +360,8 @@ impl Console for Ps1Console {
         "hoist_ps1::Ps1Runtime"
     }
 
-    fn load(&self, paths: &[&Path], firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
-        let cues = disc::cue_sheets(paths)?;
+    fn load(&self, path: &Path, firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
+        let cues = disc::cue_sheets(path)?;
         Some((|| {
             let mut discs = Vec::new();
             let mut images = Vec::new();

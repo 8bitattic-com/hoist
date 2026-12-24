@@ -1,12 +1,10 @@
-//! A game's library folder: what is known of one game. `code.labels`, in
-//! the `hoist-labels` format, says which ROM it is, its title, notes from
-//! its header, and every location known to hold code (from a disassembly,
-//! and learned from play). `code.pages` holds the code it ran from RAM,
-//! which no address can stand for. It has the game's own bytes, so it is
-//! not for sharing. [`crate::learn`] adds to both.
-//!
-//! The folder is always the caller's to name, and neither file need be
-//! there yet. The ROM itself is never part of it.
+//! A game's library: what is known of one game, in two files beside its ROM
+//! with the ROM's name. `<name>.labels`, in the `hoist-labels` format, says
+//! which ROM it is, its title, notes from its header, and every location
+//! known to hold code (from a disassembly, and learned from play).
+//! `<name>.pages` holds the code it ran from RAM, which no address can stand
+//! for. It has the game's own bytes, so it is not for sharing.
+//! [`crate::learn`] adds to both, and neither need be there yet.
 
 use crate::labels::{self, Game, Label, LabelFile};
 use crate::lock;
@@ -18,7 +16,7 @@ use hoist_util::json;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-/// Which exact ROM a library folder describes.
+/// Which exact ROM a library describes.
 pub struct Profile {
     /// The game's name, from the ROM's file name when first learned from.
     pub title: String,
@@ -45,33 +43,30 @@ impl Profile {
 }
 
 pub struct Entry {
-    dir: PathBuf,
+    /// The files' path, up to their extensions.
+    path: PathBuf,
     pub meta: Profile,
-    /// What `code.labels` starts from when there is none.
+    /// What the labels file starts from when there is none.
     new: LabelFile,
 }
 
+/// The file of the game at `path` with `extension`. The game's name may have
+/// dots of its own, which [`Path::with_extension`] would cut it at.
+pub fn beside(path: &Path, extension: &str) -> PathBuf {
+    let mut file = path.as_os_str().to_owned();
+    file.push(".");
+    file.push(extension);
+    file.into()
+}
+
 impl Entry {
-    /// The library folder at `dir`, which must be there, for `rom`. What it
-    /// has must be this ROM's. `title` names a game new to it.
-    pub fn open(
-        dir: &Path,
-        rom: &Rom,
-        console: &dyn Console,
-        title: Option<String>,
-    ) -> Result<Entry, String> {
-        if !dir.is_dir() {
-            return Err(format!("{}: no such library folder", dir.display()));
-        }
+    /// The library at `path`, its files' path up to their extensions, for
+    /// `rom`. What it has must be this ROM's. A new game's title is the
+    /// files' name; header titles are short internal names (`ZELDA NAYRU`)
+    /// and stay in the notes.
+    pub fn open(path: &Path, rom: &Rom, console: &dyn Console) -> Result<Entry, String> {
         let header = console.inspect(rom.bytes()).header;
-        // The cartridge's own title, for when the file name gives none.
-        let header_title = header
-            .iter()
-            .find(|f| f.label == "Title")
-            .map(|f| f.value.clone());
-        let title = title
-            .or(header_title)
-            .unwrap_or_else(|| rom.sha1().to_string());
+        let title = path.file_name().unwrap_or_default().to_string_lossy();
         let new = LabelFile {
             platform: Some(console.id().to_string()),
             // On one line, as the file has it.
@@ -87,7 +82,7 @@ impl Entry {
             ..Default::default()
         };
         let mut entry = Entry {
-            dir: dir.to_path_buf(),
+            path: path.to_path_buf(),
             meta: Profile {
                 title: String::new(),
                 console: console.id().to_string(),
@@ -106,12 +101,24 @@ impl Entry {
         Ok(entry)
     }
 
-    fn labels_path(&self) -> PathBuf {
-        self.dir.join("code.labels")
+    pub fn labels_path(&self) -> PathBuf {
+        beside(&self.path, "labels")
     }
 
     fn pages_path(&self) -> PathBuf {
-        self.dir.join("code.pages")
+        beside(&self.path, "pages")
+    }
+
+    /// Whether the game has no library yet.
+    pub fn is_new(&self) -> bool {
+        !self.labels_path().exists() && !self.pages_path().exists()
+    }
+
+    /// Keep other commands from adding to the files while the result is
+    /// kept. It locks the folder they are in, as saving replaces them.
+    fn lock(&self) -> Result<std::fs::File, String> {
+        let dir = self.path.parent().filter(|d| !d.as_os_str().is_empty());
+        lock::dir(dir.unwrap_or(Path::new(".")), || {})
     }
 
     /// The pages of RAM code the library has for the game.
@@ -132,7 +139,7 @@ impl Entry {
 
     /// Add pages of RAM code, and save them if anything in them is new.
     pub fn add_pages(&self, new: Vec<CodePage>) -> Result<files::Merged, String> {
-        let _lock = lock::dir(&self.dir, || {})?;
+        let _lock = self.lock()?;
         let mut pages = self.pages()?;
         let added = files::merge_pages(&mut pages, new);
         if added.pages + added.instructions > 0 {
@@ -180,7 +187,7 @@ impl Entry {
     /// how many were new.
     pub fn add_code(&self, locs: &[Loc], learned: bool) -> Result<usize, String> {
         // Another command may be adding to the file too.
-        let _lock = lock::dir(&self.dir, || {})?;
+        let _lock = self.lock()?;
         let mut f = self.labels()?;
         let known: std::collections::HashSet<Loc> = f.labels.iter().map(|l| l.loc).collect();
         let new: Vec<Label> = locs
@@ -221,7 +228,7 @@ fn replace(path: &Path, text: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    /// An empty library folder for one test.
+    /// An empty folder for one test.
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("hoist-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -238,12 +245,7 @@ mod tests {
     }
 
     fn open(dir: &Path, rom: &Rom, title: &str) -> Result<Entry, String> {
-        Entry::open(
-            dir,
-            rom,
-            &hoist_nes_build::NesConsole,
-            Some(title.to_string()),
-        )
+        Entry::open(&dir.join(title), rom, &hoist_nes_build::NesConsole)
     }
 
     fn at(addr: u32) -> Loc {
@@ -251,22 +253,26 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_is_one_games() {
+    fn a_library_is_one_games() {
         let dir = scratch("one-game");
         let rom = rom(1);
-        assert!(open(&dir.join("none"), &rom, "Game").is_err());
         // Nothing is written until there is something to keep.
         let entry = open(&dir, &rom, "Game (USA)").unwrap();
         assert_eq!(entry.code(), Ok((vec![], vec![])));
+        assert!(entry.is_new());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         assert_eq!(entry.add_code(&[at(0x8000)], true), Ok(1));
-        // The game keeps its first title, whatever its file is called now.
+        assert!(!entry.is_new() && dir.join("Game (USA).labels").exists());
+        // Another game's in the same folder is its own.
+        assert!(open(&dir, &self::rom(2), "Game (Japan)").unwrap().is_new());
+        // The game keeps its first title, whatever its files are called now.
+        std::fs::rename(entry.labels_path(), dir.join("Renamed.labels")).unwrap();
         let entry = open(&dir, &rom, "Renamed").unwrap();
         assert_eq!(entry.meta.title, "Game (USA)");
         assert_eq!(entry.code(), Ok((vec![], vec![at(0x8000)])));
-        assert!(open(&dir, &self::rom(2), "Game (USA)").is_err());
+        assert!(open(&dir, &self::rom(2), "Renamed").is_err());
         // A damaged file is not taken for a new game's.
-        std::fs::write(dir.join("code.labels"), "").unwrap();
+        std::fs::write(dir.join("Game.labels"), "").unwrap();
         assert!(open(&dir, &rom, "Game").is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -303,7 +309,7 @@ mod tests {
         let before = std::fs::read(entry.labels_path()).unwrap();
 
         // A folder where the new file would be written.
-        let new = dir.join(format!("code.labels.{}.new", std::process::id()));
+        let new = dir.join(format!("Game.labels.{}.new", std::process::id()));
         std::fs::create_dir(&new).unwrap();
         assert!(entry.add_code(&[at(0x9000)], true).is_err());
         assert_eq!(std::fs::read(entry.labels_path()).unwrap(), before);

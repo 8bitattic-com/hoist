@@ -105,26 +105,25 @@ phone or tablet with a motion sensor.
 When code the build did not compile runs, on the module's interpreter,
 the page lists these misses. *Download* saves them as a misses file. Keep
 these in any folder, for any number of games, then add a game's to its
-library folder and [build](./building.md) it again:
+library and [build](./building.md) it again:
 
 ```sh
-cargo run --release -p hoist-cli -- learn --library game --delete game.gbc misses
+cargo run --release -p hoist-cli -- learn --delete game.gbc misses
 ```
 
 `learn` looks for the game's files in the last folder and every folder in
 it, matching them by the ROM's SHA-1. It checks each one, and refuses those
 that are damaged or name code the game can't run. Code in ROM goes into the
-library folder as labels, in `code.labels`. Code that ran from RAM needs its
-bytes, so modules keep the pages of RAM it ran from in the misses file
+library as labels, in `game.labels` beside the ROM. Code that ran from RAM
+needs its bytes, so modules keep the pages of RAM it ran from in the misses file
 (4 KiB pages on the PlayStation and Nintendo 64, 256 bytes on the Game Boy,
-NES and Super NES), and `learn` merges those into `code.pages` beside the
-labels.
+NES and Super NES), and `learn` merges those into `game.pages`.
 
-Back up library folders: they are the only record of what play found once
+Back up libraries: they are the only record of what play found once
 the misses files are gone.
 
 The files `learn` used are printed on standard output, one to a line, and
 everything else on standard error. They are no longer needed, and
-`--delete` deletes them once the library folder has what they held. Refused files
-and other games' are never deleted. The exit code is 0, or 1 if any file was
+`--delete` deletes them once the library has what they held. Refused files and
+other games' are never deleted. The exit code is 0, or 1 if any file was
 refused.

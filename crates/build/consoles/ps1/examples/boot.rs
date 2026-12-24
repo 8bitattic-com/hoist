@@ -29,7 +29,7 @@ fn main() {
     let out = PathBuf::from(args.get(3).cloned().unwrap_or("target/ps1-boot".into()));
     std::fs::create_dir_all(&out).expect("out dir");
     let input = Path::new(&args[1]);
-    let (mut ps1, exe) = if let Some(cues) = hoist_ps1_build::disc::cue_sheets(&[input]) {
+    let (mut ps1, exe) = if let Some(cues) = hoist_ps1_build::disc::cue_sheets(input) {
         let mut discs = Vec::new();
         let mut images = Vec::new();
         for cue in cues.expect("playlist") {

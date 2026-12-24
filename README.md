@@ -7,7 +7,7 @@ hardware, and every module, for every console, exposes the same `hoist_*`
 interface. It runs Game Boy, Game Boy Color, NES, Super NES and PlayStation
 games, and is starting on the Nintendo 64.
 
-**ROMs, built modules, misses files and library folders never go in this
+**ROMs, built modules, misses files and libraries never go in this
 repository** (they contain or derive from the game). `.gitignore` excludes
 them.
 
@@ -32,12 +32,12 @@ Needs Rust 1.100 or newer with the threaded WASM target
 (`rustup target add wasm32-wasip1-threads`).
 
 ```sh
-mkdir game
-cargo run --release -p hoist-cli -- build --library game --work game-build -o game.wasm game.gbc
+cargo run --release -p hoist-cli -- build game.gbc
 ```
 
-Then serve the player with `cargo run --release -p hoist-cli -- serve web`,
-open http://localhost:8064/ and open the module.
+This writes `game.wasm` beside the ROM. Then serve the player with
+`cargo run --release -p hoist-cli -- serve web`, open http://localhost:8064/
+and open the module.
 
 ## Tests
 

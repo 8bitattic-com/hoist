@@ -1,7 +1,7 @@
 //! `hoist-labels`: which ROM a game is, and where its code is, in one text
 //! format for every console.
 //!
-//! A game's library folder holds one such file: which ROM it is, notes from
+//! A game's library has one such file: which ROM it is, notes from
 //! its header, and every location known to hold code. Locations come from a
 //! disassembly (converted into this format once, outside hoist) or from
 //! play.

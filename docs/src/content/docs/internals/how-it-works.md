@@ -6,11 +6,11 @@ sidebar:
 ---
 
 1. **Discovery** finds the game's instructions from its entry points and the
-   labels in its library folder, following jumps and tracked ROM banks and
+   labels in its library, following jumps and tracked ROM banks and
    reading jump tables. (The NES build doesn't track banks: it follows code
    only into banks the board keeps fixed, and learns the rest from play.)
    `hoist learn` adds the misses modules report (code they ran on their
-   interpreter) to the folder. Code in RAM is compiled from the pages of
+   interpreter) to the library. Code in RAM is compiled from the pages of
    RAM modules keep of it, on every console.
 2. **Code generation** turns each instruction into Rust through a shared IR,
    as region functions, one file per ROM bank. Each CPU is described once in

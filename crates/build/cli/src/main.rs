@@ -9,22 +9,24 @@ mod serve;
 use hoist_discovery::Loc;
 use hoist_toolchain::{Console, SavedPlay};
 use rom::Rom;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
 usage:
-  hoist build --library <dir> --work <dir> [--bios <file>] -o <out.wasm> <rom>
-      Build a game module from what the game's library folder has. The work
-      folder, made if need be, is for the build's own files: keep it to
-      build the game faster next time. Builds in one folder take turns.
-  hoist learn --library <dir> [--bios <file>] [--delete] <rom> <misses dir>
+  hoist build [--bios <file>] [--work <dir>] [-o <out.wasm>] <rom>
+      Build a game module from the ROM and its library. The build's own
+      files go in a temporary folder, or in --work, which is made if need
+      be and kept: the next build there is faster. Builds in one folder
+      take turns.
+  hoist learn [--bios <file>] [--delete] <rom> <misses dir>
       Merge the game's misses files, anywhere in a folder, into its
-      library folder. Prints the files it used, one to a line, which are
-      no longer needed; --delete deletes them.
-  hoist add --library <dir> --labels <file> [--bios <file>] <rom>
+      library. Prints the files it used, one to a line, which are no
+      longer needed; --delete deletes them.
+  hoist add --labels <file> [--bios <file>] <rom>
       Merge the code locations of a hoist-labels file into the game's
-      library folder.
+      library.
   hoist info [--bios <file>] <rom>
       Identify a ROM.
   hoist serve [--port <n>] <dir>
@@ -32,12 +34,15 @@ usage:
       http://localhost:8064/, with the headers that let modules run on
       several threads.
 
-A library folder is one game's: it holds code.labels and code.pages, and
-is empty for a new game.
+A game's files are beside its ROM, with its name. For Game (USA).gbc:
+  Game (USA).labels  its library: where its code is
+  Game (USA).pages   its library: the code it ran from RAM
+  Game (USA).wasm    the module, unless -o says otherwise
+A new game has no library yet: learn and add make it.
 
 A PlayStation game is its disc's cue sheet (.cue) and needs the console's
-BIOS (--bios). A game on several discs is every disc's cue sheet in
-order, or an .m3u playlist listing them.
+BIOS (--bios). A game on several discs is an .m3u playlist: a text file
+with the name of each disc's cue sheet, in order, one to a line.
 ";
 
 fn main() -> ExitCode {
@@ -68,23 +73,19 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
 
-/// Read a ROM, or a game a console reads itself (a disc's cue sheet, or
-/// several discs'), with the firmware (BIOS) at `bios`.
-fn read_rom(paths: &[String], bios: Option<&str>) -> Result<Rom, String> {
+/// Read a ROM, or a game a console reads itself (a disc's cue sheet, or a
+/// playlist of several), with the firmware (BIOS) at `bios`.
+fn read_rom(path: &str, bios: Option<&str>) -> Result<Rom, String> {
     let firmware = match bios {
         Some(b) => Some(std::fs::read(b).map_err(|e| format!("{b}: {e}"))?),
         None => None,
     };
-    let as_paths: Vec<&Path> = paths.iter().map(Path::new).collect();
     for c in consoles::ALL {
-        if let Some(r) = c.load(&as_paths, firmware.as_deref()) {
+        if let Some(r) = c.load(Path::new(path), firmware.as_deref()) {
             let (bytes, data) = r?;
             return Ok(Rom::with_data(bytes, data));
         }
     }
-    let [path] = paths else {
-        return Err("give one ROM: only a game on several discs is several files".into());
-    };
     Ok(Rom::new(
         std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
     ))
@@ -108,42 +109,38 @@ fn needed(args: &mut Vec<String>, name: &str) -> Result<String, String> {
     option(args, name)?.ok_or_else(|| format!("missing {name}"))
 }
 
-/// The arguments that are not options: the ROM's path, or every disc's.
-fn rom_args(args: Vec<String>) -> Result<Vec<String>, String> {
+/// The one argument that is not an option: the ROM's path.
+fn rom_arg(args: Vec<String>) -> Result<String, String> {
     if let Some(a) = args.iter().find(|a| a.starts_with('-')) {
         return Err(format!("unknown option {a}, or given twice"));
     }
-    if args.is_empty() {
-        return Err("missing ROM path".into());
+    match <[String; 1]>::try_from(args) {
+        Ok([rom]) => Ok(rom),
+        Err(args) if args.is_empty() => Err("missing ROM path".into()),
+        Err(args) => Err(format!(
+            "give one ROM, not {}: {}\n(for a game on several discs, an .m3u playlist listing their cue sheets)",
+            args.len(),
+            args.join(", ")
+        )),
     }
-    Ok(args)
 }
 
-/// A new game's title: the ROM's file name, which for No-Intro
-/// dumps is the game's full name, without a `(Disc 1)` tag. Header titles
-/// are short internal names (`ZELDA NAYRU`) and stay in the labels' notes.
-fn file_title(path: &str) -> Option<String> {
-    let stem = Path::new(path).file_stem()?.to_string_lossy().into_owned();
-    Some(without_disc_tag(&stem))
-}
-
-/// A name without its `(Disc N)` tag, as one disc of several is named.
-fn without_disc_tag(name: &str) -> String {
-    let Some(at) = name.find(" (Disc ") else {
-        return name.to_string();
-    };
-    match name[at..].find(')') {
-        Some(end) => format!("{}{}", &name[..at], &name[at + end + 1..]),
-        None => name.to_string(),
-    }
+/// What a game's files are named after: its ROM's path without the
+/// extension. For No-Intro dumps the name is the game's full name.
+fn game_path(rom: &str) -> Result<PathBuf, String> {
+    let rom = Path::new(rom);
+    let stem = rom
+        .file_stem()
+        .ok_or_else(|| format!("{}: not a file", rom.display()))?;
+    Ok(rom.with_file_name(stem))
 }
 
 fn info(args: &[String]) -> Result<ExitCode, String> {
     let mut args = args.to_vec();
     let bios = option(&mut args, "--bios")?;
-    let rom_paths = rom_args(args)?;
-    let rom = read_rom(&rom_paths, bios.as_deref())?;
-    println!("File      {}", rom_paths.join(", "));
+    let rom_path = rom_arg(args)?;
+    let rom = read_rom(&rom_path, bios.as_deref())?;
+    println!("File      {}", rom_path);
     println!("Size      {} bytes", rom.data_len());
     println!("SHA-1     {}", rom.sha1());
     let Ok(console) = consoles::of(&rom) else {
@@ -165,36 +162,93 @@ fn info(args: &[String]) -> Result<ExitCode, String> {
     })
 }
 
-/// The library folder at `dir` for a ROM, and its console.
-fn open(
-    dir: &str,
-    rom: &Rom,
-    path: &str,
-) -> Result<(library::Entry, &'static dyn Console), String> {
+/// The library of the ROM at `path`, and its console.
+fn open(rom: &Rom, path: &str) -> Result<(library::Entry, &'static dyn Console), String> {
     let console = consoles::of(rom)?;
-    let entry = library::Entry::open(Path::new(dir), rom, console, file_title(path))?;
-    eprintln!("library: {} in {dir}", entry.meta.title);
+    let entry = library::Entry::open(&game_path(path)?, rom, console)?;
+    let labels = entry.labels_path();
+    if entry.is_new() {
+        eprintln!("library: none yet: no {}", labels.display());
+    } else {
+        eprintln!("library: {} in {}", entry.meta.title, labels.display());
+    }
     Ok((entry, console))
+}
+
+/// The folder for a build's own files.
+struct Work {
+    dir: PathBuf,
+    /// Made for this build, and deleted after it.
+    temporary: bool,
+    _lock: Option<std::fs::File>,
+}
+
+impl Work {
+    /// The caller's folder, which is kept. Builds in different folders run
+    /// at the same time.
+    fn kept(dir: &str) -> Result<Work, String> {
+        let dir = std::path::absolute(dir).map_err(|e| format!("{dir}: {e}"))?;
+        let lock = lock::dir(&dir, || {
+            eprintln!("waiting for another build in this folder to finish");
+        })?;
+        Ok(Work {
+            dir,
+            temporary: false,
+            _lock: Some(lock),
+        })
+    }
+
+    /// A new folder that only this user can read, as it has the game in it.
+    fn temporary() -> Result<Work, String> {
+        let temp = std::path::absolute(std::env::temp_dir()).map_err(|e| e.to_string())?;
+        // A build that was killed leaves its folder, and process ids return.
+        for n in 0.. {
+            let dir = temp.join(format!("hoist-{}-{n}", std::process::id()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => {
+                    return Ok(Work {
+                        dir,
+                        temporary: true,
+                        _lock: None,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("{}: {e}", dir.display())),
+            }
+        }
+        unreachable!()
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        if self.temporary
+            && let Err(e) = std::fs::remove_dir_all(&self.dir)
+        {
+            eprintln!("warning: {} not deleted: {e}", self.dir.display());
+        }
+    }
 }
 
 fn build(args: &[String]) -> Result<ExitCode, String> {
     let mut args = args.to_vec();
-    let library = needed(&mut args, "--library")?;
-    let work = needed(&mut args, "--work")?;
-    let out = needed(&mut args, "-o")?;
+    let work = option(&mut args, "--work")?;
+    let out = option(&mut args, "-o")?;
     let bios = option(&mut args, "--bios")?;
-    let rom_paths = rom_args(args)?;
-    let rom_path = &rom_paths[0];
-    let rom = read_rom(&rom_paths, bios.as_deref())?;
-    let (entry, console) = open(&library, &rom, rom_path)?;
+    let rom_path = rom_arg(args)?;
+    let rom = read_rom(&rom_path, bios.as_deref())?;
+    let (entry, console) = open(&rom, &rom_path)?;
+    let out = match out {
+        Some(out) => PathBuf::from(out),
+        None => library::beside(&game_path(&rom_path)?, "wasm"),
+    };
 
-    // Builds in different folders run at the same time.
-    let work = std::path::absolute(&work).map_err(|e| format!("{work}: {e}"))?;
-    let _lock = lock::dir(&work, || {
-        eprintln!("waiting for another build in this folder to finish");
-    })?;
-    let cargo_dir = work.join("hoist-build");
-    let gen_dir = work.join("hoist-gen");
+    let work = match work {
+        Some(dir) => Work::kept(&dir)?,
+        None => Work::temporary()?,
+    };
+    let cargo_dir = work.dir.join("hoist-build");
+    let gen_dir = work.dir.join("hoist-gen");
     if gen_dir.exists() {
         std::fs::remove_dir_all(&gen_dir).map_err(|e| format!("{}: {e}", gen_dir.display()))?;
     }
@@ -208,7 +262,7 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
             std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
             std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?
         }
-        None => std::fs::canonicalize(rom_path).map_err(|e| format!("{rom_path}: {e}"))?,
+        None => std::fs::canonicalize(&rom_path).map_err(|e| format!("{rom_path}: {e}"))?,
     };
     let status =
         std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
@@ -235,9 +289,10 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
         return Err("cargo build failed".into());
     }
     let built = cargo_dir.join("wasm32-wasip1-threads/release/hoist_module.wasm");
-    std::fs::copy(&built, &out).map_err(|e| format!("copying {}: {e}", built.display()))?;
+    std::fs::copy(&built, &out)
+        .map_err(|e| format!("copying {} to {}: {e}", built.display(), out.display()))?;
     let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-    eprintln!("wrote {out} ({size} bytes)");
+    eprintln!("wrote {} ({size} bytes)", out.display());
     eprintln!("note: the module contains the game; do not share or commit it");
     Ok(ExitCode::SUCCESS)
 }
@@ -297,12 +352,11 @@ fn generate_program(
 
 fn add_cmd(args: &[String]) -> Result<ExitCode, String> {
     let mut args = args.to_vec();
-    let library = needed(&mut args, "--library")?;
     let file = needed(&mut args, "--labels")?;
     let bios = option(&mut args, "--bios")?;
-    let rom_paths = rom_args(args)?;
-    let rom = read_rom(&rom_paths, bios.as_deref())?;
-    let (entry, console) = open(&library, &rom, &rom_paths[0])?;
+    let rom_path = rom_arg(args)?;
+    let rom = read_rom(&rom_path, bios.as_deref())?;
+    let (entry, console) = open(&rom, &rom_path)?;
     let new = entry.add_code(&read_code_labels(&file, &rom, console)?, false)?;
     eprintln!("library: {new} code labels imported from {file}");
     Ok(ExitCode::SUCCESS)
@@ -328,28 +382,51 @@ mod tests {
 
     #[test]
     fn options_are_taken_out() {
-        let mut args: Vec<String> = ["--work", "w", "rom", "-o"].map(String::from).into();
-        assert_eq!(needed(&mut args, "--work").as_deref(), Ok("w"));
-        assert!(needed(&mut args, "--library").is_err());
+        let mut args: Vec<String> = ["--labels", "l", "rom", "-o"].map(String::from).into();
+        assert_eq!(needed(&mut args, "--labels").as_deref(), Ok("l"));
+        assert!(needed(&mut args, "--labels").is_err());
         assert!(option(&mut args, "-o").is_err());
         assert_eq!(option(&mut args, "--bios"), Ok(None));
         assert_eq!(args, ["rom", "-o"]);
-        assert!(rom_args(args).is_err());
+        assert!(rom_arg(args).is_err());
+        let roms = |v: &[&str]| rom_arg(v.iter().map(|s| s.to_string()).collect());
+        assert_eq!(roms(&["a.gb"]).as_deref(), Ok("a.gb"));
+        assert!(roms(&[]).is_err());
+        assert!(roms(&["a (Disc 1).cue", "a (Disc 2).cue"]).is_err());
     }
 
     #[test]
-    fn titles_drop_the_disc() {
+    fn files_are_named_after_the_rom() {
+        for (rom, game) in [
+            ("roms/Tetris (World).gb", "roms/Tetris (World)"),
+            ("Super Mario Bros. 3 (USA).nes", "Super Mario Bros. 3 (USA)"),
+            (
+                "/psx/Metal Gear Solid (Europe).m3u",
+                "/psx/Metal Gear Solid (Europe)",
+            ),
+            ("Game (Disc 1).cue", "Game (Disc 1)"),
+        ] {
+            assert_eq!(game_path(rom).as_deref(), Ok(Path::new(game)));
+        }
+        assert!(game_path("..").is_err());
+        // The name's own dots are no extension.
         assert_eq!(
-            file_title("roms/Metal Gear Solid (Europe) (Disc 1).cue").as_deref(),
-            Some("Metal Gear Solid (Europe)")
+            library::beside(Path::new("a/Super Mario Bros. 3 (USA)"), "wasm"),
+            Path::new("a/Super Mario Bros. 3 (USA).wasm")
         );
-        assert_eq!(
-            file_title("Final Fantasy VII (USA) (Disc 2) (Rev 1).cue").as_deref(),
-            Some("Final Fantasy VII (USA) (Rev 1)")
-        );
-        assert_eq!(
-            file_title("Rayman (USA).cue").as_deref(),
-            Some("Rayman (USA)")
-        );
+    }
+
+    #[test]
+    fn a_temporary_folder_goes_after_the_build() {
+        let (a, b) = (Work::temporary().unwrap(), Work::temporary().unwrap());
+        assert_ne!(a.dir, b.dir);
+        let dir = a.dir.clone();
+        std::fs::write(dir.join("file"), "").unwrap();
+        drop(a);
+        assert!(!dir.exists() && b.dir.exists());
+
+        let kept = b.dir.join("kept");
+        drop(Work::kept(kept.to_str().unwrap()).unwrap());
+        assert!(kept.exists());
     }
 }
