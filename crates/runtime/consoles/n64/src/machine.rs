@@ -557,15 +557,22 @@ impl Machine {
     }
 
     /// A PIF DMA of its 64 bytes: from RDRAM to the PIF (`to_pif`), which
-    /// then acts on them, or back, once the PIF has run the joybus.
+    /// then acts on them, or back, once the PIF has run the joybus. Past the
+    /// end of RDRAM it reads zeros, and writes nothing.
     fn si_dma(&mut self, to_pif: bool) {
         let a = self.si.dram_addr as usize;
         if to_pif {
-            self.si.ram.copy_from_slice(&self.rdram[a..a + 64]);
+            for (i, b) in self.si.ram.iter_mut().enumerate() {
+                *b = self.rdram.get(a + i).copied().unwrap_or(0);
+            }
             self.si.written();
         } else {
             self.si.exchange();
-            self.rdram[a..a + 64].copy_from_slice(&self.si.ram);
+            for (i, &b) in self.si.ram.iter().enumerate() {
+                if let Some(d) = self.rdram.get_mut(a + i) {
+                    *d = b;
+                }
+            }
             self.code.written_range(a as u32, 64);
         }
         self.si.busy_until = Some(self.clock + si::DMA_CYCLES);
@@ -749,6 +756,37 @@ impl Bus for Machine {
             }
             isa::FPU_CONDITION => self.fpu.condition() as u32,
             _ => 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_si_dma_past_the_end_of_rdram_reads_zeros_and_writes_nothing() {
+        const DRAM_ADDR: u32 = 0x0480_0000;
+        const FROM_PIF: u32 = 0x0480_0004;
+        const TO_PIF: u32 = 0x0480_0010;
+        const TOP: u32 = RDRAM_SIZE as u32;
+        for at in [TOP - 64, TOP - 56, TOP - 8, TOP, 0x00FF_FFF8] {
+            let mut m = Machine::new(vec![0; 0x1000].leak()).unwrap();
+            // What of the 64 bytes is in RDRAM.
+            let there = TOP.saturating_sub(at).min(64) as usize;
+            m.rdram[RDRAM_SIZE - 64..].fill(4);
+            m.write_phys(DRAM_ADDR, Size::Word, at);
+            m.write_phys(TO_PIF, Size::Word, 0x1FC0_07C0);
+            // The last byte is the PIF's command: 4 does nothing.
+            let mut sent = [0; 63];
+            sent[..there.min(63)].fill(4);
+            assert_eq!(m.si.ram[..63], sent, "{at:X}h");
+            m.si.ram = [9; 64];
+            m.write_phys(FROM_PIF, Size::Word, 0x1FC0_07C0);
+            assert!(m.rdram[RDRAM_SIZE - there..].iter().all(|&b| b == 9));
+            let below = RDRAM_SIZE - 64..RDRAM_SIZE - there;
+            assert!(m.rdram[below].iter().all(|&b| b == 4));
+            assert!(m.si.busy_until.is_some(), "it still ends, and interrupts");
         }
     }
 }
