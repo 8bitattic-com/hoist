@@ -8,8 +8,22 @@ description: A Rust ROM recompiler for the browser.
 hoist recompiles console ROMs ahead of time into self-contained WebAssembly
 game modules. The game's own code is translated to WASM and runs directly,
 not inside a CPU emulator. The module carries a runtime for the console's
-hardware (screen, sound, cartridge, controllers), and every module, for
-every console, exposes the same `hoist_*` interface.
+hardware (screen, sound, cartridge or disc drive, controllers), and every
+module, for every console, exposes the same `hoist_*` interface.
 
-**ROMs, built modules, misses files and libraries never go in the
+It runs Game Boy, Game Boy Color, NES, Super NES, PlayStation and Nintendo 64
+games. hoist is at an early version: its files and interface can still change.
+
+## Where to start
+
+- [Compatibility](./compatibility/index.md): what works on each console, and
+  the gaps.
+- [Building a game](./guides/building.md), then [playing](./guides/playing.md)
+  it and feeding what play finds back into the next build.
+- [Docker image](./guides/docker.md): building without Rust, on x86-64 or ARM64.
+- [How it works](./internals/how-it-works.md).
+- [Game module interface](./reference/module-interface.md), for a host of your
+  own.
+
+**ROMs, BIOSes, built modules, misses files and libraries never go in the
 repository** (they contain or derive from the game).

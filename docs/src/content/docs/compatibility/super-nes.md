@@ -5,9 +5,9 @@ sidebar:
   order: 3
 ---
 
-Runs LoROM, HiROM and ExHiROM cartridges without coprocessors, NTSC and
-PAL. The region comes from the cartridge header. No ExHiROM game has been
-tested.
+Runs LoROM, HiROM and ExHiROM cartridges without coprocessors, NTSC and PAL.
+The region comes from the cartridge header. A file without a believable header
+is refused. No ExHiROM game has been tested.
 
 Each section below lists what is implemented, then what isn't and why.
 
@@ -40,7 +40,7 @@ Not implemented:
 | The coprocessors above, the Super Game Boy and Satellaview | Not done yet |
 | Real-time clock | Not done yet |
 | Mirroring of ROMs whose size isn't a power of two | Not done yet. A 1.5 MiB ROM should repeat its last 512 KiB, but here the mirror wraps to the start. Only games that read through the mirror are affected |
-| Interleaved copier formats (`.swc`, `.fig`, split files) | Not done yet |
+| Interleaved dumps (some `.swc` and `.fig` files) and split files | Not done yet |
 | Overriding the region | Not done yet. Destination codes other than Japan, North America, South Korea, Canada and Brazil run at 50 Hz |
 
 ## CPU
@@ -64,7 +64,7 @@ Not implemented:
 
 ## DMA and HDMA
 
-Implemented: all 8 channels and transfer patterns, both directions, HDMA
+Implemented: all 8 channels and transfer patterns, DMA in both directions, HDMA
 direct and indirect, with the CPU stalled while they run. HDMA can interrupt
 a DMA in progress.
 
@@ -72,23 +72,24 @@ Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Exact transfer overheads | Fixed approximations; HDMA table reads cost the same whatever the memory speed |
+| Exact transfer overheads | Fixed approximations |
+| HDMA from the picture chip to memory | Not done yet. HDMA always writes to the chip |
 | HDMA and DMA conflicting on the same channel | Not done yet |
 
 ## Video
 
-Implemented, a line at a time: modes 0–7, 16×16 tiles, offset-per-tile,
-mode 7 with the hardware's rounding and EXTBG, mosaic, both windows, full
-colour math, brightness, forced blank, and sprites in every size with the
-32-per-line and 34-tile limits. Changes between lines, from HDMA or IRQs,
-take effect.
+Implemented, a line at a time: modes 0–7, 16×16 tiles, offset-per-tile, mode 7
+with the hardware's rounding and EXTBG, direct colour, mosaic, both windows,
+full colour math, brightness, forced blank, and sprites in every size with the
+32-per-line and 34-tile limits. Changes between lines, from HDMA or IRQs, take
+effect.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
 | Hi-res at full width | Not done yet. Modes 5 and 6 are drawn 256 pixels wide from every other column of their 512, main screen only, so hi-res text loses half its columns |
-| Interlace | Not done yet. 448-line screens show one field at half height |
+| Interlace | Not done yet. A 448-line picture shows only its top 224 lines |
 | Pseudo-hires | Not done yet. Games that blend the main and sub screens this way show only the main screen |
 | The 239-line mode | The picture is always 224 lines, so the bottom 15 are lost. PAL games use this mode more often |
 | Changes part way along a line | Lines are drawn whole: a write part way along a line applies to the whole line (Air Strike Patrol's effects) |
@@ -130,26 +131,30 @@ Not implemented:
 
 ## Compiled code
 
-The build finds code from the reset, NMI and IRQ vectors, tracking the
-accumulator and index widths and emulation mode through `REP`, `SEP`, `XCE`,
-`PHP`/`PLP` and calls. It reads `jmp (abs,x)` and `jsr (abs,x)` tables,
-and finds tables behind dispatch routines by running them in a sandbox.
-Code in RAM is compiled from the 256-byte pages of RAM modules keep of it,
-a routine for each mode it ran in, and runs only in that mode and where
-RAM holds the routine's bytes. Anything the build missed runs on the
-interpreter: slower, never wrong.
+The build finds code from the reset vector and the native-mode NMI and IRQ
+vectors, the game's labels, and what [play found](../guides/playing.md#misses),
+tracking the accumulator and index widths and emulation mode through `REP`,
+`SEP`, `XCE`, `PHP`/`PLP` and calls. It reads `jmp (abs,x)` and `jsr (abs,x)`
+tables, and finds tables behind dispatch routines by running them in a sandbox.
+Code in RAM is compiled from the 256-byte pages of RAM modules keep of it, a
+routine for each mode it ran in, and runs only in that mode and where RAM holds
+the routine's bytes. Anything the build missed runs on the interpreter: slower,
+never wrong.
 
-Not compiled, so run on the interpreter:
+Not compiled until play finds it, so run on the interpreter at first:
 
-- Code in RAM no module has kept a page of.
+- Code in RAM.
+- Code discovery can't reach on its own: where it can't tell the CPU mode,
+  behind pointers built at run time, after `BRK`, `COP`, `WDM` or `STP`, and
+  at the emulation-mode interrupt vectors.
+
+Never compiled:
+
+- The sound program, which the SPC700 runs.
 - Code that rewrites itself: a module keeps at most 16 copies of a page,
   and where more than 8 versions of a routine were at one place, the build
   compiles only the instructions they agree on.
 - Code run through a ROM mirror beyond the ROM's own extent.
-- Code discovery can't reach on its own: where it can't tell the CPU mode,
-  behind pointers built at run time, after `BRK`, `COP`, `WDM` or `STP`, and
-  at the emulation-mode interrupt vectors. The misses modules report
-  teach these.
 
 A build fails if discovery finds more instructions than a quarter of the
 ROM's size, rather than compiling less.
@@ -164,9 +169,9 @@ ROM's size, rather than compiling less.
 | gilyon `cputest-full` (every 65816 instruction) | All: results and flags, not cycle timing |
 | gilyon `spctest` (every SPC700 instruction) | All: results and flags, not cycle timing |
 
-Unit tests cover the PPU (scroll, VRAM and OAM access, mode 7, sprites,
-windows, colour math, offset-per-tile), cartridge mapping, the APU boot
-protocol and timers, and the DSP. Not tested: DMA and HDMA, IRQ and NMI
-timing, the automatic controller read, ExHiROM and PAL timing; there are no
-timing or PPU test ROMs. Compiled code is compared with the interpreter per
-game with `crates/runtime/module/examples/diff.rs`.
+Unit tests cover finding code, the header, the PPU (scroll, VRAM and OAM
+access, mode 7, sprites, windows, colour math, offset-per-tile), cartridge
+mapping, the APU boot protocol and timers, and the DSP. Not tested: DMA and
+HDMA, IRQ and NMI timing, the automatic controller read, ExHiROM and PAL
+timing; there are no timing or PPU test ROMs. Compiled code is compared with
+the interpreter per game with `crates/runtime/module/examples/diff.rs`.

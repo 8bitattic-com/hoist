@@ -874,8 +874,7 @@ impl State {
                 2 => 255,
                 _ => 0,
             };
-            // The blender weighs in eighths of its alphas: A's top five
-            // bits, and B's plus one.
+            // The blender weighs by its alphas' top five bits, B's plus one.
             let (a, b) = (a >> 3, (b >> 3) + 1);
             pixel = [
                 ((p[0] * a + mc[0] * b) >> 5) & 0xFF,

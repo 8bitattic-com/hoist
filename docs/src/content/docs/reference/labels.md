@@ -1,19 +1,32 @@
 ---
-title: Libraries and labels
-description: What a game's library holds, and the hoist-labels format.
+title: Libraries and misses
+description: What a game's library holds, and the formats of its files and of misses files.
 sidebar:
   order: 1
 ---
 
-A game's library is two files beside its ROM, with the ROM's name. For
-`game.gbc`, `game.labels` is in one format for every console: which ROM it is,
-its title, notes from its header, and every location known to hold code.
-`game.pages` has the pages of RAM code ran from, in the misses files' format.
-It holds the game's own code, so don't share it.
+A game's library is what hoist knows of its code: two files beside its ROM,
+with the ROM's name. For `game.gbc`:
 
-The SHA-1 names the exact ROM; it leaves out a NES dump's 16-byte header and
-a Super NES copier's 512-byte header, so a dump matches whichever header it
-carries. Labels hold only where code is, never names.
+| File | |
+| --- | --- |
+| `game.labels` | Which ROM it is, and where its code is |
+| `game.pages` | The code it ran from RAM, which no address can stand for. It holds the game's own bytes, so don't share it |
+
+`hoist learn` adds to both from [misses files](#misses-files), and `hoist
+build` compiles from them. Neither is there for a new game. Back them up: they
+are the only record of what play found once the misses files are gone.
+
+A game is known by the SHA-1 of its own bytes, which `hoist info` prints: a NES
+dump's 16-byte header and a Super NES copier's 512-byte header are left out, a
+Nintendo 64 ROM is put in the console's byte order first, and a PlayStation
+game's is of all its discs' sectors. So a dump matches whichever header or byte
+order it has.
+
+## Labels
+
+One text format, `hoist-labels`, serves every console. Labels hold only where
+code is, never names.
 
 ```text
 # hoist-labels 1
@@ -25,15 +38,59 @@ code 01:4bbf
 code 1f:44ce from=play
 ```
 
-## Locations
+| Line | |
+| --- | --- |
+| `# hoist-labels 1` | The format, first in the file. Other lines that start with `#` are comments, except the next |
+| `# platform <id>` | The console: `gb`, `nes`, `snes`, `ps1` or `n64` |
+| `title <text>` | The game's name: its ROM's, when the library was made |
+| `game sha1=<hex> size=<bytes>` | Which exact ROM |
+| `note <text>` | Something from the ROM's header, for people |
+| `code <space>:<address>` | Where an instruction starts. `from=play` marks one `hoist learn` added; the rest come from a disassembly, converted into this format and merged with `hoist add` |
 
-A location is `<space>:<address>` in hex.
+A location's space and address are in hex:
 
 | Console | Space | Address |
 | --- | --- | --- |
 | Game Boy, NES | ROM bank | CPU address |
 | Super NES | CPU mode the code runs in: bit 0 for an 8-bit accumulator, bit 1 for 8-bit index registers, bit 2 for emulation mode (the same bytes decode differently by mode) | Includes the bank: `03:808000` |
-| PlayStation | `0` for the BIOS, `ffff` for RAM | The CPU's: `ffff:8003e018` |
+| PlayStation | `00` for the BIOS | CPU address |
+| Any | `ffff` for RAM | CPU address: `ffff:8003e018` |
 
-`from=play` marks what `hoist learn` learned from play; the rest come from a
-disassembly, converted into this format once.
+Code in RAM is kept in `game.pages`, not in new labels. PlayStation and
+Nintendo 64 labels from earlier versions have some, which are still used where
+a page has the code. All of a Nintendo 64 game's code runs from RAM, so its
+labels file says little more than which ROM it is.
+
+## Misses files
+
+A misses file is what one or more plays of a game ran that its module had not
+compiled. A module gives one with [`hoist_misses`](./module-interface.md), and
+the [player](../guides/playing.md#misses) downloads the same. `game.pages` is
+in this format too, with no locations.
+
+```json
+{
+  "format": "hoist-misses-1",
+  "console": "gb",
+  "title": "Tetris (World)",
+  "sha1": "74591cc9501af93873f9a5d3eb12da12c0723bbc",
+  "locations": ["00:02f8", "ffff:ffb6"],
+  "pages": [{ "addr": "0000ff00", "bytes": "…", "ran": ["0000ffb6"] }]
+}
+```
+
+| Field | |
+| --- | --- |
+| `console`, `sha1` | Which game. `title` is for people |
+| `locations` | Every instruction that ran on the interpreter, as in labels |
+| `pages` | The pages of RAM they ran from, as they were then. The same page can be there several times, with other bytes |
+| `addr` | The page's first address: 4 KiB pages on the PlayStation and Nintendo 64, 256 bytes on the others |
+| `bytes` | What it held, in base64, with a few bytes after for an instruction that runs past its end |
+| `ran` | Where instructions started. On the Super NES, the CPU's mode is above the 24-bit address |
+
+On the Nintendo 64, the page at `04001000` is the RSP's instruction memory.
+
+`hoist learn` takes files that end in `.json`, of up to 64 MiB and 16,384 pages.
+It refuses one that is damaged, or names code the game can't run. A library
+holds as many pages, and up to 256 with different bytes at one address: `learn`
+says how many it left out.

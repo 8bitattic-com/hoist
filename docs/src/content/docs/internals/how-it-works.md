@@ -1,46 +1,54 @@
 ---
 title: How it works
-description: Discovery, code generation, the module build and interpreter fallback.
+description: Discovery, code generation, the module build, code in RAM and the interpreter fallback.
 sidebar:
   order: 1
 ---
 
-1. **Discovery** finds the game's instructions from its entry points and the
-   labels in its library, following jumps and tracked ROM banks and
-   reading jump tables. (The NES build doesn't track banks: it follows code
-   only into banks the board keeps fixed, and learns the rest from play.)
-   `hoist learn` adds the misses modules report (code they ran on their
-   interpreter) to the library. Code in RAM is compiled from the pages of
-   RAM modules keep of it, on every console.
+1. **Discovery** finds the game's instructions from its entry points, the
+   labels in its [library](../reference/labels.md) and the pages of RAM code
+   there. It follows jumps and tracked ROM banks, and reads jump tables. (The
+   NES build doesn't track banks: it follows code only into banks the board
+   keeps fixed, and learns the rest from play.) The build never runs the game.
 2. **Code generation** turns each instruction into Rust through a shared IR,
-   as region functions, one file per ROM bank. Each CPU is described once in
-   that IR, and the interpreter is built from the same description.
-3. **`hoist-module`** is compiled with the Rust and the console's runtime,
+   as region functions. Each CPU is described once in that IR, and the
+   interpreter is built from the same description.
+3. **`hoist-module`** is compiled with that Rust and the console's runtime,
    itself compiled beforehand, into one `.wasm`. A small dispatcher calls
    regions and takes interrupts. The hardware catches up only when code
    touches I/O or a hardware event is due, so timing matches the interpreter
    exactly.
 4. **Fallback**: code the build missed runs through the interpreter the
    module carries, one instruction at a time, until compiled code can take
-   over again. The game keeps playing with exact timing, and the module
-   reports each such instruction for the next build.
+   over again. The game keeps playing with exact timing.
+5. **Learning**: the module reports each instruction it interpreted, with the
+   RAM it ran from. `hoist learn` adds these misses to the library, and the next
+   build compiles them.
 
 Every optimisation is a generic pass; nothing is specific to one game.
 
-## Code in RAM (PlayStation)
+## Code in RAM
 
-A PlayStation game runs almost all of its code from RAM, where it loads it
-from the disc. The build reads the game's boot program from the disc, and has
-the pages of RAM modules kept, which their missed code ran from. It puts the
-pages into as few snapshots of RAM as hold them, finds the code in each, and
-compiles it a 4 KiB page at a time. A page that held
-different code at different times (overlays) gets a version for each. A
-branch in a page's last word takes the next page's first word, its delay
-slot, into the page's version.
+An address in ROM always holds the same code. One in RAM doesn't: games copy
+code there, load it from a disc, and replace it. So for code in RAM the library
+keeps the bytes themselves. When a module interprets an instruction in RAM, it
+keeps a copy of the page it is on, and another if other code turns up there
+later.
 
-Before a page's compiled code runs, the module checks that RAM holds the
-words it was compiled from, and trusts that until a store hits one of them.
+The build compiles each copy as a version of its own. Before a version runs, the
+module checks that RAM holds the words it was compiled from, and trusts that
+until something writes to one of them. Code that has changed since runs on the
+interpreter, and is reported like any other miss.
 
-The build never runs the game. It costs a new game a slower first play, on the
-interpreter wherever its code isn't in the boot program, until `hoist learn`
-has the pages it ran.
+| Consoles | Pages | Compiled as |
+| --- | --- | --- |
+| Game Boy, NES, Super NES | 256 bytes | Routines, as little of their code is in RAM: a routine copied to high RAM, say |
+| PlayStation, Nintendo 64 | 4 KiB | Whole pages, as nearly all their code is in RAM |
+
+The first module of a PlayStation game also has its boot program, which the
+build reads from the disc. A Nintendo 64 game's has nothing compiled. Both are
+slow until the first round of learning.
+
+Nintendo 64 games also move code about, relocating it as a linker would. The
+build compiles that code to run at any address: see
+[its page](../compatibility/nintendo-64.md#compiled-code).

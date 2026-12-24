@@ -6,12 +6,12 @@ sidebar:
 ---
 
 NTSC and PAL, with discs as bin/cue, and games on several discs. The
-console is the disc's region: a European disc runs on a PAL console, at 50
-frames a second.
+console is the disc's region (the first disc's, for a game on several): a
+European disc runs on a PAL console, at 50 frames a second.
 
 The module runs on the console's own BIOS, which it embeds. The disc stays
-outside the module: the host supplies its sectors as the game reads them,
-16 at a time, and the module keeps the last 1024. See
+outside the module: the host supplies its sectors as the game reads them, 16 at
+a time, and the module keeps the last 1024. See
 [Building a game](../guides/building.md#playstation).
 
 Each section below lists what is implemented, then what isn't and why.
@@ -32,6 +32,9 @@ Opening the lid stops the drive with an error, the status shows it open
 until the game asks with it closed, and commands that need a disc fail
 while it is open. The lid can also be left open.
 
+The build refuses a disc whose tracks aren't raw 2352-byte sectors, or whose
+first track isn't data.
+
 Not implemented:
 
 | Gap | Why not |
@@ -44,13 +47,13 @@ Not implemented:
 
 ## CPU
 
-Implemented: every R3000A instruction games use, including the unaligned
-loads and stores, with the branch delay slot. Interrupt, syscall and break
-exceptions work, and so does the 1 KiB scratchpad. Instructions for the
-missing COP1 and COP3, loads and stores of COP0, and COP0 and COP2
-operations that don't exist do nothing, as on a console. Instructions cost one
-cycle, with extra for multiply, divide, and loads by region. Code in RAM
-that changes is caught word by word, so compiled code never runs stale.
+Implemented: every R3000A instruction games use, including the unaligned loads
+and stores, with the branch delay slot. Interrupt, syscall and break exceptions
+work, and so does the 1 KiB scratchpad. Instructions for the missing COP1 and
+COP3, loads and stores of COP0, and COP0 and COP2 operations that don't exist
+do nothing, as on a console. Instructions cost one cycle, with extra for
+multiply, divide, loads by region, and code run from uncached addresses. Code
+in RAM that changes is caught word by word, so compiled code never runs stale.
 
 Not implemented:
 
@@ -59,7 +62,10 @@ Not implemented:
 | Load delay slots | Not done yet. An instruction right after a load sees the new value, not the old one. Rare in compiled C; hand-written assembly may break |
 | The reserved instruction exception | Not done yet. Instructions that don't exist stop the game with an error, as do `SYSCALL`, `BREAK` and illegal words in a delay slot; a jump in a delay slot is ignored |
 | Overflow traps on `ADD`, `ADDI` and `SUB`; address errors | Not done yet. Unaligned accesses are silently aligned |
-| The instruction cache | Not done yet. Code always runs as if cached, so CPU-bound scenes may run faster than on hardware |
+| The instruction cache | Not done yet. Code at cached addresses always runs as if in the cache, so CPU-bound scenes may run faster than on hardware |
+| Code in the scratchpad or I/O areas | Not done yet. It reads as `nop`s |
+| Bus errors | Not done yet. Unmapped reads give all ones |
+| Reset | Reset is a power-on with the first disc in: only the memory cards are kept |
 | Multiply and divide stalling only when read; wait states from the memory control registers | Multiply and divide stall up front for their full time, and wait states are fixed |
 | COP0 breakpoints and the coprocessor-usable bits | Not done yet. A coprocessor works with its bit clear, with no coprocessor-unusable exception; games keep the ones they use on |
 
@@ -77,13 +83,12 @@ Not implemented:
 
 ## GPU
 
-Implemented: a software rasteriser at native resolution, with flat,
-Gouraud, textured and semi-transparent triangles, quads, lines and
-rectangles; 4-, 8- and 15-bit textures with the texture window; all four
-semi-transparency modes; dithering; the mask bit; the drawing area and
-offset; flipped textured rectangles (the later GPU's E1 bits 12 and 13,
-which is the GPU the console reports); VRAM fills, copies, uploads and
-downloads. The display has every
+Implemented: a software rasteriser at native resolution, with flat, Gouraud,
+textured and semi-transparent triangles, quads, lines and rectangles; 4-, 8-
+and 15-bit textures with the texture window; all four semi-transparency modes;
+dithering; the mask bit; the drawing area and offset; flipped textured
+rectangles (the later GPU's E1 bits 12 and 13, which is the GPU the console
+reports); VRAM fills, copies, uploads and downloads. The display has every
 width, 480i, and 24-bit colour, and shows as much of each line and as many
 lines as the game's display ranges cover.
 
@@ -91,10 +96,10 @@ Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Drawing and DMA taking time | They are instant, and the GPU always reports ready, so scenes that would overload the hardware run smoother than on it |
+| Drawing taking time | It is instant, and the GPU always reports ready, so scenes that would overload the hardware run smoother than on it |
 | Where the display ranges sit on the screen | Not done yet. The ranges set how much of VRAM shows, not where the picture sits on a TV: a game that moves its picture to centre it shows it in the same place, and a picture narrower than the mode's full line is stretched to fill the frame, not bordered |
 | The texture cache and its clear command | Not done yet |
-| A bit-exact rasteriser | There can be 1-pixel seams and small differences in edges, texture coordinates and shading |
+| Bit-exact lines | Lines can differ slightly in place and shade. Triangles, quads and rectangles match a console in the [tests](#testing) |
 | Skipping lines while drawing to the display in interlace; alternating 262 and 263 line frames | Not done yet |
 | Switching between NTSC and PAL timing | The timing is the console's region. A game setting the other video mode shows the mode in the status register, but keeps the console's timing |
 
@@ -127,7 +132,7 @@ Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| The SPU interrupt on key-on at its address, and on reverb or DMA reads | Not done yet. Games that pace streamed audio by it may glitch |
+| The SPU interrupt on key-on at its address, on reverb reads, and on DMA | Not done yet. Games that pace streamed audio by it may glitch |
 | Reverb's resampling filter | Not done yet. Its tail sounds slightly different |
 | Key on and off timing; reading back the hardware's state | Key on and off take effect at once, and some registers read back what was written |
 
@@ -157,7 +162,7 @@ Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| DMA chopping, priorities and waiting for the device | Not done yet, except that the MDEC's channels wait for it and move a block at a time. Every other transfer completes at once |
+| DMA chopping, priorities and waiting for the device | Not done yet, except that the MDEC's channels wait for it and move a block at a time. Every other transfer completes at once, stalling the CPU for a cycle a word |
 | The hblank's exact position | Timer 0's hblank is fixed to outside the line's active part (clocks 488 to 3288, or 3300 on PAL), not where the display range puts it |
 | Timer 0 counting dot clocks across a resolution change | Not done yet. It jumps |
 
@@ -190,40 +195,41 @@ a page's code runs, the module checks that RAM holds what it was compiled
 from. The BIOS is compiled as ROM. Anything the build missed runs on the
 interpreter: slower, never wrong.
 
-Not compiled, so run on the interpreter:
+Not compiled until play finds it, so run on the interpreter at first:
 
-- Code neither in the boot program nor in a page a module kept: the kernel,
-  overlays and video players, before play has reached them.
+- The kernel, overlays and video players: code not in the boot program.
 - Code reached only through jumps the build couldn't resolve.
-- Code in the scratchpad, or run through a different address mirror than
-  the build saw.
-- Code that rewrites itself: a module keeps at most 32 copies of a page.
+- Code run through a different address mirror than the build saw.
 
-Limit: fewer than 65,534 page versions.
+Never compiled:
+
+- Code that rewrites itself: a module keeps at most 32 copies of a page, and
+  1024 pages in all.
 
 ## Testing
 
-`scripts/fetch-test-roms.sh` fetches JaCzekanski's ps1-tests, which run on
-a BIOS from `HOIST_PS1_BIOS`. Tests that print a pass or fail for each case
-are checked against the log of a real console that comes with them, with
-the cases known to fail listed: GTE commands (all 1150 pass), the mask bit,
-DMA priorities and the ordering table clear, the GPU's texture page
-register, coprocessor access, code in I/O regions and SPU transfers. The
-known failures are the coprocessor-unusable exception, DMA timing, and
-code run from I/O regions. Nine drawing tests (triangles, quads,
-rectangles, clipping, texture overflow, UV interpolation, VRAM copies,
-texture flipping and semi-transparency) are compared with the console's
-VRAM, and match it pixel for pixel. Not run: the line and CLUT cache
-drawing tests (within a few hundred pixels: the rasteriser and the texture
-cache), MDEC output (a quarter of 15-bit values one step off, where the
-hardware's IDCT rounding is unknown), the timer and drive tests (timing
-that varies, or a modified console or a particular disc), and the pad and
-benchmark tests.
+`scripts/fetch-test-roms.sh` fetches JaCzekanski's ps1-tests, and
+`HOIST_PS1_BIOS=<file> cargo test --release -p hoist-ps1` runs them on that
+BIOS. Tests that print a pass or fail for each case are checked against the log
+of a real console that comes with them, with the cases known to fail listed:
+GTE commands (all 1150 pass), the mask bit, DMA priorities and the ordering
+table clear, the GPU's texture page register, coprocessor access, code in I/O
+regions and SPU transfers. The known failures are the coprocessor-unusable
+exception, the timing of SPU transfers, and code run from the scratchpad and
+I/O regions. Nine drawing tests (triangles, quads, rectangles, clipping,
+texture overflow, UV interpolation, VRAM copies, texture flipping and
+semi-transparency) are compared with the console's VRAM, and match it pixel for
+pixel. Not run: the line and CLUT cache drawing tests (each a little under a
+thousand pixels off: the line drawing and the texture cache), MDEC output (a
+quarter of 15-bit values one step off, where the hardware's IDCT rounding is
+unknown), the timer and drive tests (timing that varies, or a modified console
+or a particular disc), and those of the pad, benchmarks, memory access time and
+width, DMA chopping, and the GPU's bandwidth and version.
 
 Unit tests cover the R3000 instructions, including delay slots, unaligned
 access and exceptions, plus some for the GTE, GPU, disc and cue sheets,
 drive, timers and their sync modes, controllers, SPU and MDEC.
 
-Not tested: the memory map, interrupt entry, the compiled-code dispatcher
-and the build. Compiled code is compared with the interpreter per game with
-`crates/runtime/module/examples/diff.rs`.
+Not tested: the memory map, interrupt entry, the compiled-code dispatcher, and
+the build beyond reading discs. Compiled code is compared with the interpreter
+per game with `crates/runtime/module/examples/diff.rs`.

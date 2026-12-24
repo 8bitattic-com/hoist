@@ -5,25 +5,110 @@ sidebar:
   order: 2
 ---
 
-Serve the player and open it:
+`web/` is a test host: a page that runs any module, for trying builds. Serve
+it:
 
 ```sh
 cargo run --release -p hoist-cli -- serve web
 ```
 
-then open http://localhost:8064/ and open a module (for a PlayStation
-game, then the disc's `.bin` files). Saves stay in the browser's local
-storage, with the [misses](#misses) not yet downloaded. It holds about
-5 MB for all games together. When a save doesn't fit, the page says so and
-keeps trying until downloading misses makes room.
+then open http://localhost:8064/ (`--port` picks another) and open a module.
+For a PlayStation game, then open the disc's `.bin` files, all of them if it
+has several. They are read as the game asks, never copied.
+
+*Speed* runs the game up to 16 times faster, or as fast as the computer can;
+sound is off above normal speed.
+
+For a game on several discs, open the first disc's files, and the others'
+at the same time or later. *Disc*, beside the speed, changes discs at any
+time: the lid opens for a few seconds, then closes on the disc picked, as
+a player would swap them. *Lid open* leaves it open.
 
 The page has to be served, not opened from disk: modules run on several
-threads, which share memory, and a browser only lets a page share memory
-when it is served with the headers `hoist serve` sends
+threads, which share memory, and a browser only lets a page share memory when
+it is served with the headers `hoist serve` sends
 (`Cross-Origin-Opener-Policy: same-origin` and
-`Cross-Origin-Embedder-Policy: require-corp`). Current Chrome, Edge,
-Firefox and Safari do, on desktop and mobile (Safari from 16.4, on iOS
-too, for drawing from a worker).
+`Cross-Origin-Embedder-Policy: require-corp`). Current Chrome, Edge, Firefox
+and Safari do, on desktop and mobile (Safari from 16.4, on iOS too, for drawing
+from a worker).
+
+## Controls
+
+| Key | Game Boy / NES | Super NES | PlayStation | Nintendo 64 |
+| --- | --- | --- | --- | --- |
+| Arrows | D-pad | D-pad | D-pad | Stick and d-pad |
+| X | A | A | circle | A |
+| Z | B | B | cross | B |
+| Enter | Start | Start | Start | Start |
+| Backspace, Right Shift | Select | Select | Select | |
+| S | | X | triangle | |
+| A | | Y | square | |
+| Q | | L | L1 | L |
+| W | | R | R1 | R |
+| D | | | | Z |
+| I, J, K, L | | | right stick | C buttons |
+| 1, 2 | | | L2, R2 | |
+| 3, 4 | | | L3, R3 | |
+| M | | | Analog | |
+
+| Key | The player |
+| --- | --- |
+| P | Pause |
+| F | Full screen |
+| Tab, held | Run as fast as the computer can |
+
+A gamepad works too. On consoles with two controller ports, a second
+gamepad plays player 2.
+
+A PlayStation has a DualShock in each port. It starts in digital mode, as
+the hardware does; the Analog button (M, or a gamepad's centre button)
+switches it to analog mode, unless the game has locked the mode. Many
+games switch it themselves. In analog mode the gamepad's sticks are the
+DualShock's, the arrows move the left stick as well as the d-pad, and I,
+J, K and L move the right stick. Its motors shake the gamepad, if the
+browser can.
+
+On a Nintendo 64, a gamepad's A and B are the bottom and left face
+buttons, the other two are C-down and C-left, the triggers are Z, and the
+right stick is the four C buttons.
+
+Games on a cartridge with a tilt sensor (Kirby Tilt 'n' Tumble) are tilted
+with I, J, K and L (halfway), a gamepad's right stick, or by tilting a
+phone or tablet with a motion sensor.
+
+## Misses
+
+When code the build did not compile runs, on the module's interpreter, the page
+lists these misses under *For the next build*. *Download* saves them as a
+misses file. Keep these in any folder, for any number of games, then add a
+game's to its library and [build](./building.md) it again:
+
+```sh
+cargo run --release -p hoist-cli -- learn --delete game.gbc misses
+cargo run --release -p hoist-cli -- build game.gbc
+```
+
+`learn` looks for the game's files in the last folder and every folder in it,
+matching them by the ROM's SHA-1. It refuses those that are damaged or name
+code the game can't run, and adds the rest to the game's
+[library](../reference/labels.md), `game.labels` and `game.pages`.
+
+It prints the files it used on standard output, one to a line, and everything
+else on standard error. They are no longer needed, and `--delete` deletes them
+once the library has what they held. Refused files and other games' are never
+deleted. The exit code is 0, or 1 if any file was refused.
+
+Until they are learned from, misses files hold the only copy of the RAM code
+they found. After that the library does, so back it up.
+
+## Saves
+
+Saves stay in the browser's local storage, with the misses not yet downloaded,
+each under the ROM's SHA-1. It holds about 5 MB for all games together. When a
+save doesn't fit, the page says so and keeps trying until downloading misses
+makes room.
+
+## How the player works
 
 The game runs in a Web Worker, so the page's own work (storing saves,
 the browser's) doesn't hold it up. Work a console can split, such as the
@@ -56,74 +141,3 @@ With WebGPU or WebGL2, a module can do some of its own drawing on the GPU
 keeps modules off the GPU, and `?check` compares each picture a module
 draws on the GPU with the one it makes itself, warning in the console of
 any that differ (`screen.checks` counts them).
-
-For a game on several discs, open the first disc's files, and the others'
-at the same time or later. *Disc*, beside the speed, changes discs at any
-time: the lid opens for a few seconds, then closes on the disc picked, as
-a player would swap them.
-
-## Controls
-
-| Key | Game Boy / NES | Super NES | PlayStation | Nintendo 64 |
-| --- | --- | --- | --- | --- |
-| Arrows | D-pad | D-pad | D-pad | Stick and d-pad |
-| X | A | A | circle | A |
-| Z | B | B | cross | B |
-| Enter | Start | Start | Start | Start |
-| Backspace, Right Shift | Select | Select | Select | |
-| S | | X | triangle | |
-| A | | Y | square | |
-| Q | | L | L1 | L |
-| W | | R | R1 | R |
-| D | | | | Z |
-| I, J, K, L | | | right stick | C buttons |
-| 1, 2 | | | L2, R2 | |
-| 3, 4 | | | L3, R3 | |
-| M | | | Analog | |
-
-A gamepad works too. On consoles with two controller ports, a second
-gamepad plays player 2.
-
-A PlayStation has a DualShock in each port. It starts in digital mode, as
-the hardware does; the Analog button (M, or a gamepad's centre button)
-switches it to analog mode, unless the game has locked the mode. Many
-games switch it themselves. In analog mode the gamepad's sticks are the
-DualShock's, the arrows move the left stick as well as the d-pad, and I,
-J, K and L move the right stick. Its motors shake the gamepad, if the
-browser can.
-
-On a Nintendo 64, a gamepad's A and B are the bottom and left face
-buttons, the other two are C-down and C-left, the triggers are Z, and the
-right stick is the four C buttons.
-
-Games on a cartridge with a tilt sensor (Kirby Tilt 'n' Tumble) are tilted
-with I, J, K and L (halfway), a gamepad's right stick, or by tilting a
-phone or tablet with a motion sensor.
-
-## Misses
-
-When code the build did not compile runs, on the module's interpreter,
-the page lists these misses. *Download* saves them as a misses file. Keep
-these in any folder, for any number of games, then add a game's to its
-library and [build](./building.md) it again:
-
-```sh
-cargo run --release -p hoist-cli -- learn --delete game.gbc misses
-```
-
-`learn` looks for the game's files in the last folder and every folder in
-it, matching them by the ROM's SHA-1. It checks each one, and refuses those
-that are damaged or name code the game can't run. Code in ROM goes into the
-library as labels, in `game.labels` beside the ROM. Code that ran from RAM
-needs its bytes, so modules keep the pages of RAM it ran from in the misses file
-(4 KiB pages on the PlayStation and Nintendo 64, 256 bytes on the Game Boy,
-NES and Super NES), and `learn` merges those into `game.pages`.
-
-Back up libraries: they are the only record of what play found once
-the misses files are gone.
-
-The files `learn` used are printed on standard output, one to a line, and
-everything else on standard error. They are no longer needed, and
-`--delete` deletes them once the library has what they held. Refused files and
-other games' are never deleted. The exit code is 0, or 1 if any file was
-refused.

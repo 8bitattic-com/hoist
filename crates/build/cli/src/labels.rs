@@ -27,10 +27,10 @@
 //! - `note <text>` lines describe the ROM's header, for people reading the
 //!   file.
 //! - `code <space>:<address>` marks where an instruction starts. Both are
-//!   hex; the space is the ROM bank on the Game Boy and NES (`00` for the
-//!   fixed bank), and on the Super NES the CPU mode the code runs in, with
-//!   the bank in the address. `from=play` marks code learned from
-//!   play.
+//!   hex; the space is the ROM bank on the Game Boy and NES, on the Super
+//!   NES the CPU mode the code runs in, with the bank in the address, and
+//!   `00` for the PlayStation's BIOS. `ffff` is RAM, on every console.
+//!   `from=play` marks code learned from play.
 
 use hoist_core::Loc;
 use std::fmt::Write as _;

@@ -6,7 +6,7 @@
 //! random numbers, and starting a thread). All data passes through the
 //! module's memory, so any host works: a Web Worker, Node, or wasmtime.
 //!
-//! The exports are listed in the repository's README.
+//! The exports are listed in the documentation (`docs/`, "Game module interface").
 //!
 //! The module is created on first use, so a host can call `hoist_info` and fill
 //! save slots before `hoist_init`.

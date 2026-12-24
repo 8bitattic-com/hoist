@@ -28,7 +28,9 @@ Each section below lists what is implemented, then what isn't and why.
 
 Save RAM (or MBC7's EEPROM) is save slot 0. The MBC3 and HuC3 clocks are
 slot 1: they count emulated time and catch up from the host's clock between
-sessions. A ROM with an unknown cartridge type runs as MBC5.
+sessions. A ROM with an unknown cartridge type runs as MBC5. A file without the
+Nintendo logo in its header isn't taken for a Game Boy ROM: the build stops
+with an error.
 
 MBC7's tilt sensor reads port 0's `tilt_x` and `tilt_y` axes; the host
 decides what feeds them. The web player uses a phone's motion sensor, a
@@ -52,11 +54,10 @@ which a motion sensor can deliver but a stick or keys may not.
 
 Implemented: every documented instruction with its cycle count, interrupt
 priority, the delay after `EI` (and `EI` then `HALT` with an interrupt
-waiting, which returns to the `HALT`), and double speed. Each memory access
-happens at its own machine cycle, so an I/O read or write inside an
-instruction sees the hardware as of that cycle; compiled code passes each
-access's cycle as a constant to the same effect. Undefined opcodes stop the
-game with an error.
+waiting, which returns to the `HALT`), and double speed. Each access to an
+I/O register happens at its own machine cycle, so it sees the hardware as of
+that cycle; compiled code passes each access's cycle as a constant to the
+same effect. Undefined opcodes stop the game with an error.
 
 Not implemented:
 
@@ -89,7 +90,7 @@ Not implemented:
 | Gap | Why not |
 | --- | --- |
 | Mid-line changes exact to the pixel | Needs drawing pixel by pixel through the hardware's pixel queue, which would cost much of the speed of drawing in runs. Changes land within a few pixels, from two delays fitted to the Mealybug screenshots |
-| Turning the window off and on within a line; WX quirks such as WX = 6 | Same: needs the pixel queue |
+| The window switched off and on again within a line, past WX; WX quirks such as WX = 6 | Same: needs the pixel queue |
 | VRAM, OAM and palette lockout during drawing | Games avoid writing then; a write hardware would drop takes effect |
 | OAM DMA timing and bus conflicts | Games run OAM DMA from high RAM, where neither matters. Many of mooneye's timing tests use it to time other instructions |
 | HDMA and general DMA stalling the CPU | No test or known game depends on it. A game copying every line gets about 7% more CPU time than on hardware. Stalling would make compiled code sync at every HBlank while a copy runs |
@@ -130,23 +131,26 @@ Not implemented:
 
 ## Compiled code
 
-The build finds code from the entry point, the interrupt and `RST` vectors,
-the game's labels, and the misses modules report. It follows ROM bank
-switches (including short routines that set the bank) and reads jump
-tables. Code in RAM, such as the routine games copy to high RAM for OAM
-DMA, is compiled from the 256-byte pages of RAM modules keep of it, a
-routine at a time, and runs only where RAM holds the routine's bytes.
-Anything the build missed runs on the interpreter: slower, never wrong.
+The build finds code from the entry point, the interrupt and `RST` vectors, the
+game's labels, and what [play found](../guides/playing.md#misses). It follows
+ROM bank switches (including short routines that set the bank) and reads jump
+tables. Code in RAM, such as the routine games copy to high RAM for OAM DMA, is
+compiled from the 256-byte pages of RAM modules keep of it, a routine at a
+time, and runs only where RAM holds the routine's bytes. Anything the build
+missed runs on the interpreter: slower, never wrong.
 
-Not compiled, so run on the interpreter:
+Not compiled until play finds it, so run on the interpreter at first:
 
-- Jump tables in games with labels: they aren't guessed, so the labels must
-  be complete.
-- Calls into a bank the build can't work out: one set from a computed value
+- Code behind jump tables, in games with labels from a disassembly: tables
+  aren't guessed there.
+- Code called in a bank the build can't work out: one set from a computed value
   or an unrecognised routine, or above MBC1 bank 0x1F or MBC5 bank 0xFF.
+- Code in RAM.
+
+Never compiled:
+
 - An instruction that starts in bank 0 and ends in the switchable bank,
   unless the cartridge has no mapper: its bytes change with the bank.
-- Code in RAM no module has kept a page of.
 - Code that rewrites itself: a module keeps at most 16 copies of a page,
   and where more than 8 versions of a routine were at one place, the build
   compiles only the instructions they agree on.
@@ -156,9 +160,11 @@ Not compiled, so run on the interpreter:
 ## Testing
 
 `scripts/fetch-test-roms.sh` fetches the
-[c-sp collection](https://github.com/c-sp/game-boy-test-roms) of test ROMs,
-and `cargo test --release -p hoist-gb` runs them. Each suite lists the tests
-known to fail, and fails if another one fails or a known failure passes.
+[c-sp collection](https://github.com/c-sp/game-boy-test-roms) of test ROMs, and
+`cargo test --release -p hoist-gb` runs them. Each suite lists the tests known
+to fail, and fails if another one fails or a known failure passes. The mooneye
+and Mealybug tests run are the Game Boy's; a Game Boy Color's picture is
+checked by cgb-acid2 alone, and one SameSuite test.
 
 | Suite | Passing |
 | --- | --- |
@@ -167,9 +173,9 @@ known to fail, and fails if another one fails or a known failure passes.
 | Blargg `dmg_sound` | 9 of 12: not the wave RAM quirks |
 | Blargg `oam_bug` | 2 of 8: the OAM bug isn't modelled |
 | Blargg `halt_bug` | No |
-| mooneye | 66 of 94: not OAM DMA, the tests timed with it, or most picture timing |
+| mooneye | 66 of 94: not most OAM DMA tests, the 13 timed with it, half the picture timing tests, the timer's overflow delay (3) or `ie_push` |
 | SameSuite | 15 of 71: not most sound tests |
-| Mealybug Tearoom | 1 of 24: the rest are a few pixels off |
+| Mealybug Tearoom | 1 of 24: the rest differ where a change lands within a line, from 10 pixels to a third of the screen |
 
 Unit tests cover header parsing, the mappers the suites don't (MBC30, MBC7,
 HuC1, HuC3), the clocks, every opcode, and code discovery. Compiled code is

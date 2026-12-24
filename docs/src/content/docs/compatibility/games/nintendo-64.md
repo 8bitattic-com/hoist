@@ -13,6 +13,9 @@ the [console page](../nintendo-64.md).
 
 | Game | State | Checked |
 | --- | --- | --- |
+| Banjo-Kazooie | ❓ | |
+| GoldenEye 007 | ❓ | |
 | Legend of Zelda: Ocarina of Time | ❓ | |
+| Super Mario 64 | ❓ | |
 
 </div>

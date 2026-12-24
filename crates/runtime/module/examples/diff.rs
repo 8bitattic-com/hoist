@@ -2,10 +2,12 @@
 //! and compare them after every frame (picture, sound, save memory, CPU
 //! registers and cycle count). Then time both. Works for every console.
 //!
-//! Build natively with the game, its generated code and its console's feature:
+//! Build natively with the game, the Rust a build generated from it (kept with
+//! `--work`) and its console's feature:
 //!
 //! ```text
-//! HOIST_ROM=game.gbc HOIST_GEN=target/hoist-gen/<console>/<id> \
+//! hoist build --work work game.gbc
+//! HOIST_ROM=game.gbc HOIST_GEN=work/hoist-gen \
 //!     cargo run --release -p hoist-module --features gb --example diff -- [frames] [compiled|interpreter]
 //! ```
 //!

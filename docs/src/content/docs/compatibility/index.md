@@ -9,17 +9,19 @@ sidebar:
 
 | Console | CPU | State | Games complete |
 | --- | --- | --- | --- |
-| [Game Boy Color](./game-boy-color.md) | SM83 | Also runs Game Boy games; all common cartridges, including the tilt sensor; compiled code matches the interpreter | [0 of 8](./games/game-boy-color.md) |
-| [NES](./nes.md) | 6502 | NROM, UxROM, MMC1 and MMC3; compiled code matches the interpreter on most games tested | [0 of 5](./games/nes.md) |
-| [Super NES](./super-nes.md) | 65816, SPC700 | LoROM and HiROM without coprocessors; code run from RAM is interpreted | [0 of 2](./games/super-nes.md) |
-| [PlayStation](./playstation.md) | R3000 | Plays games with full-motion video and CD and XA audio; compiled code matches the interpreter | [0 of 7](./games/playstation.md) |
-| [Nintendo 64](./nintendo-64.md) | VR4300, RSP | Runs games' graphics and audio microcode, compiled, and draws in software; compiled code matches the interpreter | [0 of 1](./games/nintendo-64.md) |
+| [Game Boy Color](./game-boy-color.md) | SM83 | Also runs Game Boy games; all common cartridges, including the tilt sensor | [0 of 8](./games/game-boy-color.md) |
+| [NES](./nes.md) | 6502 | NROM, UxROM, MMC1 and MMC3 cartridges | [0 of 5](./games/nes.md) |
+| [Super NES](./super-nes.md) | 65816, SPC700 | LoROM and HiROM cartridges without coprocessors | [0 of 2](./games/super-nes.md) |
+| [PlayStation](./playstation.md) | R3000 | Full-motion video, CD and XA audio, games on several discs | [0 of 7](./games/playstation.md) |
+| [Nintendo 64](./nintendo-64.md) | VR4300, RSP | Runs games' own graphics and audio microcode, and draws in software; no saves yet | [0 of 4](./games/nintendo-64.md) |
 
 </div>
 
-"Matches the interpreter" means the compiled module and the interpreter run
-the same game frame for frame. The interpreter is built from the same CPU
-description, and is what a module falls back to for code the build missed.
+Compiled code is checked against the interpreter, which every module falls back
+to for code the build missed: the two must run a game alike, frame for frame.
+[How it works](../internals/how-it-works.md) explains both. The build compiles
+code in RAM on every console, once
+[play has found it](../guides/playing.md#misses).
 
 ## Games
 
@@ -37,5 +39,5 @@ checked:
 
 ## Next
 
-Optimising the compiled code, then playing games through to the end, so
-that the interpreter is never needed.
+Closing the gaps the consoles' pages list, faster drawing on the PlayStation and
+Nintendo 64, and playing games through to the end.

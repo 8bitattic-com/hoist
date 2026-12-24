@@ -4,10 +4,12 @@ hoist recompiles console ROMs ahead of time into self-contained WebAssembly
 game modules. The game's own code is translated to WASM and runs directly,
 not inside a CPU emulator. The module carries a runtime for the console's
 hardware, and every module, for every console, exposes the same `hoist_*`
-interface. It runs Game Boy, Game Boy Color, NES, Super NES and PlayStation
-games, and is starting on the Nintendo 64.
+interface. It runs Game Boy, Game Boy Color, NES, Super NES, PlayStation and
+Nintendo 64 games.
 
-**ROMs, built modules, misses files and libraries never go in this
+hoist is at an early version: its files and interface can still change.
+
+**ROMs, BIOSes, built modules, misses files and libraries never go in this
 repository** (they contain or derive from the game). `.gitignore` excludes
 them.
 
@@ -17,27 +19,42 @@ The documentation is at **https://8bitattic-com.github.io/hoist/**:
 
 - [Compatibility](https://8bitattic-com.github.io/hoist/compatibility/): what
   works on each console, and the gaps
-- [Building a game](https://8bitattic-com.github.io/hoist/guides/building/)
-  and [playing it](https://8bitattic-com.github.io/hoist/guides/playing/)
+- [Building a game](https://8bitattic-com.github.io/hoist/guides/building/),
+  [playing it](https://8bitattic-com.github.io/hoist/guides/playing/), and the
+  [Docker image](https://8bitattic-com.github.io/hoist/guides/docker/)
 - [How it works](https://8bitattic-com.github.io/hoist/internals/how-it-works/)
   and the [repository layout](https://8bitattic-com.github.io/hoist/internals/layout/)
-- [The game module interface](https://8bitattic-com.github.io/hoist/reference/module-interface/)
-  and [labels format](https://8bitattic-com.github.io/hoist/reference/labels/)
+- [Libraries and misses](https://8bitattic-com.github.io/hoist/reference/labels/)
+  and the [game module interface](https://8bitattic-com.github.io/hoist/reference/module-interface/)
 
 Its source is in `docs/`. To run it locally: `cd docs && pnpm install && pnpm dev`.
 
 ## Quick start
 
-Needs Rust 1.100 or newer with the threaded WASM target
-(`rustup target add wasm32-wasip1-threads`).
+hoist runs on Linux, and needs Rust 1.100 or newer with the threaded WASM
+target (`rustup target add wasm32-wasip1-threads`). From this folder:
 
 ```sh
+cargo run --release -p hoist-cli -- build game.gbc   # writes game.wasm beside the ROM
+cargo run --release -p hoist-cli -- serve web        # then open http://localhost:8064/
+```
+
+Code the build didn't find runs on the module's interpreter, and the player
+lists it. Download that list into a folder, and build the game again with it:
+
+```sh
+cargo run --release -p hoist-cli -- learn --delete game.gbc misses
 cargo run --release -p hoist-cli -- build game.gbc
 ```
 
-This writes `game.wasm` beside the ROM. Then serve the player with
-`cargo run --release -p hoist-cli -- serve web`, open http://localhost:8064/
-and open the module.
+PlayStation and Nintendo 64 games are slow until this has been done once.
+
+With Docker instead of Rust, on x86-64 or ARM64:
+
+```sh
+docker build -t hoist .
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/roms" hoist build game.gbc
+```
 
 ## Tests
 
@@ -46,4 +63,10 @@ scripts/fetch-test-roms.sh      # downloads free test ROMs into test-roms/<conso
 cargo test --release
 ```
 
-Tests that need the test ROMs are skipped when they are missing.
+Tests that need the test ROMs, or a PlayStation BIOS, are skipped without
+them.
+
+## Licence
+
+[MIT](LICENSE). It covers hoist, not the games: a module you build contains the
+game it was built from.

@@ -2,7 +2,7 @@
 title: Running the tests
 description: Fetch the free test ROMs and run the test suite.
 sidebar:
-  order: 3
+  order: 4
 ---
 
 ```sh
@@ -11,5 +11,25 @@ cargo test --release
 ```
 
 Tests that need the test ROMs are skipped when they are missing. The
-PlayStation tests also need a BIOS, which can't be fetched: set
-`HOIST_PS1_BIOS` to a BIOS file to run them.
+PlayStation's also need a BIOS, which can't be fetched: set `HOIST_PS1_BIOS` to
+a BIOS file to run them.
+
+Each [console's page](../compatibility/index.md) lists the suites it runs and
+what passes. A test known to fail is listed with the suite, which fails if
+another one does, or if a known failure passes.
+
+## Comparing compiled code with the interpreter
+
+`diff` runs one game both ways at once, compares the picture, sound, saves and
+CPU after every frame, then times each. It takes the Rust a build generated,
+which `--work` keeps:
+
+```sh
+cargo run --release -p hoist-cli -- build --work work game.gbc
+HOIST_ROM=game.gbc HOIST_GEN=work/hoist-gen \
+    cargo run --release -p hoist-module --features gb --example diff -- 5000
+```
+
+The feature is the console's id: `gb`, `nes`, `snes`, `ps1` or `n64`. The top
+of `crates/runtime/module/examples/diff.rs` lists its options, such as buttons
+to press.

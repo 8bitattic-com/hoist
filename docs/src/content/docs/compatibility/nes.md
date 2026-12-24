@@ -22,7 +22,7 @@ Each section below lists what is implemented, then what isn't and why.
 iNES and NES 2.0 headers are read, with horizontal, vertical,
 single-screen and four-screen mirroring. Boards get 8 KiB of save RAM at
 `$6000`, saved when the header says it has a battery, and 8 KiB of CHR RAM
-when they have no CHR ROM.
+when they have no CHR ROM. A ROM shorter than its header says is refused.
 
 The mappers that aren't supported rule out, among others:
 
@@ -88,7 +88,7 @@ Not implemented:
 | Mid-frame palette and greyscale changes | They apply once per frame, so the whole frame shows the final palette |
 | Colour emphasis | Not done yet. Tints and flashes made with it don't show |
 | Sprite overflow's scan bug | Overflow is idealised, and set a line late |
-| The colour shown while rendering is off, `$2007` access during rendering, `$2004` reads, OAM decay | Not done yet |
+| The colour shown while rendering is off, `$2007` accesses and `$2004` reads during rendering, OAM decay | Not done yet |
 | PAL and Dendy timing; RGB palettes for VS System and PlayChoice | NTSC only, so PAL releases run fast with high music |
 | Overscan crop and aspect correction | The full 256×240 is shown with square pixels, so the top and bottom 8 lines TVs hide are visible, and the picture is about 12% narrower than on a TV |
 
@@ -122,28 +122,33 @@ Not implemented:
 
 ## Compiled code
 
-The build finds code from the NMI, reset and IRQ vectors in the banks
-mapped at power-on, from the game's labels and from the misses modules
-report. It resolves indirect jumps whose targets are constant, and reads
-jump tables after dispatch routines (like Super Mario Bros.'
-`JumpEngine`). Code in RAM is compiled from the 256-byte pages of RAM
-modules keep of it, a routine at a time, with its operands read live so
-self-modifying code works; it runs only where RAM holds the routine's
-opcodes. Anything the build missed runs on the interpreter: slower, never
-wrong.
+The build finds code from the NMI, reset and IRQ vectors in the banks mapped at
+power-on, from the game's labels and from what
+[play found](../guides/playing.md#misses). It resolves indirect jumps whose
+targets are constant and, in games without labels from a disassembly, reads
+jump tables after dispatch routines (like Super Mario Bros.' `JumpEngine`).
+Code in RAM is compiled from the 256-byte pages of RAM modules keep of it, a
+routine at a time, with its operands read live so self-modifying code works; it
+runs only where RAM holds the routine's opcodes and branch offsets. Anything
+the build missed runs on the interpreter: slower, never wrong.
 
-Not compiled, so run on the interpreter:
+Not compiled until play finds it, so run on the interpreter at first:
 
-- Code in RAM no module has kept a page of.
-- Code whose opcodes rewrite themselves (patched operands are read as the
-  code runs, so they don't count): a module keeps at most 16 copies of a page,
-  and where more than 8 versions of a routine were at one place, the build
-  compiles only the instructions they agree on.
-- Code in switchable banks that no miss or label reached. There is no
-  bank tracking: discovery follows code within its own 8 KiB window and
-  into windows the board keeps fixed.
+- Code in RAM.
+- Code in switchable banks that no label reached. There is no bank tracking:
+  discovery follows code within its own 8 KiB window and into windows the board
+  keeps fixed.
+- Code behind jump tables, in games with labels from a disassembly.
+
+Never compiled:
+
+- Code whose opcodes or branch offsets rewrite themselves (other patched
+  operands are read as the code runs, so they don't count): a module keeps at
+  most 16 copies of a page, and where more than 8 versions of a routine were at
+  one place, the build compiles only the instructions they agree on.
 - Code in games that set the fixed windows up unusually. MMC1 is assumed to
-  keep the last bank at `$C000`, and MMC3 to be in PRG mode 0.
+  keep the last bank at `$C000` (of the code's own half, on 512 KiB boards), and
+  MMC3 to be in PRG mode 0.
 - An instruction whose operand runs past the end of an 8 KiB window into one
   that switches separately, whose bytes can change: at `$BFFF` on MMC1, and at
   `$9FFF` and `$BFFF` on MMC3.
@@ -154,16 +159,20 @@ speed only.
 ## Testing
 
 `scripts/fetch-test-roms.sh` fetches the test ROMs, and
-`cargo test --release -p hoist-nes` runs them.
+`cargo test --release -p hoist-nes -p hoist-isa-6502` runs them.
 
 | Suite | Passing |
 | --- | --- |
 | nestest | Cycle for cycle, over the official opcodes |
 | Blargg `instr_test-v5` | The official opcodes |
-| Blargg `cpu_timing_test6`, `ppu_vbl_nmi`, `oam_read`, `sprite_hit_tests_2005`, `apu_test` 1–8, `mmc3_test_2` 1–5 | All |
+| Blargg `cpu_timing_test6`, `ppu_vbl_nmi`, `oam_read`, `sprite_hit_tests_2005`, `apu_test` 1–8, `mmc3_test_2` 1–5 (6 is for the MMC3A) | All |
+
+Unit tests cover headers and banks (SUROM's too), instructions that cross banks,
+the generated palette, an unplugged controller, and the interpreter's timing
+inside a compiled game.
 
 Not tested: unofficial opcodes, `cpu_interrupts_v2`, dummy reads, sprite
-overflow, PPU open bus, palettes and emphasis, mid-line effects, the mixer,
-DMC DMA conflicts, MMC1 and UxROM specifics, and battery saves. Compiled
-code is compared with the interpreter per game with
+overflow, PPU open bus, mid-frame palette changes and emphasis, mid-line
+effects, the mixer, DMC DMA conflicts, UxROM and the rest of MMC1, and battery
+saves. Compiled code is compared with the interpreter per game with
 `crates/runtime/module/examples/diff.rs`.

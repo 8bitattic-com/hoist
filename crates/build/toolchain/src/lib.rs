@@ -1,9 +1,9 @@
 //! The build pipeline every console shares.
 //!
-//! A console crate implements [`Console`]: how to recognise its ROMs, play
-//! them through the interpreter, find their code and write it as Rust. This
-//! crate drives the rest: [`plan`] plays the game, finds its code and checks
-//! that discovery found everything that ran; [`write_runtime`] ties the
+//! A console crate implements [`Console`]: how to recognise its ROMs, find
+//! their code and write it as Rust. This crate drives the rest: [`plan`]
+//! finds the game's code, from what play showed too, and checks that
+//! discovery found everything that ran; [`write_runtime`] ties the
 //! generated program to the console's runtime for `hoist-module`. Nothing
 //! here knows about a specific console.
 
