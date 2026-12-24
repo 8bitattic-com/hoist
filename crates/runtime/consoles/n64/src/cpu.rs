@@ -61,7 +61,7 @@ impl N64 {
         for (r, v) in machine.boot_registers() {
             regs.set64(isa::gpr(r), v);
         }
-        let pc = machine.entry();
+        let pc = machine.entry;
         N64 {
             machine,
             regs,

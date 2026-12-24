@@ -24,6 +24,12 @@ use hoist_n64::cart::{Cic, Header, Order, Region, normalize};
 use hoist_toolchain::{Console, Generated, HeaderField, Inspection, Loaded, Plan};
 use std::path::Path;
 
+/// Where the game in `rom` starts, or why the console can't start it.
+fn start(rom: &[u8]) -> Result<u32, String> {
+    let header = Header::parse(rom).ok_or("not an N64 ROM image")?;
+    header.start(Cic::detect(rom).unwrap_or(Cic::X102))
+}
+
 /// Nintendo 64.
 pub struct N64Console;
 
@@ -66,6 +72,7 @@ impl Console for N64Console {
                 problems.push("the header's check matches no boot chip: booting as a 6102".into())
             }
         }
+        problems.extend(start(&rom).err());
         header.push(HeaderField::new("Size", format!("{} MiB", rom.len() >> 20)));
         Inspection { header, problems }
     }
@@ -96,11 +103,12 @@ impl Console for N64Console {
 
     fn discover(
         &self,
-        _rom: &[u8],
+        rom: &[u8],
         symbols: &[Loc],
         learned: &[Loc],
         play: &Play,
     ) -> Result<CodeMap, String> {
+        start(rom)?;
         let seeds: Vec<Loc> = symbols.iter().chain(learned).copied().collect();
         Ok(discovery::discover(&play.images, &seeds))
     }

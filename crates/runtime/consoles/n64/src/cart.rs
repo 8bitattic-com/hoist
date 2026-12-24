@@ -1,5 +1,7 @@
 //! The cartridge: its byte order, header, and boot chip (CIC).
 
+use crate::machine::RDRAM_SIZE;
+
 /// The three byte orders N64 images come in, by the first word of the
 /// header (`80 37 12 40` in the console's own order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +197,18 @@ impl Header {
         })
     }
 
+    /// Where `cic` has the game loaded and started: the entry address, less
+    /// what the chip takes off. An error if that is outside RDRAM.
+    pub fn start(&self, cic: Cic) -> Result<u32, String> {
+        let start = self.entry.wrapping_sub(cic.load_offset());
+        if (start & 0x1FFF_FFFF) as usize >= RDRAM_SIZE {
+            return Err(format!(
+                "the header starts the game at {start:#010x}, outside the console's memory"
+            ));
+        }
+        Ok(start)
+    }
+
     /// The region the destination code (the code's last letter) is sold in.
     pub fn region(&self) -> Region {
         match self.code.as_bytes().get(3) {
@@ -246,6 +260,31 @@ mod tests {
             let c = cic.check(&rom);
             rom[0x10..0x18].copy_from_slice(&c.to_be_bytes());
             assert_eq!(Cic::detect(&rom), Some(cic));
+        }
+    }
+
+    #[test]
+    fn a_start_outside_memory_is_refused() {
+        let boot = |cic: Cic, entry: u32| {
+            let mut rom = image();
+            rom[8..12].copy_from_slice(&entry.to_be_bytes());
+            let check = cic.check(&rom);
+            rom[0x10..0x18].copy_from_slice(&check.to_be_bytes());
+            crate::machine::Machine::new(rom.leak()).map(|m| m.entry)
+        };
+        assert_eq!(boot(Cic::X102, 0x8000_0400), Ok(0x8000_0400));
+        assert_eq!(boot(Cic::X102, 0x807F_FFFC), Ok(0x807F_FFFC));
+        assert_eq!(boot(Cic::X103, 0x8010_0400), Ok(0x8000_0400));
+        assert_eq!(boot(Cic::X106, 0x80A0_0000 - 4), Ok(0x807F_FFFC));
+        for (cic, entry) in [
+            (Cic::X102, 0x8080_0000),
+            (Cic::X102, 0xB000_1000),
+            (Cic::X102, u32::MAX),
+            // The chip takes off more than there is.
+            (Cic::X103, 0x8000_0400),
+            (Cic::X106, 0x80A0_0000),
+        ] {
+            assert!(boot(cic, entry).is_err(), "{entry:X}h");
         }
     }
 

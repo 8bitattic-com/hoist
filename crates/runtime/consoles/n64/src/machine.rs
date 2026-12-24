@@ -49,6 +49,8 @@ pub struct Machine {
     pub rom: &'static [u8],
     pub region: Region,
     pub cic: Cic,
+    /// Where the game starts.
+    pub entry: u32,
     pub cop0: Cop0,
     pub fpu: Fpu,
     pub sp: Sp,
@@ -93,6 +95,7 @@ impl Machine {
         let header = Header::parse(rom).ok_or("not an N64 ROM image")?;
         // Homebrew may have no valid check: boot it as the common chip.
         let cic = Cic::detect(rom).unwrap_or(Cic::X102);
+        let entry = header.start(cic)?;
         let region = header.region();
         let mut m = Machine {
             clock: 0,
@@ -100,6 +103,7 @@ impl Machine {
             rom,
             region,
             cic,
+            entry,
             cop0: Cop0::new(),
             fpu: Fpu::default(),
             sp: Sp::new(),
@@ -125,24 +129,17 @@ impl Machine {
             frame_done: false,
             replan: true,
         };
-        m.boot(&header);
+        m.boot();
         m.vi_intr_due = m.vi.intr_due(0, CPU_HZ);
         Ok(m)
     }
 
-    /// Where the game starts: the header's address, less what the chip takes off.
-    pub fn entry(&self) -> u32 {
-        let header = Header::parse(self.rom).map_or(0x8000_0400, |h| h.entry);
-        header.wrapping_sub(self.cic.load_offset())
-    }
-
     /// What the boot leaves: the game's first MiB in RDRAM at its entry,
     /// the variables libultra reads from low RDRAM, and the CPU's state.
-    fn boot(&mut self, _header: &Header) {
-        let entry = self.entry();
-        let dst = (entry & 0x1FFF_FFFF) as usize;
+    fn boot(&mut self) {
+        let dst = (self.entry & 0x1FFF_FFFF) as usize;
         let src = self.rom.get(0x1000..).unwrap_or(&[]);
-        let n = src.len().min(0x10_0000).min(RDRAM_SIZE.saturating_sub(dst));
+        let n = src.len().min(0x10_0000).min(RDRAM_SIZE - dst);
         self.rdram[dst..dst + n].copy_from_slice(&src[..n]);
         let tv = match self.region {
             Region::Ntsc => 1,
