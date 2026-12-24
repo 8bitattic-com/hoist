@@ -615,6 +615,16 @@ impl Machine {
         self.follows = true;
     }
 
+    /// [`Machine::fetch`] where every access takes a cycle: the BIOS and the
+    /// smaller RAM.
+    #[inline]
+    pub fn fetch_near(&mut self, pc: u32) {
+        self.begin();
+        self.at = pc;
+        self.clock += 1;
+        self.follows = true;
+    }
+
     #[inline]
     fn fetch_one(&mut self, pc: u32, follows: bool) {
         self.at = pc;

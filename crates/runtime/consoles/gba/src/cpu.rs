@@ -25,11 +25,16 @@ pub fn is_ram(pc: u32) -> bool {
     matches!(pc >> 24, 2 | 3)
 }
 
-/// Whether code at `pc` runs from memory a build can know: anywhere else
-/// (video memory, the cartridge's RAM, nothing at all) the interpreter runs
-/// it, and nobody is told.
-fn is_known(pc: u32) -> bool {
-    pc < BIOS_SIZE as u32 || matches!(pc >> 24, 2 | 3 | 8..=13)
+/// Whether code at `pc` runs from memory a build can know, with a cartridge
+/// of `rom` bytes: anywhere else (video memory, the cartridge's RAM, nothing
+/// at all) the interpreter runs it, and nobody is told.
+pub fn is_known(pc: u32, rom: usize) -> bool {
+    match pc >> 24 {
+        0 => pc < BIOS_SIZE as u32,
+        2 | 3 => true,
+        8..=13 => ((pc & 0x01FF_FFFF) as usize) < rom,
+        _ => false,
+    }
 }
 
 /// The CPU's address for a place in RAM that repeats: the first.
@@ -162,7 +167,7 @@ impl Gba {
     pub fn step(&mut self) {
         let pc = self.pc;
         let inst = self.lifted(pc);
-        if is_known(pc) {
+        if is_known(pc, self.machine.cart.rom.len()) {
             if let Some(t) = &mut self.trace {
                 t.insert(loc(canonical(pc)));
             }

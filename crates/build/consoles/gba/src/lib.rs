@@ -1,6 +1,9 @@
-//! The Game Boy Advance part of the build. The runtime it builds for is `hoist-gba`.
-//! Not written yet: it only recognises ROMs.
+//! The Game Boy Advance's part of the build: finding a game's code and the
+//! BIOS's ([`discovery`]), writing it as Rust ([`codegen`]), and tying both
+//! to the shared pipeline ([`toolchain`]). The runtime is `hoist-gba`.
 
-pub mod toolchain;
+mod codegen;
+mod discovery;
+mod toolchain;
 
 pub use toolchain::GbaConsole;

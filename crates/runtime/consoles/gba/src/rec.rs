@@ -18,7 +18,7 @@ use crate::cpu::{self, Gba};
 use crate::machine::{EWRAM_SIZE, IWRAM_SIZE, Machine};
 use hoist_core::pages::PAGE;
 use hoist_ir::{Reg, Size};
-use hoist_isa_arm7tdmi::{self as isa, THUMB};
+use hoist_isa_arm7tdmi as isa;
 
 /// Length of the register array compiled code is passed.
 pub const SLOTS: usize = 64;
@@ -27,7 +27,7 @@ pub type RunFn = fn(&mut Ctx, &mut [u32; SLOTS], u32) -> u32;
 
 /// One page's code as a build compiled it: the page's address, every
 /// halfword of its code (one past the end is the next page's), and the
-/// instructions compiled from it, as offsets with [`THUMB`], sorted.
+/// instructions compiled from it, as offsets with [`isa::THUMB`], sorted.
 pub struct Variant {
     pub page: u32,
     pub halves: &'static [(u8, u16)],
@@ -52,6 +52,9 @@ const PAGES: usize = IWRAM_PAGES + (EWRAM_SIZE >> PAGE_BITS);
 pub struct CodeWatch {
     bits: Box<[u64; PAGES * PAGE as usize / 128]>,
     generation: Box<[u32; PAGES]>,
+    variants: &'static [Variant],
+    /// The count of its page each variant was last found good at (0: never).
+    checked: Vec<u32>,
 }
 
 impl Default for CodeWatch {
@@ -59,6 +62,8 @@ impl Default for CodeWatch {
         CodeWatch {
             bits: Box::new([0; PAGES * PAGE as usize / 128]),
             generation: Box::new([1; PAGES]),
+            variants: &[],
+            checked: Vec::new(),
         }
     }
 }
@@ -73,6 +78,20 @@ fn offset(addr: u32) -> usize {
 }
 
 impl CodeWatch {
+    /// Watch the code `variants` were compiled from.
+    fn set_variants(&mut self, variants: &'static [Variant]) {
+        self.variants = variants;
+        self.checked = vec![0; variants.len()];
+        for v in variants {
+            for &(i, _) in v.halves {
+                self.watch(v.page + i as u32 * 2);
+            }
+            if v.next.is_some() {
+                self.watch(v.page + PAGE);
+            }
+        }
+    }
+
     /// The halfword at `addr` is compiled code.
     fn watch(&mut self, addr: u32) {
         let h = offset(addr) >> 1;
@@ -119,39 +138,82 @@ impl CodeWatch {
     }
 }
 
-/// State shared between compiled code and the dispatcher.
-pub struct Ctx<'a> {
-    pub m: &'a mut Machine,
-    variants: &'static [Variant],
-    /// The count of its page each variant was last found good at (0: never).
-    checked: &'a mut [u32],
-}
+/// What compiled code works on. It returns to the dispatcher once
+/// `cx.clock` reaches `cx.budget`.
+pub type Ctx = Machine;
 
-impl Ctx<'_> {
+/// The bus as compiled code uses it. Each is a call, to keep the code small.
+impl Machine {
+    /// Fetch the instruction at `pc`, in the BIOS or the smaller RAM, where
+    /// every access takes a cycle.
+    #[inline(never)]
+    pub fn cx_fetch_near(&mut self, pc: u32) {
+        self.fetch_near(pc);
+    }
+    #[inline(never)]
+    pub fn cx_fetch(&mut self, pc: u32) {
+        self.fetch(pc);
+    }
+    #[inline(never)]
+    pub fn cx_idle(&mut self, n: u32) {
+        self.idle(n);
+    }
+    #[inline(never)]
+    pub fn cx_load8(&mut self, addr: u32) -> u32 {
+        self.load(addr, Size::Byte, false)
+    }
+    #[inline(never)]
+    pub fn cx_load16(&mut self, addr: u32) -> u32 {
+        self.load(addr, Size::Half, false)
+    }
+    #[inline(never)]
+    pub fn cx_load32(&mut self, addr: u32) -> u32 {
+        self.load(addr, Size::Word, false)
+    }
+    #[inline(never)]
+    pub fn cx_load_next(&mut self, addr: u32) -> u32 {
+        self.load(addr, Size::Word, true)
+    }
+    #[inline(never)]
+    pub fn cx_store8(&mut self, addr: u32, v: u32) {
+        self.store(addr, Size::Byte, v, false);
+    }
+    #[inline(never)]
+    pub fn cx_store16(&mut self, addr: u32, v: u32) {
+        self.store(addr, Size::Half, v, false);
+    }
+    #[inline(never)]
+    pub fn cx_store32(&mut self, addr: u32, v: u32) {
+        self.store(addr, Size::Word, v, false);
+    }
+    #[inline(never)]
+    pub fn cx_store_next(&mut self, addr: u32, v: u32) {
+        self.store(addr, Size::Word, v, true);
+    }
+
     /// Which of the variants `ids`, compiled for the page `pc` is in, has
     /// code at `pc` and is what RAM holds now.
     #[inline(never)]
-    pub fn variant(&mut self, pc: u32, ids: &[u16]) -> Option<u16> {
-        let generation = self.m.code.generation[offset(pc) >> PAGE_BITS];
+    pub fn cx_variant(&mut self, pc: u32, ids: &[u16]) -> Option<u16> {
+        let generation = self.code.generation[offset(pc) >> PAGE_BITS];
         let start = (pc & (PAGE - 1)) as u8;
-        let variants = self.variants;
+        let variants = self.code.variants;
         let has = |id: u16| variants[id as usize].starts.binary_search(&start).is_ok();
         if let Some(&id) = ids
             .iter()
-            .find(|&&id| self.checked[id as usize] == generation && has(id))
+            .find(|&&id| self.code.checked[id as usize] == generation && has(id))
         {
             return Some(id);
         }
         let base = pc & !(PAGE - 1);
-        let m = &self.m;
         let found = ids.iter().copied().filter(|&id| has(id)).find(|&id| {
             let v = &variants[id as usize];
             v.halves
                 .iter()
-                .all(|&(i, h)| m.peek16(base + i as u32 * 2) == h as u32)
-                && v.next.is_none_or(|h| m.peek16(base + PAGE) == h as u32)
+                .all(|&(i, h)| self.peek16(base + i as u32 * 2) == h as u32)
+                && v.next.is_none_or(|h| self.peek16(base + PAGE) == h as u32)
         })?;
-        self.checked[found as usize] = generation;
+        self.code.checked[found as usize] = generation;
         Some(found)
     }
 }
@@ -161,7 +223,6 @@ pub struct Compiled {
     pub regs: [u32; SLOTS],
     pub pc: u32,
     program: Program,
-    checked: Vec<u32>,
 }
 
 impl Compiled {
@@ -169,19 +230,11 @@ impl Compiled {
     pub fn new(program: Program, gba: &mut Gba) -> Self {
         let mut regs = [0u32; SLOTS];
         regs[..isa::COUNT].copy_from_slice(gba.regs.values());
-        for v in program.variants {
-            for &(i, _) in v.halves {
-                gba.machine.code.watch(v.page + i as u32 * 2);
-            }
-            if v.next.is_some() {
-                gba.machine.code.watch(v.page + PAGE);
-            }
-        }
+        gba.machine.code.set_variants(program.variants);
         Compiled {
             regs,
             pc: gba.pc,
             program,
-            checked: vec![0; program.variants.len()],
         }
     }
 
@@ -219,13 +272,8 @@ impl Compiled {
                 m.set_budget();
             }
             let before = m.clock;
-            let mut cx = Ctx {
-                m,
-                variants: self.program.variants,
-                checked: &mut self.checked,
-            };
             let entry = self.pc;
-            let out = (self.program.run)(&mut cx, &mut self.regs, entry);
+            let out = (self.program.run)(m, &mut self.regs, entry);
             if out == entry && gba.machine.clock == before {
                 self.interpret_one(gba);
             } else {
@@ -234,5 +282,3 @@ impl Compiled {
         }
     }
 }
-
-const _: () = assert!(THUMB == 1);
