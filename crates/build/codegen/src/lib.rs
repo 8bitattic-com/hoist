@@ -69,6 +69,13 @@ pub trait Target {
     fn call(&self, func: u16, _args: &[Val]) -> String {
         panic!("this console has no function {func}")
     }
+    /// A statement (without `;`) for a function called only for its effect,
+    /// whose value is always 0. None for the ones [`Target::call`] is for.
+    /// Rust checks a function's code once per local that nothing reads, so
+    /// this keeps large regions quick to compile.
+    fn effect(&self, _func: u16, _args: &[Val]) -> Option<String> {
+        None
+    }
 }
 
 /// The Rust code for one instruction's ops, plus how to refer to its temporaries afterwards.
@@ -300,6 +307,11 @@ impl Gen<'_> {
                 }
                 Op::Call { dst, func, args } => {
                     let args: Vec<Val> = args.iter().map(|a| self.val(*a)).collect();
+                    if let Some(s) = self.target.effect(*func, &args) {
+                        let _ = writeln!(self.out, "{indent}{s};");
+                        self.define(indent, *dst, Val::Const(0));
+                        continue;
+                    }
                     let e = self.target.call(*func, &args);
                     // Always a statement of its own: calls have side effects.
                     if self.single(*dst) {
@@ -426,6 +438,37 @@ mod tests {
             e.code.contains("r0 = ") && e.code.contains("& 0xff"),
             "{}",
             e.code
+        );
+    }
+
+    #[test]
+    fn effects_are_statements() {
+        struct E;
+        impl Target for E {
+            fn load(&self, addr: &Val, size: Size) -> String {
+                T.load(addr, size)
+            }
+            fn store(&self, addr: &Val, value: &Val, size: Size) -> String {
+                T.store(addr, value, size)
+            }
+            fn call(&self, func: u16, _args: &[Val]) -> String {
+                format!("ask{func}()")
+            }
+            fn effect(&self, func: u16, args: &[Val]) -> Option<String> {
+                (func == 0).then(|| format!("tick({})", args[0]))
+            }
+        }
+        let mut b = Builder::new();
+        let k = b.konst(3);
+        let zero = b.call(0, &[k]);
+        let v = b.call(1, &[]);
+        let s = b.add(v, zero);
+        b.set(Reg(0), s);
+        let inst = b.finish(0, 4, 1, "t".into(), Exit::Next);
+        let c = emit_ops(&inst, &E, &[RegInfo { bits: 32 }], "").code;
+        assert_eq!(
+            c,
+            "tick(3u32);\nlet t2: u32 = ask1();\nlet t3: u32 = t2.wrapping_add(0u32);\nr0 = t3;\n"
         );
     }
 
