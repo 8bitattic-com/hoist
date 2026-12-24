@@ -1,8 +1,10 @@
-# Runs the tests, a job for each console and one for the rest. Other
-# workflows call it.
+# Runs the tests, a job for each console and one for the rest: on every push
+# to main, and for a release, which calls it.
 name: Tests
 
 on:
+  push:
+    branches: [main]
   workflow_call:
 
 permissions:
