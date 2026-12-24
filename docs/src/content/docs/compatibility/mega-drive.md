@@ -1,0 +1,150 @@
+---
+title: Mega Drive / Genesis
+description: Mega Drive / Genesis support, and its gaps.
+sidebar:
+  order: 6
+---
+
+Runs Mega Drive and Genesis cartridges, NTSC and PAL. A file without `SEGA`
+where the header starts is refused.
+
+The region comes from the header: 60 Hz for a game that lists the Americas or
+Japan, else 50 Hz. A product code that ends in `-50` is a European release,
+which runs at 50 Hz whatever countries it lists.
+
+Each section below lists what is implemented, then what isn't and why.
+
+## Cartridges
+
+Implemented: ROMs of up to 4 MiB, larger ones with the bank registers of
+Super Street Fighter II, battery RAM where the header puts it, serial EEPROMs
+(Sega's, Electronic Arts', Acclaim's and Codemasters' boards), and the J-Cart's
+two controller ports.
+
+The header doesn't say how an EEPROM is wired or that a cartridge is a
+J-Cart, so both are looked up by product code. The boards' wiring comes from
+public documentation. Only Micro Machines 2's has been tried with its game.
+
+Not implemented:
+
+| Gap | Why not |
+| --- | --- |
+| Virtua Racing's SVP | Not done yet |
+| Sonic & Knuckles' lock-on | Not done yet, nor tried with a file that holds both ROMs |
+| Unlicensed cartridges' mappers and protection | Not done yet |
+| The Mega-CD and 32X | They are other consoles |
+| Interleaved dumps (`.smd` files) | Not done yet: they are refused |
+| Overriding the region | Not done yet |
+
+## CPU
+
+Implemented: every 68000 instruction with its cycles, both modes, tracing, and
+every exception, including address errors. Each memory access is at its own
+time within the instruction.
+
+Not implemented:
+
+| Gap | Why not |
+| --- | --- |
+| The prefetch queue | Not done yet. An instruction is read whole when it starts, so code that rewrites the instruction after it runs the new one, where hardware may run the old |
+| Memory refresh | Not done yet. The CPU gets 1 to 2% more time than on hardware |
+| Interrupts at their exact cycle in an instruction | They are taken between instructions |
+| Bus errors and lock-ups | Unmapped addresses read as open bus, or 0. On hardware some of them stop the console |
+| The startup ROM and lock of later consoles (TMSS) | The console is the first model, which has neither |
+
+## Video
+
+Implemented: both planes, the window, all scroll modes, sprites with their
+limits on a line and masking, shadow and highlight, 32 and 40 cells, 224 and
+240 lines, and both interlace modes. A line's planes and sprites are put
+together when its picture starts. Colours and the backdrop change where the
+beam is.
+
+Transfers from the 68000's memory, fills and copies take the time the VDP's
+free slots allow, and the FIFO makes the CPU wait when it is full.
+
+Not implemented:
+
+| Gap | Why not |
+| --- | --- |
+| Scroll and sprites changed part way along a line | Not done yet. They count from the next line |
+| Dots shown when colours are written during the picture | Not done yet |
+| 240 lines at 60 Hz | Shown like a normal picture, where a console's rolls |
+| The debug register, and 128 KiB of video RAM | No released game is known to need them |
+| The borders | A picture is 320 or 256 pixels wide, without them |
+
+## Audio
+
+Implemented: the YM2612 a sample at a time, with its envelopes (the SSG ones
+too), vibrato and tremolo, timers, channel 3's separate frequencies, the DAC
+and stereo, and the PSG.
+
+The Z80 runs in step with the 68000: with its RAM, its window on the 68000's
+memory and what that costs both, its interrupt, bus requests and reset.
+
+Not implemented:
+
+| Gap | Why not |
+| --- | --- |
+| The YM2612's distortion of quiet sounds | The converter is the later chips' |
+| The YM2612's own order of work within a sample | Not done yet. Writes count from the next sample |
+| The console's low-pass filter | Not done yet. The sound is brighter than on hardware |
+| The YM2612's test register | Not done yet |
+| The Z80 reading the 68000's RAM | It reads FF, as it does on most consoles |
+
+## Input
+
+Implemented: six-button controllers in both ports, and in the J-Cart's. Each
+can be unplugged through the module interface.
+
+Not implemented:
+
+| Gap | Why not |
+| --- | --- |
+| A three-button controller | Not done yet. A few early games misread a six-button one, for which hardware has you hold Mode at power-on |
+| The Team Player and EA's 4-way adapter | Not done yet |
+| The mouse, Menacer and Justifier | Not done yet |
+| The ports' serial mode and interrupt | Not done yet |
+
+## Compiled code
+
+The build finds code from the vectors, the game's labels, and what
+[play found](../guides/playing.md#misses). It follows jumps through tables of
+addresses, offsets and branches. Code in RAM is compiled from the 256-byte
+pages of RAM modules keep of it, and runs only where RAM holds its bytes.
+Anything the build missed runs on the interpreter: slower, never wrong.
+
+Not compiled until play finds it, so run on the interpreter at first:
+
+- Code in RAM.
+- Code reached only through addresses the game keeps in RAM, as many
+  games' objects are.
+
+Never compiled:
+
+- The Z80's program.
+- Code run while tracing, and the ends of instructions that raise an address
+  error.
+- Code that rewrites itself: a module keeps at most 16 copies of a page,
+  and where more than 8 versions of a routine were at one place, the build
+  compiles only the instructions they agree on.
+- Code run from RAM's mirrors below `FF0000`.
+
+A build fails if discovery finds more instructions than a quarter of the
+ROM's size, rather than compiling less.
+
+## Testing
+
+`scripts/fetch-test-roms.sh genesis` fetches the tests, and
+`cargo test --release -p hoist-isa-68000` runs them.
+
+| Suite | Passing |
+| --- | --- |
+| SingleStepTests `m68000` (every 68000 instruction) | All 39,949 of the part that is fetched: results, flags, cycles and memory accesses |
+
+Unit tests cover the header, banks, battery RAM, EEPROMs, the J-Cart,
+controllers, the PSG, the YM2612's notes, timers and DAC, and the VDP's
+transfers, FIFO, counters, interrupts, sprite limits, shadow and highlight and
+colour changes. Not tested against a suite: the VDP and the sound chips as a
+whole, as no suitable test ROMs could be fetched. Compiled code is compared
+with the interpreter per game with `crates/runtime/module/examples/diff.rs`.
