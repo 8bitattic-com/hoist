@@ -342,6 +342,7 @@ version = "0.1.0"
 dependencies = [
  "hoist-interp",
  "hoist-ir",
+ "hoist-util",
 ]
 
 [[package]]

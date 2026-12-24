@@ -731,9 +731,23 @@ LIST
     echo "Nintendo 64 test ROMs in $n64"
 }
 
-# Master System and Game Gear.
+# Master System and Game Gear: the start of each file of SingleStepTests' Z80
+# suite, about 15 tests of its 1000 for every opcode.
 fetch_sms() {
-    echo "no Master System test ROMs yet"
+    sms=test-roms/sms
+    rm -rf $sms/z80
+    suite=https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1
+    {
+        printf '%02x\n' {0..255} | grep -v '^\(cb\|dd\|ed\|fd\)$'
+        printf 'ed %02x\n' {64..127} {160..163} {168..171} {176..179} {184..187}
+        printf '%s\n' cb\ {{0..9},{a..f}}{{0..9},{a..f}}
+        printf '%s\n' {dd,fd}\ {{0..9},{a..f}}{{0..9},{a..f}} | grep -v ' \(cb\|dd\|ed\|fd\)$'
+        printf '%s\n' {dd,fd}\ cb\ __\ {{0..9},{a..f}}{{0..9},{a..f}}
+    } | while IFS= read -r f; do
+        printf 'url = "%s/%s.json"\noutput = "%s/z80/%s.json"\n' "$suite" "${f// /%20}" "$sms" "${f// /_}"
+    done | curl -fsSL --retry 3 --create-dirs --parallel --parallel-max 16 --fail-early \
+        --range 0-24575 -K -
+    echo "Master System tests in $sms"
 }
 
 # Mega Drive.
