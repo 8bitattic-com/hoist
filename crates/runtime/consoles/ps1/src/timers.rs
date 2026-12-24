@@ -34,6 +34,39 @@ struct Timer {
     edge_at: u64,
 }
 
+impl Timer {
+    /// Ticks in a lap from 0: up to the target, or to FFFFh.
+    fn period(&self) -> u64 {
+        if self.mode & (1 << 3) != 0 {
+            self.target as u64 + 1
+        } else {
+            0x1_0000
+        }
+    }
+
+    /// Ticks until the counter wraps to 0. One already past its target runs
+    /// to FFFFh first.
+    fn to_wrap(&self) -> u64 {
+        let c = self.counter as u64;
+        let end = if c < self.period() {
+            self.period()
+        } else {
+            0x1_0000
+        };
+        end - c
+    }
+
+    /// Ticks until the counter next holds `v`, if it ever does.
+    fn until(&self, v: u32) -> Option<u64> {
+        let (c, v, wrap) = (self.counter as u64, v as u64, self.to_wrap());
+        if v > c && v < c + wrap {
+            Some(v - c)
+        } else {
+            (v < self.period()).then_some(wrap + v)
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Timers {
     t: [Timer; 3],
@@ -196,16 +229,6 @@ impl Timers {
         irq | self.advance(i, clock)
     }
 
-    /// Where timer `i` wraps: after its target, or after 0xFFFF.
-    fn period(&self, i: usize) -> u32 {
-        let t = &self.t[i];
-        if t.mode & (1 << 3) != 0 {
-            t.target + 1
-        } else {
-            0x1_0000
-        }
-    }
-
     /// Count timer `i` up to `clock`. Returns whether it interrupts.
     fn advance(&mut self, i: usize, clock: u64) -> bool {
         let now = self.ticks_at(i, clock);
@@ -214,22 +237,22 @@ impl Timers {
         if elapsed == 0 || self.stopped(i) {
             return false;
         }
-        let period = self.period(i) as u64;
         let t = &mut self.t[i];
-        let start = t.counter as u64 % period;
-        // Ticks until the counter next holds `v`.
-        let until = |v: u64| (v + period - start - 1) % period + 1;
+        let reaches = |v| t.until(v).is_some_and(|n| n <= elapsed);
+        let (target, overflow) = (reaches(t.target), reaches(0xFFFF));
+        t.counter = match elapsed.checked_sub(t.to_wrap()) {
+            None => t.counter + elapsed as u32,
+            Some(past) => (past % t.period()) as u32,
+        };
         let mut irq = false;
-        if until(t.target as u64) <= elapsed {
+        if target {
             t.mode |= 1 << 11;
             irq |= t.mode & (1 << 4) != 0;
         }
-        if period > 0xFFFF && until(0xFFFF) <= elapsed {
+        if overflow {
             t.mode |= 1 << 12;
             irq |= t.mode & (1 << 5) != 0;
         }
-        let end = start + elapsed;
-        t.counter = (end % period.max(1)) as u32 & 0xFFFF;
         if irq {
             let repeat = t.mode & (1 << 6) != 0;
             if !repeat && t.fired {
@@ -272,17 +295,13 @@ impl Timers {
             if t.fired && t.mode & (1 << 6) == 0 {
                 continue;
             }
-            let period = self.period(i) as u64;
-            let c = t.counter as u64 % period;
-            let until = |v: u64| (v + period - c - 1) % period + 1;
-            let mut dist = u64::MAX;
-            if t.mode & (1 << 4) != 0 {
-                dist = dist.min(until(t.target as u64));
+            for (bit, value) in [(4, t.target), (5, 0xFFFF)] {
+                if t.mode & (1 << bit) != 0
+                    && let Some(n) = t.until(value)
+                {
+                    next = next.min(self.clock_of(i, t.ticks + n));
+                }
             }
-            if t.mode & (1 << 5) != 0 && period > 0xFFFF {
-                dist = dist.min(until(0xFFFF));
-            }
-            next = next.min(self.clock_of(i, t.ticks + dist));
         }
         next
     }
@@ -356,6 +375,45 @@ mod tests {
         assert_eq!(t.run(100), 1 << 6);
         assert_eq!(t.read(110, 0x1F80_1120).0, 9);
         assert_eq!(t.next_event(), 201);
+    }
+
+    #[test]
+    fn a_counter_past_its_target_runs_to_ffff_once() {
+        const COUNT: u32 = 0x1F80_1120;
+        let mut t = Timers::new(video::NTSC);
+        t.write(0, COUNT + 8, 100);
+        // Reset at target, interrupt at FFFFh, repeat: from 0 it never gets
+        // there.
+        t.write(0, COUNT + 4, 1 << 3 | 1 << 5 | 1 << 6);
+        assert_eq!(t.next_event(), u64::MAX);
+        assert_eq!(t.run(1000), 0);
+        assert_eq!(t.read(1000, COUNT).0, 1000 % 101);
+        assert_eq!(t.next_event(), u64::MAX);
+        assert_eq!(t.read(1000, COUNT + 4).0 >> 11 & 3, 1, "only the target");
+        // Set past the target, it does, once.
+        t.write(1000, COUNT, 0xFFF0);
+        assert_eq!(t.read(1005, COUNT).0, 0xFFF5);
+        assert_eq!(t.next_event(), 1015);
+        assert_eq!(t.run(1014), 0);
+        assert_eq!(t.run(1015), 1 << 6);
+        assert_eq!(t.read(1015, COUNT).0, 0xFFFF);
+        assert_eq!(t.read(1015, COUNT + 4).0 >> 11 & 3, 2, "not the target");
+        assert_eq!(t.read(1016, COUNT).0, 0);
+        assert_eq!(t.read(1016 + 101, COUNT).0, 0, "back to the target");
+        assert_eq!(t.next_event(), u64::MAX);
+        // So does a target lowered below the counter; its own interrupt
+        // comes after the wrap.
+        t.write(2000, COUNT + 8, 0xFFFF);
+        t.write(2000, COUNT + 4, 1 << 3 | 1 << 4 | 1 << 6);
+        t.write(2500, COUNT + 8, 100);
+        let wrap = 2000 + 0x1_0000;
+        assert_eq!(t.next_event(), wrap + 100);
+        assert_eq!(t.run(wrap + 99), 0);
+        assert_eq!(t.run(wrap + 100), 1 << 6);
+        // Many laps at once.
+        t.write(wrap + 100, COUNT, 0xFFFE);
+        assert_eq!(t.run(wrap + 102 + 101 * 50 + 7), 1 << 6);
+        assert_eq!(t.read(wrap + 102 + 101 * 50 + 7, COUNT).0, 7);
     }
 
     #[test]
