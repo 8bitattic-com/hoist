@@ -222,3 +222,89 @@ impl Runtime for SmsRuntime {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::header::BANK;
+    use crate::rec::{Ctx, REGS};
+    use hoist_isa_z80 as z80;
+
+    /// A game with cartridge RAM, that writes to it, then counts the frame
+    /// interrupts there while it goes round two instructions at `LOOP`.
+    fn game() -> &'static [u8] {
+        let start = [
+            0xF3, 0xED, 0x56, // di; im 1
+            0x3E, 0x08, 0x32, 0xFC, 0xFF, // ld a,8; ld ($FFFC),a
+            0x32, 0x00, 0x80, // ld ($8000),a
+            0x3E, 0x60, 0xD3, 0xBF, // ld a,$60; out ($BF),a
+            0x3E, 0x81, 0xD3, 0xBF, // ld a,$81; out ($BF),a
+            0xFB, // ei
+            0x00, 0x18, 0xFD, // nop; jr LOOP
+        ];
+        let interrupt = [
+            0xDB, 0xBF, // in a,($BF)
+            0x21, 0x01, 0x80, 0x34, // ld hl,$8001; inc (hl)
+            0xFB, 0xC9, // ei; ret
+        ];
+        let mut rom = vec![0; 4 * BANK];
+        rom[..start.len()].copy_from_slice(&start);
+        rom[0x38..0x38 + interrupt.len()].copy_from_slice(&interrupt);
+        rom[0x7FF0..0x7FF8].copy_from_slice(b"TMR SEGA");
+        rom[0x7FFF] = 0x4F;
+        rom.leak()
+    }
+
+    const LOOP: u32 = 20;
+
+    /// The loop as compiled code, and nothing else.
+    fn compiled(cx: &mut Ctx, r: &mut [u32; REGS], mut pc: u32) -> u32 {
+        while pc == LOOP || pc == LOOP + 1 {
+            let reg = |r: hoist_ir::Reg| r.0 as usize;
+            r[reg(z80::R)] = (r[reg(z80::R)] + 1) & 0x7F;
+            r[reg(z80::Q)] = 0;
+            if pc == LOOP {
+                pc += 1;
+                cx.cyc += 4;
+            } else {
+                pc = LOOP;
+                r[reg(z80::WZ)] = LOOP;
+                cx.cyc += 12;
+            }
+            if cx.cyc >= cx.budget {
+                break;
+            }
+        }
+        pc
+    }
+
+    #[test]
+    fn compiled_code_is_interrupted_where_the_interpreter_is() {
+        let new = || SmsCore::new(game(), None).unwrap();
+        let (mut one, mut other) = (new(), new().with_program(compiled));
+        for frame in 0..200 {
+            one.run_frame().unwrap();
+            other.run_frame().unwrap();
+            assert_eq!(one.cpu_state(), other.cpu_state(), "frame {frame}");
+            assert_eq!(one.save_mut(0), other.save_mut(0), "frame {frame}");
+        }
+        // It counted, and only the loop was compiled.
+        assert!(one.save_mut(0).unwrap()[1] > 190);
+        let missed: Vec<u32> = other.misses().iter().map(|l| l.addr).collect();
+        assert!(missed.contains(&0) && missed.contains(&0x38));
+        assert!(!missed.contains(&LOOP));
+    }
+
+    #[test]
+    fn a_save_outlives_a_reset() {
+        let mut core = SmsCore::new(game(), None).unwrap();
+        assert!(!core.take_save_dirty(0));
+        core.run_frame().unwrap();
+        assert!(core.take_save_dirty(0));
+        core.save_mut(0).unwrap()[0x7FFF] = 0x12;
+        core.reset();
+        assert_eq!(core.save_mut(0).unwrap()[..1], [8]);
+        assert_eq!(core.save_mut(0).unwrap()[0x7FFF], 0x12);
+        assert_eq!(core.save_mut(1), None);
+    }
+}

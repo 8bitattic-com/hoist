@@ -7,7 +7,8 @@
 //! saves `out-60.png` and so on, one for each frame number given.
 //! `HOIST_PRESS=frame:mask[-frames][,...]` holds controller 1's buttons, in
 //! the order of `BUTTONS`, from each frame given, for 5 frames or as many as
-//! given. `HOIST_WAV=<file.wav>` saves the sound.
+//! given. `HOIST_WAV=<file.wav>` saves the sound. `HOIST_SAVE=<file>` is the
+//! cartridge's RAM: read at the start, if it is there, and written at the end.
 
 use hoist_sms::Console;
 use std::io::BufWriter;
@@ -58,6 +59,10 @@ fn main() {
     let rom = std::fs::read(rom).expect("reading the ROM");
     let mut console = Console::new(&rom).unwrap_or_else(|e| panic!("{e}"));
     println!("{:?}", console.header);
+    let save = std::env::var("HOIST_SAVE").ok();
+    if let Some(ram) = save.as_ref().and_then(|path| std::fs::read(path).ok()) {
+        console.machine.cart.ram.copy_from_slice(&ram);
+    }
     let wanted = std::env::var("HOIST_WAV").ok();
     let mut sound = Vec::new();
     for f in 1..=frames.iter().max().copied().unwrap_or(0) {
@@ -71,6 +76,9 @@ fn main() {
         if frames.contains(&f) {
             save_png(&format!("{out}-{f}.png"), console.machine.vdp.picture());
         }
+    }
+    if let Some(path) = save {
+        std::fs::write(path, &console.machine.cart.ram).expect("writing the cartridge's RAM");
     }
     if let Some(path) = wanted {
         std::fs::write(path, wav(&sound)).expect("writing the sound");
