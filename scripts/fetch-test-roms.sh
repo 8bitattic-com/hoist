@@ -782,9 +782,41 @@ fetch_genesis() {
     echo "Mega Drive test ROMs in $genesis"
 }
 
-# Game Boy Advance.
+# Game Boy Advance: single-step CPU tests (the first 512 KiB, about 450 tests,
+# of each instruction's 22 MiB), jsmolka's tests, FuzzARM, and NanoBoyAdvance's
+# hardware tests.
 fetch_gba() {
-    echo "no Game Boy Advance test ROMs yet"
+    gba=test-roms/gba
+    rm -rf $gba
+    steps=https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1
+    for f in arm_{b_bl,bx,cdp,data_proc_{immediate,immediate_shift,register_shift},ldm_stm} \
+        arm_{ldr_str_{immediate,register}_offset,ldrh_strh,ldrsb_ldrsh,mcr_mrc,mrs,msr_{imm,reg}} \
+        arm_{mul_mla,mull_mlal,stc_ldc,swi,swp} \
+        thumb_{add_cmp_mov_hi,add_sp_or_pc,add_sub,add_sub_sp,b,bcc,bl_blx_prefix,bl_suffix,bx} \
+        thumb_{data_proc,ldm_stm,ldr_pc_rel,ldr_str_{imm,reg}_offset,ldr_str_sp_rel} \
+        thumb_{ldrb_strb_imm,ldrh_strh_imm,ldrh_strh_reg,ldrsb_strb_reg,ldrsh_ldrsb_reg}_offset \
+        thumb_{lsl_lsr_asr,mov_cmp_add_sub,push_pop,swi,undefined_bcc}; do
+        printf 'url = "%s"\noutput = "%s"\n' "$steps/$f.json.bin" "$gba/arm7tdmi/$f.json.bin"
+    done | curl -fsSL -r 0-524287 --retry 3 --create-dirs --parallel --parallel-max 8 --fail-early -K -
+    jsmolka=https://raw.githubusercontent.com/jsmolka/gba-tests/a7113b67e63f83a9b321696ddd7042ccfad6c881
+    fuzz=https://raw.githubusercontent.com/DenSinH/FuzzARM/a675329cd57da48e3e406216ba2d79dd7e09ee20
+    nba=https://raw.githubusercontent.com/nba-emu/hw-test/3932a0e54dbb5d94b84798d2d5e462e080b95599
+    {
+        for f in arm/arm thumb/thumb bios/bios memory/memory nes/nes unsafe/unsafe \
+            ppu/{hello,shades,stripes} save/{flash64,flash128,none,sram}; do
+            echo "$gba/jsmolka/${f#*/}.gba|$jsmolka/$f.gba"
+        done
+        for f in ARM_Any THUMB_Any; do
+            echo "$gba/fuzzarm/$f.gba|$fuzz/$f.gba"
+        done
+        for f in archive/irq/cancel-irq-{ie,if,ime} bus/128kb-boundary \
+            dma/{burst-into-tears,force-nseq-access,latch,start-delay} haltcnt irq/irq-delay \
+            timer/{reload,start-stop} archive/ppu/mode{2,3,4} \
+            ppu/{bgpd,bgx,dispcnt-latch,greenswap,sprite-hmosaic,status-irq-dma,vram-mirror}; do
+            echo "$gba/hw-test/${f##*/}.gba|$nba/$f/${f##*/}.gba"
+        done
+    } | get_all
+    echo "Game Boy Advance tests in $gba (set HOIST_GBA_BIOS to run them all)"
 }
 
 [ $# -gt 0 ] || set -- gb nes snes ps1 n64 sms genesis gba
