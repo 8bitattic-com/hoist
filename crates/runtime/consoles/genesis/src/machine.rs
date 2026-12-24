@@ -1,0 +1,717 @@
+//! The Mega Drive around the 68000: the memory map, the I/O chip, transfers
+//! to the VDP, and the run loop that drives the CPU through the IR
+//! interpreter.
+//!
+//! Time is counted in master clocks, 7 for each of the 68000's cycles and 15
+//! for the Z80's. An instruction's whole time is counted before it runs, and
+//! each address it gives the bus says how long before its end the access is,
+//! so the hardware is brought up to that very moment. Anything that makes
+//! the CPU wait is added on. Compiled code counts the same way, so the two
+//! agree clock for clock.
+//!
+//! In between, the rest of the console is caught up at each line's start and
+//! when the vertical interrupt comes ([`Machine::boundary`]): that is also
+//! where interrupts are taken, unless a register write or a change of the
+//! CPU's interrupt mask means that one may be due sooner
+//! ([`Machine::replan`]).
+
+use crate::cart::{CartError, Cartridge, Region};
+use crate::cpu::{self, CYCLE, LONGEST, PageLog, RAM};
+use crate::pads::{Pad, Port};
+use crate::sound::Sound;
+use crate::vdp::{Transfer, Vdp};
+use crate::z80::Z80;
+use hoist_core::Loc;
+use hoist_interp::{Bus, Event, Registers, Scratch, execute};
+use hoist_ir::{Inst, Size};
+use hoist_isa_68000::{self as isa, access_time, exception, sys};
+use std::collections::HashSet;
+use std::rc::Rc;
+
+/// What an open bus reads.
+const OPEN: u16 = 0xFFFF;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CpuError {
+    /// A fault while taking a fault: the CPU stops for good.
+    DoubleFault { pc: u32 },
+}
+
+impl std::fmt::Display for CpuError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CpuError::DoubleFault { pc } => {
+                write!(f, "the 68000 stopped at {pc:06x}: its stack is unusable")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CpuError {}
+
+/// What the CPU does from an instruction boundary on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    FrameDone,
+    /// Run instructions until the clock is at this.
+    Run(u64),
+}
+
+pub struct Machine {
+    pub cart: Cartridge,
+    pub vdp: Vdp,
+    pub sound: Sound,
+    pub z80: Z80,
+    pub ram: Box<[u8; 0x1_0000]>,
+    /// The console's two controllers, and the J-Cart's.
+    pub pads: [Pad; 4],
+    ports: [Port; 3],
+    pub region: Region,
+    /// Master clocks since power-on, including the instruction being run.
+    pub clock: u64,
+    /// An interrupt may be due sooner than the last [`Next::Run`] said.
+    pub replan: bool,
+    /// From when to when a transfer to the VDP last had the 68000's bus.
+    pub(crate) transfer_time: (u64, u64),
+}
+
+impl Machine {
+    pub fn new(cart: Cartridge) -> Machine {
+        let region = cart.header.region;
+        Machine {
+            cart,
+            vdp: Vdp::new(region == Region::Europe),
+            sound: Sound::new(),
+            z80: Z80::new(),
+            ram: vec![0; 0x1_0000].try_into().expect("64 KiB"),
+            pads: [Pad::new(); 4],
+            ports: [Port::new(); 3],
+            region,
+            clock: 0,
+            replan: false,
+            transfer_time: (0, 0),
+        }
+    }
+
+    /// The master clock, per second.
+    pub fn hz(&self) -> u32 {
+        match self.region {
+            Region::Europe => 53_203_424,
+            _ => 53_693_175,
+        }
+    }
+
+    pub fn fps(&self) -> f64 {
+        self.hz() as f64 / (crate::vdp::LINE * self.vdp.lines as u64) as f64
+    }
+
+    // ---- between instructions ----
+
+    /// Catch the console up at an instruction boundary, and take the
+    /// interrupt that is due, if any.
+    pub fn boundary(
+        &mut self,
+        regs: &mut [u32],
+        pc: &mut u32,
+        stopped: &mut bool,
+    ) -> Result<Next, CpuError> {
+        loop {
+            self.replan = false;
+            self.vdp.advance(self.clock);
+            self.sync_z80(self.clock);
+            self.clock += std::mem::take(&mut self.z80.stolen);
+            if std::mem::take(&mut self.vdp.frame_done) {
+                self.sound.run(self.clock);
+                return Ok(Next::FrameDone);
+            }
+            let level = self.vdp.interrupt();
+            if exception::takes(regs, level) {
+                *stopped = false;
+                self.vdp.acknowledge();
+                self.clock += cpu::INTERRUPT;
+                let at = exception::interrupt(regs, &mut Direct(self), *pc, level);
+                *pc = at.ok_or(CpuError::DoubleFault { pc: *pc })?;
+                continue;
+            }
+            let next = self.vdp.next_event();
+            if !*stopped {
+                return Ok(Next::Run(next));
+            }
+            // Nothing else ends a STOP.
+            let wait = next.saturating_sub(self.clock).max(1);
+            self.clock += wait.next_multiple_of(CYCLE as u64);
+        }
+    }
+
+    /// Run the Z80 up to `t`, and tell it of the VDP's interrupt first.
+    fn sync_z80(&mut self, t: u64) {
+        if let Some(at) = self.vdp.vint_at.take() {
+            self.run_z80(at.min(t));
+            self.z80.vint(at);
+        }
+        self.run_z80(t);
+    }
+
+    // ---- memory ----
+
+    /// Read cartridge or RAM without side effects: instruction fetches, and
+    /// what transfers to the VDP read.
+    #[inline]
+    pub fn read_plain(&self, addr: u32) -> u16 {
+        let addr = addr & 0xFF_FFFE;
+        match addr >> 21 {
+            0 | 1 => {
+                let pads = &self.pads;
+                self.cart
+                    .read(addr, |th| [2, 3].map(|n| pads[n].read_plain(th)))
+            }
+            7 => {
+                let at = addr as usize & 0xFFFF;
+                u16::from_be_bytes([self.ram[at], self.ram[at + 1]])
+            }
+            _ => OPEN,
+        }
+    }
+
+    pub fn peek(&self, addr: u32) -> u8 {
+        self.read_plain(addr).to_be_bytes()[addr as usize & 1]
+    }
+
+    /// When the access at `addr`, as the bus is given it, is.
+    #[inline]
+    fn time(&self, addr: u32) -> u64 {
+        self.clock - (access_time(addr) * CYCLE) as u64
+    }
+
+    /// Make the CPU wait from `t` until `until`.
+    fn wait(&mut self, t: u64, until: u64) {
+        self.clock += until.saturating_sub(t).next_multiple_of(CYCLE as u64);
+    }
+
+    /// Read a word, at an even address with its time in the top byte.
+    #[inline]
+    pub fn read16(&mut self, addr: u32) -> u16 {
+        match addr >> 21 & 7 {
+            0 | 1 | 7 => self.read_plain(addr),
+            _ => self.read_io(addr, None),
+        }
+    }
+
+    /// Read a long: two words, the second 4 cycles after the first.
+    #[inline]
+    pub fn read32(&mut self, addr: u32) -> u32 {
+        (self.read16(addr) as u32) << 16 | self.read16(second(addr)) as u32
+    }
+
+    #[inline]
+    pub fn write32(&mut self, addr: u32, v: u32) {
+        self.write16(addr, (v >> 16) as u16);
+        self.write16(second(addr), v as u16);
+    }
+
+    #[inline]
+    pub fn read8(&mut self, addr: u32) -> u8 {
+        let v = match addr >> 21 & 7 {
+            0 | 1 | 7 => self.read_plain(addr),
+            _ => self.read_io(addr & !1, Some(addr & 1)),
+        };
+        v.to_be_bytes()[addr as usize & 1]
+    }
+
+    #[inline]
+    pub fn write16(&mut self, addr: u32, v: u16) {
+        if addr >> 21 & 7 == 7 {
+            let at = addr as usize & 0xFFFE;
+            self.ram[at..at + 2].copy_from_slice(&v.to_be_bytes());
+        } else {
+            self.write_io(addr, v, None);
+        }
+    }
+
+    #[inline]
+    pub fn write8(&mut self, addr: u32, v: u8) {
+        if addr >> 21 & 7 == 7 {
+            self.ram[addr as usize & 0xFFFF] = v;
+        } else {
+            // The CPU puts a byte on both halves of the bus.
+            self.write_io(addr & !1, v as u16 * 0x101, Some(addr & 1));
+        }
+    }
+
+    /// Read outside the cartridge and RAM: a word, or the byte of it that
+    /// `byte` names (0 the upper), in its place.
+    #[inline(never)]
+    fn read_io(&mut self, addr: u32, byte: Option<u32>) -> u16 {
+        let t = self.time(addr);
+        let addr = addr & 0xFF_FFFF;
+        match addr >> 16 {
+            0xA0 => {
+                self.sync_z80(t);
+                self.clock += CYCLE as u64;
+                if !self.z80.granted(t) {
+                    return OPEN;
+                }
+                // A word is its upper byte, twice.
+                let v = match addr & 0x7FFF {
+                    a @ 0..0x4000 => self.z80.ram[(a | byte.unwrap_or(0)) as usize & 0x1FFF],
+                    0x4000..0x6000 => {
+                        self.sound.run(t);
+                        self.sound.ym.read(t)
+                    }
+                    _ => 0xFF,
+                };
+                v as u16 * 0x101
+            }
+            0xA1 => match addr >> 8 & 0xFF {
+                0x00 if addr & 0xFF < 0x20 => self.read_port(addr >> 1 & 0xF, t) as u16 * 0x101,
+                0x11 => {
+                    self.sync_z80(t);
+                    // The other bits aren't driven.
+                    0xFEFF | (!self.z80.granted(t) as u16) << 8
+                }
+                _ => OPEN,
+            },
+            0xC0..0xE0 => {
+                let (v, until) = self.read_vdp(addr & 0x1E, t);
+                self.wait(t, until);
+                v
+            }
+            _ => OPEN,
+        }
+    }
+
+    /// Write outside RAM: a word, or the byte of it that `byte` names.
+    #[inline(never)]
+    fn write_io(&mut self, addr: u32, v: u16, byte: Option<u32>) {
+        let t = self.time(addr);
+        let addr = addr & 0xFF_FFFF;
+        let [high, low] = v.to_be_bytes();
+        match addr >> 16 {
+            0..0x40 => self.cart.write(addr, v, byte),
+            0xA0 => {
+                self.sync_z80(t);
+                self.clock += CYCLE as u64;
+                if !self.z80.granted(t) {
+                    return;
+                }
+                let at = addr | byte.unwrap_or(0);
+                match at & 0x7FFF {
+                    a @ 0..0x4000 => self.z80.ram[a as usize & 0x1FFF] = high,
+                    a @ 0x4000..0x6000 => {
+                        self.sound.run(t);
+                        self.sound.ym.write(t, a & 3, high);
+                    }
+                    0x6000..0x6100 => self.z80.set_bank(high),
+                    _ => {}
+                }
+            }
+            0xA1 => match addr >> 8 & 0xFF {
+                0x00 if addr & 0xFF < 0x20 && byte != Some(0) => {
+                    self.write_port(addr >> 1 & 0xF, low, t)
+                }
+                0x11 if byte != Some(1) => {
+                    self.sync_z80(t);
+                    self.z80.bus_request = high & 1 != 0;
+                }
+                0x12 if byte != Some(1) => {
+                    self.sync_z80(t);
+                    let reset = high & 1 == 0;
+                    if reset && !self.z80.reset {
+                        self.z80.restart();
+                        self.sound.run(t);
+                        self.sound.ym.reset();
+                    }
+                    self.z80.reset = reset;
+                }
+                0x30 if byte != Some(0) => self.cart.write_register(addr | 1, low),
+                _ => {}
+            },
+            0xC0..0xE0 => {
+                let port = addr & 0x1E | byte.unwrap_or(0);
+                let until = self.write_vdp(port, v, byte.is_some(), t);
+                self.wait(t, until);
+            }
+            _ => {}
+        }
+    }
+
+    // ---- the I/O chip ----
+
+    fn read_port(&mut self, n: u32, t: u64) -> u8 {
+        match n {
+            // Where the console was sold, no disk drive, the first version.
+            0 => match self.region {
+                Region::Japan => 0x20,
+                Region::Americas => 0xA0,
+                Region::Europe => 0xE0,
+            },
+            1..=3 => {
+                let n = n as usize - 1;
+                let lines = if n < 2 { self.pads[n].read(t) } else { 0x3F };
+                self.ports[n].read(lines)
+            }
+            4..=6 => self.ports[n as usize - 4].control,
+            7 | 10 | 13 => self.ports[(n as usize - 7) / 3].serial,
+            _ => 0,
+        }
+    }
+
+    fn write_port(&mut self, n: u32, v: u8, t: u64) {
+        let port = match n {
+            1..=3 => {
+                self.ports[n as usize - 1].data = v;
+                n as usize - 1
+            }
+            4..=6 => {
+                self.ports[n as usize - 4].control = v;
+                n as usize - 4
+            }
+            7 | 10 | 13 => {
+                self.ports[(n as usize - 7) / 3].serial = v;
+                return;
+            }
+            _ => return,
+        };
+        if port < 2 {
+            self.pads[port].select(self.ports[port].th(), t);
+        }
+    }
+
+    // ---- the VDP ----
+
+    /// Read the VDP's port at `port`, an even offset. Returns until when the
+    /// CPU waits, too.
+    pub(crate) fn read_vdp(&mut self, port: u32, t: u64) -> (u16, u64) {
+        match port {
+            0..4 => self.vdp.read_data(t),
+            4..8 => (self.vdp.read_status(t), t),
+            8..0x10 => (self.vdp.read_counters(t), t),
+            _ => (OPEN, t),
+        }
+    }
+
+    /// Write the VDP's port at `port`. Returns until when the CPU waits.
+    pub(crate) fn write_vdp(&mut self, port: u32, v: u16, byte: bool, t: u64) -> u64 {
+        match port {
+            0..4 => return self.vdp.write_data(t, v),
+            4..8 => {
+                self.replan = true;
+                if let Some(transfer) = self.vdp.write_control(t, v) {
+                    return self.transfer(transfer, t);
+                }
+            }
+            0x10..0x18 if !byte || port & 1 != 0 => {
+                self.sync_z80(t);
+                self.sound.run(t);
+                self.sound.psg.write(v as u8);
+            }
+            _ => {}
+        }
+        t
+    }
+
+    /// Move words to the VDP from `t` on, for which the 68000 stops. Returns
+    /// when it is done.
+    fn transfer(&mut self, transfer: Transfer, t: u64) -> u64 {
+        // The Z80 has to be there, to wait for the bus from now on.
+        self.sync_z80(t);
+        let mut at = t;
+        let source = transfer.source;
+        for i in 0..transfer.words {
+            // It counts within 128 KiB.
+            let addr = source & 0xFE_0000 | (source + 2 * i) & 0x1_FFFF;
+            at = self.vdp.transfer_word(at, self.read_plain(addr));
+        }
+        self.vdp.transfer_end(transfer);
+        self.transfer_time = (t, at);
+        at
+    }
+}
+
+/// The bus address of a long's second word, from its first's.
+#[inline]
+fn second(addr: u32) -> u32 {
+    (addr & !isa::ADDRESS).wrapping_sub(2 << 24) | (addr + 2) & isa::ADDRESS
+}
+
+/// The CPU's memory outside its instructions: the frames of exceptions.
+struct Direct<'a>(&'a mut Machine);
+
+impl exception::Memory for Direct<'_> {
+    fn write_word(&mut self, addr: u32, value: u16) {
+        self.0.write16(addr & isa::ADDRESS & !1, value);
+    }
+
+    fn read_word(&mut self, addr: u32) -> u16 {
+        self.0.read16(addr & isa::ADDRESS & !1)
+    }
+}
+
+/// The CPU's memory while an instruction runs: at an odd address, the first
+/// word access is noted and nothing after it happens.
+struct CpuBus<'a> {
+    m: &'a mut Machine,
+    fault: Option<exception::Fault>,
+}
+
+impl Bus for CpuBus<'_> {
+    fn read8(&mut self, addr: u32) -> u8 {
+        if self.fault.is_some() {
+            return 0;
+        }
+        self.m.read8(addr)
+    }
+
+    fn write8(&mut self, addr: u32, v: u8) {
+        if self.fault.is_none() {
+            self.m.write8(addr, v);
+        }
+    }
+
+    fn read(&mut self, addr: u32, size: Size) -> u32 {
+        if self.fault.is_some() {
+            return 0;
+        }
+        if addr & 1 != 0 {
+            self.fault = Some(exception::Fault {
+                addr,
+                write: false,
+                value: 0,
+            });
+            return 0;
+        }
+        match size {
+            Size::Word => self.m.read32(addr),
+            _ => self.m.read16(addr) as u32,
+        }
+    }
+
+    fn write(&mut self, addr: u32, size: Size, v: u32) {
+        if self.fault.is_some() {
+            return;
+        }
+        if addr & 1 != 0 {
+            self.fault = Some(exception::Fault {
+                addr,
+                write: true,
+                value: v,
+            });
+            return;
+        }
+        match size {
+            Size::Word => self.m.write32(addr, v),
+            _ => self.m.write16(addr, v as u16),
+        }
+    }
+
+    fn call(&mut self, func: u16, args: &[u32]) -> u32 {
+        isa::call(func, args)
+    }
+}
+
+/// An instruction decoded before, with the bytes it was decoded from.
+type Decoded = Option<([u8; LONGEST as usize], Rc<Inst>)>;
+
+/// The console, run by the interpreter.
+pub struct Genesis {
+    pub machine: Machine,
+    pub regs: Registers,
+    pub pc: u32,
+    /// Waiting for an interrupt (`STOP`).
+    pub stopped: bool,
+    /// Every instruction the interpreter ran, when set.
+    pub trace: Option<HashSet<Loc>>,
+    /// The pages of RAM they ran from, when set.
+    pub pages: Option<PageLog>,
+    scratch: Scratch,
+    /// Decoded instructions of the ROM, by offset, and of RAM.
+    rom_code: Vec<Option<Rc<Inst>>>,
+    ram_code: Vec<Decoded>,
+}
+
+impl Genesis {
+    pub fn new(rom: &[u8]) -> Result<Genesis, CartError> {
+        let mut g = Genesis {
+            machine: Machine::new(Cartridge::new(rom)?),
+            regs: Registers::new(isa::REGISTERS),
+            pc: 0,
+            stopped: false,
+            trace: None,
+            pages: None,
+            scratch: Scratch::default(),
+            rom_code: Vec::new(),
+            ram_code: Vec::new(),
+        };
+        g.start();
+        Ok(g)
+    }
+
+    /// Take the reset vector.
+    fn start(&mut self) {
+        let m = &self.machine;
+        let long = |a| (m.read_plain(a) as u32) << 16 | m.read_plain(a + 2) as u32;
+        let (sp, pc) = (long(0), long(4));
+        self.regs.set(isa::A7, sp);
+        self.regs.set(isa::SYS, sys::S | sys::IPL);
+        self.pc = pc & isa::ADDRESS;
+    }
+
+    /// The instruction at `pc`, noted if misses are kept.
+    fn decode(&mut self) -> Rc<Inst> {
+        let pc = self.pc;
+        let m = &self.machine;
+        let lift = || Rc::new(cpu::lift(pc, &mut |a| m.peek(a)));
+        if pc >= 0xE0_0000 {
+            if self.ram_code.is_empty() {
+                self.ram_code.resize(0x8000, None);
+            }
+            let at = pc & 0xFFFF;
+            let bytes = std::array::from_fn(|i| m.ram[(at as usize + i) & 0xFFFF]);
+            let slot = &mut self.ram_code[at as usize >> 1];
+            let inst = match slot {
+                Some((b, inst)) if *b == bytes && inst.addr == pc => inst.clone(),
+                _ => {
+                    let inst = lift();
+                    *slot = Some((bytes, inst.clone()));
+                    inst
+                }
+            };
+            if let Some(trace) = &mut self.trace {
+                trace.insert(cpu::ram_loc(pc));
+            }
+            if let Some(log) = &mut self.pages {
+                log.note(at | RAM, inst.len, |a| m.ram[a as usize & 0xFFFF]);
+            }
+            return inst;
+        }
+        let bank = if pc < 0x40_0000 {
+            m.cart.bank(pc)
+        } else {
+            None
+        };
+        let Some(bank) = bank else {
+            return lift();
+        };
+        let loc = cpu::rom_loc(bank, pc);
+        if let Some(trace) = &mut self.trace {
+            trace.insert(loc);
+        }
+        if self.rom_code.is_empty() {
+            self.rom_code.resize(m.cart.rom().len() / 2, None);
+        }
+        let slot = &mut self.rom_code[cpu::rom_offset(loc) as usize / 2];
+        match slot {
+            Some(inst) if inst.addr == pc => inst.clone(),
+            _ => {
+                let inst = lift();
+                *slot = Some(inst.clone());
+                inst
+            }
+        }
+    }
+
+    /// Run one instruction, which no interrupt comes before.
+    pub fn step(&mut self) -> Result<(), CpuError> {
+        let pc = self.pc;
+        if pc & 1 != 0 {
+            return self.odd_jump();
+        }
+        let traced = self.regs.get(isa::SYS) & sys::T != 0;
+        let user = self.regs.get(isa::SYS) & sys::S == 0;
+        let inst = self.decode();
+        let mut before = [0; isa::COUNT];
+        before.copy_from_slice(self.regs.values());
+        self.machine.clock += inst.cycles as u64;
+        let mut bus = CpuBus {
+            m: &mut self.machine,
+            fault: None,
+        };
+        let out = execute(&inst, &mut self.regs, &mut bus, &mut self.scratch);
+        if let Some(fault) = bus.fault {
+            self.machine.clock -= inst.cycles as u64;
+            return self.address_error(&inst, &before, fault, out.next_pc);
+        }
+        let extra = self.regs.get(isa::EXTRA);
+        self.regs.set(isa::EXTRA, 0);
+        self.machine.clock += (out.cycles - inst.cycles + extra * CYCLE) as u64;
+        self.pc = out.next_pc & isa::ADDRESS;
+        if out.event == Event::Halt {
+            self.stopped = !user;
+            if user {
+                self.machine.clock -= inst.cycles as u64;
+                self.machine.clock += (exception::PRIVILEGE_CYCLES * CYCLE) as u64;
+                let mut mem = Direct(&mut self.machine);
+                let at = exception::stop(self.regs.values_mut(), &mut mem, pc);
+                self.pc = at.ok_or(CpuError::DoubleFault { pc })?;
+            }
+        }
+        if traced {
+            self.stopped = false;
+            self.machine.clock += (exception::TRACE_CYCLES * CYCLE) as u64;
+            let mut mem = Direct(&mut self.machine);
+            let at = exception::trace(self.regs.values_mut(), &mut mem, self.pc);
+            self.pc = at.ok_or(CpuError::DoubleFault { pc })?;
+        }
+        Ok(())
+    }
+
+    /// Take the address error of `inst`, which could not make the access
+    /// `fault`: it ran from the registers `before`.
+    fn address_error(
+        &mut self,
+        inst: &Inst,
+        before: &[u32],
+        fault: exception::Fault,
+        next: u32,
+    ) -> Result<(), CpuError> {
+        let pc = self.pc;
+        // Its own count is in master clocks.
+        let mut inst = inst.clone();
+        inst.cycles /= CYCLE;
+        let m = &self.machine;
+        let words: [u16; 8] = std::array::from_fn(|i| m.read_plain(pc + 2 * i as u32));
+        let word = |a: u32| words[(a.wrapping_sub(pc) >> 1) as usize & 7];
+        let regs = self.regs.values_mut();
+        let mut mem = Direct(&mut self.machine);
+        let (at, cycles) =
+            exception::address_error(regs, &mut mem, &word, &inst, before, Some(fault), next);
+        self.machine.clock += (cycles * CYCLE) as u64;
+        self.pc = at.ok_or(CpuError::DoubleFault { pc })?;
+        Ok(())
+    }
+
+    /// Take the address error of a jump to an odd address.
+    fn odd_jump(&mut self) -> Result<(), CpuError> {
+        let pc = self.pc;
+        let opcode = self.machine.read_plain(pc);
+        let regs = self.regs.values_mut();
+        let mut mem = Direct(&mut self.machine);
+        let (at, cycles) = exception::odd_jump(regs, &mut mem, opcode, pc);
+        self.machine.clock += (cycles * CYCLE) as u64;
+        self.pc = at.ok_or(CpuError::DoubleFault { pc })?;
+        Ok(())
+    }
+
+    /// Run until the frame is complete.
+    pub fn run_frame(&mut self) -> Result<(), CpuError> {
+        let mut budget = 0;
+        let mut system = 0;
+        loop {
+            let now = self.regs.get(isa::SYS);
+            if self.machine.clock >= budget || self.machine.replan || self.stopped || now != system
+            {
+                let next = self.machine.boundary(
+                    self.regs.values_mut(),
+                    &mut self.pc,
+                    &mut self.stopped,
+                )?;
+                match next {
+                    Next::FrameDone => return Ok(()),
+                    Next::Run(until) => budget = until,
+                }
+                system = self.regs.get(isa::SYS);
+            }
+            self.step()?;
+        }
+    }
+}

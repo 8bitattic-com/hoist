@@ -1,19 +1,18 @@
-//! The Mega Drive / Genesis runtime every Mega Drive / Genesis module embeds. The console's part of the
-//! build is `hoist-genesis-build`. Not written yet.
+//! The Mega Drive / Genesis runtime every Mega Drive / Genesis module
+//! embeds. The console's part of the build is `hoist-genesis-build`.
 
-use hoist_core::{GameCore, Runtime};
+pub mod cart;
+mod core;
+pub mod cpu;
+mod eeprom;
+pub mod machine;
+pub mod pads;
+mod psg;
+pub mod rec;
+mod sound;
+mod vdp;
+mod ym2612;
+mod z80;
 
-/// The Mega Drive / Genesis runtime, as a game module starts it.
-pub struct GenesisRuntime;
-
-impl Runtime for GenesisRuntime {
-    type Program = ();
-
-    fn create(
-        _rom: &'static [u8],
-        _title: Option<String>,
-        _program: Option<()>,
-    ) -> Result<Box<dyn GameCore>, String> {
-        Err("Mega Drive / Genesis games are not supported yet".into())
-    }
-}
+pub use self::core::{GenesisCore, GenesisRuntime};
+pub use machine::Genesis;

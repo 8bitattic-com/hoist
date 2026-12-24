@@ -343,3 +343,22 @@ pub fn address_error(
     let to = enter(regs, mem, stopped.pc, ADDRESS_ERROR, level, &more);
     (to, time + ADDRESS_ERROR_CYCLES)
 }
+
+/// The address error of a jump to the odd address `addr`, for a console that
+/// only notices once the instruction is done, `opcode` being whatever it has
+/// for that. Its frame has `addr` as the program counter too. Returns the
+/// handler's address and the cycles it takes on top of the instruction's.
+pub fn odd_jump(
+    regs: &mut [u32],
+    mem: &mut impl Memory,
+    opcode: u16,
+    addr: u32,
+) -> (Option<u32>, u32) {
+    let supervisor = regs[at(SYS)] & sys::S != 0;
+    let access = (opcode & 0xFFE0) | 0x12 | (supervisor as u16) << 2;
+    let level = mask(regs);
+    let more = [opcode, addr as u16, (addr >> 16) as u16, access];
+    let to = enter(regs, mem, addr, ADDRESS_ERROR, level, &more);
+    // The instruction's two fetches from there never happened.
+    (to, ADDRESS_ERROR_CYCLES - 8)
+}

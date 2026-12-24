@@ -246,6 +246,8 @@ dependencies = [
  "hoist-interp",
  "hoist-ir",
  "hoist-isa-68000",
+ "hoist-isa-z80",
+ "png",
 ]
 
 [[package]]

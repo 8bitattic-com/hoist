@@ -12,3 +12,7 @@ hoist-core.workspace = true
 hoist-ir.workspace = true
 hoist-interp.workspace = true
 hoist-isa-68000.workspace = true
+hoist-isa-z80.workspace = true
+
+[dev-dependencies]
+png = "0.18"
