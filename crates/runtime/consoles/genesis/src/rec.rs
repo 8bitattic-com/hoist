@@ -26,6 +26,11 @@ pub type Regs = [u32; isa::COUNT];
 /// The compiled program: runs from `pc` and returns where to continue.
 pub type RunFn = fn(&mut Ctx, &mut Regs, u32) -> u32;
 
+/// Run a function of the CPU's IR, for compiled code.
+pub fn cpu_function(func: u16, args: &[u32]) -> u32 {
+    isa::call(func, args)
+}
+
 /// State shared between compiled code and the dispatcher.
 pub struct Ctx<'a> {
     /// The machine. Compiled code adds clocks to [`Machine::clock`].
