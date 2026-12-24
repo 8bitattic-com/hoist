@@ -759,9 +759,27 @@ EOF
     echo "Master System tests in $sms"
 }
 
-# Mega Drive.
+# Mega Drive: the first 128 KiB of each of SingleStepTests' files for the 68000,
+# a few hundred tests of each instruction.
 fetch_genesis() {
-    echo "no Mega Drive test ROMs yet"
+    genesis=test-roms/genesis
+    tests=https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1
+    rm -rf $genesis/68000
+    for t in \
+        ABCD ADD.b ADD.l ADD.w ADDA.l ADDA.w ADDX.b ADDX.l ADDX.w AND.b AND.l AND.w \
+        ANDItoCCR ANDItoSR ASL.b ASL.l ASL.w ASR.b ASR.l ASR.w BCHG BCLR BSET BSR \
+        BTST Bcc CHK CLR.b CLR.l CLR.w CMP.b CMP.l CMP.w CMPA.l CMPA.w DBcc DIVS \
+        DIVU EOR.b EOR.l EOR.w EORItoCCR EORItoSR EXG EXT.l EXT.w ILLEGAL_LINEA \
+        ILLEGAL_LINEF JMP JSR LEA LINK LSL.b LSL.l LSL.w LSR.b LSR.l LSR.w MOVE.b \
+        MOVE.l MOVE.q MOVE.w MOVEA.l MOVEA.w MOVEM.l MOVEM.w MOVEP.l MOVEP.w \
+        MOVEfromSR MOVEfromUSP MOVEtoCCR MOVEtoSR MOVEtoUSP MULS MULU NBCD NEG.b \
+        NEG.l NEG.w NEGX.b NEGX.l NEGX.w NOP NOT.b NOT.l NOT.w OR.b OR.l OR.w \
+        ORItoCCR ORItoSR PEA RESET ROL.b ROL.l ROL.w ROR.b ROR.l ROR.w ROXL.b ROXL.l \
+        ROXL.w ROXR.b ROXR.l ROXR.w RTE RTR RTS SBCD STOP SUB.b SUB.l SUB.w SUBA.l \
+        SUBA.w SUBX.b SUBX.l SUBX.w SWAP Scc TAS TRAP TRAPV TST.b TST.l TST.w UNLINK; do
+        printf 'range = 0-131071\nurl = "%s/%s.json.bin"\noutput = "%s/68000/%s"\nnext\n' $tests $t $genesis $t
+    done | sed '$d' | curl -fsSL --retry 3 --create-dirs --parallel --parallel-max 16 --fail-early -K -
+    echo "Mega Drive test ROMs in $genesis"
 }
 
 # Game Boy Advance.
