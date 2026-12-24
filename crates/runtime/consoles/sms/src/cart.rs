@@ -53,13 +53,27 @@ impl Cartridge {
             rom,
             banks,
             mapper,
-            slots: match mapper {
-                Mapper::Codemasters => [0, 1 % banks, 0],
-                _ => [0, 1 % banks, 2 % banks],
-            },
+            slots: Self::first_banks(mapper, banks),
             control: 0,
             ram_dirty: false,
             on: true,
+        }
+    }
+
+    /// The ROM, in whole banks.
+    pub fn rom(&self) -> &[u8] {
+        &self.rom
+    }
+
+    pub fn banks(&self) -> usize {
+        self.banks
+    }
+
+    /// The bank each slot holds when a game starts.
+    pub fn first_banks(mapper: Mapper, banks: usize) -> [usize; 3] {
+        match mapper {
+            Mapper::Codemasters => [0, 1 % banks, 0],
+            _ => [0, 1 % banks, 2 % banks],
         }
     }
 
