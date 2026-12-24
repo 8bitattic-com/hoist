@@ -11,11 +11,17 @@ members = [
     "crates/common/isa/r3000",
     "crates/common/isa/vr4300",
     "crates/common/isa/rsp",
+    "crates/common/isa/z80",
+    "crates/common/isa/68000",
+    "crates/common/isa/arm7tdmi",
     "crates/runtime/consoles/gb",
     "crates/runtime/consoles/nes",
     "crates/runtime/consoles/snes",
     "crates/runtime/consoles/ps1",
     "crates/runtime/consoles/n64",
+    "crates/runtime/consoles/sms",
+    "crates/runtime/consoles/genesis",
+    "crates/runtime/consoles/gba",
     "crates/runtime/module",
     "crates/build/discovery",
     "crates/build/codegen",
@@ -26,6 +32,9 @@ members = [
     "crates/build/consoles/snes",
     "crates/build/consoles/ps1",
     "crates/build/consoles/n64",
+    "crates/build/consoles/sms",
+    "crates/build/consoles/genesis",
+    "crates/build/consoles/gba",
     "crates/build/cli",
 ]
 
@@ -51,16 +60,25 @@ hoist-isa-65816 = { path = "crates/common/isa/65816" }
 hoist-isa-r3000 = { path = "crates/common/isa/r3000" }
 hoist-isa-vr4300 = { path = "crates/common/isa/vr4300" }
 hoist-isa-rsp = { path = "crates/common/isa/rsp" }
+hoist-isa-z80 = { path = "crates/common/isa/z80" }
+hoist-isa-68000 = { path = "crates/common/isa/68000" }
+hoist-isa-arm7tdmi = { path = "crates/common/isa/arm7tdmi" }
 hoist-gb = { path = "crates/runtime/consoles/gb" }
 hoist-nes = { path = "crates/runtime/consoles/nes" }
 hoist-snes = { path = "crates/runtime/consoles/snes" }
 hoist-ps1 = { path = "crates/runtime/consoles/ps1" }
 hoist-n64 = { path = "crates/runtime/consoles/n64" }
+hoist-sms = { path = "crates/runtime/consoles/sms" }
+hoist-genesis = { path = "crates/runtime/consoles/genesis" }
+hoist-gba = { path = "crates/runtime/consoles/gba" }
 hoist-gb-build = { path = "crates/build/consoles/gb" }
 hoist-nes-build = { path = "crates/build/consoles/nes" }
 hoist-snes-build = { path = "crates/build/consoles/snes" }
 hoist-ps1-build = { path = "crates/build/consoles/ps1" }
 hoist-n64-build = { path = "crates/build/consoles/n64" }
+hoist-sms-build = { path = "crates/build/consoles/sms" }
+hoist-genesis-build = { path = "crates/build/consoles/genesis" }
+hoist-gba-build = { path = "crates/build/consoles/gba" }
 
 [profile.release]
 opt-level = 3

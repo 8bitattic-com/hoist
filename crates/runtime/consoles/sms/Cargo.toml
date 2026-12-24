@@ -1,0 +1,14 @@
+[package]
+name = "hoist-sms"
+description = "Master System / Game Gear: the runtime every Master System / Game Gear module embeds."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+hoist-core.workspace = true
+hoist-ir.workspace = true
+hoist-interp.workspace = true
+hoist-isa-z80.workspace = true

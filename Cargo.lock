@@ -157,9 +157,12 @@ dependencies = [
  "hoist-core",
  "hoist-discovery",
  "hoist-gb-build",
+ "hoist-gba-build",
+ "hoist-genesis-build",
  "hoist-n64-build",
  "hoist-nes-build",
  "hoist-ps1-build",
+ "hoist-sms-build",
  "hoist-snes-build",
  "hoist-toolchain",
  "hoist-util",
@@ -213,6 +216,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "hoist-gba"
+version = "0.1.0"
+dependencies = [
+ "hoist-core",
+ "hoist-interp",
+ "hoist-ir",
+ "hoist-isa-arm7tdmi",
+]
+
+[[package]]
+name = "hoist-gba-build"
+version = "0.1.0"
+dependencies = [
+ "hoist-codegen",
+ "hoist-core",
+ "hoist-discovery",
+ "hoist-gba",
+ "hoist-ir",
+ "hoist-isa-arm7tdmi",
+ "hoist-toolchain",
+]
+
+[[package]]
+name = "hoist-genesis"
+version = "0.1.0"
+dependencies = [
+ "hoist-core",
+ "hoist-interp",
+ "hoist-ir",
+ "hoist-isa-68000",
+]
+
+[[package]]
+name = "hoist-genesis-build"
+version = "0.1.0"
+dependencies = [
+ "hoist-codegen",
+ "hoist-core",
+ "hoist-discovery",
+ "hoist-genesis",
+ "hoist-ir",
+ "hoist-isa-68000",
+ "hoist-toolchain",
+]
+
+[[package]]
 name = "hoist-interp"
 version = "0.1.0"
 dependencies = [
@@ -233,6 +282,22 @@ dependencies = [
 
 [[package]]
 name = "hoist-isa-65816"
+version = "0.1.0"
+dependencies = [
+ "hoist-interp",
+ "hoist-ir",
+]
+
+[[package]]
+name = "hoist-isa-68000"
+version = "0.1.0"
+dependencies = [
+ "hoist-interp",
+ "hoist-ir",
+]
+
+[[package]]
+name = "hoist-isa-arm7tdmi"
 version = "0.1.0"
 dependencies = [
  "hoist-interp",
@@ -272,14 +337,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "hoist-isa-z80"
+version = "0.1.0"
+dependencies = [
+ "hoist-interp",
+ "hoist-ir",
+]
+
+[[package]]
 name = "hoist-module"
 version = "0.1.0"
 dependencies = [
  "hoist-core",
  "hoist-gb",
+ "hoist-gba",
+ "hoist-genesis",
  "hoist-n64",
  "hoist-nes",
  "hoist-ps1",
+ "hoist-sms",
  "hoist-snes",
 ]
 
@@ -365,6 +441,29 @@ version = "0.1.0"
 dependencies = [
  "hoist-util",
  "naga",
+]
+
+[[package]]
+name = "hoist-sms"
+version = "0.1.0"
+dependencies = [
+ "hoist-core",
+ "hoist-interp",
+ "hoist-ir",
+ "hoist-isa-z80",
+]
+
+[[package]]
+name = "hoist-sms-build"
+version = "0.1.0"
+dependencies = [
+ "hoist-codegen",
+ "hoist-core",
+ "hoist-discovery",
+ "hoist-ir",
+ "hoist-isa-z80",
+ "hoist-sms",
+ "hoist-toolchain",
 ]
 
 [[package]]

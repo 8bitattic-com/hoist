@@ -26,3 +26,11 @@
 *.[iI][sS][oO]
 *.[iI][mM][gG]
 *.[cC][hH][dD]
+*.[sS][mM][sS]
+*.[gG][gG]
+*.[gG][eE][nN]
+*.[sS][mM][dD]
+*.[gG][bB][aA]
+# Mega Drive dumps share their extension with Markdown; their names end in a
+# region or a revision.
+*).[mM][dD]

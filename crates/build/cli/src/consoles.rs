@@ -5,9 +5,13 @@ use crate::rom::Rom;
 use hoist_toolchain::Console;
 
 /// Every supported console.
-pub const ALL: [&dyn Console; 5] = [
+pub const ALL: [&dyn Console; 8] = [
     &hoist_gb_build::GbConsole,
     &hoist_nes_build::NesConsole,
+    &hoist_sms_build::SmsConsole,
+    &hoist_genesis_build::GenesisConsole,
+    &hoist_gba_build::GbaConsole,
+    // Judged by a header with no fixed mark, so after those with one.
     &hoist_snes_build::SnesConsole,
     &hoist_ps1_build::Ps1Console,
     &hoist_n64_build::N64Console,

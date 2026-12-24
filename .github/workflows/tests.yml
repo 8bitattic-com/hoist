@@ -23,11 +23,17 @@ jobs:
           - { name: NES, roms: nes, crates: -p hoist-nes* -p hoist-isa-6502 }
           - { name: Super NES, roms: snes, crates: -p hoist-snes* }
           - { name: Nintendo 64, roms: n64, crates: -p hoist-n64* }
+          - { name: Master System, roms: sms, crates: -p hoist-sms* -p hoist-isa-z80 }
+          - { name: Mega Drive, roms: genesis, crates: -p hoist-genesis* -p hoist-isa-68000 }
+          - { name: Game Boy Advance, roms: gba, crates: -p hoist-gba* -p hoist-isa-arm7tdmi }
           # The PlayStation's test ROMs need a BIOS, which can't be here.
           - name: The rest
             crates: >-
               --workspace --exclude hoist-gb* --exclude hoist-nes* --exclude hoist-isa-6502
               --exclude hoist-snes* --exclude hoist-n64*
+              --exclude hoist-sms* --exclude hoist-isa-z80
+              --exclude hoist-genesis* --exclude hoist-isa-68000
+              --exclude hoist-gba* --exclude hoist-isa-arm7tdmi
     env:
       # The tests run nearly as fast without it, and compile much sooner.
       CARGO_PROFILE_RELEASE_LTO: 'off'

@@ -10,6 +10,8 @@ const KEYS = {
   Enter: "start", Backspace: "select", ShiftRight: "select",
   // A Nintendo 64's Z and C buttons.
   KeyD: "z", KeyI: "c_up", KeyK: "c_down", KeyJ: "c_left", KeyL: "c_right",
+  // A Mega Drive's C and Mode buttons; its Z is D.
+  KeyC: "c", KeyN: "mode",
 };
 // Standard gamepad mapping (https://w3c.github.io/gamepad/#remapping).
 const PAD = { 0: "a", 1: "b", 8: "select", 9: "start", 12: "up", 13: "down", 14: "left", 15: "right" };
@@ -23,6 +25,9 @@ const PAD_FOUR = {
 // other two face buttons C-down and C-left, the triggers Z. The right
 // stick is the four C buttons (in `mask`).
 const PAD_N64 = { ...PAD, 0: "a", 2: "b", 1: "c_down", 3: "c_left", 4: "l", 5: "r", 6: "z", 7: "z" };
+// For a Mega Drive controller: A, B and C along the left, bottom and right,
+// with X, Y and Z on the left shoulder, the top and the right shoulder.
+const PAD_GENESIS = { ...PAD, 2: "a", 0: "b", 1: "c", 4: "x", 3: "y", 5: "z", 8: "mode" };
 
 // Where each axis a module may declare comes from, by its name: a gamepad
 // axis, a key for each direction (moving the axis `keyed` of the way), and
@@ -46,7 +51,8 @@ class Controls {
   constructor(port, number = 0, ports = 1) {
     this.buttons = port?.buttons ?? [];
     this.axisNames = port?.axes ?? [];
-    this.pad = this.buttons.includes("x") ? PAD_FOUR : this.buttons.includes("c_up") ? PAD_N64 : PAD;
+    const has = (name) => this.buttons.includes(name);
+    this.pad = has("c") ? PAD_GENESIS : has("x") ? PAD_FOUR : has("c_up") ? PAD_N64 : PAD;
     this.number = number;
     this.ports = ports;
     this.keys = 0;

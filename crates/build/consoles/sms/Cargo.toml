@@ -1,0 +1,17 @@
+[package]
+name = "hoist-sms-build"
+description = "Master System / Game Gear: the console's part of the build (discovery, code generation)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+hoist-core.workspace = true
+hoist-sms.workspace = true
+hoist-ir.workspace = true
+hoist-isa-z80.workspace = true
+hoist-discovery.workspace = true
+hoist-codegen.workspace = true
+hoist-toolchain.workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "hoist-isa-z80"
+description = "Zilog Z80 (Master System / Game Gear) described in hoist IR."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+hoist-ir.workspace = true
+
+[dev-dependencies]
+hoist-interp.workspace = true

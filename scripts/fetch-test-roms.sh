@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Download freely distributed test ROMs into test-roms/<console>/<suite>/ (git-ignored),
-# for every console, or the ones named: fetch-test-roms.sh [gb|nes|snes|ps1|n64]...
+# for every console, or the ones named: fetch-test-roms.sh [gb|nes|snes|ps1|n64|sms|genesis|gba]...
 set -euo pipefail
 cd "$(dirname "$0")/.."
 get() { mkdir -p "$(dirname "$1")"; curl -fsSL --retry 3 -o "$1" "$2"; }
@@ -731,10 +731,25 @@ LIST
     echo "Nintendo 64 test ROMs in $n64"
 }
 
-[ $# -gt 0 ] || set -- gb nes snes ps1 n64
+# Master System and Game Gear.
+fetch_sms() {
+    echo "no Master System test ROMs yet"
+}
+
+# Mega Drive.
+fetch_genesis() {
+    echo "no Mega Drive test ROMs yet"
+}
+
+# Game Boy Advance.
+fetch_gba() {
+    echo "no Game Boy Advance test ROMs yet"
+}
+
+[ $# -gt 0 ] || set -- gb nes snes ps1 n64 sms genesis gba
 for console; do
     case $console in
-        gb | nes | snes | ps1 | n64) "fetch_$console" ;;
+        gb | nes | snes | ps1 | n64 | sms | genesis | gba) "fetch_$console" ;;
         *) echo "no test ROMs for $console" >&2; exit 2 ;;
     esac
 done

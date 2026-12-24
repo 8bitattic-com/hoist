@@ -18,6 +18,9 @@ nes = ["dep:hoist-nes"]
 snes = ["dep:hoist-snes"]
 ps1 = ["dep:hoist-ps1"]
 n64 = ["dep:hoist-n64"]
+sms = ["dep:hoist-sms"]
+genesis = ["dep:hoist-genesis"]
+gba = ["dep:hoist-gba"]
 
 [dependencies]
 hoist-core.workspace = true
@@ -26,3 +29,6 @@ hoist-nes = { workspace = true, optional = true }
 hoist-snes = { workspace = true, optional = true }
 hoist-ps1 = { workspace = true, optional = true }
 hoist-n64 = { workspace = true, optional = true }
+hoist-sms = { workspace = true, optional = true }
+hoist-genesis = { workspace = true, optional = true }
+hoist-gba = { workspace = true, optional = true }
