@@ -263,24 +263,31 @@ impl<'a> GenesisPlatform<'a> {
         found
     }
 
-    /// A table that is code itself: a run of branches of one size.
+    /// A table that is code itself: a run of branches of one size, some of
+    /// which can be returns. The entries before the first real one may be
+    /// anything, as the jump's own last word is when the index is never 0.
     fn branches(&self, from: Loc, start: u32) -> Vec<Loc> {
         let size = |at: u32| match self.word(from, at)? {
-            0x6000 => Some(4),
+            0x6000 | 0x4EFA => Some(4),
             0x4EF9 => Some(6),
-            0x4EFA => Some(4),
             w if w >> 8 == 0x60 && w != 0x60FF => Some(2),
             _ => None,
         };
-        let first = size(start);
-        let Some(step) = first else {
-            return Vec::new();
+        let run = |first: u32| -> Vec<Loc> {
+            let Some(step) = size(first) else {
+                return Vec::new();
+            };
+            let same = |at: u32| size(at) == Some(step) || self.word(from, at) == Some(0x4E75);
+            (0..TABLE_MAX)
+                .map(|i| first + i * step)
+                .take_while(|&at| same(at))
+                .filter_map(|at| self.code(from, at))
+                .collect()
         };
-        (0..TABLE_MAX)
-            .map(|i| start + i * step)
-            .take_while(|&at| size(at) == first)
-            .filter_map(|at| self.code(from, at))
-            .collect()
+        (0..3)
+            .map(|i| run(start + 2 * i))
+            .max_by_key(Vec::len)
+            .unwrap_or_default()
     }
 }
 
