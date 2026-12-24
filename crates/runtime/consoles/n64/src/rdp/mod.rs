@@ -12,8 +12,10 @@
 
 mod draw;
 mod raster;
+mod shared;
 mod tex;
 
+use shared::{Ram, Shared};
 pub use tex::Tile;
 
 /// TMEM's 4 KiB.
@@ -472,7 +474,7 @@ impl Dp {
         let pending = std::mem::take(&mut self.pending);
         if jobs == 1 {
             self.state.band = (0, 1);
-            self.state.execute_all(&pending, rdram);
+            self.state.execute_all(&pending, Ram::new(rdram));
         } else {
             self.lanes.resize_with(jobs - 1, State::default);
             for lane in &mut self.lanes {
@@ -482,11 +484,15 @@ impl Dp {
                 .chain(self.lanes.iter_mut())
                 .map(std::sync::Mutex::new)
                 .collect();
-            let ram = Shared(rdram.as_mut_ptr(), rdram.len());
+            // SAFETY: jobs draw different lines, of images that don't overlap on
+            // other lines, and load textures only from memory that no queued
+            // command draws to: `take` drew first otherwise. Whatever else
+            // they read is a pixel they draw themselves.
+            let shared = unsafe { Shared::new(rdram) };
             hoist_core::jobs::run(jobs, &|j| {
                 let mut state = states[j].lock().unwrap_or_else(|e| e.into_inner());
                 state.band = (j as u32, jobs as u32);
-                state.execute_all(&pending, ram.slice());
+                state.execute_all(&pending, shared.ram());
             });
         }
         self.track.drawn.clear();
@@ -499,26 +505,6 @@ impl Dp {
 
 /// The most jobs a flush is split into.
 const MAX_JOBS: usize = 16;
-
-/// RDRAM as the jobs of a flush share it.
-#[derive(Clone, Copy)]
-struct Shared(*mut u8, usize);
-
-// SAFETY: see `Shared::slice`.
-unsafe impl Send for Shared {}
-unsafe impl Sync for Shared {}
-
-impl Shared {
-    /// RDRAM, for one job. Jobs draw disjoint lines, of images that don't
-    /// overlap on other lines, and load textures only from memory no queued
-    /// command draws to (`Dp::take` draws first otherwise); other reads are
-    /// of memory the job itself writes.
-    #[allow(clippy::mut_from_ref)]
-    fn slice(&self) -> &mut [u8] {
-        // SAFETY: as above, no byte is written by one job and touched by another.
-        unsafe { std::slice::from_raw_parts_mut(self.0, self.1) }
-    }
-}
 
 impl State {
     /// A copy of `other`'s state (not its scratch space).
@@ -553,7 +539,7 @@ impl State {
     }
 
     /// Carry out commands, their words end to end.
-    fn execute_all(&mut self, words: &[u64], rdram: &mut [u8]) {
+    fn execute_all(&mut self, words: &[u64], rdram: Ram<'_>) {
         let mut at = 0;
         while at < words.len() {
             let id = (words[at] >> 56) as u32 & 0x3F;
@@ -563,7 +549,7 @@ impl State {
         }
     }
 
-    fn execute(&mut self, id: u32, w: &[u64], rdram: &mut [u8]) {
+    fn execute(&mut self, id: u32, w: &[u64], rdram: Ram<'_>) {
         let s = self;
         let c = w[0];
         let f = |shift: u32, bits: u32| ((c >> shift) & ((1 << bits) - 1)) as u32;
@@ -681,7 +667,7 @@ mod tests {
         for w in commands {
             let id = (w[0] >> 56) as u32 & 0x3F;
             if serial {
-                dp.state.execute(id, w, rdram);
+                dp.state.execute(id, w, Ram::new(rdram));
             } else {
                 dp.take(id, w, rdram);
             }

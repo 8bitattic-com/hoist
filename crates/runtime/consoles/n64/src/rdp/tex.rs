@@ -8,6 +8,7 @@
 //! high 2 KiB; palettes (TLUTs) live in the high 2 KiB, each
 //! entry four times.
 
+use super::shared::Ram;
 use super::{State, Tmem};
 
 /// A tile: how one texture sits in TMEM, and how coordinates wrap on it.
@@ -60,13 +61,13 @@ fn half_bytes(size: u32) -> u32 {
 }
 
 impl State {
-    fn rd8(rdram: &[u8], a: u32) -> u8 {
-        rdram[(a & 0x7F_FFFF) as usize]
+    fn rd8(rdram: Ram<'_>, a: u32) -> u8 {
+        rdram.get((a & 0x7F_FFFF) as usize).map_or(0, |[b]| b)
     }
 
     /// `LOAD_TLUT`: palette entries `sl` to `sh` (quarter texels) of the
     /// texture image, into TMEM at the tile, each four times.
-    pub fn load_tlut(&mut self, tile: usize, sl: u32, sh: u32, rdram: &[u8]) {
+    pub fn load_tlut(&mut self, tile: usize, sl: u32, sh: u32, rdram: Ram<'_>) {
         self.palette_ia = None;
         let t = self.tiles[tile];
         let (s0, s1) = (sl >> 2, sh >> 2);
@@ -88,7 +89,7 @@ impl State {
 
     /// `LOAD_BLOCK`: texels `sl` to `sh` of line `tl`, as one run into
     /// TMEM, with `dxt` (1.11) telling which 64-bit words are odd lines.
-    pub fn load_block(&mut self, tile: usize, sl: u32, tl: u32, sh: u32, dxt: u32, rdram: &[u8]) {
+    pub fn load_block(&mut self, tile: usize, sl: u32, tl: u32, sh: u32, dxt: u32, rdram: Ram<'_>) {
         let t = self.tiles[tile];
         let img = self.texture;
         if sh < sl {
@@ -129,7 +130,7 @@ impl State {
 
     /// `LOAD_TILE`: a rectangle of the texture image (bounds in quarter
     /// texels), a line at a time, into TMEM at the tile.
-    pub fn load_tile(&mut self, tile: usize, bounds: [u32; 4], rdram: &[u8]) {
+    pub fn load_tile(&mut self, tile: usize, bounds: [u32; 4], rdram: Ram<'_>) {
         let [sl, tl, sh, th] = bounds.map(|v| v >> 2);
         let t = &mut self.tiles[tile];
         t.sl = bounds[0];

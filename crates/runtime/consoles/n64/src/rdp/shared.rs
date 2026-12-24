@@ -1,0 +1,92 @@
+//! RDRAM as the RDP reads and draws to it: the jobs of a flush, on
+//! different threads, share it.
+
+use std::marker::PhantomData;
+
+/// RDRAM, borrowed for drawing. Copies of it reach the same bytes, so it
+/// gives out and takes values, never references: two jobs may not both
+/// hold a `&mut` to RDRAM, even if they use different parts of it.
+#[derive(Clone, Copy)]
+pub struct Ram<'a> {
+    start: *mut u8,
+    len: usize,
+    rdram: PhantomData<&'a mut [u8]>,
+}
+
+impl<'a> Ram<'a> {
+    pub fn new(rdram: &'a mut [u8]) -> Ram<'a> {
+        Ram {
+            start: rdram.as_mut_ptr(),
+            len: rdram.len(),
+            rdram: PhantomData,
+        }
+    }
+
+    /// Where `N` bytes at `at` are, if RDRAM has them all.
+    #[inline(always)]
+    fn at<const N: usize>(self, at: usize) -> Option<*mut [u8; N]> {
+        let fits = at <= self.len && self.len - at >= N;
+        // SAFETY: the bytes are in the slice `new` was given.
+        fits.then(|| unsafe { self.start.add(at) }.cast())
+    }
+
+    /// The `N` bytes at `at`, or nothing if they aren't all there.
+    #[inline(always)]
+    pub fn get<const N: usize>(self, at: usize) -> Option<[u8; N]> {
+        // SAFETY: `at` checked the bytes are there, the slice is borrowed for
+        // as long as `self` lives, and no other thread writes them: a `Ram`
+        // stays on its thread, except as `Shared` allows.
+        self.at(at).map(|p| unsafe { p.read() })
+    }
+
+    /// Write `bytes` at `at`, if there is room for them all. Returns whether
+    /// there was.
+    #[inline(always)]
+    pub fn put<const N: usize>(self, at: usize, bytes: [u8; N]) -> bool {
+        let Some(p) = self.at(at) else {
+            return false;
+        };
+        // SAFETY: as in `get`; and no other thread reads them.
+        unsafe { p.write(bytes) };
+        true
+    }
+}
+
+/// A [`Ram`] that jobs on several threads use at once.
+pub struct Shared<'a>(Ram<'a>);
+
+// SAFETY: whoever makes a `Shared` promises that its users keep apart.
+unsafe impl Sync for Shared<'_> {}
+
+impl<'a> Shared<'a> {
+    /// # Safety
+    ///
+    /// No job may touch a byte that another one writes, until all are done.
+    pub unsafe fn new(rdram: &'a mut [u8]) -> Shared<'a> {
+        Shared(Ram::new(rdram))
+    }
+
+    /// RDRAM, for one job.
+    pub fn ram(&self) -> Ram<'a> {
+        self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_and_writes_only_what_is_there() {
+        let mut bytes = [1, 2, 3, 4];
+        let ram = Ram::new(&mut bytes);
+        assert_eq!(ram.get(2), Some([3, 4]));
+        assert_eq!(ram.get::<2>(3), None);
+        assert_eq!(ram.get::<1>(4), None);
+        assert_eq!(ram.get::<2>(usize::MAX), None);
+        assert!(ram.put(0, [9, 8]));
+        assert!(!ram.put(3, [7, 7]));
+        assert_eq!(ram.get(0), Some([9, 8, 3, 4]));
+        assert_eq!(bytes, [9, 8, 3, 4]);
+    }
+}
