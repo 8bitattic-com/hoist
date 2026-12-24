@@ -970,3 +970,242 @@ impl Vdp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A VDP with the picture on, 40 cells wide, that steps by words.
+    fn vdp() -> Vdp {
+        let mut v = Vdp::new(false);
+        for (n, value) in [(1, 0x74), (12, 0x81), (15, 2), (5, 0x70), (13, 0x3C)] {
+            set(&mut v, n, value);
+        }
+        v
+    }
+
+    fn set(v: &mut Vdp, n: u16, value: u16) {
+        let t = v.line_start;
+        assert_eq!(v.write_control(t, 0x8000 | n << 8 | value), None);
+    }
+
+    /// Point the ports at `addr` of the memory `code` names.
+    fn point(v: &mut Vdp, t: u64, code: u16, addr: u16) -> Option<Transfer> {
+        v.write_control(t, code << 14 | addr & 0x3FFF);
+        v.write_control(t, (code & 0x3C) << 2 | addr >> 14)
+    }
+
+    /// Sprite `n`, one cell of color 1 in palette `n & 3`.
+    fn sprite(v: &mut Vdp, n: usize, x: u16, y: u16, size: u8, link: u8) {
+        let at = v.sprite_table() as u16 + 8 * n as u16;
+        let attribute = 1 | (n as u16 & 3) << 13;
+        let words = [y, (size as u16) << 8 | link as u16, attribute, x];
+        for (i, w) in words.iter().enumerate() {
+            let [high, low] = w.to_be_bytes();
+            v.write_vram(at + 2 * i as u16, high);
+            v.write_vram(at + 2 * i as u16 + 1, low);
+        }
+    }
+
+    /// The pixels of line `line`.
+    fn line(v: &mut Vdp, line: u32) -> [u8; WIDTH] {
+        v.vram[0x20..0x20 + 32 * 16].fill(0x11);
+        v.line = line;
+        v.line_start = line as u64 * LINE;
+        v.build();
+        v.pixels
+    }
+
+    #[test]
+    fn transfers_move_what_the_manual_says_per_line() {
+        // Bytes to video memory in a line, blank and not, by width.
+        for (wide, on, bytes) in [
+            (0, true, 16),
+            (0, false, 167),
+            (1, true, 18),
+            (1, false, 205),
+        ] {
+            let mut v = vdp();
+            set(&mut v, 12, 0x80 | wide);
+            set(&mut v, 1, if on { 0x74 } else { 0x34 });
+            let from = 10 * LINE;
+            let slots = (0..)
+                .scan(from - 1, |t, _| {
+                    *t = v.slot(*t);
+                    Some(*t)
+                })
+                .take_while(|t| *t < from + 10 * LINE)
+                .count();
+            assert_eq!(slots, 10 * bytes, "{wide} {on}");
+        }
+    }
+
+    #[test]
+    fn the_fifo_holds_four_words() {
+        let mut v = vdp();
+        point(&mut v, 0, 1, 0);
+        let t = 5 * LINE + 900;
+        assert_ne!(v.read_status(t) & 0x200, 0);
+        for n in 0..4 {
+            assert_eq!(v.write_data(t, n), t);
+        }
+        let status = v.read_status(t);
+        assert_eq!((status & 0x200, status & 0x100), (0, 0x100));
+        // The first word takes two slots.
+        assert_eq!(v.write_data(t, 4), 5 * LINE + 1076);
+        assert_eq!(v.vram[..10], [0, 0, 0, 1, 0, 2, 0, 3, 0, 4]);
+    }
+
+    #[test]
+    fn counters_jump_as_documented() {
+        let mut v = vdp();
+        let mut seen = Vec::new();
+        for n in 0..262 {
+            seen.push((v.read_counters(n * LINE + 1000) >> 8) as u8);
+        }
+        let expected: Vec<u8> = (0..=0xEA).chain(0xE5..=0xFF).collect();
+        assert_eq!(seen, expected);
+        let mut across: Vec<u8> = (0..LINE)
+            .map(|at| v.counters(v.line_start + at) as u8)
+            .collect();
+        across.dedup();
+        let expected: Vec<u8> = (0xA5..=0xB6).chain(0xE4..=0xFF).chain(0..=0xA4).collect();
+        assert_eq!(across, expected);
+    }
+
+    #[test]
+    fn interrupts_come_on_their_lines() {
+        let mut v = vdp();
+        set(&mut v, 0, 0x14);
+        set(&mut v, 10, 99);
+        // The first frame starts without a line to load the counter in.
+        v.advance(262 * LINE - 1);
+        v.acknowledge();
+        v.acknowledge();
+        let mut lines = Vec::new();
+        for n in 262..2 * 262 {
+            v.advance(n * LINE + 700);
+            while v.interrupt() != 0 {
+                lines.push((n - 262, v.interrupt()));
+                v.acknowledge();
+            }
+            v.advance(n * LINE + 800);
+            while v.interrupt() != 0 {
+                lines.push((n - 262, v.interrupt()));
+                v.acknowledge();
+            }
+        }
+        assert_eq!(lines, [(99, 4), (199, 4), (224, 6)]);
+    }
+
+    #[test]
+    fn fills_and_copies() {
+        let mut v = vdp();
+        for (n, value) in [(15, 1), (19, 5), (20, 0), (23, 0x80)] {
+            set(&mut v, n, value);
+        }
+        assert_eq!(point(&mut v, 0, 0x21, 0x100), None);
+        v.write_data(0, 0xAB12);
+        assert_eq!(
+            v.vram[0x100..0x108],
+            [0xAB, 0x12, 0xAB, 0xAB, 0xAB, 0xAB, 0, 0]
+        );
+        assert_ne!(v.read_status(10) & 2, 0);
+        assert_eq!(v.read_status(LINE) & 2, 0);
+        for (n, value) in [(19, 2), (21, 4), (22, 1), (23, 0xC0)] {
+            set(&mut v, n, value);
+        }
+        point(&mut v, LINE, 0x30, 0x200);
+        assert_eq!(v.vram[0x200..0x203], [0xAB, 0xAB, 0]);
+        // A transfer from the CPU's memory is for the machine to make.
+        for (n, value) in [(19, 0), (20, 1), (21, 0), (22, 0x80), (23, 0x7F)] {
+            set(&mut v, n, value);
+        }
+        let transfer = Transfer {
+            source: 0xFF_0000,
+            words: 0x100,
+        };
+        assert_eq!(point(&mut v, LINE, 0x21, 0), Some(transfer));
+    }
+
+    #[test]
+    fn a_line_has_twenty_sprites() {
+        let mut v = vdp();
+        for n in 0..30 {
+            sprite(&mut v, n, 128 + 10 * n as u16, 128, 0, n as u8 + 1);
+        }
+        let p = line(&mut v, 3);
+        let seen = (0..32).filter(|n| p[n * 10] != 0).count();
+        assert_eq!(seen, 20);
+        assert_ne!(v.read_status(3 * LINE) & 0x40, 0);
+        assert_eq!(v.read_status(3 * LINE) & 0x40, 0);
+        assert_eq!(line(&mut v, 8), [0; WIDTH]);
+    }
+
+    #[test]
+    fn a_line_has_320_pixels_of_sprites() {
+        let mut v = vdp();
+        for n in 0..12 {
+            sprite(&mut v, n, 128 + 24 * n as u16, 128, 0xC, n as u8 + 1);
+        }
+        let p = line(&mut v, 0);
+        // Ten of 32 pixels.
+        assert_eq!(p.iter().filter(|&&p| p != 0).count(), 9 * 24 + 32);
+        assert!(v.sprites_cut);
+        assert_ne!(v.read_status(0) & 0x20, 0);
+    }
+
+    #[test]
+    fn a_sprite_at_0_hides_those_after_it() {
+        let mut v = vdp();
+        sprite(&mut v, 0, 128, 128, 0, 1);
+        sprite(&mut v, 1, 0, 128, 0, 2);
+        sprite(&mut v, 2, 200, 128, 0, 0);
+        let p = line(&mut v, 0);
+        assert_eq!((p[0], p[72]), (1, 0));
+        // Not if it is the first on the line.
+        sprite(&mut v, 0, 128, 300, 0, 1);
+        assert_eq!(line(&mut v, 0)[72], 0x21);
+    }
+
+    #[test]
+    fn shadow_and_highlight() {
+        let mut v = vdp();
+        set(&mut v, 12, 0x89);
+        // Plane B at A000, plane A at C000; cell 1 is color 1, 2 is 14, 3 is 15.
+        set(&mut v, 2, 0x30);
+        set(&mut v, 4, 5);
+        v.vram[0x40..0x60].fill(0xEE);
+        v.vram[0x60..0x80].fill(0xFF);
+        let put = |v: &mut Vdp, at: usize, w: u16| {
+            v.vram[at..at + 2].copy_from_slice(&w.to_be_bytes());
+        };
+        put(&mut v, 0xA000, 1);
+        put(&mut v, 0xA002, 0x8001);
+        put(&mut v, 0xA004, 1);
+        put(&mut v, 0xA006, 0x8001);
+        put(&mut v, 0xA008, 1);
+        for (n, cell, x) in [(0, 2, 16), (1, 2, 24), (2, 3, 32)] {
+            sprite(&mut v, n, 128 + x, 128, 0, n as u8 + 1);
+            let at = v.sprite_table() + 8 * n + 4;
+            put(&mut v, at, 0xE000 | cell);
+        }
+        v.vram[0x20..0x40].fill(0x11);
+        v.build();
+        let seen: Vec<u8> = (0..5).map(|n| v.pixels[8 * n]).collect();
+        assert_eq!(seen, [SHADOW | 1, 1, 1, HIGHLIGHT | 1, SHADOW | 1]);
+    }
+
+    #[test]
+    fn colors_change_where_the_beam_is() {
+        let mut v = vdp();
+        point(&mut v, 0, 3, 0);
+        let t = 20 * LINE + PIXELS[1].0 + 100 * 8;
+        v.advance(t);
+        v.write_word(t, 0x00E);
+        v.advance(21 * LINE);
+        let row = &v.frame[20 * WIDTH..21 * WIDTH];
+        assert!(row[..100].iter().all(|&p| p == 0xFF00_0000));
+        assert!(row[100..].iter().all(|&p| p == 0xFF00_00FF));
+    }
+}
