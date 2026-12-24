@@ -731,10 +731,19 @@ LIST
     echo "Nintendo 64 test ROMs in $n64"
 }
 
-# Master System and Game Gear: the start of each file of SingleStepTests' Z80
-# suite, about 15 tests of its 1000 for every opcode.
+# Master System and Game Gear: FluBBa's VDP test, sverx's SMS Test Suite, and
+# the start of each file of SingleStepTests' Z80 suite, about 15 tests of its
+# 1000 for every opcode.
 fetch_sms() {
     sms=test-roms/sms
+    get $sms/vdptest.zip "https://www.smspower.org/uploads/Homebrew/SMSVDPTest-SMS-1.31.zip"
+    get $sms/SMSTestSuite.sms "https://github.com/sverx/SMSTestSuite/releases/download/v0.38/SMSTestSuite.sms"
+    sha256sum --quiet -c <<EOF
+6b8f113e54c084d542ae2f87951451724b4dfa85eae95f3b9a5121e6b1bd1179  $sms/vdptest.zip
+edbe62071e94cbd10faa51f9035159f36b1b2fae8e3e4bec2a0f20848d877ebb  $sms/SMSTestSuite.sms
+EOF
+    unzip -q -o -j $sms/vdptest.zip VDPTEST.sms -d $sms
+    rm $sms/vdptest.zip
     rm -rf $sms/z80
     suite=https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1
     {
