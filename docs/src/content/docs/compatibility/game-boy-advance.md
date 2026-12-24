@@ -144,13 +144,13 @@ fails if it passes.
 | Suite | Passing |
 | --- | --- |
 | [SingleStepTests](https://github.com/SingleStepTests/ARM7TDMI), a sample of each kind of instruction | All 55,854, with every access to the bus and its cycle |
-| [jsmolka's gba-tests](https://github.com/jsmolka/gba-tests) | `arm`, `thumb`, `bios`, `memory`, `unsafe` and the four save tests; not `nes`, which writes over instructions already fetched |
+| [jsmolka's gba-tests](https://github.com/jsmolka/gba-tests) | `arm`, `thumb`, `bios`, `memory`, `unsafe`, the four save tests and the three pictures; not `nes`, which writes over instructions already fetched |
 | [FuzzARM](https://github.com/DenSinH/FuzzARM) | `ARM_Any` and `THUMB_Any` |
 | [NanoBoyAdvance's hardware tests](https://github.com/nba-emu/hw-test), timing: timers, DMA, interrupts, halting, the picture's events | 12 of 14: not one of the cases in `cancel-irq-ie`, nor two in `128kb-boundary` |
 | The same, pictures: affine reference points, mosaic, layers switched on, green swap | 4 of 5: not `greenswap`, which changes the register in the middle of lines |
 
-Not run: the three of the hardware tests that time the CPU's access to video
-memory, which isn't modelled.
+Not run: the hardware tests that time the CPU's access to video memory, which
+isn't modelled.
 
 Unit tests cover the save memories, the clock, the timers, the sound channels,
 code discovery, and the check of compiled code against RAM. Random instructions

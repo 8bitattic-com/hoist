@@ -108,6 +108,22 @@ fn jsmolka() {
     }
 }
 
+/// Its pictures: a line of text, a row of blues and a row of stripes, as their
+/// source draws them.
+#[test]
+fn jsmolka_pictures() {
+    for (name, want) in [
+        ("hello", 0x62B7_6C0E_0223_A81C),
+        ("shades", 0x19E7_C5AF_1FB0_BF25),
+        ("stripes", 0x2F1E_64B4_8356_B525),
+    ] {
+        let Some(gba) = run(&format!("jsmolka/{name}.gba"), BOOT + 80) else {
+            continue;
+        };
+        assert_eq!(hash(&gba.machine.ppu.frame), want, "{name}");
+    }
+}
+
 const PASSED: u64 = 0xE5AB_36D2_FCA9_6065;
 
 #[test]
