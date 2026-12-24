@@ -15,14 +15,14 @@ may use runtime crates, never the other way round.
 | `crates/common/core` | What modules, runtimes and builds share: `GameCore` and `Runtime` (what every console's runtime implements), code locations, and the misses files |
 | `crates/common/ir` | The shared IR: ops, exits, register descriptions |
 | `crates/common/interp` | Generic IR interpreter: the fallback in every module, and the reference compiled code is tested against |
-| `crates/common/isa/{sm83,6502,65816,r3000,vr4300,rsp}` | CPUs described in IR |
-| `crates/runtime/consoles/{gb,nes,snes,ps1,n64}` | Each console's hardware runtime |
+| `crates/common/isa/{sm83,6502,65816,r3000,vr4300,rsp,z80,68000,arm7tdmi}` | CPUs described in IR |
+| `crates/runtime/consoles/{gb,nes,snes,ps1,n64,sms,genesis,gba}` | Each console's hardware runtime |
 | `crates/runtime/module` | The game module: one game and its runtime behind the `hoist_*` exports. Its `diff` example [compares compiled code with the interpreter](../guides/tests.md#comparing-compiled-code-with-the-interpreter) |
 | `crates/build/discovery` | Generic code discovery, and the RAM code play found |
 | `crates/build/codegen` | Generic code generator: IR to Rust, laid out as region functions |
 | `crates/build/toolchain` | The build pipeline: the `Console` trait each console implements, and build planning |
 | `crates/build/shaders` | Shader translation for runtimes' build scripts: their WGSL, checked, and as GLSL ES 3.00 for WebGL2 |
-| `crates/build/consoles/{gb,nes,snes,ps1,n64}` | Each console's part of the build: discovery, code generation and its `Console` |
+| `crates/build/consoles/{gb,nes,snes,ps1,n64,sms,genesis,gba}` | Each console's part of the build: discovery, code generation and its `Console` |
 | `crates/build/cli` | The `hoist` command: games' libraries and the labels format, compiling modules, and the list of supported consoles |
 | `web/` | Test host page, served by `hoist serve` (development only) |
 | `scripts/` | Test ROM download |

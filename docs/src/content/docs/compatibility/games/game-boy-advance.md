@@ -2,7 +2,7 @@
 title: Game Boy Advance
 description: How playable each Game Boy Advance game tried so far is.
 sidebar:
-  order: 6
+  order: 8
 ---
 
 The Game Boy Advance games tried so far, judged by playing them. The states are

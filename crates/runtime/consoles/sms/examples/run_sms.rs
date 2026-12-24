@@ -1,7 +1,7 @@
 //! Run a game on the interpreter and save pictures of it, for development:
 //!
 //! ```text
-//! cargo run --release -p hoist-sms --example run -- game.sms out 60 300 600
+//! cargo run --release -p hoist-sms --example run_sms -- game.sms out 60 300 600
 //! ```
 //!
 //! saves `out-60.png` and so on, one for each frame number given.

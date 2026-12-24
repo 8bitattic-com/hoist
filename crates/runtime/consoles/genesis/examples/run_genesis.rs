@@ -1,5 +1,5 @@
 //! Run a Mega Drive ROM on the interpreter for some frames and save the last:
-//! `cargo run --release -p hoist-genesis --example run -- game.md [frames] [out.png]`.
+//! `cargo run --release -p hoist-genesis --example run_genesis -- game.md [frames] [out.png]`.
 //!
 //! - `HOIST_DUMP=dir:n` saves every nth frame as `dir/<frame>.png`.
 //! - `HOIST_PRESS=frame:mask[,...]` holds controller 1's buttons (as

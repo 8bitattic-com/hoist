@@ -54,6 +54,8 @@ A new game has no library yet: learn and add make it.
 A PlayStation game is its disc's cue sheet (.cue) and needs the console's
 BIOS (--bios). A game on several discs is an .m3u playlist: a text file
 with the name of each disc's cue sheet, in order, one to a line.
+
+A Game Boy Advance game needs the console's BIOS (--bios) too.
 ";
 
 fn main() -> ExitCode {

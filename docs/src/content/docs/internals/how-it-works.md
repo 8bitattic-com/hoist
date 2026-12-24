@@ -42,7 +42,8 @@ interpreter, and is reported like any other miss.
 
 | Consoles | Pages | Compiled as |
 | --- | --- | --- |
-| Game Boy, NES, Super NES | 256 bytes | Routines, as little of their code is in RAM: a routine copied to high RAM, say |
+| Game Boy, NES, Super NES, Master System, Game Gear, Mega Drive | 256 bytes | Routines, as little of their code is in RAM: a routine copied to high RAM, say |
+| Game Boy Advance | 256 bytes | Blocks of instructions, each entered only at its start |
 | PlayStation, Nintendo 64 | 4 KiB | Whole pages, as nearly all their code is in RAM |
 
 The first module of a PlayStation game also has its boot program, which the

@@ -4,8 +4,8 @@ hoist recompiles console ROMs ahead of time into self-contained WebAssembly
 game modules. The game's own code is translated to WASM and runs directly,
 not inside a CPU emulator. The module carries a runtime for the console's
 hardware, and every module, for every console, exposes the same `hoist_*`
-interface. It runs Game Boy, Game Boy Color, NES, Super NES, PlayStation and
-Nintendo 64 games.
+interface. It runs Game Boy, Game Boy Color, Game Boy Advance, NES, Super NES,
+Nintendo 64, PlayStation, Master System, Game Gear and Mega Drive games.
 
 hoist is at an early version: its files and interface can still change.
 
@@ -63,7 +63,7 @@ scripts/fetch-test-roms.sh      # downloads free test ROMs into test-roms/<conso
 cargo test --release
 ```
 
-Tests that need the test ROMs, or a PlayStation BIOS, are skipped without
+Tests that need the test ROMs, or a PlayStation or Game Boy Advance BIOS, are skipped without
 them.
 
 ## Licence

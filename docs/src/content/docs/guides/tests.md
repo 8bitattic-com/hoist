@@ -14,6 +14,7 @@ Name consoles to fetch only theirs, as in `scripts/fetch-test-roms.sh gb n64`,
 and test one alone with `cargo test --release -p 'hoist-gb*'`. Tests that need
 the test ROMs are skipped when they are missing. The PlayStation's also need a
 BIOS, which can't be fetched: set `HOIST_PS1_BIOS` to a BIOS file to run them.
+Most of the Game Boy Advance's need its own: `HOIST_GBA_BIOS`.
 
 Each [console's page](../compatibility/index.md) lists the suites it runs and
 what passes. A test known to fail is listed with the suite, which fails if
@@ -31,6 +32,8 @@ HOIST_ROM=game.gbc HOIST_GEN=work/hoist-gen \
     cargo run --release -p hoist-module --features gb --example diff -- 5000
 ```
 
-The feature is the console's id: `gb`, `nes`, `snes`, `ps1` or `n64`. The top
+The feature is the console's id: `gb`, `nes`, `snes`, `ps1`,
+`n64`, `sms`, `genesis` or `gba`. A PlayStation or Game Boy Advance game's
+`HOIST_ROM` is `work/hoist-game/rom.bin`, which has the BIOS in it. The top
 of `crates/runtime/module/examples/diff.rs` lists its options, such as buttons
 to press.

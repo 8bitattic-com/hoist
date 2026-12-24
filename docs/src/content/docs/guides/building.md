@@ -50,7 +50,8 @@ Most cartridge games are fast from the first build. A
 it has been round once, as nearly all its code runs from RAM.
 
 A build takes from under half a minute for an NES game to a few minutes for a
-large PlayStation or Nintendo 64 one, and up to 7 GB of memory.
+large PlayStation or Nintendo 64 one, and up to 7 GB of memory. The largest
+[Game Boy Advance](#game-boy-advance) games need more.
 
 ## Options
 
@@ -59,8 +60,8 @@ large PlayStation or Nintendo 64 one, and up to 7 GB of memory.
   finished library. How much it gains depends on the game: Crash Bandicoot
   runs 11% faster, Super Mario 64 5%, Metal Gear Solid 2%, and Super Mario
   Bros. 3 no faster.
-- `--bios <file>` is a PlayStation's BIOS. Every command on a PlayStation game
-  needs it.
+- `--bios <file>` is a PlayStation's or Game Boy Advance's BIOS. Every command
+  on a game for either needs it.
 - `--json` prints the result [for another program](#output-for-programs).
 - `--work <folder>` is for the build's own files, such as the Rust it
   generates, made if need be and kept. Give each game its own: builds in one
@@ -124,6 +125,18 @@ cargo run --release -p hoist-cli -- build game.z64
 A new game's first module runs wholly on the interpreter, several times slower
 than the console, as a game's code can only be found once it is in memory. Play
 it a while, then [learn from the misses](./playing.md#misses) and build again.
+
+## Game Boy Advance
+
+A Game Boy Advance game is built from its ROM with the console's BIOS, which
+the module embeds:
+
+```sh
+cargo run --release -p hoist-cli -- build --bios gba_bios.bin game.gba
+```
+
+Large games take a lot of memory to build: Pokemon Emerald took 4 minutes and
+16 GB.
 
 ## Output for programs
 

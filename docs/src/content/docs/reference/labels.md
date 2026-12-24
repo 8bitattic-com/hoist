@@ -41,7 +41,7 @@ code 1f:44ce from=play
 | Line | |
 | --- | --- |
 | `# hoist-labels 1` | The format, first in the file. Other lines that start with `#` are comments, except the next |
-| `# platform <id>` | The console: `gb`, `nes`, `snes`, `ps1` or `n64` |
+| `# platform <id>` | The console: `gb`, `nes`, `snes`, `ps1`, `n64`, `sms` (the Game Gear too), `genesis` or `gba` |
 | `title <text>` | The game's name: its ROM's, when the library was made |
 | `game sha1=<hex> size=<bytes>` | Which exact ROM |
 | `note <text>` | Something from the ROM's header, for people |
@@ -51,9 +51,11 @@ A location's space and address are in hex:
 
 | Console | Space | Address |
 | --- | --- | --- |
-| Game Boy, NES | ROM bank | CPU address |
+| Game Boy, NES, Master System, Game Gear | ROM bank | CPU address |
 | Super NES | CPU mode the code runs in: bit 0 for an 8-bit accumulator, bit 1 for 8-bit index registers, bit 2 for emulation mode (the same bytes decode differently by mode) | Includes the bank: `03:808000` |
 | PlayStation | `00` for the BIOS | CPU address |
+| Mega Drive | 512 KiB bank of the ROM | CPU address |
+| Game Boy Advance | `00` for the BIOS and the ROM | CPU address, plus 1 for Thumb code, in RAM too |
 | Any | `ffff` for RAM | CPU address: `ffff:8003e018` |
 
 Code in RAM is kept in `game.pages`, not in new labels. PlayStation and

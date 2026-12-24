@@ -51,6 +51,18 @@ from a worker).
 | 3, 4 | | | L3, R3 | |
 | M | | | Analog | |
 
+| Key | Game Boy Advance | Master System / Game Gear | Mega Drive |
+| --- | --- | --- | --- |
+| Arrows | D-pad | D-pad | D-pad |
+| X | A | 2 | A |
+| Z | B | 1 | B |
+| C | | | C |
+| S, A, D | | | X, Y, Z |
+| Q, W | L, R | | |
+| Enter | Start | Pause, or the Game Gear's Start | Start |
+| Backspace, Right Shift | Select | | |
+| N | | | Mode |
+
 | Key | The player |
 | --- | --- |
 | P | Pause |
@@ -71,6 +83,11 @@ browser can.
 On a Nintendo 64, a gamepad's A and B are the bottom and left face
 buttons, the other two are C-down and C-left, the triggers are Z, and the
 right stick is the four C buttons.
+
+On a Mega Drive, a gamepad's left, bottom and right face buttons are A, B and
+C, and the left shoulder, the top button and the right shoulder are X, Y and Z.
+Players 3 and 4 of a J-Cart game (Micro Machines 2) have the third and fourth
+gamepads.
 
 Games on a cartridge with a tilt sensor (Kirby Tilt 'n' Tumble) are tilted
 with I, J, K and L (halfway), a gamepad's right stick, or by tilting a

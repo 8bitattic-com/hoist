@@ -2,7 +2,7 @@
 title: Game Boy Advance
 description: Game Boy Advance support, and its gaps.
 sidebar:
-  order: 6
+  order: 8
 ---
 
 Cartridges up to 32 MiB, with every kind of save memory and the real-time clock.
