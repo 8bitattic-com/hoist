@@ -3,8 +3,8 @@
 #   docker build -t hoist .
 #   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/roms" hoist build game.gbc
 #
-# Another image takes /opt/hoist as it is. It needs glibc 2.34 or newer,
-# libgcc and zlib, which AWS Lambda's images have:
+# Another image can take /opt/hoist as it is. It needs glibc 2.34 or newer,
+# libgcc and zlib:
 #
 #   COPY --from=hoist /opt/hoist /opt/hoist
 
