@@ -45,7 +45,8 @@ enum Device {
     None,
     Pad,
     Card,
-    /// A device that answered nothing: the rest of the transfer is ignored.
+    /// No device, or one that has given its last byte: the rest of the
+    /// transfer is ignored.
     Gone,
 }
 
@@ -449,7 +450,7 @@ impl Sio {
             Device::Card => self.cards[port].byte(step, byte),
             _ => (0xFF, false),
         };
-        if step == 1 && !more {
+        if !more {
             self.device = Device::Gone;
         }
         (reply, more)
@@ -654,6 +655,34 @@ mod tests {
         s.pads[0].set_buttons(1 << 16);
         let r = pad(&mut s, false, &[0x01, 0x42, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(r[1], 0x73);
+    }
+
+    #[test]
+    fn a_pad_answers_nothing_past_its_last_byte() {
+        // A game that sends on: a digital pad has five bytes to give.
+        let mut s = Sio::new();
+        let mut poll = vec![0x01, 0x42];
+        poll.resize(300, 0);
+        let r = pad(&mut s, false, &poll);
+        assert_eq!(r[..5], [0xFF, 0x41, 0x5A, 0xFF, 0xFF]);
+        assert_eq!(r[5..], [0xFF; 295]);
+        // Nine in config mode, whatever the command, and in analog mode.
+        for cmd in 0x40..=0x4F {
+            let mut s = Sio::new();
+            pad(&mut s, false, &[0x01, 0x43, 0, 1, 0]);
+            let mut long = vec![0x01, cmd];
+            long.resize(300, 0);
+            let r = pad(&mut s, false, &long);
+            assert_eq!(r[1], 0xF3);
+            assert_eq!(r[9..], [0xFF; 291], "command {cmd:02X}h");
+        }
+        s.pads[0].set_buttons(1 << 16);
+        let r = pad(&mut s, false, &poll);
+        assert_eq!(r[1..9], [0x73, 0x5A, 0xFF, 0xFF, 0x80, 0x80, 0x80, 0x80]);
+        assert_eq!(r[9..], [0xFF; 291]);
+        // The next transfer is answered.
+        let r = pad(&mut s, false, &[0x01, 0x42, 0]);
+        assert_eq!(r[1..], [0x73, 0x5A]);
     }
 
     #[test]
