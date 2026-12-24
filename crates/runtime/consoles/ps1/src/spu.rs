@@ -614,31 +614,46 @@ impl Spu {
             0xC7 => self.key_off((v as u32) << 16),
             0xCE | 0xCF => {}
             0xD1 => self.reverb_addr = (v as u32) * 8,
-            0xD3 => self.transfer_addr = (v as u32) * 8,
+            0xD2 => return self.transfer_irq(),
+            0xD3 => {
+                self.transfer_addr = (v as u32) * 8;
+                return self.transfer_irq();
+            }
             0xD4 => return self.write_ram(v),
             0xD5 => {
                 self.cnt = v;
-                if v & (1 << 6) == 0 {
+                if !self.irq_enabled() {
                     self.stat_irq = false;
                 }
+                return self.transfer_irq();
             }
             _ => {}
         }
         false
     }
 
+    /// Whether the transfer address interrupts. The SPU compares it with the
+    /// interrupt address all the time, not only as data moves.
+    fn transfer_irq(&mut self) -> bool {
+        self.touch(self.transfer_addr, 2)
+    }
+
     /// The data port, and DMA: write a halfword at the transfer address.
+    /// Returns whether that interrupts.
     pub fn write_ram(&mut self, v: u16) -> bool {
         let a = self.transfer_addr as usize & (RAM - 2);
         self.ram[a..a + 2].copy_from_slice(&v.to_le_bytes());
         self.transfer_addr = (self.transfer_addr + 2) & (RAM as u32 - 1);
-        self.touch(a as u32, 2)
+        self.transfer_irq()
     }
 
-    pub fn read_ram(&mut self) -> u16 {
+    /// DMA: read a halfword at the transfer address. Returns it, and whether
+    /// that interrupts.
+    pub fn read_ram(&mut self) -> (u16, bool) {
         let a = self.transfer_addr as usize & (RAM - 2);
         self.transfer_addr = (self.transfer_addr + 2) & (RAM as u32 - 1);
-        u16::from_le_bytes([self.ram[a], self.ram[a + 1]])
+        let v = u16::from_le_bytes([self.ram[a], self.ram[a + 1]]);
+        (v, self.transfer_irq())
     }
 
     pub fn take_samples(&mut self) -> Vec<f32> {

@@ -561,8 +561,10 @@ impl Machine {
                 0 => self.mdec.write(self.clock, w),
                 2 => self.gp0(w),
                 4 => {
-                    self.spu.write_ram(w as u16);
-                    self.spu.write_ram((w >> 16) as u16);
+                    let lo = self.spu.write_ram(w as u16);
+                    if self.spu.write_ram((w >> 16) as u16) | lo {
+                        self.raise(irq::SPU);
+                    }
                 }
                 _ => {}
             }
@@ -571,7 +573,14 @@ impl Machine {
                 1 => self.mdec.read(self.clock),
                 2 => self.gpu.read(),
                 3 => self.cdrom.read_data_word(),
-                4 => self.spu.read_ram() as u32 | (self.spu.read_ram() as u32) << 16,
+                4 => {
+                    let (lo, a) = self.spu.read_ram();
+                    let (hi, b) = self.spu.read_ram();
+                    if a | b {
+                        self.raise(irq::SPU);
+                    }
+                    lo as u32 | (hi as u32) << 16
+                }
                 _ => 0,
             };
             self.dma_ram_write(addr, w);
@@ -752,5 +761,86 @@ impl Bus for Machine {
     }
     fn call(&mut self, func: u16, args: &[u32]) -> u32 {
         self.gte_call(func, args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TSA: u32 = 0x1F80_1DA6;
+    const IRQA: u32 = 0x1F80_1DA4;
+    const ATTR: u32 = 0x1F80_1DAA;
+
+    /// Whether the SPU has interrupted since the last look.
+    fn spu_irq(m: &mut Machine) -> bool {
+        let up = m.i_stat & irq::SPU != 0;
+        m.i_stat &= !irq::SPU;
+        up
+    }
+
+    /// Acknowledge the SPU's interrupt and enable it again.
+    fn enable(m: &mut Machine) {
+        m.write(ATTR, Size::Half, 0x8000);
+        m.write(ATTR, Size::Half, 0x8040);
+    }
+
+    /// DMA four words to (`write`) or from sound RAM.
+    fn dma(m: &mut Machine, write: bool) {
+        m.write(0x1F80_10F0, Size::Word, 8 << 16);
+        m.write(0x1F80_10C0, Size::Word, 0x1_0000);
+        m.write(0x1F80_10C4, Size::Word, 1 << 16 | 4);
+        m.write(0x1F80_10C8, Size::Word, 0x0100_0200 | write as u32);
+    }
+
+    #[test]
+    fn a_dma_over_the_spu_interrupt_address_interrupts() {
+        for write in [true, false] {
+            let mut m = Machine::new(Vec::new(), Discs::new(Vec::new(), &[]), 0);
+            m.write(IRQA, Size::Half, 0x2001);
+            m.write(TSA, Size::Half, 0x2000);
+            enable(&mut m);
+            assert!(!spu_irq(&mut m), "not there yet");
+            dma(&mut m, write);
+            assert!(spu_irq(&mut m), "write: {write}");
+            // Acknowledged, the next one comes too.
+            enable(&mut m);
+            m.write(TSA, Size::Half, 0x2000);
+            assert!(!spu_irq(&mut m));
+            dma(&mut m, write);
+            assert!(spu_irq(&mut m), "write: {write}, again");
+            // One that stays clear of the address doesn't.
+            enable(&mut m);
+            m.write(TSA, Size::Half, 0x2002);
+            dma(&mut m, write);
+            assert!(!spu_irq(&mut m));
+        }
+    }
+
+    #[test]
+    fn the_spu_interrupts_while_its_transfer_address_is_the_interrupt_address() {
+        let mut m = Machine::new(Vec::new(), Discs::new(Vec::new(), &[]), 0);
+        m.write(IRQA, Size::Half, 0x2002);
+        m.write(TSA, Size::Half, 0x2000);
+        enable(&mut m);
+        // Right after the data.
+        dma(&mut m, true);
+        assert!(spu_irq(&mut m));
+        // It comes back until the address changes.
+        enable(&mut m);
+        assert!(spu_irq(&mut m));
+        m.write(TSA, Size::Half, 0x3000);
+        enable(&mut m);
+        assert!(!spu_irq(&mut m));
+        // Either address set to the other.
+        m.write(IRQA, Size::Half, 0x3000);
+        assert!(spu_irq(&mut m));
+        m.write(IRQA, Size::Half, 0x4000);
+        enable(&mut m);
+        m.write(TSA, Size::Half, 0x4000);
+        assert!(spu_irq(&mut m));
+        // Turning the SPU off acknowledges.
+        m.write(ATTR, Size::Half, 0x0040);
+        assert_eq!(m.read(0x1F80_1DAE, Size::Half) & 0x40, 0);
     }
 }

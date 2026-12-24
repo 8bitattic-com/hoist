@@ -132,7 +132,7 @@ Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| The SPU interrupt on key-on at its address, on reverb reads, and on DMA | Not done yet. Games that pace streamed audio by it may glitch |
+| The SPU interrupt on key-on at its address, on reverb reads, and up to 40h bytes ahead of a DMA read | Not done yet. Games that pace streamed audio by it may glitch |
 | Reverb's resampling filter | Not done yet. Its tail sounds slightly different |
 | Key on and off timing; reading back the hardware's state | Key on and off take effect at once, and some registers read back what was written |
 
