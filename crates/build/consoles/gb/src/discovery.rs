@@ -127,7 +127,20 @@ impl<'a> GbPlatform<'a> {
         if addr > 0xFFFF || !mbc::is_rom_bank_register(self.mapper, addr as u16) {
             return None;
         }
-        Some(value.map(|v| mbc::rom_bank_selected(self.mapper, v as u8) % self.banks))
+        Some(value.map(|v| self.selected(v as u8)))
+    }
+
+    /// The bank a write of `v` to the bank register maps.
+    fn selected(&self, v: u8) -> u16 {
+        mbc::rom_bank_selected(self.mapper, v) % self.banks
+    }
+
+    /// The bank a bank setter maps when given `a`: bank 0 may give bank 1.
+    /// Any other bank the register alone can't select (MBC1's higher ones)
+    /// takes a second register too, which isn't tracked, so it can't be told.
+    fn set_by_setter(&self, a: u8) -> Option<u16> {
+        let bank = self.selected(a);
+        (a == 0 || bank == a as u16 % self.banks).then_some(bank)
     }
 
     /// Whether `loc` is a short routine that maps the bank given in A and returns.
@@ -149,7 +162,7 @@ impl<'a> GbPlatform<'a> {
                     if let Some(addr) = s.addr
                         && let Some(bank) = self.bank_write(addr, s.value)
                     {
-                        set = bank == Some(a as u16 % self.banks);
+                        set = bank == Some(self.selected(a as u8));
                     }
                 }
                 match inst.exit {
@@ -265,7 +278,7 @@ impl Platform for GbPlatform<'_> {
             && let Some(c) = callee
             && self.is_bank_setter(c)
         {
-            s.bank = before.consts.regs[A.0 as usize].map(|a| a as u16 % self.banks);
+            s.bank = before.consts.regs[A.0 as usize].and_then(|a| self.set_by_setter(a as u8));
         }
         s
     }
@@ -716,6 +729,52 @@ mod tests {
             addr: 0x4000
         }));
         assert!(map.unresolved.is_empty(), "{:?}", map.unresolved);
+    }
+
+    /// On every mapper, a routine that writes A to the bank register is seen
+    /// to map the bank the cartridge does, or one that can't be told.
+    #[test]
+    fn a_bank_setter_maps_what_the_cartridge_does() {
+        let logo = [
+            0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B, 0x03, 0x73, 0x00, 0x83, 0x00, 0x0C,
+            0x00, 0x0D, 0x00, 0x08, 0x11, 0x1F, 0x88, 0x89, 0x00, 0x0E, 0xDC, 0xCC, 0x6E, 0xE6,
+            0xDD, 0xDD, 0xD9, 0x99, 0xBB, 0xBB, 0x67, 0x63, 0x6E, 0x0E, 0xEC, 0xCC, 0xDD, 0xDC,
+            0x99, 0x9F, 0xBB, 0xB9, 0x33, 0x3E,
+        ];
+        // Cartridge type, ROM size code, whether several games share it, and
+        // how many banks can be told.
+        for (cart, size, multi, told) in [
+            (0x01, 1, false, 4),   // MBC1, 64 KiB
+            (0x01, 4, false, 32),  // MBC1, 512 KiB
+            (0x01, 5, false, 32),  // MBC1, 1 MiB
+            (0x01, 6, false, 32),  // MBC1, 2 MiB
+            (0x01, 5, true, 16),   // MBC1M
+            (0x05, 3, false, 16),  // MBC2
+            (0x11, 6, false, 128), // MBC3
+            (0x19, 6, false, 128), // MBC5
+        ] {
+            let mut rom = vec![0u8; 0x8000 << size];
+            rom[0x147] = cart;
+            rom[0x148] = size;
+            if multi {
+                rom[0x40104..0x40134].copy_from_slice(&logo);
+            }
+            rom[0x200..0x204].copy_from_slice(&[0xEA, 0x00, 0x21, 0xC9]); // ld [$2100],a ; ret
+            let header = Header::parse(&rom).unwrap();
+            let mapper = header.cartridge.mapper;
+            assert_eq!(mapper == Mapper::Mbc1M, multi);
+            let p = GbPlatform::new(&rom, &header);
+            let at = |addr| Loc { space: 0, addr };
+            for a in 0..p.banks.min(256) as u8 {
+                let mut before = p.seed_state(at(0x100));
+                before.consts.regs[A.0 as usize] = Some(a as u64);
+                let bank = p.after_call(at(0x100), Some(at(0x200)), &before).bank;
+                let mut c = mbc::Cartridge::new(&rom, &header);
+                c.write_control(0x2100, a);
+                let real = ((a as u16) < told).then(|| c.high_bank());
+                assert_eq!(bank, real, "{mapper}, {} banks, A = {a}", p.banks);
+            }
+        }
     }
 
     /// A 64 KiB ROM that maps bank 3 and jumps to `code`, which ends bank 0;
