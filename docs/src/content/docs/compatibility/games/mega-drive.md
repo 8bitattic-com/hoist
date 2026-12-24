@@ -2,7 +2,7 @@
 title: Mega Drive / Genesis
 description: How playable each Mega Drive / Genesis game tried so far is.
 sidebar:
-  order: 6
+  order: 7
 ---
 
 The Mega Drive and Genesis games tried so far, judged by playing them. The

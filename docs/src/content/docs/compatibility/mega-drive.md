@@ -2,7 +2,7 @@
 title: Mega Drive / Genesis
 description: Mega Drive / Genesis support, and its gaps.
 sidebar:
-  order: 6
+  order: 7
 ---
 
 Runs Mega Drive and Genesis cartridges, NTSC and PAL. A file without `SEGA`
