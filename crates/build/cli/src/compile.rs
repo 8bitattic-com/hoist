@@ -133,8 +133,16 @@ impl Compiler {
     }
 
     /// Compile the game in `game` ([`write_game`]) into the module `out`.
-    /// The module doesn't depend on where any of the folders are.
-    pub fn compile(&self, console: &dyn Console, game: &Path, out: &Path) -> Result<(), String> {
+    /// The module doesn't depend on where any of the folders are. With
+    /// `optimise`, its code, the runtime's and the standard library's are
+    /// optimised together.
+    pub fn compile(
+        &self,
+        console: &dyn Console,
+        game: &Path,
+        out: &Path,
+        optimise: bool,
+    ) -> Result<(), String> {
         let mut command = Command::new(&self.rustc);
         command
             .args(["--crate-name", "hoist_module", "--edition", "2024"])
@@ -142,6 +150,9 @@ impl Compiler {
             .arg("--cfg")
             .arg(format!("feature={:?}", console.id()))
             .args(FLAGS.iter().flat_map(|f| ["-C", f]));
+        if optimise {
+            command.args(["-C", "lto=fat"]);
+        }
         for name in ["hoist_core", &format!("hoist_{}", console.id())] {
             command
                 .arg("--extern")

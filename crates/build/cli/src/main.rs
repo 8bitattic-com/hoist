@@ -9,6 +9,7 @@ mod serve;
 
 use hoist_discovery::Loc;
 use hoist_toolchain::{Console, SavedPlay};
+use hoist_util::json::Value;
 use rom::Rom;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
@@ -16,12 +17,14 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 usage:
-  hoist build [--bios <file>] [--work <dir>] [-o <out.wasm>] <rom>
+  hoist build [--bios <file>] [--work <dir>] [-o <out.wasm>] [--optimise]
+              [--json] <rom>
       Build a game module from the ROM and its library. The build's own
       files, such as the Rust it generates, go in a temporary folder, or
       in --work, which is made if need be and kept. Builds in one folder
-      take turns.
-  hoist learn [--bios <file>] [--delete] <rom> <misses dir>
+      take turns. --optimise makes a faster module, and takes over twice
+      as long.
+  hoist learn [--bios <file>] [--delete] [--json] <rom> <misses dir>
       Merge the game's misses files, anywhere in a folder, into its
       library. Prints the files it used, one to a line, which are no
       longer needed; --delete deletes them.
@@ -37,6 +40,10 @@ usage:
   hoist bundle <dir>
       Make a folder with hoist (bin/hoist) and all it needs, for computers
       without Rust. Only from hoist's repository.
+  hoist --version
+
+With --json, standard output is one JSON object saying what was done, or
+what went wrong. Everything else goes to standard error.
 
 A game's files are beside its ROM, with its name. For Game (USA).gbc:
   Game (USA).labels  its library: where its code is
@@ -59,6 +66,7 @@ fn main() -> ExitCode {
         Some("info") => info,
         Some("serve") => serve::serve,
         Some("bundle") => compile::bundle,
+        Some("--version") => version,
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(2);
@@ -67,6 +75,9 @@ fn main() -> ExitCode {
     match command(&args[1..]) {
         Ok(code) => code,
         Err(e) => {
+            if args.iter().any(|a| a == "--json") {
+                println!("{}", failure(&e));
+            }
             eprintln!("error: {e}");
             ExitCode::from(2)
         }
@@ -107,6 +118,14 @@ fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, String> 
 /// [`option`], for one that must be given.
 fn needed(args: &mut Vec<String>, name: &str) -> Result<String, String> {
     option(args, name)?.ok_or_else(|| format!("missing {name}"))
+}
+
+/// Take the option `name`, which has no value, out of `args`: whether it
+/// was there.
+fn flag(args: &mut Vec<String>, name: &str) -> bool {
+    let given = args.len();
+    args.retain(|a| a != name);
+    args.len() != given
 }
 
 /// The one argument that is not an option: the ROM's path.
@@ -175,6 +194,33 @@ fn open(rom: &Rom, path: &str) -> Result<(library::Entry, &'static dyn Console),
     Ok((entry, console))
 }
 
+fn version(_: &[String]) -> Result<ExitCode, String> {
+    println!("hoist {}", hoist_core::VERSION);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// What a command did, for `--json`: what every command says, then `more`.
+fn report(entry: &library::Entry, more: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
+    let game = &entry.meta;
+    let every = [
+        ("ok", true.into()),
+        ("hoist", hoist_core::VERSION.into()),
+        ("console", game.console.as_str().into()),
+        ("title", game.title.as_str().into()),
+        ("sha1", game.sha1.as_str().into()),
+    ];
+    Value::object(every.into_iter().chain(more))
+}
+
+/// What went wrong, for `--json`.
+fn failure(error: &str) -> Value {
+    Value::object([
+        ("ok", false.into()),
+        ("hoist", hoist_core::VERSION.into()),
+        ("error", error.into()),
+    ])
+}
+
 /// The folder for a build's own files.
 struct Work {
     dir: PathBuf,
@@ -235,6 +281,8 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
     let work = option(&mut args, "--work")?;
     let out = option(&mut args, "-o")?;
     let bios = option(&mut args, "--bios")?;
+    let optimise = flag(&mut args, "--optimise");
+    let json = flag(&mut args, "--json");
     let rom_path = rom_arg(args)?;
     let rom = read_rom(&rom_path, bios.as_deref())?;
     let (entry, console) = open(&rom, &rom_path)?;
@@ -251,7 +299,7 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
     if gen_dir.exists() {
         std::fs::remove_dir_all(&gen_dir).map_err(|e| format!("{}: {e}", gen_dir.display()))?;
     }
-    generate_program(console, rom.bytes(), &entry, &gen_dir)?;
+    let instructions = generate_program(console, rom.bytes(), &entry, &gen_dir)?;
     hoist_toolchain::write_runtime(console, &gen_dir)?;
     let game_dir = work.dir.join("hoist-game");
     let embedded = console.embedded(rom.bytes());
@@ -264,22 +312,32 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
     // A disc's image is large, and so is what the compiler needs.
     drop((embedded, rom));
     let built = work.dir.join("hoist_module.wasm");
-    compile::Compiler::new(&[console])?.compile(console, &game_dir, &built)?;
+    compile::Compiler::new(&[console])?.compile(console, &game_dir, &built, optimise)?;
     std::fs::copy(&built, &out)
         .map_err(|e| format!("copying {} to {}: {e}", built.display(), out.display()))?;
     let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
     eprintln!("wrote {} ({size} bytes)", out.display());
     eprintln!("note: the module contains the game; do not share or commit it");
+    if json {
+        let done = [
+            ("module", out.display().to_string().into()),
+            ("bytes", size.into()),
+            ("instructions", instructions.into()),
+            ("optimised", optimise.into()),
+        ];
+        println!("{}", report(&entry, done));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
-/// Discover, check and generate the program.
+/// Discover, check and generate the program. Returns how many instructions
+/// it compiles.
 fn generate_program(
     console: &dyn Console,
     bytes: &[u8],
     entry: &library::Entry,
     dir: &Path,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let (symbols, learned) = entry.code()?;
     let pages = entry.pages()?;
     eprintln!(
@@ -323,7 +381,7 @@ fn generate_program(
         g.lines,
         dir.display()
     );
-    Ok(())
+    Ok(g.instructions)
 }
 
 fn add_cmd(args: &[String]) -> Result<ExitCode, String> {
@@ -369,6 +427,17 @@ mod tests {
         assert_eq!(roms(&["a.gb"]).as_deref(), Ok("a.gb"));
         assert!(roms(&[]).is_err());
         assert!(roms(&["a (Disc 1).cue", "a (Disc 2).cue"]).is_err());
+    }
+
+    #[test]
+    fn a_failure_is_one_line_of_json() {
+        let text = failure("a \"b\"\nc").to_string();
+        assert_eq!(text.lines().count(), 1);
+        let back = hoist_util::json::parse(&text).unwrap();
+        assert_eq!(
+            back.get("error").and_then(Value::as_str),
+            Some("a \"b\"\nc")
+        );
     }
 
     #[test]

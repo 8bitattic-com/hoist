@@ -10,6 +10,9 @@ use hoist_util::json::Value;
 /// Version of the `hoist_*` export interface. Bumped on incompatible changes.
 pub const ABI_VERSION: u32 = 2;
 
+/// hoist's version: what built a module, and what its runtime is from.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Debug)]
 pub struct GameInfo {
     pub console: &'static str,
@@ -73,6 +76,7 @@ impl GameInfo {
         let a = &self.audio;
         Value::object([
             ("abi", ABI_VERSION.into()),
+            ("hoist", VERSION.into()),
             ("console", self.console.into()),
             ("model", self.model.into()),
             ("title", (&self.title).into()),

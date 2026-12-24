@@ -69,7 +69,7 @@ macro_rules! from_number {
         }
     )*};
 }
-from_number!(u32, f64);
+from_number!(u32, u64, usize, f64);
 
 impl From<bool> for Value {
     fn from(b: bool) -> Value {

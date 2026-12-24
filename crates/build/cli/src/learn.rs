@@ -6,11 +6,11 @@
 //! code as pages. The file itself is then no longer needed.
 
 use crate::library::Profile;
-use crate::{open, option, read_rom, rom_arg};
+use crate::{flag, open, option, read_rom, report, rom_arg};
 use hoist_core::files::{self, CodePage, MAX_FILE, MISSES_FORMAT};
 use hoist_discovery::{Loc, RAM_SPACE};
 use hoist_toolchain::SavedPlay;
-use hoist_util::json;
+use hoist_util::json::{self, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -18,9 +18,8 @@ use std::process::ExitCode;
 pub fn learn(args: &[String]) -> Result<ExitCode, String> {
     let mut args = args.to_vec();
     let bios = option(&mut args, "--bios")?;
-    let given = args.len();
-    args.retain(|a| a != "--delete");
-    let delete = args.len() != given;
+    let delete = flag(&mut args, "--delete");
+    let json = flag(&mut args, "--json");
     let dir = args
         .pop()
         .ok_or("missing the ROM and the folder of misses")?;
@@ -33,7 +32,10 @@ pub fn learn(args: &[String]) -> Result<ExitCode, String> {
     let mut used = Vec::new();
     let mut ran = Vec::new();
     let mut new_pages = Vec::new();
-    let (mut others, mut refused) = (0, 0);
+    let mut others = 0usize;
+    let mut refused = Vec::new();
+    let mut added = files::Merged::default();
+    let mut labels = 0;
     for path in found {
         match read(&path, &entry.meta, &*runs_at) {
             Ok(Some((locations, pages))) => {
@@ -43,8 +45,11 @@ pub fn learn(args: &[String]) -> Result<ExitCode, String> {
             }
             Ok(None) => others += 1,
             Err(e) => {
-                refused += 1;
                 eprintln!("refused: {}: {e}", path.display());
+                refused.push(Value::object([
+                    ("file", Value::from(path.display().to_string())),
+                    ("error", e.into()),
+                ]));
             }
         }
     }
@@ -71,8 +76,8 @@ pub fn learn(args: &[String]) -> Result<ExitCode, String> {
             pages: &pages,
         };
         let plan = hoist_toolchain::plan(console, rom.bytes(), symbols, learned, &play)?;
-        let added = entry.add_pages(new_pages)?;
-        let labels = entry.add_code(&plan.learned, true)?;
+        added = entry.add_pages(new_pages)?;
+        labels = entry.add_code(&plan.learned, true)?;
         eprintln!(
             "library: {labels} new code labels, {} new pages of RAM code, {} new instructions in RAM",
             added.pages, added.instructions
@@ -85,17 +90,40 @@ pub fn learn(args: &[String]) -> Result<ExitCode, String> {
         }
     }
     eprintln!(
-        "misses: {} files used, {refused} refused, {others} not this game's",
-        used.len()
+        "misses: {} files used, {} refused, {others} not this game's",
+        used.len(),
+        refused.len()
     );
     // Only now that the library has what they say.
     for path in &used {
         if delete {
             std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
         }
-        println!("{}", path.display());
+        if !json {
+            println!("{}", path.display());
+        }
     }
-    Ok(ExitCode::from((refused > 0) as u8))
+    let code = ExitCode::from(!refused.is_empty() as u8);
+    if json {
+        let used: Vec<String> = used.iter().map(|p| p.display().to_string()).collect();
+        let done = [
+            // Whether a build would now make another module.
+            (
+                "changed",
+                (labels + added.pages + added.instructions > 0).into(),
+            ),
+            ("new_labels", labels.into()),
+            ("new_pages", added.pages.into()),
+            ("new_instructions", added.instructions.into()),
+            ("pages_left_out", added.left_out.into()),
+            ("used", used.into()),
+            ("deleted", delete.into()),
+            ("refused", Value::Array(refused)),
+            ("others", others.into()),
+        ];
+        println!("{}", report(&entry, done));
+    }
+    Ok(code)
 }
 
 /// The instructions run from `pages`.

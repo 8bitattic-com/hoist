@@ -39,7 +39,7 @@ host changes discs with `hoist_media_insert`.
 | Export | Meaning |
 | --- | --- |
 | `hoist_abi_version() -> u32` | Interface version (2) |
-| `hoist_info() -> ptr`, `hoist_info_len()` | JSON: console and model, title, the ROM's SHA-1 (`sha1`), video size and fps, audio rate and channels, controller ports and buttons, save slots, and `media`: the sector size and, in `discs`, each disc's `files` (names and sizes, end to end), or null. `media.files` repeats the first disc's |
+| `hoist_info() -> ptr`, `hoist_info_len()` | JSON: hoist's version (`hoist`), console and model, title, the ROM's SHA-1 (`sha1`), video size and fps, audio rate and channels, controller ports and buttons, save slots, and `media`: the sector size and, in `discs`, each disc's `files` (names and sizes, end to end), or null. `media.files` repeats the first disc's |
 | `hoist_set_threads(n) -> u32` | Run work the console can split on up to `n` threads, the calling one included; returns how many there are. Call before `hoist_init`. What the game does doesn't change with it, only how fast |
 | `hoist_init() -> i32` | Start; 0 on success. Fill save slots first |
 | `hoist_reset()` | Power-cycle, keeping saves |

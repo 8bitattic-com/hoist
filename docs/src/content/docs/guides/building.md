@@ -30,7 +30,9 @@ goes with one exact ROM, and with another's it is an error. Rename the files
 together: a ROM without its library builds as a new game. Colour games run as
 on a Game Boy Color, the rest as on a Game Boy.
 
-Two options change where a build writes:
+`--optimise` makes a faster module (Crash Bandicoot by 11%, Super Mario 64 by
+5%) and takes over twice as long to compile: for a finished library. Two
+options change where a build writes:
 
 - `-o` is the module's own path.
 - `--work` is a folder for the build's own files, such as the Rust it
@@ -42,11 +44,39 @@ Two options change where a build writes:
 converted disassembly) into the game's library, and `hoist info` identifies a
 ROM; `hoist` with no arguments lists the commands.
 
+## From another program
+
+With `--json`, `build` and `learn` print one JSON object on standard output,
+and everything else on standard error:
+
+```json
+{"ok":true,"hoist":"0.1.0","console":"gb","title":"Tetris (World)","sha1":"74591c…","module":"Tetris (World).wasm","bytes":956229,"instructions":6693,"optimised":false}
+```
+
+| From | Field | |
+| --- | --- | --- |
+| Both | `ok` | Whether the command did its work. If not, `error` says why, and only `hoist` is there besides |
+| Both | `hoist` | The version of hoist. Modules give it too, in `hoist_info` |
+| Both | `console`, `title`, `sha1` | The game |
+| `build` | `module`, `bytes` | The module's path and size |
+| `build` | `instructions` | How many of the game's instructions are compiled: 0 for one that runs wholly on the interpreter |
+| `build` | `optimised` | Whether it was built with `--optimise` |
+| `learn` | `changed` | Whether the library has anything new, so that a build would make another module |
+| `learn` | `new_labels`, `new_pages`, `new_instructions` | How much is new; the instructions are ones in RAM |
+| `learn` | `pages_left_out` | Pages of RAM code the library had no room for |
+| `learn` | `used`, `deleted` | The misses files now in the library, and whether they were deleted |
+| `learn` | `refused` | The files that were damaged or not possible for the game, each with its `file` and `error` |
+| `learn` | `others` | How many files were another game's or no misses file |
+
+The exit code is 0, 1 when `learn` refused a file (the others are still
+learned from), or 2 when `ok` is false. A command that is stopped, as for want
+of memory, prints no JSON.
+
 ## Without Rust
 
 `hoist bundle <dir>` makes a folder with `bin/hoist` and all it needs to build
-games: the consoles' runtimes, compiled, and the Rust toolchain. It runs on Linux on the same kind of processor, from any path,
-and needs no network.
+games: the consoles' runtimes, compiled, and the Rust toolchain. It runs on
+Linux on the same kind of processor, from any path, and needs no network.
 
 The repository's `Dockerfile` makes an image with one, for x86-64 or ARM64:
 
