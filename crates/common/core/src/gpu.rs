@@ -32,7 +32,8 @@ pub const DRAW: u32 = 1;
 pub const COMPUTE: u32 = 2;
 /// Added to the level offered: hand over each picture's pixels too
 /// (`hoist_video`), even when the GPU draws it, to check the two against
-/// each other. Without it, a module drawing on the GPU may leave them out.
+/// each other. Without it, a module drawing on the GPU may leave them out,
+/// and then gives its picture's size as 0 by 0.
 pub const PIXELS_TOO: u32 = 1 << 8;
 
 /// Header words.

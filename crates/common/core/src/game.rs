@@ -194,7 +194,8 @@ pub trait GameCore {
     /// Change discs: put disc `disc` in, opening the lid first if it is
     /// closed, or open the lid and leave it open (`None`).
     fn media_insert(&mut self, _disc: Option<u32>) {}
-    /// RGBA8888 pixels of the last frame, with its width and height.
+    /// RGBA8888 pixels of the last frame, with its width and height: as many
+    /// pixels as those say, so 0 by 0 when only the GPU draws the picture.
     fn video(&self) -> (&[u8], u32, u32);
     /// Interleaved samples produced by the last frame.
     fn audio(&self) -> &[f32];

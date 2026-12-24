@@ -102,8 +102,7 @@ impl GameCore for N64Core {
     }
 
     fn video(&self) -> (&[u8], u32, u32) {
-        let vi = &self.n64.machine.vi;
-        (&vi.pixels, vi.width, vi.height)
+        self.n64.machine.vi.video()
     }
 
     fn audio(&self) -> &[f32] {

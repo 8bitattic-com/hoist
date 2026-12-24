@@ -81,7 +81,7 @@ takes the highest it can use, up to that:
 | 2 | WebGPU | May use compute shaders as well (no module does yet) |
 
 A module without `hoist_gpu` is at level 0. Above it, `hoist_video` may not
-hold the picture, so don't read it; offered with 256 added to the level, a
+hold the picture, and then the width and height are 0; offered with 256 added to the level, a
 module keeps handing over each picture as it makes it itself too, to check the
 GPU's against.
 

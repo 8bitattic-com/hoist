@@ -57,7 +57,8 @@ pub struct Vi {
     field_start: u64,
     /// The field: odd fields of an interlaced picture start half a line later.
     field: u32,
-    /// The picture, RGBA8888, and its size.
+    /// The picture, RGBA8888, and its size. No pixels while only the host's
+    /// GPU draws it: read them through [`Vi::video`].
     pub pixels: Vec<u8>,
     pub width: u32,
     pub height: u32,
@@ -228,26 +229,37 @@ impl Vi {
     pub fn show(&mut self, rdram: &[u8]) {
         if self.gpu.as_ref().is_none_or(|g| g.pixels_too) {
             self.render(rdram);
+        } else {
+            self.pixels = Vec::new();
         }
         self.draw(rdram);
+    }
+
+    /// The picture's pixels, with its width and height: none, 0 by 0, while
+    /// only the host's GPU draws it.
+    pub fn video(&self) -> (&[u8], u32, u32) {
+        match self.pixels.is_empty() {
+            true => (&[], 0, 0),
+            false => (&self.pixels, self.width, self.height),
+        }
     }
 
     /// Draw the picture from `rdram`: as many of the framebuffer's pixels
     /// and lines as the video ranges cover at the scale registers' scale.
     pub fn render(&mut self, rdram: &[u8]) {
-        let Some(p) = self.picture() else {
+        let picture = self.picture();
+        if let Some(p) = &picture {
+            (self.width, self.height) = (p.width, p.height);
+        }
+        let (w, h) = (self.width, self.height);
+        self.pixels.resize((w * h * 4) as usize, 0);
+        let Some(p) = picture else {
             // Blank: keep the size, show black.
             for px in self.pixels.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&[0, 0, 0, 0xFF]);
             }
             return;
         };
-        let (w, h) = (p.width, p.height);
-        if (w, h) != (self.width, self.height) {
-            self.width = w;
-            self.height = h;
-            self.pixels = vec![0; (w * h * 4) as usize];
-        }
         for y in 0..h as usize {
             for x in 0..w as usize {
                 let a = p.at(x, y);
@@ -375,6 +387,37 @@ mod tests {
             }
         }
         (out, w, h)
+    }
+
+    /// Whatever draws the picture, and when that changes, a host never reads
+    /// past the pixels.
+    #[test]
+    fn the_size_is_that_of_the_pixels() {
+        let rdram = vec![0x55u8; 8 << 20];
+        let mut vi = Vi::new(Region::Ntsc);
+        let mut show = |gpu: Option<Gpu>, depth: u32, (w, h): (u32, u32)| {
+            vi.gpu = gpu;
+            vi.regs[CONTROL] = depth;
+            vi.regs[WIDTH] = w;
+            vi.regs[H_VIDEO] = 100 << 16 | (100 + w);
+            vi.regs[V_VIDEO] = 30 << 16 | (30 + h);
+            vi.regs[X_SCALE] = 1024;
+            vi.regs[Y_SCALE] = 2048;
+            vi.show(&rdram);
+            let (pixels, w, h) = vi.video();
+            assert_eq!(pixels.len(), (w * h * 4) as usize);
+            (w, h)
+        };
+        let only = || Some(Gpu::new(false));
+        let both = || Some(Gpu::new(true));
+        assert_eq!(show(None, 2, (320, 240)), (320, 240));
+        assert_eq!(show(only(), 2, (640, 480)), (0, 0));
+        assert_eq!(show(only(), 0, (640, 480)), (0, 0));
+        // Blank: black, at the last picture's size.
+        assert_eq!(show(both(), 0, (320, 240)), (640, 480));
+        assert_eq!(show(both(), 3, (320, 240)), (320, 240));
+        assert_eq!(show(only(), 3, (640, 480)), (0, 0));
+        assert_eq!(show(None, 3, (640, 480)), (640, 480));
     }
 
     #[test]
