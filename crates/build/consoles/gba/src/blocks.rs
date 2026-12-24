@@ -289,7 +289,15 @@ impl Block {
                 (Op::Const { dst: old, .. }, Op::Const { dst, value }) if single(*old) => {
                     self.is_constant(*dst, *value);
                 }
-                (Op::Bin { dst: old, .. }, Op::Bin { dst, op, a, b }) if single(*old) => {
+                (
+                    Op::Bin {
+                        dst: old,
+                        a: x,
+                        b: y,
+                        ..
+                    },
+                    Op::Bin { dst, op, a, b },
+                ) if [old, x, y].iter().all(|t| single(**t)) => {
                     match self.simpler(*op, *a, *b) {
                         Some(Simpler::Is(t)) => {
                             names[old.0 as usize] = t;

@@ -128,6 +128,7 @@ Never compiled:
 - Code that rewrites itself: a module keeps at most 16 copies of a page, and
   where more than 8 versions of a routine were at one place, the rest run on the
   interpreter.
+- Code in RAM run at one of the addresses where the RAM repeats.
 - Code in video memory, save memory, or past the cartridge's end.
 
 A large role-playing game has some 800,000 instructions, and its build takes

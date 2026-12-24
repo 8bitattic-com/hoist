@@ -36,17 +36,17 @@ pub struct Variant {
     pub starts: &'static [u8],
 }
 
-/// The BIOS and the cartridge are compiled in blocks of 1 << `BLOCK` bytes.
-pub const BLOCK: u32 = 10;
-/// Words of bits with one per halfword of a block.
-pub const KNOWN_WORDS: usize = 1 << (BLOCK - 1) >> 6;
-/// Which instructions of a block are compiled: its key and bits ([`known_at`]).
+/// The BIOS and the cartridge are compiled in segments of 1 << `SEGMENT` bytes.
+pub const SEGMENT: u32 = 10;
+/// Words of bits with one per halfword of a segment.
+pub const KNOWN_WORDS: usize = 1 << (SEGMENT - 1) >> 6;
+/// Which instructions of a segment are compiled: its key and bits ([`known_at`]).
 pub type Known = (u32, [u64; KNOWN_WORDS]);
 
 /// The key of the [`Known`] for the instruction at `pc`, and its bit.
 pub fn known_at(pc: u32) -> (u32, usize) {
-    let bit = (pc & ((1 << BLOCK) - 1)) >> 1;
-    (pc >> BLOCK << 1 | pc & isa::THUMB, bit as usize)
+    let bit = (pc & ((1 << SEGMENT) - 1)) >> 1;
+    (pc >> SEGMENT << 1 | pc & isa::THUMB, bit as usize)
 }
 
 /// A compiled program: its entry, its instructions outside RAM, by key, and
@@ -69,6 +69,8 @@ pub struct CodeWatch {
     bits: Box<[u64; PAGES * PAGE as usize / 128]>,
     generation: Box<[u32; PAGES]>,
     variants: &'static [Variant],
+    /// The pages that have any.
+    compiled: Box<[bool; PAGES]>,
     /// The count of its page each variant was last found good at (0: never).
     checked: Vec<u32>,
 }
@@ -79,6 +81,7 @@ impl Default for CodeWatch {
             bits: Box::new([0; PAGES * PAGE as usize / 128]),
             generation: Box::new([1; PAGES]),
             variants: &[],
+            compiled: Box::new([false; PAGES]),
             checked: Vec::new(),
         }
     }
@@ -99,6 +102,7 @@ impl CodeWatch {
         self.variants = variants;
         self.checked = vec![0; variants.len()];
         for v in variants {
+            self.compiled[offset(v.page) >> PAGE_BITS] = true;
             for &(i, _) in v.halves {
                 self.watch(v.page + i as u32 * 2);
             }
@@ -359,19 +363,37 @@ impl Compiled {
             .is_ok_and(|i| known[i].1[bit / 64] >> (bit % 64) & 1 != 0)
     }
 
+    /// Whether the instruction at `pc` may be compiled: in RAM, only what it
+    /// holds can tell.
+    fn may_be_compiled(&self, m: &Machine, pc: u32) -> bool {
+        if cpu::is_ram(pc) {
+            m.code.compiled[offset(pc) >> PAGE_BITS]
+        } else {
+            self.known(pc)
+        }
+    }
+
     /// Run the instruction at `pc`, where no block starts, through the
-    /// interpreter. `inside` is whether a block has it all the same: then it
-    /// is only missed if something jumped there, for the next build to start
-    /// a block at. (In RAM a build can't tell those from the ones that just ran.)
-    fn interpret_one(&mut self, gba: &mut Gba, inside: bool) {
-        let expected = inside
-            && (cpu::is_ram(self.pc)
-                || self.pc == self.expected
-                || self.interrupted.contains(&self.pc));
-        self.expected = self.pc + width(self.pc);
+    /// interpreter, and those after it until one may be compiled. `inside` is
+    /// whether a block has the first all the same: then it is only missed if
+    /// something jumped there, for the next build to start a block at. (In RAM
+    /// a build can't tell those from the ones that just ran.)
+    fn interpret(&mut self, gba: &mut Gba, inside: bool) {
+        let mut missed = !inside
+            || !cpu::is_ram(self.pc)
+                && self.pc != self.expected
+                && !self.interrupted.contains(&self.pc);
         self.to_interpreter(gba);
         gba.pc = self.pc;
-        gba.step(!expected);
+        loop {
+            self.expected = gba.pc + width(gba.pc);
+            gba.step(missed);
+            let m = &gba.machine;
+            if m.clock >= m.budget || self.may_be_compiled(m, gba.pc) {
+                break;
+            }
+            missed = true;
+        }
         self.regs[..isa::COUNT].copy_from_slice(gba.regs.values());
         self.pc = gba.pc;
     }
@@ -419,7 +441,7 @@ impl Compiled {
                 self.replay(gba, n);
             } else if self.pc == entry && m.clock == before {
                 let inside = m.inside || self.known(entry);
-                self.interpret_one(gba, inside);
+                self.interpret(gba, inside);
             }
             if gba.machine.clock >= gba.machine.budget {
                 // It stopped here, which may be anywhere in a block.
