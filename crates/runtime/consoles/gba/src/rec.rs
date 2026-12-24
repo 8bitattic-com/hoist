@@ -428,3 +428,70 @@ impl Compiled {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cart::Cartridge;
+    use crate::machine::BIOS_SIZE;
+
+    /// Two versions of a page: `movs r0, #1; bx lr` and `movs r0, #2; bx lr`,
+    /// and one whose last instruction ends on the next page.
+    static VARIANTS: [Variant; 3] = [
+        Variant {
+            page: 0x0300_0100,
+            halves: &[(0, 0x2001), (1, 0x4770)],
+            next: None,
+            starts: &[1, 3],
+        },
+        Variant {
+            page: 0x0300_0100,
+            halves: &[(0, 0x2002), (1, 0x4770)],
+            next: None,
+            starts: &[1, 3],
+        },
+        Variant {
+            page: 0x0300_0200,
+            halves: &[(127, 0xF000)],
+            next: Some(0xF800),
+            starts: &[255],
+        },
+    ];
+
+    #[test]
+    fn ram_code_runs_only_as_it_was_compiled() {
+        let bios = vec![0; BIOS_SIZE];
+        let mut m = Machine::new(&bios, Cartridge::new(&[0; 0x200]));
+        m.code.set_variants(&VARIANTS);
+        let write = |m: &mut Machine, addr, v| m.store(addr, Size::Half, v, false);
+        let find = |m: &mut Machine| m.cx_variant(0x0300_0101, &[0, 1]);
+
+        assert_eq!(find(&mut m), None);
+        write(&mut m, 0x0300_0100, 0x2002);
+        write(&mut m, 0x0300_0102, 0x4770);
+        assert_eq!(find(&mut m), Some(1));
+        // Beside the code, a write changes nothing. Over it, the budget ends.
+        m.budget = u64::MAX;
+        write(&mut m, 0x0300_0104, 0x1234);
+        assert_eq!((find(&mut m), m.budget), (Some(1), u64::MAX));
+        // The smaller RAM repeats.
+        write(&mut m, 0x03FF_8100, 0x2001);
+        assert!(m.budget <= m.clock);
+        assert_eq!(find(&mut m), Some(0));
+        // Only where an instruction starts.
+        assert_eq!(m.cx_variant(0x0300_0105, &[0, 1]), None);
+
+        write(&mut m, 0x0300_02FE, 0xF000);
+        write(&mut m, 0x0300_0300, 0xF800);
+        assert_eq!(m.cx_variant(0x0300_02FF, &[2]), Some(2));
+        write(&mut m, 0x0300_0300, 0xF801);
+        assert_eq!(m.cx_variant(0x0300_02FF, &[2]), None);
+    }
+
+    #[test]
+    fn known_instructions_have_a_bit_each() {
+        assert_eq!(known_at(0x0800_0000), (0x0800_0000 >> 9, 0));
+        assert_eq!(known_at(0x0800_0405), (0x0800_0400 >> 9 | 1, 2));
+        assert!(known_at(0xFFFF_FFFF).1 < KNOWN_WORDS * 64);
+    }
+}

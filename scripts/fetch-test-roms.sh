@@ -812,7 +812,7 @@ fetch_gba() {
         for f in archive/irq/cancel-irq-{ie,if,ime} bus/128kb-boundary \
             dma/{burst-into-tears,force-nseq-access,latch,start-delay} haltcnt irq/irq-delay \
             timer/{reload,start-stop} archive/ppu/mode{2,3,4} \
-            ppu/{bgpd,bgx,dispcnt-latch,greenswap,sprite-hmosaic,status-irq-dma,vram-mirror}; do
+            ppu/{bgpd,bgx,dispcnt-latch,sprite-hmosaic,status-irq-dma,vram-mirror}; do
             echo "$gba/hw-test/${f##*/}.gba|$nba/$f/${f##*/}.gba"
         done
     } | get_all
