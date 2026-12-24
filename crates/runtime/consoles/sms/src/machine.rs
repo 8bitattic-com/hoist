@@ -112,7 +112,7 @@ impl Machine {
         }
     }
 
-    /// The ROM bank mapped at `addr`, or `None` in RAM.
+    /// The ROM bank mapped at `addr`, or `None` in RAM or where nothing is.
     #[inline]
     pub fn code_bank(&self, addr: u16) -> Option<u16> {
         if addr >= 0xC000 {
@@ -295,5 +295,79 @@ impl Console {
 
     pub fn set_buttons(&mut self, port: usize, mask: u8) {
         self.machine.set_buttons(port, mask);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::header::{BANK, Mapper, Standard};
+
+    fn machine(model: Model, region: Region) -> Machine {
+        let header = Header {
+            model,
+            region,
+            standard: Standard::Ntsc,
+            mapper: Mapper::None,
+            sega: None,
+            title: None,
+        };
+        Machine::new(Cartridge::new(&[0x12; 2 * BANK], &header), &header)
+    }
+
+    #[test]
+    fn pause_is_an_nmi_once_a_press() {
+        let mut m = machine(Model::MasterSystem, Region::Export);
+        m.set_buttons(1, START);
+        assert!(!m.nmi);
+        m.set_buttons(0, START);
+        assert!(std::mem::take(&mut m.nmi));
+        m.set_buttons(0, START | 1);
+        assert!(!m.nmi);
+        // The controllers don't have it.
+        assert_eq!(m.port_in(0xDC), 0xFE);
+    }
+
+    #[test]
+    fn start_is_on_a_port_of_the_game_gears() {
+        let mut m = machine(Model::GameGear, Region::Export);
+        assert_eq!(m.port_in(0), 0xC0);
+        m.set_buttons(0, START);
+        assert_eq!((m.port_in(0), m.nmi), (0x40, false));
+        assert_eq!(machine(Model::GameGear, Region::Japan).port_in(0), 0x80);
+    }
+
+    #[test]
+    fn both_controllers() {
+        let mut m = machine(Model::MasterSystem, Region::Export);
+        // Up and button 2, then down, left and button 1.
+        m.set_buttons(0, 0x21);
+        m.set_buttons(1, 0x16);
+        assert_eq!((m.port_in(0xDC), m.port_in(0xDD)), (0x5E, 0xFA));
+        // The ports have mirrors.
+        assert_eq!((m.port_in(0xC0), m.port_in(0xFF)), (0x5E, 0xFA));
+    }
+
+    #[test]
+    fn only_export_consoles_drive_the_controller_pins() {
+        for (region, driven) in [(Region::Export, 0x00), (Region::Japan, 0xC0)] {
+            let mut m = machine(Model::MasterSystem, region);
+            m.port_out(0x3F, 0xF5);
+            assert_eq!(m.port_in(0xDD) & 0xC0, 0xC0);
+            m.port_out(0x3F, 0x55);
+            assert_eq!(m.port_in(0xDD) & 0xC0, driven);
+        }
+    }
+
+    #[test]
+    fn port_3e_switches_memory_off() {
+        let mut m = machine(Model::MasterSystem, Region::Export);
+        assert_eq!((m.peek(0xC000), m.peek(0)), (0xAB, 0x12));
+        m.port_out(0x3E, 0xAB | CARTRIDGE_OFF | RAM_OFF | IO_OFF);
+        m.poke(0xC001, 5);
+        assert_eq!((m.peek(0xC000), m.peek(0)), (0xFF, 0xFF));
+        assert_eq!((m.code_bank(0), m.port_in(0xDC)), (None, 0xFF));
+        m.port_out(0x3E, 0xAB);
+        assert_eq!((m.peek(0xE000), m.peek(0xC001)), (0xAB, 0));
     }
 }

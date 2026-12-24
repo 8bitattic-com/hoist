@@ -866,3 +866,239 @@ fn planes(bits: [u8; 4], i: usize) -> u8 {
     let bit = |p: u8| (p >> (7 - i)) & 1;
     bit(bits[0]) | bit(bits[1]) << 1 | bit(bits[2]) << 2 | bit(bits[3]) << 3
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reg(vdp: &mut Vdp, r: u8, v: u8) {
+        vdp.write_control(v);
+        vdp.write_control(0x80 | r);
+    }
+
+    fn vram(vdp: &mut Vdp, at: u16, bytes: &[u8]) {
+        vdp.write_control(at as u8);
+        vdp.write_control(0x40 | (at >> 8) as u8);
+        bytes.iter().for_each(|&b| vdp.write_data(b));
+    }
+
+    fn cram(vdp: &mut Vdp, at: u8, bytes: &[u8]) {
+        vdp.write_control(at);
+        vdp.write_control(0xC0);
+        bytes.iter().for_each(|&b| vdp.write_data(b));
+    }
+
+    fn frame(vdp: &mut Vdp) {
+        vdp.frame_done = false;
+        while !vdp.frame_done {
+            vdp.step(vdp.next_event());
+        }
+    }
+
+    /// The red, green and blue of a pixel.
+    fn pixel(vdp: &Vdp, x: usize, y: usize) -> [u8; 3] {
+        let (pixels, width, _) = vdp.picture();
+        let at = (y * width + x) * 4;
+        pixels[at..at + 3].try_into().unwrap()
+    }
+
+    const RED: [u8; 3] = [0xFF, 0, 0];
+    const GREEN: [u8; 3] = [0, 0xFF, 0];
+    const BLUE: [u8; 3] = [0, 0, 0xFF];
+    const BLACK: [u8; 3] = [0, 0, 0];
+
+    /// Mode 4 with the screen on. Tile 1 has colour 1 in its first column and
+    /// colour 0 elsewhere, and tile 2 is all colour 1. Colour 1 is red in the
+    /// first palette and green in the second.
+    fn mode4() -> Vdp {
+        let mut vdp = Vdp::new(Model::MasterSystem, Standard::Ntsc);
+        reg(&mut vdp, 0, 0x04);
+        reg(&mut vdp, 1, 0x40);
+        cram(&mut vdp, 1, &[0x03]);
+        cram(&mut vdp, 17, &[0x0C]);
+        vram(&mut vdp, 0x20, &[0x80, 0, 0, 0].repeat(8));
+        vram(&mut vdp, 0x40, &[0xFF, 0, 0, 0].repeat(8));
+        vram(&mut vdp, 0x3F00, &[0xD0]);
+        vdp
+    }
+
+    #[test]
+    fn tiles_flip_and_scroll() {
+        let mut vdp = mode4();
+        // As it is, mirrored, and in the second palette, in row 1.
+        vram(&mut vdp, 0x3840, &[1, 0x00, 1, 0x02, 1, 0x08]);
+        frame(&mut vdp);
+        frame(&mut vdp);
+        let row: Vec<_> = [0, 1, 14, 15, 16].map(|x| pixel(&vdp, x, 8)).into();
+        assert_eq!(row, [RED, BLACK, BLACK, RED, GREEN]);
+        assert_eq!(pixel(&vdp, 0, 7), BLACK);
+        // Right by 19, and up by 3.
+        reg(&mut vdp, 8, 19);
+        reg(&mut vdp, 9, 3);
+        frame(&mut vdp);
+        frame(&mut vdp);
+        assert_eq!(pixel(&vdp, 19, 5), RED);
+        assert_eq!(pixel(&vdp, 19, 4), BLACK);
+        assert_eq!(pixel(&vdp, 19, 13), BLACK);
+        // Scroll locks: the first two rows across, the last eight columns down.
+        reg(&mut vdp, 0, 0xC4);
+        reg(&mut vdp, 9, 0);
+        vram(&mut vdp, 0x3800 + 64 + 48, &[1, 0]);
+        frame(&mut vdp);
+        reg(&mut vdp, 9, 8);
+        frame(&mut vdp);
+        frame(&mut vdp);
+        assert_eq!(pixel(&vdp, 0, 0), RED);
+        assert_eq!(pixel(&vdp, 24 * 8, 0), BLACK);
+        assert_eq!(pixel(&vdp, 24 * 8, 8), RED);
+    }
+
+    #[test]
+    fn sprites_go_over_and_under_tiles() {
+        let mut vdp = mode4();
+        // A tile in front, over colour 0 and over colour 1.
+        vram(&mut vdp, 0x3800, &[1, 0x10]);
+        // Two sprites from line 0, the first at 0 and the second at 4.
+        vram(&mut vdp, 0x3F00, &[0xFF, 0xFF, 0xD0]);
+        vram(&mut vdp, 0x3F80, &[0, 2, 4, 2]);
+        // Tiles 256 on without this.
+        reg(&mut vdp, 6, 0xFB);
+        frame(&mut vdp);
+        frame(&mut vdp);
+        assert_eq!(pixel(&vdp, 0, 0), RED);
+        assert_eq!(pixel(&vdp, 1, 0), GREEN);
+        assert_eq!(pixel(&vdp, 11, 7), GREEN);
+        assert_eq!(pixel(&vdp, 12, 0), BLACK);
+        assert_eq!(pixel(&vdp, 1, 8), BLACK);
+        assert_eq!(vdp.read_status() & 0xE0, STATUS_FRAME | STATUS_COLLISION);
+        // Twice the size.
+        reg(&mut vdp, 1, 0x41);
+        frame(&mut vdp);
+        frame(&mut vdp);
+        assert_eq!(pixel(&vdp, 19, 15), GREEN);
+        assert_eq!(pixel(&vdp, 20, 15), BLACK);
+        assert_eq!(pixel(&vdp, 19, 16), BLACK);
+    }
+
+    #[test]
+    fn colours_change_where_the_beam_is() {
+        let mut vdp = mode4();
+        vram(&mut vdp, 0x3800, &[2, 0].repeat(32 * 24));
+        frame(&mut vdp);
+        // To line 10, 100 pixels in.
+        while vdp.line != 10 {
+            vdp.step(1);
+        }
+        vdp.step((ACTIVE + 200 - vdp.clock).div_ceil(PER_CYCLE));
+        cram(&mut vdp, 1, &[0x30]);
+        frame(&mut vdp);
+        let y = 10;
+        let change = (0..256).find(|&x| pixel(&vdp, x, y) == BLUE).unwrap();
+        assert!((100..103).contains(&change), "at {change}");
+        assert_eq!(pixel(&vdp, change - 1, y), RED);
+        assert_eq!(pixel(&vdp, 255, y), BLUE);
+        assert_eq!(pixel(&vdp, 255, y - 1), RED);
+    }
+
+    #[test]
+    fn a_game_gear_shows_the_middle_in_more_colours() {
+        let mut vdp = Vdp::new(Model::GameGear, Standard::Ntsc);
+        reg(&mut vdp, 0, 0x04);
+        reg(&mut vdp, 1, 0x40);
+        // Colours are two bytes, written together with the second.
+        cram(&mut vdp, 2, &[0x21, 0x03]);
+        vram(&mut vdp, 0x40, &[0xFF, 0, 0, 0].repeat(8));
+        // At 48, 24: the screen's corner.
+        vram(&mut vdp, 0x3800 + 3 * 64 + 6 * 2, &[2, 0]);
+        frame(&mut vdp);
+        frame(&mut vdp);
+        let (_, width, height) = vdp.picture();
+        assert_eq!((width, height), (160, 144));
+        assert_eq!(pixel(&vdp, 0, 0), [0x11, 0x22, 0x33]);
+        assert_eq!(pixel(&vdp, 7, 7), [0x11, 0x22, 0x33]);
+        assert_eq!(pixel(&vdp, 8, 0), BLACK);
+        assert_eq!(pixel(&vdp, 0, 8), BLACK);
+    }
+
+    #[test]
+    fn taller_pictures() {
+        for (mode, height) in [(0x10, 224), (0x08, 240), (0x18, 192)] {
+            let mut vdp = mode4();
+            reg(&mut vdp, 0, 0x06);
+            reg(&mut vdp, 1, 0x40 | mode);
+            frame(&mut vdp);
+            assert_eq!(vdp.picture().2, height);
+        }
+    }
+
+    #[test]
+    fn the_older_chips_tiles_and_sprites() {
+        let mut vdp = Vdp::new(Model::MasterSystem, Standard::Ntsc);
+        for (r, v) in [0x00, 0x40, 0x0E, 0x80, 0x00, 0x76, 0x03, 0x01]
+            .iter()
+            .enumerate()
+        {
+            reg(&mut vdp, r as u8, *v);
+        }
+        // Tile 8's left half in white (15) on see-through.
+        vram(&mut vdp, 8 * 8, &[0xF0; 8]);
+        vram(&mut vdp, 0x2001, &[0xF0]);
+        vram(&mut vdp, 0x3800, &[0; 768]);
+        vram(&mut vdp, 0x3800, &[8]);
+        // Five sprites on line 0, in medium red (8), then a stop.
+        vram(&mut vdp, 0x1800, &[0x80; 8]);
+        let sprites = (0..5).flat_map(|i| [0xFF, 100 + i * 10, 0, 8]);
+        vram(&mut vdp, 0x3B00, &sprites.chain([0xD0]).collect::<Vec<_>>());
+        frame(&mut vdp);
+        frame(&mut vdp);
+        let white = [0xFF; 3];
+        assert_eq!(pixel(&vdp, 3, 0), white);
+        assert_eq!(pixel(&vdp, 4, 0), BLACK);
+        assert_eq!(pixel(&vdp, 3, 8), BLACK);
+        let shown = [100, 110, 120, 130, 140].map(|x| pixel(&vdp, x, 0) != BLACK);
+        assert_eq!(shown, [true, true, true, true, false]);
+        assert_eq!(vdp.read_status() & 0x5F, STATUS_OVERFLOW | 4);
+        // Text: 6 pixels to a letter, from 8.
+        reg(&mut vdp, 1, 0x50);
+        reg(&mut vdp, 7, 0xF1);
+        frame(&mut vdp);
+        frame(&mut vdp);
+        assert_eq!(pixel(&vdp, 8, 0), white);
+        assert_eq!(pixel(&vdp, 11, 0), white);
+        assert_eq!(pixel(&vdp, 12, 0), BLACK);
+    }
+
+    #[test]
+    fn events_are_no_later_than_said() {
+        let mut state = 1u32;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (state >> 16) % below
+        };
+        for standard in [Standard::Ntsc, Standard::Pal] {
+            let mut vdp = Vdp::new(Model::MasterSystem, standard);
+            for _ in 0..3000 {
+                match random(5) {
+                    0 => reg(&mut vdp, 0, [0x04, 0x14, 0x16][random(3) as usize]),
+                    1 => reg(&mut vdp, 1, [0x40, 0x60, 0x70, 0x68][random(4) as usize]),
+                    2 => reg(&mut vdp, 10, random(256) as u8),
+                    3 => {
+                        vdp.read_status();
+                    }
+                    _ => {}
+                }
+                vdp.step(random(700));
+                vdp.frame_done = false;
+                let before = vdp.interrupt();
+                let said = vdp.next_event();
+                assert!(said > 0);
+                for t in 1..said {
+                    vdp.step(1);
+                    let same = vdp.interrupt() == before && !vdp.frame_done;
+                    assert!(same, "something happened after {t} of {said}");
+                }
+                vdp.step(1);
+            }
+        }
+    }
+}
