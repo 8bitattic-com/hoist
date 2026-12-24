@@ -1,3 +1,4 @@
+mod compile;
 mod consoles;
 mod labels;
 mod learn;
@@ -17,8 +18,8 @@ const USAGE: &str = "\
 usage:
   hoist build [--bios <file>] [--work <dir>] [-o <out.wasm>] <rom>
       Build a game module from the ROM and its library. The build's own
-      files go in a temporary folder, or in --work, which is made if need
-      be and kept: the next build there is faster. Builds in one folder
+      files, such as the Rust it generates, go in a temporary folder, or
+      in --work, which is made if need be and kept. Builds in one folder
       take turns.
   hoist learn [--bios <file>] [--delete] <rom> <misses dir>
       Merge the game's misses files, anywhere in a folder, into its
@@ -33,6 +34,9 @@ usage:
       Serve the player in a folder (this repository's web/) at
       http://localhost:8064/, with the headers that let modules run on
       several threads.
+  hoist bundle <dir>
+      Make a folder with hoist (bin/hoist) and all it needs, for computers
+      without Rust. Only from hoist's repository.
 
 A game's files are beside its ROM, with its name. For Game (USA).gbc:
   Game (USA).labels  its library: where its code is
@@ -54,6 +58,7 @@ fn main() -> ExitCode {
         Some("add") => add_cmd,
         Some("info") => info,
         Some("serve") => serve::serve,
+        Some("bundle") => compile::bundle,
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(2);
@@ -66,11 +71,6 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
-}
-
-/// The repository this binary was built from, which has the module crate.
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
 
 /// Read a ROM, or a game a console reads itself (a disc's cue sheet, or a
@@ -247,48 +247,24 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
         Some(dir) => Work::kept(&dir)?,
         None => Work::temporary()?,
     };
-    let cargo_dir = work.dir.join("hoist-build");
     let gen_dir = work.dir.join("hoist-gen");
     if gen_dir.exists() {
         std::fs::remove_dir_all(&gen_dir).map_err(|e| format!("{}: {e}", gen_dir.display()))?;
     }
     generate_program(console, rom.bytes(), &entry, &gen_dir)?;
     hoist_toolchain::write_runtime(console, &gen_dir)?;
-    // What the module embeds: the ROM, or what the console says (a disc's
-    // boot pack, without the sectors the host supplies).
-    let rom_abs = match console.embedded(rom.bytes()) {
-        Some(bytes) => {
-            let path = gen_dir.join("embedded.bin");
-            std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-            std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?
-        }
-        None => std::fs::canonicalize(&rom_path).map_err(|e| format!("{rom_path}: {e}"))?,
+    let game_dir = work.dir.join("hoist-game");
+    let embedded = console.embedded(rom.bytes());
+    let game = compile::Game {
+        title: &entry.meta.title,
+        sha1: rom.sha1(),
+        rom: embedded.as_deref().unwrap_or(rom.bytes()),
     };
-    let status =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-            .current_dir(repo_root())
-            .args([
-                "build",
-                "--release",
-                "--target",
-                "wasm32-wasip1-threads",
-                "-p",
-                "hoist-module",
-                "--features",
-                console.id(),
-                "--target-dir",
-            ])
-            .arg(&cargo_dir)
-            .env("HOIST_ROM", &rom_abs)
-            .env("HOIST_TITLE", &entry.meta.title)
-            .env("HOIST_SHA1", rom.sha1())
-            .env("HOIST_GEN", &gen_dir)
-            .status()
-            .map_err(|e| format!("running cargo: {e}"))?;
-    if !status.success() {
-        return Err("cargo build failed".into());
-    }
-    let built = cargo_dir.join("wasm32-wasip1-threads/release/hoist_module.wasm");
+    compile::write_game(&game_dir, &game, &gen_dir)?;
+    // A disc's image is large, and so is what the compiler needs.
+    drop((embedded, rom));
+    let built = work.dir.join("hoist_module.wasm");
+    compile::Compiler::new(&[console])?.compile(console, &game_dir, &built)?;
     std::fs::copy(&built, &out)
         .map_err(|e| format!("copying {} to {}: {e}", built.display(), out.display()))?;
     let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);

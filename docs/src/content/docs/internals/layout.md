@@ -26,6 +26,7 @@ may use runtime crates, never the other way round.
 | `crates/build/cli` | The `hoist` command, games' libraries and the labels format, and the list of supported consoles |
 | `web/` | Test host page, served by `hoist serve` (development only) |
 | `scripts/` | Test ROM download |
+| `Dockerfile` | An image with `hoist` and all it needs to build games |
 | `docs/` | This documentation site (Astro and Starlight) |
 
 ## Adding a console

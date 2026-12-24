@@ -33,15 +33,40 @@ on a Game Boy Color, the rest as on a Game Boy.
 Two options change where a build writes:
 
 - `-o` is the module's own path.
-- `--work` is a folder for the build's own files, made if need be and kept,
-  which makes the next build there faster. Give each game its own: builds in
-  one folder take turns. Without it they go in a temporary folder, deleted
-  after the build. Builds without it, or in different folders, run at the
-  same time.
+- `--work` is a folder for the build's own files, such as the Rust it
+  generates, made if need be and kept. Give each game its own: builds in one
+  folder take turns. Without it they go in a temporary folder, deleted after
+  the build. Builds without it, or in different folders, run at the same time.
 
 `hoist add --labels <file> <rom>` merges a hoist-labels file (such as a
 converted disassembly) into the game's library, and `hoist info` identifies a
 ROM; `hoist` with no arguments lists the commands.
+
+## Without Rust
+
+`hoist bundle <dir>` makes a folder with `bin/hoist` and all it needs to build
+games: the consoles' runtimes, compiled, and the Rust toolchain. It runs on Linux on the same kind of processor, from any path,
+and needs no network.
+
+The repository's `Dockerfile` makes an image with one, for x86-64 or ARM64:
+
+```sh
+docker build -t hoist .
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/roms" hoist build game.gbc
+```
+
+Another image can take the bundle and run it itself, such as a function on AWS
+Lambda:
+
+```dockerfile
+FROM public.ecr.aws/lambda/nodejs:24
+COPY --from=hoist /opt/hoist /opt/hoist
+```
+
+It needs glibc 2.34 or newer, libgcc and zlib, and writes only beside the ROM
+and in the temporary folder (`TMPDIR`, or `/tmp`). A large PlayStation game
+(Metal Gear Solid) takes three minutes on 6 processors and 7 GB of memory;
+most games need far less.
 
 ## PlayStation
 

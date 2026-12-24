@@ -1,0 +1,6 @@
+# Only what hoist is built from: a folder here may have games in it.
+*
+!.cargo
+!Cargo.toml
+!Cargo.lock
+!crates

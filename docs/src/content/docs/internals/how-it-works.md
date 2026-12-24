@@ -15,10 +15,11 @@ sidebar:
 2. **Code generation** turns each instruction into Rust through a shared IR,
    as region functions, one file per ROM bank. Each CPU is described once in
    that IR, and the interpreter is built from the same description.
-3. **`hoist-module`** compiles the Rust with the console's runtime into one
-   `.wasm`. A small dispatcher calls regions and takes interrupts. The
-   hardware catches up only when code touches I/O or a hardware event is
-   due, so timing matches the interpreter exactly.
+3. **`hoist-module`** is compiled with the Rust and the console's runtime,
+   itself compiled beforehand, into one `.wasm`. A small dispatcher calls
+   regions and takes interrupts. The hardware catches up only when code
+   touches I/O or a hardware event is due, so timing matches the interpreter
+   exactly.
 4. **Fallback**: code the build missed runs through the interpreter the
    module carries, one instruction at a time, until compiled code can take
    over again. The game keeps playing with exact timing, and the module

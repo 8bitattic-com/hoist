@@ -1,4 +1,6 @@
-//! Embeds the game chosen by `hoist build` into the module.
+//! Embeds a game into the module when cargo builds it, as the `diff` example
+//! needs. `hoist build` compiles modules without cargo, and writes these
+//! files itself.
 //!
 //! `HOIST_ROM` is the path of the ROM; `HOIST_TITLE` and `HOIST_SHA1` (the
 //! ROM's, as `hoist info` gives it) are optional. `HOIST_GEN` is the
