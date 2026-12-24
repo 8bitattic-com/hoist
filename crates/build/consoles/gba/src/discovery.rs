@@ -156,7 +156,7 @@ impl Platform for GbaPlatform<'_> {
         let mut missing = false;
         let mut fetch = |a| {
             self.byte(a).unwrap_or_else(|| {
-                missing |= a >= addr & !THUMB;
+                missing |= a.wrapping_sub(addr & !THUMB) < 4;
                 0
             })
         };

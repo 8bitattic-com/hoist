@@ -2,6 +2,7 @@
 //! BIOS's ([`discovery`]), writing it as Rust ([`codegen`]), and tying both
 //! to the shared pipeline ([`toolchain`]). The runtime is `hoist-gba`.
 
+mod blocks;
 mod codegen;
 mod discovery;
 mod toolchain;

@@ -17,6 +17,7 @@
 use crate::cpu::{self, Gba};
 use crate::machine::{EWRAM_SIZE, IWRAM_SIZE, Machine};
 use hoist_core::pages::PAGE;
+use hoist_interp::Bus;
 use hoist_ir::{Reg, Size};
 use hoist_isa_arm7tdmi as isa;
 
@@ -35,10 +36,25 @@ pub struct Variant {
     pub starts: &'static [u8],
 }
 
-/// A compiled program: its entry, and the RAM code it was compiled from.
+/// The BIOS and the cartridge are compiled in blocks of 1 << `BLOCK` bytes.
+pub const BLOCK: u32 = 10;
+/// Words of bits with one per halfword of a block.
+pub const KNOWN_WORDS: usize = 1 << (BLOCK - 1) >> 6;
+/// Which instructions of a block are compiled: its key and bits ([`known_at`]).
+pub type Known = (u32, [u64; KNOWN_WORDS]);
+
+/// The key of the [`Known`] for the instruction at `pc`, and its bit.
+pub fn known_at(pc: u32) -> (u32, usize) {
+    let bit = (pc & ((1 << BLOCK) - 1)) >> 1;
+    (pc >> BLOCK << 1 | pc & isa::THUMB, bit as usize)
+}
+
+/// A compiled program: its entry, its instructions outside RAM, by key, and
+/// the RAM code it was compiled from.
 #[derive(Clone, Copy)]
 pub struct Program {
     pub run: RunFn,
+    pub known: &'static [Known],
     pub variants: &'static [Variant],
 }
 
@@ -154,6 +170,42 @@ impl Machine {
     pub fn cx_fetch(&mut self, pc: u32) {
         self.fetch(pc);
     }
+    /// Fetch `n` instructions, the first at `at`, at the start of a block: all
+    /// but the last only use registers. Returns whether the clock let all of
+    /// them have their turn; if not, the dispatcher runs those that had.
+    #[inline(never)]
+    pub fn cx_run(&mut self, at: u32, n: u32) -> bool {
+        self.fetch(at);
+        for i in 1..n {
+            if self.clock >= self.budget {
+                self.replay = i;
+                return false;
+            }
+            self.fetch(at + i * width(at));
+        }
+        true
+    }
+    #[inline(never)]
+    pub fn cx_run_near(&mut self, at: u32, n: u32) -> bool {
+        self.fetch_near(at);
+        for i in 1..n {
+            if self.clock >= self.budget {
+                self.replay = i;
+                return false;
+            }
+            self.fetch_near(at + i * width(at));
+        }
+        true
+    }
+    /// The same after instructions that may have used up the budget.
+    #[inline(never)]
+    pub fn cx_run_on(&mut self, at: u32, n: u32) -> bool {
+        self.clock < self.budget && self.cx_run(at, n)
+    }
+    #[inline(never)]
+    pub fn cx_run_on_near(&mut self, at: u32, n: u32) -> bool {
+        self.clock < self.budget && self.cx_run_near(at, n)
+    }
     #[inline(never)]
     pub fn cx_idle(&mut self, n: u32) {
         self.idle(n);
@@ -169,6 +221,26 @@ impl Machine {
     #[inline(never)]
     pub fn cx_load32(&mut self, addr: u32) -> u32 {
         self.load(addr, Size::Word, false)
+    }
+    /// All of what `ldrb`, `ldrh` and `ldr` do with the bus: the load, what the
+    /// CPU makes of an address that isn't aligned, and the cycle after.
+    #[inline(never)]
+    pub fn cx_ldrb(&mut self, addr: u32) -> u32 {
+        let v = self.load(addr, Size::Byte, false);
+        self.idle(1);
+        v
+    }
+    #[inline(never)]
+    pub fn cx_ldrh(&mut self, addr: u32) -> u32 {
+        let v = self.load(addr, Size::Half, false);
+        self.idle(1);
+        v.rotate_right((addr & 1) * 8)
+    }
+    #[inline(never)]
+    pub fn cx_ldr(&mut self, addr: u32) -> u32 {
+        let v = self.load(addr, Size::Word, false);
+        self.idle(1);
+        v.rotate_right((addr & 3) * 8)
     }
     #[inline(never)]
     pub fn cx_load_next(&mut self, addr: u32) -> u32 {
@@ -203,6 +275,7 @@ impl Machine {
             .iter()
             .find(|&&id| self.code.checked[id as usize] == generation && has(id))
         {
+            self.inside = true;
             return Some(id);
         }
         let base = pc & !(PAGE - 1);
@@ -214,15 +287,46 @@ impl Machine {
                 && v.next.is_none_or(|h| self.peek16(base + PAGE) == h as u32)
         })?;
         self.code.checked[found as usize] = generation;
+        self.inside = true;
         Some(found)
     }
 }
+
+/// The size of the instruction at `pc`.
+fn width(pc: u32) -> u32 {
+    if pc & isa::THUMB != 0 { 2 } else { 4 }
+}
+
+/// What instructions that only use registers run on: their fetches were made
+/// before.
+struct NoBus;
+
+impl Bus for NoBus {
+    fn read8(&mut self, _addr: u32) -> u8 {
+        unreachable!("they only use registers")
+    }
+    fn write8(&mut self, _addr: u32, _value: u8) {
+        unreachable!("they only use registers")
+    }
+    fn call(&mut self, _func: u16, _args: &[u32]) -> u32 {
+        0
+    }
+}
+
+/// How many of the latest interrupts' return addresses are remembered.
+const INTERRUPTED: usize = 8;
 
 /// CPU state for compiled code, and the dispatcher that drives it.
 pub struct Compiled {
     pub regs: [u32; SLOTS],
     pub pc: u32,
     program: Program,
+    /// Where the latest interrupts came, the last at `interrupts` - 1.
+    interrupted: [u32; INTERRUPTED],
+    interrupts: usize,
+    /// Where the CPU gets without a jump: after the last instruction the
+    /// interpreter ran, or where the budget ran out.
+    expected: u32,
 }
 
 impl Compiled {
@@ -235,6 +339,9 @@ impl Compiled {
             regs,
             pc: gba.pc,
             program,
+            interrupted: [u32::MAX; INTERRUPTED],
+            interrupts: 0,
+            expected: u32::MAX,
         }
     }
 
@@ -243,15 +350,45 @@ impl Compiled {
         Self::new(self.program, gba)
     }
 
-    /// Run the instruction at `pc` through the interpreter.
-    fn interpret_one(&mut self, gba: &mut Gba) {
+    /// Whether the instruction at `pc` is compiled, outside RAM.
+    fn known(&self, pc: u32) -> bool {
+        let (key, bit) = known_at(pc);
+        let known = self.program.known;
+        known
+            .binary_search_by_key(&key, |k| k.0)
+            .is_ok_and(|i| known[i].1[bit / 64] >> (bit % 64) & 1 != 0)
+    }
+
+    /// Run the instruction at `pc`, where no block starts, through the
+    /// interpreter. `inside` is whether a block has it all the same: then it
+    /// is only missed if something jumped there, for the next build to start
+    /// a block at. (In RAM a build can't tell those from the ones that just ran.)
+    fn interpret_one(&mut self, gba: &mut Gba, inside: bool) {
+        let expected = inside
+            && (cpu::is_ram(self.pc)
+                || self.pc == self.expected
+                || self.interrupted.contains(&self.pc));
+        self.expected = self.pc + width(self.pc);
+        self.to_interpreter(gba);
+        gba.pc = self.pc;
+        gba.step(!expected);
+        self.regs[..isa::COUNT].copy_from_slice(gba.regs.values());
+        self.pc = gba.pc;
+    }
+
+    fn to_interpreter(&self, gba: &mut Gba) {
         for (i, &v) in self.regs[..isa::COUNT].iter().enumerate() {
             gba.regs.set(Reg(i as u16), v);
         }
-        gba.pc = self.pc;
-        gba.step();
+    }
+
+    /// Do what `n` instructions from `pc` do, whose fetches a block made.
+    fn replay(&mut self, gba: &mut Gba, n: u32) {
+        self.to_interpreter(gba);
+        for _ in 0..n {
+            self.pc = gba.apply(self.pc, &mut NoBus);
+        }
         self.regs[..isa::COUNT].copy_from_slice(gba.regs.values());
-        self.pc = gba.pc;
     }
 
     /// Run until the picture is done; code that was not compiled runs
@@ -267,17 +404,26 @@ impl Compiled {
                     return;
                 }
                 if let Some(pc) = cpu::interrupt(&mut self.regs, m, self.pc) {
+                    self.interrupted[self.interrupts % INTERRUPTED] = self.pc;
+                    self.interrupts = self.interrupts.wrapping_add(1);
                     self.pc = pc;
                 }
                 m.set_budget();
             }
+            m.inside = false;
             let before = m.clock;
             let entry = self.pc;
-            let out = (self.program.run)(m, &mut self.regs, entry);
-            if out == entry && gba.machine.clock == before {
-                self.interpret_one(gba);
-            } else {
-                self.pc = out;
+            self.pc = (self.program.run)(m, &mut self.regs, entry);
+            let n = std::mem::take(&mut m.replay);
+            if n > 0 {
+                self.replay(gba, n);
+            } else if self.pc == entry && m.clock == before {
+                let inside = m.inside || self.known(entry);
+                self.interpret_one(gba, inside);
+            }
+            if gba.machine.clock >= gba.machine.budget {
+                // It stopped here, which may be anywhere in a block.
+                self.expected = self.pc;
             }
         }
     }

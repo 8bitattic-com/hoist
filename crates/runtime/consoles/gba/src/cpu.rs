@@ -4,7 +4,7 @@
 use crate::machine::{BIOS_SIZE, Machine};
 use hoist_core::pages::PageLog;
 use hoist_core::{Loc, RAM_SPACE};
-use hoist_interp::{Registers, Scratch, execute};
+use hoist_interp::{Bus, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa, Reg};
 use hoist_isa_arm7tdmi::{self as isa, Arm7, THUMB, bank_of, mode, vector};
 use std::collections::{HashMap, HashSet};
@@ -163,11 +163,18 @@ impl Gba {
         inst
     }
 
-    /// Run one instruction.
-    pub fn step(&mut self) {
+    /// Do what the instruction at `pc` does, using `bus`. Returns the address
+    /// of the next.
+    pub fn apply(&mut self, pc: u32, bus: &mut impl Bus) -> u32 {
+        let inst = self.lifted(pc);
+        execute(&inst, &mut self.regs, bus, &mut self.scratch).next_pc
+    }
+
+    /// Run one instruction, and note it when `missed`.
+    pub fn step(&mut self, missed: bool) {
         let pc = self.pc;
         let inst = self.lifted(pc);
-        if is_known(pc, self.machine.cart.rom.len()) {
+        if missed && is_known(pc, self.machine.cart.rom.len()) {
             if let Some(t) = &mut self.trace {
                 t.insert(loc(canonical(pc)));
             }
@@ -203,7 +210,7 @@ impl Gba {
                 }
                 self.machine.set_budget();
             }
-            self.step();
+            self.step(true);
         }
     }
 }

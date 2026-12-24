@@ -15,3 +15,6 @@ hoist-isa-arm7tdmi.workspace = true
 hoist-discovery.workspace = true
 hoist-codegen.workspace = true
 hoist-toolchain.workspace = true
+
+[dev-dependencies]
+hoist-interp.workspace = true

@@ -13,9 +13,10 @@
 //!   had it. Snapshots whose code agrees share a variant.
 //!
 //! The clock counts in the bus functions the IR calls, so instructions add
-//! nothing themselves. One that can let an interrupt in returns to the
-//! dispatcher.
+//! nothing themselves. What is compiled are blocks of them ([`blocks`]). One
+//! that can let an interrupt in returns to the dispatcher.
 
+use crate::blocks;
 use crate::discovery::{self, GbaPlatform, ram_offset};
 use hoist_codegen::regions::{self, Generated, Space};
 use hoist_codegen::{Target, Val};
@@ -23,10 +24,10 @@ use hoist_core::pages::PAGE;
 use hoist_discovery::play::{RamImage, RamRoutine};
 use hoist_discovery::{CodeMap, Loc, Platform};
 use hoist_gba::machine::BIOS_SIZE;
-use hoist_gba::rec::SLOTS;
-use hoist_ir::{Exit, Inst, Op, Reg, RegInfo, Size};
+use hoist_gba::rec::{BLOCK, KNOWN_WORDS, SLOTS, known_at};
+use hoist_ir::{Exit, Inst, RegInfo, Size};
 use hoist_isa_arm7tdmi as isa;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -55,6 +56,10 @@ impl Target for Bus {
     fn call(&self, func: u16, args: &[Val]) -> String {
         match (func, args) {
             (isa::LOAD_NEXT, [addr]) => format!("cx.cx_load_next({addr})"),
+            (blocks::LOAD_BYTE, [addr]) => format!("cx.cx_ldrb({addr})"),
+            (blocks::LOAD_HALF, [addr]) => format!("cx.cx_ldrh({addr})"),
+            (blocks::LOAD_WORD, [addr]) => format!("cx.cx_ldr({addr})"),
+            (blocks::ROTATE, [v, n]) => format!("{v}.rotate_right({n})"),
             _ => unreachable!("no bus function {func} of {} values", args.len()),
         }
     }
@@ -65,18 +70,20 @@ impl Target for Bus {
             (isa::REFILL, [pc]) => format!("cx.refill({pc})"),
             (isa::IDLE, [n]) => format!("cx.cx_idle({n})"),
             (isa::STORE_NEXT, [addr, v]) => format!("cx.cx_store_next({addr}, {v})"),
+            (blocks::RUN | blocks::RUN_ON, [Val::Const(at), Val::Const(n)]) => {
+                let run = match (func, self.near) {
+                    (blocks::RUN, true) => "cx_run_near",
+                    (blocks::RUN, false) => "cx_run",
+                    (_, true) => "cx_run_on_near",
+                    (_, false) => "cx_run_on",
+                };
+                // Fetches are two instructions ahead.
+                let pc = at - if at & isa::THUMB != 0 { 4 } else { 8 };
+                format!("if !cx.{run}({at:#x}, {n}) {{ break 'run {pc:#x}; }}")
+            }
             _ => return None,
         })
     }
-}
-
-/// Whether the ops write `r`.
-fn sets(ops: &[Op], r: Reg) -> bool {
-    ops.iter().any(|op| match op {
-        Op::Set { reg, .. } => *reg == r,
-        Op::If { ops, .. } => sets(ops, r),
-        _ => false,
-    })
 }
 
 struct Code;
@@ -108,11 +115,11 @@ impl Space for Code {
         unreachable!("nothing stops the CPU: {}", inst.asm)
     }
     fn leave(&self, inst: &Inst) -> Option<String> {
-        sets(&inst.ops, isa::I)
+        blocks::sets(&inst.ops, isa::I)
             .then(|| "                cx.budget = 0;\n                break 'run pc;\n".to_string())
     }
     fn may_fall(&self, inst: &Inst) -> bool {
-        !sets(&inst.ops, isa::I)
+        !blocks::sets(&inst.ops, isa::I)
     }
 }
 
@@ -210,9 +217,6 @@ fn variants(bios: &[u8], rom: &[u8], images: &[RamImage], map: &CodeMap) -> Vec<
     out
 }
 
-/// Code in the BIOS and on the cartridge is written in files of this many
-/// bytes of it, 1 << `BLOCK`.
-const BLOCK: u32 = 10;
 /// The spaces [`regions::write_program`] is given: the blocks of the
 /// cartridge's 32 MiB from 0, then the BIOS's, then the variants.
 const BIOS: u16 = 0x8000;
@@ -235,17 +239,49 @@ fn module(space: u16) -> String {
     }
 }
 
-fn root_rs(dir: &Path, blocks: &[u16], variants: &[Variant]) -> String {
+/// Where jumps worked out from the program counter may lead, in RAM: into the
+/// code after them, as when a loop is written out many times and entered in
+/// the middle. (On the cartridge, play finds such places.)
+fn computed(insts: &BTreeMap<u32, Inst>) -> Vec<u32> {
+    let mut out = Vec::new();
+    for (&at, inst) in insts {
+        let jumps = inst.exit != Exit::Next && blocks::target(inst).is_none();
+        if jumps && inst.asm.starts_with("add") {
+            out.extend(insts.range(at + 1..at + 0x400).map(|(&a, _)| a));
+        }
+    }
+    out
+}
+
+/// Every instruction in the BIOS and on the cartridge that is compiled: per
+/// block and state, a bit per halfword.
+type Known = BTreeMap<u32, [u64; KNOWN_WORDS]>;
+
+fn known(spaces: &BTreeMap<u16, Vec<Inst>>) -> Known {
+    let mut out = Known::new();
+    for inst in spaces.range(..VARIANT).flat_map(|(_, insts)| insts) {
+        let (key, bit) = known_at(inst.addr);
+        out.entry(key).or_default()[bit / 64] |= 1 << (bit % 64);
+    }
+    out
+}
+
+fn root_rs(dir: &Path, blocks: &[u16], known: &Known, variants: &[Variant]) -> String {
     let mut s = String::from(
         "// Generated by `hoist build`. Do not edit.\n\
-         use hoist_gba::rec::{Ctx, Program, Variant, SLOTS};\n\n",
+         use hoist_gba::rec::{Ctx, Known, Program, Variant, SLOTS};\n\n",
     );
     let all = (0..variants.len()).map(|i| VARIANT + i as u16);
     for m in blocks.iter().copied().chain(all).map(module) {
         let path = regions::source_path(dir, &format!("{m}.rs"));
         let _ = writeln!(s, "#[path = \"{path}\"]\nmod {m};");
     }
-    s.push_str("\n/// RAM code: each variant's page, and what it was compiled from.\n");
+    s.push_str("\n/// The compiled instructions of the BIOS and the cartridge.\n");
+    let _ = writeln!(s, "pub static KNOWN: [Known; {}] = [", known.len());
+    for (key, bits) in known {
+        let _ = writeln!(s, "    ({key:#x}, {bits:?}),");
+    }
+    s.push_str("];\n\n/// RAM code: each variant's page, and what it was compiled from.\n");
     let _ = writeln!(s, "pub static VARIANTS: [Variant; {}] = [", variants.len());
     for v in variants {
         let halves: Vec<String> = v
@@ -308,7 +344,7 @@ fn root_rs(dir: &Path, blocks: &[u16], variants: &[Variant]) -> String {
         "        _ => pc,\n    }\n}\n\n\
          /// The compiled program.\n\
          #[allow(non_upper_case_globals)]\n\
-         pub const run: Program = Program { run: dispatch, variants: &VARIANTS };\n",
+         pub const run: Program = Program { run: dispatch, known: &KNOWN, variants: &VARIANTS };\n",
     );
     s
 }
@@ -342,6 +378,19 @@ pub fn generate(
     for (i, v) in variants.iter().enumerate() {
         spaces.insert(VARIANT + i as u16, v.insts.values().cloned().collect());
     }
+    let mut entries: BTreeSet<u32> = map
+        .functions
+        .iter()
+        .filter(|l| l.space == 0)
+        .map(|l| l.addr)
+        .collect();
+    entries.extend(spaces.values().flatten().filter_map(blocks::target));
+    entries.extend(variants.iter().flat_map(|v| computed(&v.insts)));
+    let known = known(&spaces);
+    let instructions = spaces.values().map(Vec::len).sum();
+    for insts in spaces.values_mut() {
+        *insts = blocks::merge(insts, &entries);
+    }
     let mut g = Generated::default();
     regions::write_program(
         &dir,
@@ -351,6 +400,8 @@ pub fn generate(
         &mut g,
     )
     .map_err(io)?;
-    std::fs::write(dir.join("root.rs"), root_rs(&dir, &blocks, &variants)).map_err(io)?;
+    g.instructions = instructions;
+    let root = root_rs(&dir, &blocks, &known, &variants);
+    std::fs::write(dir.join("root.rs"), root).map_err(io)?;
     Ok(g)
 }

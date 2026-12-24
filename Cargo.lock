@@ -233,6 +233,7 @@ dependencies = [
  "hoist-core",
  "hoist-discovery",
  "hoist-gba",
+ "hoist-interp",
  "hoist-ir",
  "hoist-isa-arm7tdmi",
  "hoist-toolchain",
