@@ -42,14 +42,14 @@ fn read_m3u(path: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(cues)
 }
 
-/// Sectors in a cue sheet's `mm:ss:ff`.
+/// Sectors in a cue sheet's `mm:ss:ff`, if a disc can be that long.
 fn sectors_of(msf: &str) -> Option<u32> {
     let f: Vec<u32> = msf
         .split(':')
         .map(|x| x.parse().ok())
         .collect::<Option<_>>()?;
     match f[..] {
-        [m, s, fr] => Some((m * 60 + s) * 75 + fr),
+        [m @ 0..=99, s @ 0..=59, fr @ 0..=74] => Some((m * 60 + s) * 75 + fr),
         _ => None,
     }
 }
@@ -59,6 +59,7 @@ pub fn read_cue(path: &Path) -> Result<(DiscInfo, Vec<u8>), String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     let text = std::fs::read_to_string(path).map_err(|e| err(&e))?;
     let dir = path.parent().unwrap_or(Path::new("."));
+    let no_start = |n: u8| format!("track {n} has no INDEX 01");
     let mut files: Vec<MediaFile> = Vec::new();
     let mut tracks: Vec<Track> = Vec::new();
     let mut data: Vec<u8> = Vec::new();
@@ -112,18 +113,23 @@ pub fn read_cue(path: &Path) -> Result<(DiscInfo, Vec<u8>), String> {
                         "track {n} is {kind}: only raw 2352-byte sectors are supported"
                     )));
                 }
+                if let Some((n, _)) = current {
+                    return Err(err(&no_start(n)));
+                }
                 current = Some((n, kind == "AUDIO"));
                 pregap = None;
             }
             "INDEX" => {
                 let mut parts = line.split_whitespace().skip(1);
                 let index: u32 = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-                let msf = parts.next().unwrap_or("");
-                let f: Vec<u32> = msf.split(':').filter_map(|x| x.parse().ok()).collect();
-                if f.len() != 3 {
-                    return Err(err(&format!("bad INDEX line: {line}")));
+                let at = parts
+                    .next()
+                    .and_then(sectors_of)
+                    .ok_or_else(|| err(&format!("bad INDEX line: {line}")))?;
+                let image = file_start + at;
+                if image >= (data.len() / SECTOR) as u32 {
+                    return Err(err(&format!("past the end of its file: {line}")));
                 }
-                let image = file_start + (f[0] * 60 + f[1]) * 75 + f[2];
                 if let Some(len) = pending_postgap.take() {
                     add_gap(&mut gaps, image, len);
                 }
@@ -166,6 +172,9 @@ pub fn read_cue(path: &Path) -> Result<(DiscInfo, Vec<u8>), String> {
             _ => {}
         }
     }
+    if let Some((n, _)) = current {
+        return Err(err(&no_start(n)));
+    }
     if tracks.is_empty() || tracks[0].audio {
         return Err(err(&"no data track"));
     }
@@ -201,12 +210,29 @@ fn licence(data: &[u8]) -> Result<String, String> {
 
 /// The user data of a Mode 2 Form 1 sector.
 fn user(data: &[u8], lba: u32) -> Option<&[u8]> {
-    let at = lba as usize * SECTOR;
-    data.get(at + 24..at + 24 + 2048)
+    let sector = data.as_chunks::<SECTOR>().0.get(lba as usize)?;
+    sector.get(24..24 + 2048)
 }
 
 fn le32(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap_or_default())
+}
+
+/// The user data of the sectors `size` bytes from sector `extent` cover.
+fn extent(data: &[u8], extent: u32, size: u32) -> impl Iterator<Item = Option<&[u8]>> {
+    (0..size.div_ceil(2048)).map(move |s| user(data, extent.checked_add(s)?))
+}
+
+/// The files a directory's sector lists: each one's name, first sector and
+/// size. A damaged record ends the list.
+fn records(sector: &[u8]) -> impl Iterator<Item = (&[u8], u32, u32)> {
+    let mut rest = sector;
+    std::iter::from_fn(move || {
+        let (record, after) = rest.split_at_checked(*rest.first()? as usize)?;
+        rest = after;
+        let name = record.get(33..33 + *record.get(32)? as usize)?;
+        Some((name, le32(record, 2), le32(record, 10)))
+    })
 }
 
 /// A file's bytes, by its path on the disc (`\DIR\NAME.EXT;1`).
@@ -215,48 +241,28 @@ pub fn read_file(data: &[u8], path: &str) -> Option<Vec<u8>> {
     if &pvd[1..6] != b"CD001" {
         return None;
     }
-    let mut extent = le32(pvd, 156 + 2);
-    let mut size = le32(pvd, 156 + 10);
-    let parts: Vec<&str> = path
-        .trim_start_matches('\\')
-        .split('\\')
-        .filter(|p| !p.is_empty())
-        .collect();
-    for (i, part) in parts.iter().enumerate() {
-        let want = part.to_ascii_uppercase();
-        let want = want.split(';').next().unwrap_or("");
-        let mut found = None;
-        'dir: for s in 0..size.div_ceil(2048) {
-            let sec = user(data, extent + s)?;
-            let mut o = 0;
-            while o < 2048 {
-                let len = sec[o] as usize;
-                if len == 0 {
-                    break;
-                }
-                let name_len = sec[o + 32] as usize;
-                let name =
-                    String::from_utf8_lossy(&sec[o + 33..o + 33 + name_len]).to_ascii_uppercase();
-                if name.split(';').next() == Some(want) {
-                    found = Some((le32(sec, o + 2), le32(sec, o + 10)));
-                    break 'dir;
-                }
-                o += len;
-            }
-        }
-        let (e, n) = found?;
-        extent = e;
-        size = n;
-        if i + 1 == parts.len() {
-            let mut out = Vec::with_capacity(size as usize);
-            for s in 0..size.div_ceil(2048) {
-                out.extend_from_slice(user(data, extent + s)?);
-            }
-            out.truncate(size as usize);
-            return Some(out);
-        }
+    let mut at = (le32(pvd, 156 + 2), le32(pvd, 156 + 10));
+    let parts = path.split('\\').filter(|p| !p.is_empty());
+    let plain = |name: &str| name.split(';').next().unwrap_or("").to_ascii_uppercase();
+    let mut found = false;
+    for part in parts {
+        let want = plain(part);
+        at = extent(data, at.0, at.1)
+            .map_while(|sector| sector)
+            .flat_map(records)
+            .find(|(name, ..)| plain(&String::from_utf8_lossy(name)) == want)
+            .map(|(_, first, size)| (first, size))?;
+        found = true;
     }
-    None
+    if !found {
+        return None;
+    }
+    let mut out = Vec::new();
+    for sector in extent(data, at.0, at.1) {
+        out.extend_from_slice(sector?);
+    }
+    out.truncate(at.1 as usize);
+    Some(out)
 }
 
 /// The boot program's path, from `SYSTEM.CNF` (or `PSX.EXE` without one).
@@ -267,10 +273,11 @@ pub fn boot_path(data: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(&cnf);
     let line = text.lines().find(|l| l.trim_start().starts_with("BOOT"))?;
     let value = line.split_once('=')?.1.trim();
-    let path = value
-        .strip_prefix("cdrom:")
-        .unwrap_or(value)
-        .trim_start_matches(['\\', '/']);
+    let path = match value.split_at_checked(6) {
+        Some((device, path)) if device.eq_ignore_ascii_case("cdrom:") => path,
+        _ => value,
+    }
+    .trim_start_matches(['\\', '/']);
     Some(path.split(';').next()?.to_string())
 }
 
@@ -338,5 +345,94 @@ mod tests {
         assert_eq!(info.image_sector(450), Some(300));
         assert_eq!(info.image_sector(549), Some(399));
         assert_eq!(info.image_sector(550), None);
+    }
+
+    /// An image whose file system holds `files` in its root.
+    fn image(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut data = vec![0u8; (20 + files.len()) * SECTOR];
+        let at = |sector: usize| sector * SECTOR + 24;
+        let pvd = at(16);
+        data[pvd + 1..pvd + 6].copy_from_slice(b"CD001");
+        data[pvd + 158..pvd + 162].copy_from_slice(&18u32.to_le_bytes());
+        data[pvd + 166..pvd + 170].copy_from_slice(&2048u32.to_le_bytes());
+        let mut o = at(18);
+        for (i, (name, bytes)) in files.iter().enumerate() {
+            let len = 33 + name.len();
+            data[o] = len as u8;
+            data[o + 2..o + 6].copy_from_slice(&(20 + i as u32).to_le_bytes());
+            data[o + 10..o + 14].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            data[o + 32] = name.len() as u8;
+            data[o + 33..o + len].copy_from_slice(name.as_bytes());
+            o += len;
+            data[at(20 + i)..at(20 + i) + bytes.len()].copy_from_slice(bytes);
+        }
+        data
+    }
+
+    #[test]
+    fn the_boot_program_in_any_case() {
+        for (cnf, path) in [
+            ("BOOT = cdrom:\\SLES_1.23;1\r\n", "SLES_1.23"),
+            ("BOOT=CDROM:\\SLES_1.23;1\r\n", "SLES_1.23"),
+            ("BOOT = cdrom:EXE\\A.EXE;1\r\n", "EXE\\A.EXE"),
+            ("BOOT = A;1", "A"),
+        ] {
+            let data = image(&[("SYSTEM.CNF;1", cnf.as_bytes())]);
+            assert_eq!(boot_path(&data).as_deref(), Some(path), "{cnf}");
+        }
+        assert_eq!(boot_path(&image(&[])).as_deref(), Some("PSX.EXE"));
+    }
+
+    #[test]
+    fn a_damaged_directory_is_no_crash() {
+        let good = image(&[("A;1", b"one"), ("B.TXT;1", b"two")]);
+        assert_eq!(read_file(&good, "\\b.txt;1").as_deref(), Some(&b"two"[..]));
+        assert_eq!(read_file(&good, "C"), None);
+        assert_eq!(read_file(&good, ""), None);
+        // Every byte of the volume's and the directory's sectors, damaged.
+        let volume = 16 * SECTOR + 24;
+        let directory = 18 * SECTOR + 24;
+        for at in (volume..volume + 190).chain(directory..directory + 80) {
+            for v in [0, 1, 40, 0x7F, 0xFF] {
+                let mut bad = good.clone();
+                bad[at] = v;
+                read_file(&bad, "B.TXT");
+            }
+        }
+        // Records filling the sector, the last one cut off by its end.
+        let mut full = good.clone();
+        for r in full[directory..directory + 2048].chunks_mut(36) {
+            r[0] = 36;
+        }
+        assert_eq!(read_file(&full, "B.TXT"), None);
+    }
+
+    #[test]
+    fn a_damaged_cue_sheet_is_refused() {
+        let dir = std::env::temp_dir().join(format!("hoist-bad-cue-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("data.bin"), vec![0u8; 300 * SECTOR]).unwrap();
+        let cue = dir.join("game.cue");
+        let read = |rest: &str| {
+            let text = format!("FILE \"data.bin\" BINARY\n  TRACK 01 MODE2/2352\n{rest}");
+            std::fs::write(&cue, text).unwrap();
+            read_cue(&cue).map(|(info, _)| info.tracks.len())
+        };
+        assert_eq!(read("INDEX 01 00:00:00\n"), Ok(1));
+        for (rest, why) in [
+            ("INDEX 01 99999999:00:00\n", "bad INDEX"),
+            ("INDEX 01 00:00\n", "bad INDEX"),
+            ("INDEX 01 00:04:00\n", "past the end"),
+            ("", "track 1 has no INDEX 01"),
+            (
+                "INDEX 00 00:00:00\nTRACK 02 AUDIO\nINDEX 01 00:01:00\n",
+                "track 1 has no",
+            ),
+            ("INDEX 01 00:00:00\nTRACK 02 AUDIO\n", "track 2 has no"),
+        ] {
+            let e = read(rest).unwrap_err();
+            assert!(e.contains(why), "{rest}: {e}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

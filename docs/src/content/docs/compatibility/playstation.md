@@ -32,8 +32,9 @@ Opening the lid stops the drive with an error, the status shows it open
 until the game asks with it closed, and commands that need a disc fail
 while it is open. The lid can also be left open.
 
-The build refuses a disc whose tracks aren't raw 2352-byte sectors, or whose
-first track isn't data.
+The build refuses a disc whose tracks aren't raw 2352-byte sectors, whose
+first track isn't data, or whose cue sheet gives a track no `INDEX 01` or a
+place past the end of its file.
 
 Not implemented:
 
@@ -125,14 +126,15 @@ Not implemented:
 Implemented: 24 voices with ADPCM, the hardware's 4-point interpolation
 table, loops, ADSR envelopes, volume sweeps (with negative phase), pitch
 modulation, noise and reverb, the CD audio input, capture buffers and the
-SPU interrupt. Envelopes and sweeps step as the hardware's envelope unit
+SPU interrupt: for voices, the reverb, the capture buffers and transfers,
+with DMA reads running 40h bytes ahead of their data. Envelopes and sweeps step as the hardware's envelope unit
 does, as psx-spx documents it. Output is 44.1 kHz.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| The SPU interrupt on key-on at its address, on reverb reads, and up to 40h bytes ahead of a DMA read | Not done yet. Games that pace streamed audio by it may glitch |
+| The SPU interrupt from voices that have gone silent, or again from the block a voice is still in | Not done yet. On a console silent voices go on reading, and a voice in the interrupt address's block interrupts again as soon as it is acknowledged |
 | Reverb's resampling filter | Not done yet. Its tail sounds slightly different |
 | Key on and off timing; reading back the hardware's state | Key on and off take effect at once, and some registers read back what was written |
 
@@ -141,7 +143,8 @@ Not implemented:
 Implemented: most commands, including reading at single and double speed,
 seeking, `GetID`, the table of contents, CD audio playback with its
 reports (absolute and track time in turn, with the peak level), and
-XA-ADPCM audio with its file and channel filter.
+XA-ADPCM audio with its file and channel filter. The disc stops when a read
+or playback runs off its end, and takes a second to spin up again.
 
 Not implemented:
 
@@ -155,7 +158,8 @@ Not implemented:
 
 Implemented: DMA channels 0–4 and 6, in block and linked-list modes. All
 three timers, with every clock source, their targets and interrupts, and
-timers 0 and 1's sync modes with the hblank and vblank. Every interrupt
+timers 0 and 1's sync modes with the hblank and vblank. On the system clock
+a target of T repeats every T + 2 cycles, as on a console. Every interrupt
 source games use is raised.
 
 Not implemented:

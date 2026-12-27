@@ -3,9 +3,14 @@
 //! interrupt is known in advance, so nothing runs between.
 //!
 //! Timers 0 and 1 can synchronise with the hblank and the vblank: pausing
-//! in them, resetting at their start, counting only in them, or waiting for
-//! the first. A timer in a sync mode also looks at each blank's start and
-//! end.
+//! in them, resetting at their end, counting only in them, or waiting for
+//! the end of the first. A timer in a sync mode also looks at each blank's
+//! start and end.
+//!
+//! On the system clock, a counter written to, or reset by its target, holds
+//! its value for a cycle longer than any other, so a target of T repeats
+//! every T + 2 cycles. On the slower clocks that is over before the next
+//! tick, and it repeats every T ticks.
 
 use crate::gpu::video::{self, Timing};
 
@@ -20,6 +25,11 @@ enum Source {
 #[derive(Clone, Default)]
 struct Timer {
     counter: u32,
+    /// Ticks to go before `counter` moves on from its value: 1 after a write
+    /// or a reset by the target, on the system clock.
+    hold: u64,
+    /// Counts the system clock, undivided.
+    system: bool,
     mode: u32,
     target: u32,
     /// The source's tick count up to which `counter` is counted.
@@ -35,35 +45,86 @@ struct Timer {
 }
 
 impl Timer {
-    /// Ticks in a lap from 0: up to the target, or to FFFFh.
-    fn period(&self) -> u64 {
-        if self.mode & (1 << 3) != 0 {
-            self.target as u64 + 1
-        } else {
-            0x1_0000
-        }
+    /// Whether the counter resets at its target, and not at FFFFh. A target
+    /// of 0 is never counted up to.
+    fn resets(&self) -> bool {
+        self.mode & (1 << 3) != 0 && self.target != 0xFFFF && (self.system || self.target > 0)
     }
 
-    /// Ticks until the counter wraps to 0. One already past its target runs
-    /// to FFFFh first.
+    /// Whether the target ends this lap. A counter already past it runs to
+    /// FFFFh first.
+    fn to_target(&self) -> bool {
+        self.resets() && self.counter <= self.target
+    }
+
+    /// Ticks until the counter is next set to 0.
     fn to_wrap(&self) -> u64 {
-        let c = self.counter as u64;
-        let end = if c < self.period() {
-            self.period()
-        } else {
-            0x1_0000
+        let (c, t) = (self.counter as u64, self.target as u64);
+        let left = match self.to_target() {
+            true if self.system => t + 1 - c,
+            // The target itself reads as 0.
+            true => (t - c).max(1),
+            false => 0x1_0000 - c,
         };
-        end - c
+        self.hold + left
     }
 
-    /// Ticks until the counter next holds `v`, if it ever does.
-    fn until(&self, v: u32) -> Option<u64> {
-        let (c, v, wrap) = (self.counter as u64, v as u64, self.to_wrap());
-        if v > c && v < c + wrap {
-            Some(v - c)
+    /// Ticks from one reset by the target to the next.
+    fn lap(&self) -> u64 {
+        self.target as u64 + if self.system { 2 } else { 0 }
+    }
+
+    /// Ticks until the counter next reaches its target.
+    fn until_target(&self) -> u64 {
+        let (c, t) = (self.counter as u64, self.target as u64);
+        if self.to_target() && !self.system {
+            self.to_wrap()
+        } else if c < t || c == t && self.hold > 0 && (t > 0 || self.resets()) {
+            self.hold + t - c
         } else {
-            (v < self.period()).then_some(wrap + v)
+            // The next lap, which holds its 0 after a reset by the target.
+            self.to_wrap() + (self.to_target() as u64) + t
         }
+    }
+
+    /// Ticks until the counter next reaches FFFFh, if it ever does.
+    fn until_overflow(&self) -> Option<u64> {
+        let c = self.counter as u64;
+        if self.to_target() {
+            None
+        } else if c < 0xFFFF || self.hold > 0 {
+            Some(self.hold + 0xFFFF - c)
+        } else {
+            (!self.resets()).then_some(0x1_0000)
+        }
+    }
+
+    /// Count `ticks`.
+    fn count(&mut self, ticks: u64) {
+        let Some(past) = ticks.checked_sub(self.to_wrap()) else {
+            let held = ticks.min(self.hold);
+            self.hold -= held;
+            self.counter += (ticks - held) as u32;
+            return;
+        };
+        if !self.resets() {
+            self.hold = 0;
+            self.counter = (past % 0x1_0000) as u32;
+            return;
+        }
+        let held = self.system as u64;
+        // Only a reset by the target holds the 0.
+        let skipped = if self.to_target() { 0 } else { held };
+        let at = (past + skipped) % self.lap();
+        self.hold = held.saturating_sub(at);
+        self.counter = at.saturating_sub(held) as u32;
+    }
+
+    /// Set the counter, which holds its value.
+    fn set(&mut self, v: u32) {
+        self.counter = v;
+        self.hold = self.system as u64;
+        self.fired = false;
     }
 }
 
@@ -88,6 +149,7 @@ impl Timers {
         };
         for tm in &mut t.t {
             tm.mode = 1 << 10;
+            tm.system = true;
         }
         t
     }
@@ -192,18 +254,16 @@ impl Timers {
         match (t.mode >> 1) & 3 {
             0 => t.paused = starts,
             1 => {
-                if starts {
+                if !starts {
                     t.counter = 0;
                 }
             }
             2 => {
                 t.paused = !starts;
-                if starts {
-                    t.counter = 0;
-                }
+                t.counter = 0;
             }
             _ => {
-                if starts {
+                if !starts {
                     t.paused = false;
                     t.free = true;
                 }
@@ -238,12 +298,9 @@ impl Timers {
             return false;
         }
         let t = &mut self.t[i];
-        let reaches = |v| t.until(v).is_some_and(|n| n <= elapsed);
-        let (target, overflow) = (reaches(t.target), reaches(0xFFFF));
-        t.counter = match elapsed.checked_sub(t.to_wrap()) {
-            None => t.counter + elapsed as u32,
-            Some(past) => (past % t.period()) as u32,
-        };
+        let target = t.until_target() <= elapsed;
+        let overflow = t.until_overflow().is_some_and(|n| n <= elapsed);
+        t.count(elapsed);
         let mut irq = false;
         if target {
             t.mode |= 1 << 11;
@@ -295,9 +352,9 @@ impl Timers {
             if t.fired && t.mode & (1 << 6) == 0 {
                 continue;
             }
-            for (bit, value) in [(4, t.target), (5, 0xFFFF)] {
+            for (bit, ticks) in [(4, Some(t.until_target())), (5, t.until_overflow())] {
                 if t.mode & (1 << bit) != 0
-                    && let Some(n) = t.until(value)
+                    && let Some(n) = ticks
                 {
                     next = next.min(self.clock_of(i, t.ticks + n));
                 }
@@ -334,11 +391,12 @@ impl Timers {
         let irq = self.catch_up(i, clock);
         let t = &mut self.t[i];
         match addr & 0xF {
-            0 => t.counter = v & 0xFFFF,
+            0 => t.set(v & 0xFFFF),
             4 => {
                 t.mode = (v & 0x3FF) | (1 << 10);
-                t.counter = 0;
-                t.fired = false;
+                self.t[i].system = self.source(i) == Source::System;
+                let t = &mut self.t[i];
+                t.set(0);
                 t.free = false;
                 t.paused = false;
                 if self.gated(i) {
@@ -370,11 +428,96 @@ mod tests {
         t.write(0, 0x1F80_1120 + 8, 100);
         // System clock, reset at target, interrupt at target, repeat.
         t.write(0, 0x1F80_1120 + 4, 1 << 3 | 1 << 4 | 1 << 6);
-        assert_eq!(t.read(50, 0x1F80_1120).0, 50);
-        assert_eq!(t.next_event(), 100);
-        assert_eq!(t.run(100), 1 << 6);
-        assert_eq!(t.read(110, 0x1F80_1120).0, 9);
-        assert_eq!(t.next_event(), 201);
+        // The 0 lasts two cycles, after the write and after each reset.
+        assert_eq!(t.read(1, 0x1F80_1120).0, 0);
+        assert_eq!(t.read(50, 0x1F80_1120).0, 49);
+        assert_eq!(t.next_event(), 101);
+        assert_eq!(t.run(101), 1 << 6);
+        assert_eq!(t.read(101, 0x1F80_1120).0, 100);
+        assert_eq!(t.read(103, 0x1F80_1120).0, 0);
+        assert_eq!(t.read(110, 0x1F80_1120).0, 7);
+        assert_eq!(t.next_event(), 101 + 102);
+    }
+
+    #[test]
+    fn a_target_repeats_as_on_a_console() {
+        const COUNT: u32 = 0x1F80_1120;
+        // psx-spx's example: a target of 1 on the system clock.
+        let mut t = Timers::new(video::NTSC);
+        t.write(0, COUNT + 8, 1);
+        t.write(0, COUNT + 4, 1 << 3);
+        let read = |t: &mut Timers, c| t.read(c, COUNT).0;
+        let seen: Vec<u32> = (0..9).map(|c| read(&mut t, c)).collect();
+        assert_eq!(seen, [0, 0, 1, 0, 0, 1, 0, 0, 1]);
+        // Its own 5 ms at an eighth of the clock: 21168 * 8 cycles exactly.
+        let mut t = Timers::new(video::NTSC);
+        t.write(0, COUNT + 8, 21168);
+        t.write(0, COUNT + 4, 1 << 3 | 1 << 4 | 1 << 6 | 1 << 9);
+        for lap in 1..5 {
+            assert_eq!(t.next_event(), lap * 169_344);
+            assert_eq!(t.run(lap * 169_344), 1 << 6);
+        }
+        // Without a target, a lap is 10000h, from the write's second cycle.
+        let mut t = Timers::new(video::NTSC);
+        t.write(0, COUNT + 4, 1 << 5 | 1 << 6);
+        assert_eq!(t.next_event(), 0x1_0000);
+        assert_eq!(t.run(0x1_0000), 1 << 6);
+        assert_eq!(read(&mut t, 0x1_0001), 0);
+        assert_eq!(read(&mut t, 0x1_0002), 1);
+        assert_eq!(t.next_event(), 0x2_0000);
+    }
+
+    #[test]
+    fn counting_in_steps_or_at_once_is_the_same() {
+        const COUNT: u32 = 0x1F80_1120;
+        for (mode, target, from) in [
+            (1 << 3, 5, 0),
+            (1 << 3, 0, 0),
+            (1 << 3, 5, 0xFFF8),
+            (1 << 3, 5, 5),
+            (0, 5, 0xFFF8),
+            (1 << 3 | 1 << 9, 5, 0),
+            (1 << 3 | 1 << 9, 1, 0xFFFE),
+            (1 << 3 | 1 << 9, 0, 0xFFFE),
+        ] {
+            let start = || {
+                let mut t = Timers::new(video::NTSC);
+                t.write(0, COUNT + 8, target);
+                t.write(0, COUNT + 4, mode | 3 << 4 | 1 << 6);
+                t.write(0, COUNT, from);
+                t
+            };
+            let mut steps = start();
+            let mut irqs = Vec::new();
+            for c in 1..200 {
+                let due = steps.next_event() == c;
+                assert_eq!(steps.run(c) != 0, due, "{mode:x} {target} {from:x} at {c}");
+                if due {
+                    irqs.push(c);
+                }
+                let mut once = start();
+                once.run(c);
+                assert_eq!(
+                    once.read(c, COUNT),
+                    steps.read(c, COUNT),
+                    "{mode:x} {target} {from:x} at {c}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn writing_the_counter_arms_a_one_shot_interrupt_again() {
+        const COUNT: u32 = 0x1F80_1120;
+        let mut t = Timers::new(video::NTSC);
+        t.write(0, COUNT + 8, 100);
+        t.write(0, COUNT + 4, 1 << 3 | 1 << 4);
+        assert_eq!(t.run(150), 1 << 6);
+        assert_eq!(t.next_event(), u64::MAX);
+        t.write(200, COUNT, 50);
+        assert_eq!(t.next_event(), 251);
+        assert_eq!(t.run(251), 1 << 6);
+        assert_eq!(t.next_event(), u64::MAX);
     }
 
     #[test]
@@ -387,33 +530,35 @@ mod tests {
         t.write(0, COUNT + 4, 1 << 3 | 1 << 5 | 1 << 6);
         assert_eq!(t.next_event(), u64::MAX);
         assert_eq!(t.run(1000), 0);
-        assert_eq!(t.read(1000, COUNT).0, 1000 % 101);
+        assert_eq!(t.read(1000, COUNT).0, 1000 % 102 - 1);
         assert_eq!(t.next_event(), u64::MAX);
         assert_eq!(t.read(1000, COUNT + 4).0 >> 11 & 3, 1, "only the target");
         // Set past the target, it does, once.
         t.write(1000, COUNT, 0xFFF0);
-        assert_eq!(t.read(1005, COUNT).0, 0xFFF5);
-        assert_eq!(t.next_event(), 1015);
-        assert_eq!(t.run(1014), 0);
-        assert_eq!(t.run(1015), 1 << 6);
-        assert_eq!(t.read(1015, COUNT).0, 0xFFFF);
-        assert_eq!(t.read(1015, COUNT + 4).0 >> 11 & 3, 2, "not the target");
-        assert_eq!(t.read(1016, COUNT).0, 0);
-        assert_eq!(t.read(1016 + 101, COUNT).0, 0, "back to the target");
+        assert_eq!(t.read(1006, COUNT).0, 0xFFF5);
+        assert_eq!(t.next_event(), 1016);
+        assert_eq!(t.run(1015), 0);
+        assert_eq!(t.run(1016), 1 << 6);
+        assert_eq!(t.read(1016, COUNT).0, 0xFFFF);
+        assert_eq!(t.read(1016, COUNT + 4).0 >> 11 & 3, 2, "not the target");
+        assert_eq!(t.read(1017, COUNT).0, 0);
+        assert_eq!(t.read(1017 + 100, COUNT).0, 100);
+        assert_eq!(t.read(1017 + 101, COUNT).0, 0, "back to the target");
         assert_eq!(t.next_event(), u64::MAX);
         // So does a target lowered below the counter; its own interrupt
         // comes after the wrap.
         t.write(2000, COUNT + 8, 0xFFFF);
         t.write(2000, COUNT + 4, 1 << 3 | 1 << 4 | 1 << 6);
         t.write(2500, COUNT + 8, 100);
-        let wrap = 2000 + 0x1_0000;
+        let wrap = 2001 + 0x1_0000;
         assert_eq!(t.next_event(), wrap + 100);
         assert_eq!(t.run(wrap + 99), 0);
         assert_eq!(t.run(wrap + 100), 1 << 6);
         // Many laps at once.
         t.write(wrap + 100, COUNT, 0xFFFE);
-        assert_eq!(t.run(wrap + 102 + 101 * 50 + 7), 1 << 6);
-        assert_eq!(t.read(wrap + 102 + 101 * 50 + 7, COUNT).0, 7);
+        let laps = wrap + 100 + 3 + 101 + 102 * 50;
+        assert_eq!(t.run(laps + 8), 1 << 6);
+        assert_eq!(t.read(laps + 8, COUNT).0, 7);
     }
 
     #[test]
@@ -439,28 +584,31 @@ mod tests {
         assert_eq!(count(&mut t, line(10)), 0, "starts in vblank");
         assert_eq!(count(&mut t, line(20)), 4);
         assert_eq!(count(&mut t, line(timing.lines + 5)), 240);
-        // Mode 1: reset at vblank's start.
+        // Mode 1: reset at vblank's end.
         let mut t = Timers::new(timing);
         mode(&mut t, 1);
-        assert_eq!(count(&mut t, line(255)), 255);
-        assert_eq!(count(&mut t, line(260)), 4);
-        // Mode 2: only in vblank, from 0 at its start.
+        assert_eq!(count(&mut t, line(15)), 15);
+        assert_eq!(count(&mut t, line(260)), 244);
+        assert_eq!(count(&mut t, line(timing.lines + 20)), 4);
+        // Mode 2: only in vblank, and 0 outside it.
         let mut t = Timers::new(timing);
         mode(&mut t, 2);
         assert_eq!(
-            count(&mut t, line(200)),
-            16,
+            count(&mut t, line(10)),
+            10,
             "counts the vblank it started in"
         );
+        assert_eq!(count(&mut t, line(200)), 0);
         assert_eq!(count(&mut t, line(258)), 2);
-        assert_eq!(count(&mut t, line(timing.lines + 100)), 23);
-        // Mode 3: waits for the vblank, then runs free.
+        assert_eq!(count(&mut t, line(timing.lines + 100)), 0);
+        // Mode 3: waits for the vblank's end, then runs free.
         let mut t = Timers::new(timing);
         mode(&mut t, 3);
-        assert_eq!(count(&mut t, line(250)), 0);
+        assert_eq!(count(&mut t, line(15)), 0);
+        assert_eq!(count(&mut t, line(250)), 234);
         assert_eq!(
             count(&mut t, line(timing.lines + 20)),
-            timing.lines as u32 + 20 - 256
+            timing.lines as u32 + 4
         );
     }
 
@@ -469,10 +617,10 @@ mod tests {
         let timing = video::NTSC;
         let mut t = Timers::new(timing);
         t.write(0, 0x1F80_1104, 1 | 1 << 1);
-        // The hblank starts at the active line's end: the counter restarts
+        // The hblank ends where the active line starts: the counter restarts
         // there each line.
         let end = |l: u64| {
-            (l * timing.line_units() + timing.active.1 as u64 * video::UNITS_PER_GPU_CLOCK)
+            (l * timing.line_units() + timing.active.0 as u64 * video::UNITS_PER_GPU_CLOCK)
                 .div_ceil(video::UNITS_PER_CYCLE)
         };
         assert_eq!(t.read(end(5) + 100, 0x1F80_1100).0, 100);

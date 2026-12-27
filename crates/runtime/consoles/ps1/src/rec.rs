@@ -176,7 +176,8 @@ impl Compiled {
     /// code that was not compiled runs through the interpreter (which
     /// notes it in `ps1.trace`).
     pub fn run_frame(&mut self, ps1: &mut Ps1) -> Result<Progress, CpuError> {
-        ps1.machine.frame_done = false;
+        // A frame that ended as the drive began to wait is still to be given.
+        ps1.machine.frame_done &= ps1.machine.media_wait();
         let mut budget = 0;
         loop {
             let m = &mut ps1.machine;

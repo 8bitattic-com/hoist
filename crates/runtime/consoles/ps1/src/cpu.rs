@@ -358,7 +358,8 @@ impl Ps1 {
     /// Run until the frame is done (a vertical blank), or the drive waits
     /// for the host.
     pub fn run_frame(&mut self) -> Result<Progress, CpuError> {
-        self.machine.frame_done = false;
+        // A frame that ended as the drive began to wait is still to be given.
+        self.machine.frame_done &= self.machine.media_wait();
         let mut budget = 0;
         loop {
             if self.machine.clock >= budget || self.machine.replan {
@@ -377,5 +378,27 @@ impl Ps1 {
             }
             self.step()?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::CLOCK_HZ;
+
+    #[test]
+    fn a_frame_that_ends_as_the_drive_waits_is_given_next() {
+        // A BIOS that does nothing.
+        let mut ps1 = Ps1::new(Machine::new(vec![0; 0x8_0000], Default::default(), 0));
+        assert!(matches!(ps1.run_frame(), Ok(Progress::Frame)));
+        // Both at once: the wait is given first.
+        ps1.machine.cdrom.waiting = true;
+        assert!(ps1.machine.frame_done);
+        let clock = ps1.machine.clock;
+        assert!(matches!(ps1.run_frame(), Ok(Progress::Frame)));
+        assert_eq!(ps1.machine.clock, clock, "the frame already done");
+        // And the one after is a whole frame.
+        assert!(matches!(ps1.run_frame(), Ok(Progress::Frame)));
+        assert!(ps1.machine.clock - clock > CLOCK_HZ / 100);
     }
 }

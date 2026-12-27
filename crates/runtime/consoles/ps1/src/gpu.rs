@@ -200,8 +200,14 @@ impl Gpu {
         self.display_off = true;
         self.dma_dir = 0;
         self.irq = false;
+        self.end_commands();
+    }
+
+    /// Drop the command being given, and any transfer to or from VRAM.
+    fn end_commands(&mut self) {
         self.fifo.clear();
         self.transfer = Transfer::None;
+        self.download.clear();
         self.polyline = false;
     }
 
@@ -359,11 +365,7 @@ impl Gpu {
     pub fn gp1(&mut self, v: u32) {
         match v >> 24 & 0x3F {
             0x00 => self.reset(),
-            0x01 => {
-                self.fifo.clear();
-                self.transfer = Transfer::None;
-                self.polyline = false;
-            }
+            0x01 => self.end_commands(),
             0x02 => self.irq = false,
             0x03 => self.display_off = v & 1 != 0,
             0x04 => self.dma_dir = v & 3,
@@ -955,6 +957,22 @@ mod tests {
         g.gp0(5 | 6 << 16);
         g.gp0(2 | 1 << 16);
         assert_eq!(g.read(), 0x2222_1111);
+    }
+
+    #[test]
+    fn a_reset_ends_a_download() {
+        for reset in [0x0000_0000, 0x0100_0000] {
+            let mut g = Gpu::new(video::NTSC);
+            g.vram[..4].copy_from_slice(&[1, 2, 3, 4]);
+            g.gp0(0xC000_0000);
+            g.gp0(0);
+            g.gp0(4 | 1 << 16);
+            assert_eq!(g.read(), 0x0002_0001);
+            g.gp1(reset);
+            assert!(g.download.is_empty());
+            // The last word stays.
+            assert_eq!(g.read(), 0x0002_0001);
+        }
     }
 
     #[test]

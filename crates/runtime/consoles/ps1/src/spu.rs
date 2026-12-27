@@ -17,6 +17,8 @@ const RAM: usize = 512 * 1024;
 /// Keeps the part of an address that picks a 16-byte ADPCM block. Voices'
 /// address registers count 8 bytes, but the hardware ignores the last bit.
 const BLOCK: u32 = !0xF;
+/// Bytes DMA reads run ahead of the data given: 32 halfwords.
+const READ_AHEAD: u32 = 0x40;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum Phase {
@@ -454,19 +456,22 @@ impl Spu {
     }
 
     fn reverb(&mut self, input: [i32; 2]) -> bool {
-        if self.cnt & (1 << 7) == 0 {
-            self.reverb_out = [0; 2];
-            return false;
-        }
         let r = |i: usize| self.regs[0xE0 + i];
         let base = (self.regs[0xD1] as u32) * 8;
         let addr = |s: &Self, off: u32| -> usize {
-            let size = (RAM as u32).saturating_sub(base).max(2);
-            let a = s.reverb_addr.wrapping_sub(base).wrapping_add(off) % size;
-            ((base + a) & 0x7FFFE) as usize
+            // The offset is taken as 19 bits, and wraps once, at the top.
+            let mut a = s.reverb_addr + (off & 0x7FFFF);
+            if a > 0x7FFFF {
+                a = a - 0x80000 + base;
+            }
+            (a & 0x7FFFE) as usize
         };
+        // Every address read or written is compared with the interrupt's.
+        let irq_addr = self.irq_addr() as usize;
+        let hit = std::cell::Cell::new(false);
         let rd = |s: &Self, off: u32| -> i32 {
             let a = addr(s, off);
+            hit.set(hit.get() | (a == irq_addr));
             i16::from_le_bytes([s.ram[a], s.ram[a + 1]]) as i32
         };
         let mul = |a: i32, b: u16| (a * b as i16 as i32) >> 15;
@@ -516,19 +521,26 @@ impl Spu {
             v = sat(mul(v, v_apf2) + a2);
             *o = v;
         }
-        let mut irq = false;
+        // Off, the reverb still plays its buffer, and only stops writing it.
+        let on = self.cnt & (1 << 7) != 0;
         for (off, v) in writes {
             let a = addr(self, off);
-            self.ram[a..a + 2].copy_from_slice(&(v as i16).to_le_bytes());
-            irq |= self.touch(a as u32, 2);
+            hit.set(hit.get() | (a == irq_addr));
+            if on {
+                self.ram[a..a + 2].copy_from_slice(&(v as i16).to_le_bytes());
+            }
         }
+        let irq = hit.get() && self.touch(irq_addr as u32, 2);
         self.reverb_out = [mul(out[0], self.regs[0xC2]), mul(out[1], self.regs[0xC3])];
         let next = (self.reverb_addr + 2) & 0x7FFFE;
         self.reverb_addr = next.max(base);
         irq
     }
 
-    fn key_on(&mut self, bits: u32) {
+    /// Returns whether that interrupts: a voice reads its first block's
+    /// header before it starts.
+    fn key_on(&mut self, bits: u32) -> bool {
+        let mut irq = false;
         for v in 0..24 {
             if bits & (1 << v) != 0 {
                 let vo = &mut self.voices[v];
@@ -543,9 +555,12 @@ impl Spu {
                 vo.old = 0;
                 vo.older = 0;
                 Self::decode(&self.ram, vo);
+                let header = vo.addr;
                 self.endx &= !(1 << v);
+                irq |= self.touch(header, 8);
             }
         }
+        irq
     }
 
     fn key_off(&mut self, bits: u32) {
@@ -610,8 +625,8 @@ impl Spu {
         match i {
             0xC0 => self.main_vol[0].write(v),
             0xC1 => self.main_vol[1].write(v),
-            0xC4 => self.key_on(v as u32),
-            0xC5 => self.key_on((v as u32) << 16),
+            0xC4 => return self.key_on(v as u32),
+            0xC5 => return self.key_on((v as u32) << 16),
             0xC6 => self.key_off(v as u32),
             0xC7 => self.key_off((v as u32) << 16),
             0xCE | 0xCF => {}
@@ -619,25 +634,40 @@ impl Spu {
             0xD2 => return self.transfer_irq(),
             0xD3 => {
                 self.transfer_addr = (v as u32) * 8;
-                return self.transfer_irq();
+                return self.read_ahead() | self.transfer_irq();
             }
             0xD4 => return self.write_ram(v),
             0xD5 => {
+                let was_reading = self.dma_reads();
                 self.cnt = v;
                 if !self.irq_enabled() {
                     self.stat_irq = false;
                 }
-                return self.transfer_irq();
+                let ahead = !was_reading && self.read_ahead();
+                return ahead | self.transfer_irq();
             }
             _ => {}
         }
         false
     }
 
+    /// Whether the transfer mode is DMA read.
+    fn dma_reads(&self) -> bool {
+        self.cnt & 0x30 == 0x30
+    }
+
     /// Whether the transfer address interrupts. The SPU compares it with the
-    /// interrupt address all the time, not only as data moves.
+    /// interrupt address all the time, not only as data moves. In DMA read
+    /// mode it is ahead of the data.
     fn transfer_irq(&mut self) -> bool {
-        self.touch(self.transfer_addr, 2)
+        let ahead = if self.dma_reads() { READ_AHEAD } else { 0 };
+        self.touch((self.transfer_addr + ahead) & (RAM as u32 - 1), 2)
+    }
+
+    /// In DMA read mode, the first data read before any DMA starts. Returns
+    /// whether that interrupts.
+    fn read_ahead(&mut self) -> bool {
+        self.dma_reads() && self.touch(self.transfer_addr, READ_AHEAD)
     }
 
     /// The data port, and DMA: write a halfword at the transfer address.
@@ -758,6 +788,50 @@ mod tests {
         assert_eq!(out.len(), 200);
         assert!(out[150] > 0.1, "{}", out[150]);
         assert_eq!(s.read(0x1F80_1D9C) & 1, 1);
+    }
+
+    /// An SPU, on, whose interrupt is on for `addr`.
+    fn watching(addr: u32) -> Spu {
+        let mut s = Spu::new();
+        s.write(0x1F80_1DA4, (addr / 8) as u16);
+        s.write(0x1F80_1DA6, 0xF000);
+        s.write(0x1F80_1DAA, 0x8040);
+        s
+    }
+
+    #[test]
+    fn keying_a_voice_on_at_the_interrupt_address_interrupts() {
+        for (irq, comes) in [(0x1000, true), (0x1008, false), (0x1010, false)] {
+            let mut s = watching(irq);
+            s.write(0x1F80_1C06, 0x1000 / 8);
+            assert_eq!(s.write(0x1F80_1D88, 1), comes, "{irq:x}");
+        }
+    }
+
+    #[test]
+    fn every_address_the_reverb_uses_interrupts() {
+        // The work area's last 8000h bytes; offset n is register n's.
+        let reach = |irq: u32, cnt: u16| {
+            let mut s = watching(irq);
+            s.write(0x1F80_1DAA, 0x8040 | cnt);
+            for i in 0..32 {
+                s.write(0x1F80_1DC0 + i * 2, 0x100 + i as u16 * 0x10);
+            }
+            s.write(0x1F80_1DA2, 0xF000);
+            // One step of the reverb.
+            s.run(CYCLES_PER_SAMPLE, &mut VecDeque::new())
+        };
+        const BASE: u32 = 0x78000;
+        let at = |reg: u32| BASE + 0x800 + reg * 0x80;
+        for on in [0, 0x80] {
+            // Written (mLSAME, mRAPF2), and read (mLCOMB1, dRDIFF).
+            for reg in [10, 29, 12, 25] {
+                assert!(reach(at(reg), on), "{reg} {on:x}");
+                assert!(!reach(at(reg) + 8, on), "{reg} {on:x}, the next");
+            }
+            // mLAPF1 - dAPF1.
+            assert!(reach(BASE + 26 * 0x80, on));
+        }
     }
 
     #[test]

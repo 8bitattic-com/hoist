@@ -95,6 +95,17 @@ struct Dma {
     dicr: u32,
 }
 
+/// The most words one DMA moves: half a second of the bus.
+const MAX_DMA_WORDS: u64 = 0x100_0000;
+
+/// A DMA size, where 0 means 10000h.
+fn whole(n: u32) -> u32 {
+    match n & 0xFFFF {
+        0 => 0x1_0000,
+        n => n,
+    }
+}
+
 /// How a DMA channel's address moves after each word: back with CHCR bit 1.
 fn dma_step(chcr: u32) -> u32 {
     if chcr & 2 != 0 {
@@ -615,14 +626,10 @@ impl Machine {
             }
             self.dma.madr[ch] = 0xFF_FFFF;
         } else {
-            let count = if mode == 0 {
-                match bcr & 0xFFFF {
-                    0 => 0x1_0000,
-                    n => n,
-                }
-            } else {
-                (bcr & 0xFFFF) * (bcr >> 16)
-            };
+            let blocks = if mode == 0 { 1 } else { whole(bcr >> 16) };
+            // The most anything could mean to move is far less: both sizes 0
+            // would be two minutes of the bus.
+            let count = (whole(bcr & 0xFFFF) as u64 * blocks as u64).min(MAX_DMA_WORDS);
             for i in 0..count {
                 if ch == 6 {
                     let v = if i == count - 1 {
@@ -636,7 +643,7 @@ impl Machine {
                 }
                 addr = addr.wrapping_add(step) & 0x1F_FFFC;
             }
-            words = count as u64;
+            words = count;
             if mode == 1 {
                 self.dma.madr[ch] = addr;
                 self.dma.bcr[ch] &= 0xFFFF;
@@ -681,7 +688,6 @@ impl Machine {
         self.dma.chcr[ch] &= !(1 << 28);
         let sliced = (chcr >> 9) & 3 == 1;
         let bcr = self.dma.bcr[ch];
-        let whole = |n: u32| if n == 0 { 0x1_0000 } else { n };
         let size = whole(bcr & 0xFFFF);
         let mut left = if sliced { whole(bcr >> 16) } else { 1 };
         let step = dma_step(chcr);
@@ -781,8 +787,9 @@ mod tests {
 
     /// Acknowledge the SPU's interrupt and enable it again.
     fn enable(m: &mut Machine) {
-        m.write(ATTR, Size::Half, 0x8000);
-        m.write(ATTR, Size::Half, 0x8040);
+        let mode = m.read(ATTR, Size::Half) & 0x30;
+        m.write(ATTR, Size::Half, 0x8000 | mode);
+        m.write(ATTR, Size::Half, 0x8040 | mode);
     }
 
     /// DMA four words to (`write`) or from sound RAM.
@@ -794,10 +801,30 @@ mod tests {
     }
 
     #[test]
-    fn a_dma_over_the_spu_interrupt_address_interrupts() {
-        for write in [true, false] {
+    fn a_dma_size_of_0_is_10000h() {
+        for (bcr, words) in [
+            (0x0001_0000, 0x1_0000),
+            (0x0000_0001, 0x1_0000),
+            (0x0000_0000, MAX_DMA_WORDS),
+        ] {
             let mut m = Machine::new(Vec::new(), Discs::new(Vec::new(), &[]), 0);
-            m.write(IRQA, Size::Half, 0x2001);
+            m.write(0x1F80_10F0, Size::Word, 8 << 8);
+            m.write(0x1F80_10A0, Size::Word, 0);
+            m.write(0x1F80_10A4, Size::Word, bcr);
+            let before = m.clock;
+            m.write(0x1F80_10A8, Size::Word, 0x0100_0201);
+            let took = m.clock - before;
+            assert!((words..words + 100).contains(&took), "{bcr:x}: {took}");
+        }
+    }
+
+    #[test]
+    fn a_dma_over_the_spu_interrupt_address_interrupts() {
+        // Reads run 40h bytes ahead of the data.
+        for (write, ahead) in [(true, 0), (false, 8)] {
+            let mut m = Machine::new(Vec::new(), Discs::new(Vec::new(), &[]), 0);
+            m.write(ATTR, Size::Half, if write { 0x20 } else { 0x30 });
+            m.write(IRQA, Size::Half, 0x2001 + ahead);
             m.write(TSA, Size::Half, 0x2000);
             enable(&mut m);
             assert!(!spu_irq(&mut m), "not there yet");
@@ -811,9 +838,31 @@ mod tests {
             assert!(spu_irq(&mut m), "write: {write}, again");
             // One that stays clear of the address doesn't.
             enable(&mut m);
-            m.write(TSA, Size::Half, 0x2002);
+            m.write(TSA, Size::Half, 0x2002 + ahead);
             dma(&mut m, write);
             assert!(!spu_irq(&mut m));
+        }
+    }
+
+    #[test]
+    fn the_spu_interrupts_ahead_of_a_dma_read() {
+        // Setting the address reads 40h bytes on from it.
+        for (irq, comes) in [
+            (0x1FFF, false),
+            (0x2000, true),
+            (0x2008, true),
+            (0x2009, false),
+        ] {
+            let mut m = Machine::new(Vec::new(), Discs::new(Vec::new(), &[]), 0);
+            m.write(IRQA, Size::Half, irq);
+            m.write(TSA, Size::Half, 0xF000);
+            m.write(ATTR, Size::Half, 0x8070);
+            assert!(!spu_irq(&mut m));
+            m.write(TSA, Size::Half, 0x2000);
+            assert_eq!(spu_irq(&mut m), comes, "{irq:x}");
+            // It rests at the end, so only there does it come back.
+            enable(&mut m);
+            assert_eq!(spu_irq(&mut m), irq == 0x2008, "{irq:x}");
         }
     }
 

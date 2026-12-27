@@ -284,7 +284,7 @@ impl Cdrom {
         self.last_header = [0; 8];
     }
 
-    /// When a disc put in can be read: now, or once it has spun up.
+    /// When the disc can be read: now, or once it has spun up.
     fn ready_at(&self, now: u64) -> u64 {
         self.spin_up.map_or(now, |at| at.max(now))
     }
@@ -359,7 +359,11 @@ impl Cdrom {
         irq
     }
 
+    /// Move the head, starting the disc if it was stopped.
     fn start_seek(&mut self, now: u64, after: After) {
+        if !self.motor && self.spin_up.is_none() {
+            self.spin_up = Some(now + SPIN_UP);
+        }
         let target = self.setloc.take().unwrap_or(self.pos);
         let distance = target.abs_diff(self.pos) as u64;
         self.pos = target;
@@ -391,6 +395,9 @@ impl Cdrom {
                     self.drive = Drive::Idle;
                     return Some(false);
                 };
+                if self.pos >= d.info.sectors {
+                    return Some(self.end_of_disc());
+                }
                 let s: Box<[u8]> = d.sector(self.pos)?.into();
                 self.pos += 1;
                 self.drive_at = now + self.sector_time();
@@ -416,8 +423,7 @@ impl Cdrom {
                     return Some(false);
                 };
                 if self.pos >= d.info.sectors {
-                    self.drive = Drive::Idle;
-                    return Some(self.raise(4, vec![self.stat()], None));
+                    return Some(self.end_of_disc());
                 }
                 let track = d.info.track_at(self.pos).clone();
                 let s: Box<[u8]> = d.sector(self.pos)?.into();
@@ -467,6 +473,15 @@ impl Cdrom {
                 Some(false)
             }
         }
+    }
+
+    /// Reading or playing ran off the end of the disc, which stops it.
+    /// Returns whether that interrupts.
+    fn end_of_disc(&mut self) -> bool {
+        self.drive = Drive::Idle;
+        let irq = self.raise(4, vec![self.stat()], None);
+        self.motor = false;
+        irq
     }
 
     fn push_audio(&mut self, l: i32, r: i32) {
@@ -620,7 +635,7 @@ impl Cdrom {
                 r
             }
             0x08 => {
-                let was = self.motor;
+                let was = self.motor || self.spin_up.take().is_some();
                 self.drive = Drive::Idle;
                 let r = ack(self, vec![stat]);
                 self.motor = false;
@@ -986,6 +1001,53 @@ mod tests {
             ask(&mut cd, at, 0x01, at + 100_000, d, ds),
             vec![(3, vec![0x02])]
         );
+    }
+
+    #[test]
+    fn a_stopped_disc_spins_up_to_read() {
+        let discs = two_discs();
+        let (d, ds) = (&mut discs.disc(0), &discs);
+        d.as_mut().unwrap().supply(0, &[0; 100 * SECTOR]);
+        let mut cd = Cdrom::new();
+        cd.irq_enable = 0x1F;
+        cd.motor = true;
+        let kinds = |got: Vec<(u8, Vec<u8>)>| got.iter().map(|g| g.0).collect::<Vec<_>>();
+        // Stopped, its status says so.
+        let at = CLOCK_HZ;
+        let got = ask(&mut cd, 0, 0x08, at, d, ds);
+        assert_eq!(got.last(), Some(&(2, vec![0])));
+        // A read starts it, and gets its first sector once it is up.
+        let got = ask(&mut cd, at, 0x06, at + SPIN_UP, d, ds);
+        assert_eq!(kinds(got), [3]);
+        assert!(!cd.motor);
+        let got = answers(&mut cd, at + SPIN_UP + SECTOR_TIME * 2, d, ds);
+        assert_eq!(got.first(), Some(&(1, vec![0x22])));
+        // Stopping it as it starts leaves it stopped.
+        ask(&mut cd, at * 3, 0x08, at * 4, d, ds);
+        ask(&mut cd, at * 4, 0x06, at * 4 + SPIN_UP / 2, d, ds);
+        let got = ask(&mut cd, at * 4 + SPIN_UP / 2, 0x08, at * 7, d, ds);
+        assert_eq!(kinds(got), [3, 2]);
+        assert!(!cd.motor);
+    }
+
+    #[test]
+    fn the_end_of_the_disc_stops_it() {
+        let discs = two_discs();
+        let (d, ds) = (&mut discs.disc(0), &discs);
+        d.as_mut().unwrap().supply(96, &[0; 4 * SECTOR]);
+        for (cmd, reading) in [(0x06, 0x20), (0x03, 0x80)] {
+            let mut cd = Cdrom::new();
+            cd.irq_enable = 0x1F;
+            cd.motor = true;
+            cd.setloc = Some(98);
+            let got = ask(&mut cd, 0, cmd, CLOCK_HZ, d, ds);
+            assert_eq!(got.last(), Some(&(4, vec![2])), "{cmd:x}");
+            assert!(!cd.waiting);
+            let sectors = got.iter().filter(|g| **g == (1, vec![2 | reading]));
+            assert_eq!(sectors.count(), if cmd == 6 { 2 } else { 0 });
+            assert!(!cd.motor);
+            assert_eq!(cd.next_event(), u64::MAX);
+        }
     }
 
     #[test]
