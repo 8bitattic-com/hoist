@@ -264,6 +264,12 @@ impl Spu {
                 irq |= self.write_capture(base, s);
             }
         }
+        // Mute silences the voices, and what they send to the reverb, but
+        // not the drive's audio.
+        if self.cnt & (1 << 14) == 0 {
+            mix = [0; 2];
+            rev = [0; 2];
+        }
         let (cl, cr) = cd.pop_front().unwrap_or((0, 0));
         irq |= self.write_capture(0, cl as i32);
         irq |= self.write_capture(0x400, cr as i32);
@@ -287,11 +293,7 @@ impl Spu {
             let v =
                 ((mix[c] + self.reverb_out[c]).clamp(-32768, 32767) * self.main_vol[c].level) >> 15;
             self.main_vol[c].tick();
-            out[c] = if self.cnt & (1 << 14) != 0 {
-                v.clamp(-32768, 32767) as f32 / 32768.0
-            } else {
-                0.0
-            };
+            out[c] = v.clamp(-32768, 32767) as f32 / 32768.0;
         }
         self.samples.extend_from_slice(&out);
         irq
@@ -756,6 +758,42 @@ mod tests {
         assert_eq!(out.len(), 200);
         assert!(out[150] > 0.1, "{}", out[150]);
         assert_eq!(s.read(0x1F80_1D9C) & 1, 1);
+    }
+
+    #[test]
+    fn mute_leaves_the_drives_audio() {
+        let mut s = Spu::new();
+        // Voice 0 loops a loud block, and the drive plays at half volume.
+        s.ram[0x1000..0x1010].copy_from_slice(&[0x77; 16]);
+        s.ram[0x1001] = 7;
+        for (reg, v) in [
+            (0x1D80, 0x3FFF),
+            (0x1D82, 0x3FFF),
+            (0x1C00, 0x3FFF),
+            (0x1C02, 0x3FFF),
+            (0x1C04, 0x1000),
+            (0x1C06, 0x1000 / 8),
+            (0x1D88, 1),
+            (0x1DB0, 0x4000),
+            (0x1DB2, 0x4000),
+        ] {
+            s.write(0x1F80_0000 + reg, v);
+        }
+        let mut hear = |cnt: u16, cd: i16| {
+            s.write(0x1F80_1DAA, cnt);
+            s.run(s.next_sample + 98 * CYCLES_PER_SAMPLE, &mut {
+                VecDeque::from([(cd, cd); 100])
+            });
+            s.take_samples()[150]
+        };
+        let voice = hear(0xC001, 0);
+        assert!(voice > 0.1, "{voice}");
+        // Muted: the drive alone, as loud as before.
+        assert_eq!(hear(0x8001, 0), 0.0);
+        let cd = hear(0x8001, 8000);
+        assert!((cd - 4000.0 / 32768.0).abs() < 0.001, "{cd}");
+        // And nothing with the drive's audio off.
+        assert_eq!(hear(0x8000, 8000), 0.0);
     }
 
     #[test]
