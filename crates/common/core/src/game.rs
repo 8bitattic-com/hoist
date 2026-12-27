@@ -173,6 +173,8 @@ impl GameInfo {
 /// One running game. Implemented once per platform.
 pub trait GameCore {
     fn info(&self) -> GameInfo;
+    /// Switch the console off and on. What is outside it stays: saves, and
+    /// which controllers are plugged in.
     fn reset(&mut self);
     /// Advance exactly one video frame. With a disc, it can stop before
     /// the frame is done, to wait for sectors ([`GameCore::media_wanted`]);

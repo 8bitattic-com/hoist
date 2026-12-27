@@ -72,6 +72,17 @@ impl Machine {
         }
     }
 
+    /// The buttons held on each controller, and whether it is plugged in:
+    /// what outlives the console being switched off.
+    pub fn controllers(&self) -> ([u8; 2], [bool; 2]) {
+        (self.pads, self.connected)
+    }
+
+    pub fn set_controllers(&mut self, (pads, connected): ([u8; 2], [bool; 2])) {
+        self.pads = pads;
+        self.connected = connected;
+    }
+
     pub fn set_buttons(&mut self, port: usize, mask: u8) {
         if port < 2 {
             self.pads[port] = mask;

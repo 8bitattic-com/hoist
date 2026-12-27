@@ -82,7 +82,9 @@ impl GameCore for N64Core {
         let pages = self.n64.machine.page_log.take();
         // The host reads the GPU ring where it is: it outlives the console.
         let gpu = self.n64.machine.vi.gpu.take();
-        if let Ok(m) = Machine::new(self.rom) {
+        if let Ok(mut m) = Machine::new(self.rom) {
+            // The controllers stay as they are.
+            m.si.pads = std::mem::take(&mut self.n64.machine.si.pads);
             self.n64 = N64::new(m);
         }
         self.n64.trace = trace;
@@ -221,5 +223,27 @@ impl Runtime for N64Runtime {
             Some(p) => core.with_program(p),
             None => core,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_leaves_the_controllers() {
+        let mut rom = vec![0u8; 0x10_1000];
+        rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        rom[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        rom[0x3B..0x3F].copy_from_slice(b"NHOE");
+        let mut core = N64Core::new(rom.leak(), None).unwrap();
+        core.set_buttons(0, 0x81);
+        core.set_axis(0, 1, -5000);
+        core.connect(3, false);
+        core.reset();
+        let pads = &core.n64.machine.si.pads;
+        assert_eq!((pads[0].buttons, pads[0].axes), (0x81, [0, -5000]));
+        let connected: Vec<bool> = pads.iter().map(|p| p.connected).collect();
+        assert_eq!(connected, [true, true, true, false]);
     }
 }

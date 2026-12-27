@@ -432,6 +432,20 @@ impl Sio {
         }
     }
 
+    /// Take the memory cards and controllers of `old`, a console that has
+    /// been switched off: what is held on them stays held, but a pad loses
+    /// its mode with its power.
+    pub fn keep_devices(&mut self, old: &mut Sio) {
+        self.cards = std::mem::take(&mut old.cards);
+        self.connected = old.connected;
+        self.pads = std::array::from_fn(|n| Pad {
+            buttons: old.pads[n].buttons,
+            sticks: old.pads[n].sticks,
+            analog_held: old.pads[n].analog_held,
+            ..Pad::default()
+        });
+    }
+
     /// One byte of the conversation with the device in the selected port.
     fn exchange(&mut self, byte: u8) -> (u8, bool) {
         let port = (self.ctrl >> 13 & 1) as usize;

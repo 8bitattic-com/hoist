@@ -83,12 +83,15 @@ impl GameCore for SnesCore {
     }
 
     fn reset(&mut self) {
-        // Battery RAM survives a reset; the rest of the console starts over.
+        // Battery RAM survives a reset, and the controllers stay as they are;
+        // the rest of the console starts over.
         let ram = std::mem::take(&mut self.snes.machine.cart.sram);
+        let controllers = self.snes.machine.controllers();
         let misses = self.snes.trace.take();
         let pages = self.snes.pages.take();
         self.snes = Snes::new(self.rom).expect("ROM parsed before");
         self.snes.machine.cart.sram = ram;
+        self.snes.machine.set_controllers(controllers);
         self.snes.trace = misses;
         self.snes.pages = pages;
         self.compiled = self.compiled.take().map(|c| c.restart(&self.snes));
@@ -182,5 +185,25 @@ impl Runtime for SnesRuntime {
             Some(run) => core.with_program(run),
             None => core,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_leaves_the_controllers() {
+        // The least a cartridge's header needs, and no code to speak of.
+        let mut rom = vec![0; 0x8000];
+        rom[0x7FC0..0x7FD5].fill(b' ');
+        rom[0x7FD5..0x7FDA].copy_from_slice(&[0x20, 0, 0x08, 0, 0x01]);
+        rom[0x7FDC..0x7FE0].copy_from_slice(&[0xFF, 0xFF, 0, 0]);
+        rom[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+        let mut core = SnesCore::new(rom.leak(), String::new()).unwrap();
+        core.set_buttons(0, 0x801);
+        core.connect(1, false);
+        core.reset();
+        assert_eq!(core.snes.machine.controllers(), ([0x801, 0], [true, false]));
     }
 }
