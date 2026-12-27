@@ -36,6 +36,8 @@ const LINE: u64 = 1364;
 /// Where in a line the horizontal blank starts (dot 274): the line is drawn
 /// and HDMA runs.
 const HBLANK: u64 = 1096;
+/// How far into its line the timer raises an interrupt for a line alone.
+const LINE_IRQ: u64 = 10;
 /// Master clocks an automatic controller read takes.
 const JOYPAD_READ: u64 = 4224;
 /// The sound unit's clock: 24.576 MHz / 24.
@@ -487,6 +489,7 @@ impl Machine {
 
     /// Write one of the CPU's registers (`$4200-$420D`).
     fn write_cpu(&mut self, a: u16, v: u8) {
+        let on_line = self.on_irq_line();
         match a {
             0x4200 => {
                 // Turning NMIs on while the vertical blank flag is still
@@ -498,7 +501,6 @@ impl Machine {
                 if v & 0x30 == 0 {
                     self.irq_flag = false;
                 }
-                self.irq_time = self.next_irq(self.clock);
             }
             0x4201 => {
                 if self.wrio & 0x80 != 0 && v & 0x80 == 0 {
@@ -528,8 +530,11 @@ impl Machine {
             0x420D => self.rom_speed = if v & 1 != 0 { 6 } else { 8 },
             _ => {}
         }
-        if (0x4207..=0x420A).contains(&a) {
+        if matches!(a, 0x4200 | 0x4207..=0x420A) {
             self.irq_time = self.next_irq(self.clock);
+            if !on_line && self.on_irq_line() {
+                self.irq_flag = true;
+            }
         }
     }
 
@@ -708,6 +713,18 @@ impl Machine {
         self.apu.run_to(self.apu_cycles);
     }
 
+    /// Whether the timer is set to a line alone and the beam is on it. That
+    /// matches for the whole line, so a write that makes it match raises the
+    /// interrupt at once, wherever the beam is.
+    fn on_irq_line(&self) -> bool {
+        let line = if self.h() >= LINE_IRQ {
+            self.v
+        } else {
+            self.v.checked_sub(1).unwrap_or(self.lines - 1)
+        };
+        self.nmitimen & 0x30 == 0x20 && self.vtime == line
+    }
+
     /// When the H/V timer next matches after `after`, if it is on.
     fn next_irq(&self, after: u64) -> Option<u64> {
         let (use_h, use_v) = (self.nmitimen & 0x10 != 0, self.nmitimen & 0x20 != 0);
@@ -718,7 +735,7 @@ impl Machine {
         let h = if use_h {
             self.htime as u64 * 4 + 14
         } else {
-            10
+            LINE_IRQ
         };
         if h >= LINE {
             return None;
@@ -1093,5 +1110,104 @@ impl Snes {
 
     pub fn framebuffer(&self) -> &[u8] {
         &self.machine.ppu.frame
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn machine() -> Machine {
+        let mut rom = vec![0; 0x8000];
+        rom[0x7FC0..0x7FD5].fill(b' ');
+        rom[0x7FD5..0x7FDA].copy_from_slice(&[0x20, 0, 0x08, 0, 0x01]);
+        rom[0x7FDC..0x7FE0].copy_from_slice(&[0xFF, 0xFF, 0, 0]);
+        rom[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+        rom[0] = 0x78;
+        Machine::new(Cartridge::new(&rom).unwrap())
+    }
+
+    /// Run to `clock` into line `v` of the frame `frame`.
+    fn run_to(m: &mut Machine, frame: u64, v: u64, clock: u64) {
+        m.clock = (frame * m.lines as u64 + v) * LINE + clock;
+        m.sync();
+    }
+
+    /// Whether the timer has raised its interrupt since this last looked.
+    fn raised(m: &mut Machine) -> bool {
+        m.sync();
+        m.read_cpu(0x4211) & 0x80 != 0
+    }
+
+    fn write(m: &mut Machine, a: u16, v: u8) {
+        m.write_io(a, v);
+    }
+
+    #[test]
+    fn a_line_interrupt_lasts_its_line() {
+        let mut m = machine();
+        write(&mut m, 0x4209, 100);
+        write(&mut m, 0x420A, 0);
+        write(&mut m, 0x4200, 0x20);
+        run_to(&mut m, 0, 100, 9);
+        assert!(!raised(&mut m));
+        run_to(&mut m, 0, 100, 10);
+        assert!(raised(&mut m), "as its line starts");
+        // Neither the same settings again nor the rest of the line do.
+        run_to(&mut m, 0, 100, 500);
+        write(&mut m, 0x4209, 100);
+        write(&mut m, 0x4200, 0xA1);
+        run_to(&mut m, 1, 100, 9);
+        assert!(!raised(&mut m), "once a frame");
+        run_to(&mut m, 1, 100, 10);
+        assert!(raised(&mut m), "the next frame");
+    }
+
+    #[test]
+    fn a_line_interrupt_asked_for_on_its_line_comes_at_once() {
+        // Turned on while the beam is on the line.
+        let mut m = machine();
+        write(&mut m, 0x4209, 100);
+        write(&mut m, 0x420A, 0);
+        run_to(&mut m, 0, 100, 400);
+        write(&mut m, 0x4200, 0x20);
+        assert!(raised(&mut m));
+        assert!(!raised(&mut m), "read once");
+        // Off and on again.
+        write(&mut m, 0x4200, 0);
+        write(&mut m, 0x4200, 0x20);
+        assert!(raised(&mut m));
+        // Moved to the line the beam is on, from the line before.
+        run_to(&mut m, 0, 101, 400);
+        write(&mut m, 0x4209, 101);
+        assert!(raised(&mut m));
+        // A line's match starts and ends 10 clocks into it.
+        run_to(&mut m, 0, 103, 9);
+        write(&mut m, 0x4209, 102);
+        assert!(raised(&mut m));
+        write(&mut m, 0x4209, 103);
+        assert!(!raised(&mut m));
+        run_to(&mut m, 0, 103, 10);
+        assert!(raised(&mut m));
+        // The last line's ends as far into the first.
+        run_to(&mut m, 1, 0, 9);
+        write(&mut m, 0x4209, 5);
+        write(&mut m, 0x420A, 1);
+        assert!(raised(&mut m));
+    }
+
+    #[test]
+    fn a_point_missed_waits_for_the_next_frame() {
+        let mut m = machine();
+        write(&mut m, 0x4207, 50);
+        write(&mut m, 0x4208, 0);
+        write(&mut m, 0x4209, 100);
+        write(&mut m, 0x420A, 0);
+        run_to(&mut m, 0, 100, 400);
+        write(&mut m, 0x4200, 0x30);
+        run_to(&mut m, 1, 100, 213);
+        assert!(!raised(&mut m));
+        run_to(&mut m, 1, 100, 214);
+        assert!(raised(&mut m));
     }
 }

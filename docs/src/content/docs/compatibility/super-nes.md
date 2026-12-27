@@ -171,7 +171,7 @@ ROM's size, rather than compiling less.
 
 Unit tests cover finding code, the header, the PPU (scroll, VRAM and OAM
 access, mode 7, sprites, windows, colour math, offset-per-tile), cartridge
-mapping, the APU boot protocol and timers, and the DSP. Not tested: DMA and
-HDMA, IRQ and NMI timing, the automatic controller read, ExHiROM and PAL
-timing; there are no timing or PPU test ROMs. Compiled code is compared with
+mapping, the APU boot protocol and timers, the DSP, and the H/V timer's IRQs.
+Not tested: DMA and HDMA, NMI timing, the automatic controller read, ExHiROM and
+PAL timing; there are no timing or PPU test ROMs. Compiled code is compared with
 the interpreter per game with `crates/runtime/module/examples/diff.rs`.
