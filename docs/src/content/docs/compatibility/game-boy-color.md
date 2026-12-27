@@ -90,7 +90,7 @@ Not implemented:
 | Gap | Why not |
 | --- | --- |
 | Mid-line changes exact to the pixel | Needs drawing pixel by pixel through the hardware's pixel queue, which would cost much of the speed of drawing in runs. Changes land within a few pixels, from two delays fitted to the Mealybug screenshots |
-| The window switched off and on again within a line, past WX; WX quirks such as WX = 6 | Same: needs the pixel queue |
+| The window switched off and on again within a line, past WX; what changing WX does once the window shows | Same: needs the pixel queue |
 | VRAM, OAM and palette lockout during drawing | Games avoid writing then; a write hardware would drop takes effect |
 | OAM DMA timing and bus conflicts | Games run OAM DMA from high RAM, where neither matters. Many of mooneye's timing tests use it to time other instructions |
 | HDMA and general DMA stalling the CPU | No test or known game depends on it. A game copying every line gets about 7% more CPU time than on hardware. Stalling would make compiled code sync at every HBlank while a copy runs |

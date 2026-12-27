@@ -424,7 +424,7 @@ impl Ppu {
         line.owned = [false; WIDTH];
         line.x = 0;
         line.fine = self.scx & 7;
-        // A WX below 6 starts the window at the left edge.
+        // A WX below 6 starts the window before the left edge.
         line.window_wx = (self.window_on() && self.wx < 6).then_some(self.wx);
         line.window_drawn = false;
 
@@ -579,9 +579,12 @@ impl Ppu {
                 line.window_drawn = true;
                 break;
             }
-            // The window starts when drawing reaches WX - 7.
-            let start = if self.window_on() && self.wx >= 7 && self.wx as usize - 7 >= x {
-                self.wx as usize - 7
+            // The window starts when drawing reaches WX - 7: at the left
+            // edge for a WX of 6, if it is still 6 as the first pixel comes
+            // out.
+            let at = (self.wx as usize).saturating_sub(7);
+            let start = if self.window_on() && self.wx >= 6 && at >= x {
+                at
             } else {
                 WIDTH
             };
@@ -816,6 +819,46 @@ mod tests {
             assert_eq!(sprite_line(|p| p.oam[0] = y), 8, "moved to y {y}");
         }
         assert_eq!(sprite_line(|p| p.oam[1] = 80), 8);
+    }
+
+    /// Line 0 of a window whose tiles are one black column, their first,
+    /// over a white background: which of its pixels are black. WX is `wx`,
+    /// then `then` just before the first pixel comes out.
+    fn window_columns(cgb: bool, wx: u8, then: u8) -> Vec<usize> {
+        let mut p = Ppu::new(cgb);
+        p.vram[0x10..0x20].fill(0x80);
+        p.vram[0x1C00..0x2000].fill(1);
+        p.bg_pal[6..8].fill(0);
+        p.write_reg(0xFF47, 0xFC);
+        p.write_reg(0xFF4B, wx);
+        p.write_reg(0xFF40, 0xF1);
+        p.step(FRAME_CYCLES + 92);
+        assert_eq!((p.ly, p.mode), (0, 3));
+        p.write_reg(0xFF4B, then);
+        p.step(456);
+        let line = p.framebuffer[..WIDTH * 4].as_chunks::<4>().0;
+        let black = if cgb {
+            rgba([0; 3])
+        } else {
+            rgba(DMG_SHADES[3])
+        }
+        .to_le_bytes();
+        (0..WIDTH).filter(|&x| line[x] == black).collect()
+    }
+
+    #[test]
+    fn a_window_shows_at_every_wx() {
+        for cgb in [false, true] {
+            for wx in 0..=166 {
+                // A tile starts at pixel WX - 7, and every 8 from there.
+                let tiles = (wx as i32 - 7..WIDTH as i32).step_by(8);
+                let want: Vec<usize> = tiles.filter_map(|x| x.try_into().ok()).collect();
+                assert_eq!(window_columns(cgb, wx, wx), want, "WX {wx}");
+            }
+            // At 6 it hasn't started yet as drawing does; below, it has.
+            assert_eq!(window_columns(cgb, 6, 160), [153]);
+            assert_eq!(window_columns(cgb, 5, 160)[..2], [6, 14]);
+        }
     }
 
     /// STAT interrupts in 6 frames, stepping `cycles` dots at a time.
