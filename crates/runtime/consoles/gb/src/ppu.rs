@@ -404,10 +404,11 @@ impl Ppu {
         irq | self.update_stat()
     }
 
-    /// Whether the window shows on the current line from WX on.
+    /// Whether the window shows on the current line from WX on. Once it
+    /// does, WX no longer matters.
     fn window_on(&self) -> bool {
         let bg_enabled = self.cgb || self.lcdc & 0x01 != 0;
-        self.lcdc & 0x20 != 0 && self.window_seen_wy && self.wx <= 166 && bg_enabled
+        self.lcdc & 0x20 != 0 && self.window_seen_wy && bg_enabled
     }
 
     /// OAM scan and the start of drawing: pick the line's sprites and work
@@ -453,7 +454,8 @@ impl Ppu {
         }
 
         // Stalls: each sprite fetch, more when the background tile it lands
-        // on is mid-fetch, and the window starting.
+        // on is mid-fetch, and the window starting. The Game Boy Color
+        // fetches sprites even while they are switched off.
         let mut xs = [0u8; 10];
         for (x, s) in xs.iter_mut().zip(&line.sprites[..line.sprite_count]) {
             *x = s.x;
@@ -462,8 +464,9 @@ impl Ppu {
         xs.sort_unstable();
         line.stall_count = 0;
         let mut last_tile = None;
+        let fetched = self.cgb || self.lcdc & 0x02 != 0;
         for &x in xs.iter() {
-            if x >= 168 {
+            if x >= 168 || !fetched {
                 continue;
             }
             let dots = if x == 0 {
@@ -825,6 +828,13 @@ mod tests {
     /// over a white background: which of its pixels are black. WX is `wx`,
     /// then `then` just before the first pixel comes out.
     fn window_columns(cgb: bool, wx: u8, then: u8) -> Vec<usize> {
+        let mut p = window_line(cgb, wx);
+        p.write_reg(0xFF4B, then);
+        black_columns(&mut p)
+    }
+
+    /// Just before the first pixel of that line comes out.
+    fn window_line(cgb: bool, wx: u8) -> Ppu {
         let mut p = Ppu::new(cgb);
         p.vram[0x10..0x20].fill(0x80);
         p.vram[0x1C00..0x2000].fill(1);
@@ -834,10 +844,14 @@ mod tests {
         p.write_reg(0xFF40, 0xF1);
         p.step(FRAME_CYCLES + 92);
         assert_eq!((p.ly, p.mode), (0, 3));
-        p.write_reg(0xFF4B, then);
+        p
+    }
+
+    /// Draw the line, and say which of its pixels are black.
+    fn black_columns(p: &mut Ppu) -> Vec<usize> {
         p.step(456);
         let line = p.framebuffer[..WIDTH * 4].as_chunks::<4>().0;
-        let black = if cgb {
+        let black = if p.cgb {
             rgba([0; 3])
         } else {
             rgba(DMG_SHADES[3])
@@ -858,6 +872,37 @@ mod tests {
             // At 6 it hasn't started yet as drawing does; below, it has.
             assert_eq!(window_columns(cgb, 6, 160), [153]);
             assert_eq!(window_columns(cgb, 5, 160)[..2], [6, 14]);
+        }
+    }
+
+    #[test]
+    fn a_window_that_shows_ignores_wx() {
+        // Black in the first column of each of its tiles, from pixel 0 on.
+        let all: Vec<usize> = (0..WIDTH).step_by(8).collect();
+        for cgb in [false, true] {
+            for wx in [0, 60, 166, 167, 255] {
+                let mut p = window_line(cgb, 7);
+                p.step(60);
+                p.write_reg(0xFF4B, wx);
+                assert_eq!(black_columns(&mut p), all, "WX {wx}");
+            }
+        }
+    }
+
+    #[test]
+    fn sprites_switched_off_stall_only_the_color() {
+        let drawing = |cgb, lcdc| {
+            let mut p = Ppu::new(cgb);
+            for s in p.oam.as_chunks_mut::<4>().0 {
+                s[..2].copy_from_slice(&[16, 40]);
+            }
+            p.write_reg(0xFF40, lcdc);
+            p.step(FRAME_CYCLES + 84);
+            p.draw_len
+        };
+        for cgb in [false, true] {
+            assert!(drawing(cgb, 0x93) > drawing(cgb, 0x91) || cgb);
+            assert_eq!(drawing(cgb, 0x91) > 172, cgb);
         }
     }
 

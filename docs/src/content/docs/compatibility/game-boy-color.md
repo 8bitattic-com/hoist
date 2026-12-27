@@ -90,7 +90,7 @@ Not implemented:
 | Gap | Why not |
 | --- | --- |
 | Mid-line changes exact to the pixel | Needs drawing pixel by pixel through the hardware's pixel queue, which would cost much of the speed of drawing in runs. Changes land within a few pixels, from two delays fitted to the Mealybug screenshots |
-| The window switched off and on again within a line, past WX; what changing WX does once the window shows | Same: needs the pixel queue |
+| The window switched off and on again within a line, past WX; the stray pixel when WX is moved to be reached again while it shows | Same: needs the pixel queue |
 | VRAM, OAM and palette lockout during drawing | Games avoid writing then; a write hardware would drop takes effect |
 | OAM DMA timing and bus conflicts | Games run OAM DMA from high RAM, where neither matters. Many of mooneye's timing tests use it to time other instructions |
 | HDMA and general DMA stalling the CPU | No test or known game depends on it. A game copying every line gets about 7% more CPU time than on hardware. Stalling would make compiled code sync at every HBlank while a copy runs |
@@ -173,7 +173,7 @@ checked by cgb-acid2 alone, and one SameSuite test.
 | Blargg `dmg_sound` | 9 of 12: not the wave RAM quirks |
 | Blargg `oam_bug` | 2 of 8: the OAM bug isn't modelled |
 | Blargg `halt_bug` | No |
-| mooneye | 66 of 94: not most OAM DMA tests, the 13 timed with it, half the picture timing tests, the timer's overflow delay (3) or `ie_push` |
+| mooneye | 68 of 94: not the OAM DMA timing tests, the 13 timed with it, half the picture timing tests, the timer's overflow delay (3) or `ie_push` |
 | SameSuite | 15 of 71: not most sound tests |
 | Mealybug Tearoom | 1 of 24: the rest differ where a change lands within a line, from 10 pixels to a third of the screen |
 

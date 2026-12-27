@@ -60,6 +60,8 @@ pub struct Machine {
     sc: u8,
     /// CPU cycles until a transfer on the internal clock completes.
     serial_cycles: u32,
+    /// The page OAM DMA last copied from.
+    oam_dma: u8,
     // CGB
     double_speed: bool,
     key1_prepare: bool,
@@ -92,6 +94,7 @@ impl Machine {
             sb: 0,
             sc: 0x7E,
             serial_cycles: 0,
+            oam_dma: if cgb { 0x00 } else { 0xFF },
             double_speed: false,
             key1_prepare: false,
             hdma_src: 0,
@@ -194,6 +197,7 @@ impl Machine {
             0xFF07 => self.tac | 0xF8,
             0xFF0F => self.iflag | 0xE0,
             0xFF10..=0xFF3F => self.apu.read(addr),
+            0xFF46 => self.oam_dma,
             0xFF4D if self.cgb => 0x7E | ((self.double_speed as u8) << 7) | self.key1_prepare as u8,
             // Blocks left, less one; bit 7 set when no H-blank transfer runs.
             0xFF55 if self.cgb => {
@@ -212,6 +216,8 @@ impl Machine {
             0xFF01 => self.sb = v,
             0xFF02 => {
                 self.sc = v;
+                // Stops a transfer that was under way.
+                self.serial_cycles = 0;
                 if v & 0x81 == 0x81 {
                     // No link partner: the transfer shifts in 0xFF after 8
                     // bits. The clock is a DIV bit (8192 Hz, or 262144 Hz
@@ -229,7 +235,9 @@ impl Machine {
             0xFF0F => self.iflag = v & 0x1F,
             0xFF10..=0xFF3F => self.apu.write(addr, v),
             0xFF46 => {
-                let src = (v as u16) << 8;
+                self.oam_dma = v;
+                // The top 8 KiB is work RAM's echo to the end.
+                let src = (if v >= 0xE0 { v - 0x20 } else { v } as u16) << 8;
                 for i in 0..0xA0u16 {
                     self.ppu.oam[i as usize] = self.peek(src + i);
                 }
@@ -493,5 +501,47 @@ impl GameBoy {
     /// Interleaved stereo samples produced by the last frame.
     pub fn audio(&self) -> &[f32] {
         &self.machine.apu.samples
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn machine(model: Model) -> Machine {
+        let rom = vec![0; 0x8000];
+        let header = Header::parse(&rom).unwrap();
+        Machine::new(Cartridge::new(&rom, &header), model)
+    }
+
+    #[test]
+    fn a_serial_transfer_can_be_cancelled() {
+        for cancel in [0x00, 0x01, 0x80] {
+            let mut m = machine(Model::Dmg);
+            m.write8(0xFF0F, 0);
+            m.write8(0xFF01, 0x42);
+            m.write8(0xFF02, 0x81);
+            m.tick(1000);
+            m.write8(0xFF02, cancel);
+            m.tick(8192);
+            assert_eq!(m.read8(0xFF01), 0x42);
+            assert_eq!(m.read8(0xFF02), cancel | 0x7E);
+            assert_eq!(m.iflag & INT_SERIAL, 0);
+        }
+    }
+
+    #[test]
+    fn sprite_dma_reads_the_echo_to_the_end() {
+        let mut m = machine(Model::Dmg);
+        for (page, ram) in [(0xC1, 0xC1), (0xE1, 0xC1), (0xFE, 0xDE), (0xFF, 0xDF)] {
+            for i in 0..0xA0 {
+                m.write8(ram << 8 | i, (page ^ i) as u8);
+            }
+            m.write8(0xFF46, page as u8);
+            assert_eq!(m.read8(0xFF46), page as u8);
+            for i in 0..0xA0 {
+                assert_eq!(m.ppu.oam[i as usize], (page ^ i) as u8, "page {page:#x}");
+            }
+        }
     }
 }

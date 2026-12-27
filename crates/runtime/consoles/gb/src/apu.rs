@@ -101,7 +101,7 @@ impl Envelope {
                 self.volume += 2;
             }
             if up != self.up {
-                self.volume = 16 - self.volume;
+                self.volume = 16u8.wrapping_sub(self.volume);
             }
             self.volume &= 0x0F;
         }
@@ -911,5 +911,15 @@ mod tests {
                 "alias at {alias:.0} Hz: {a} against {fundamental}"
             );
         }
+    }
+
+    #[test]
+    fn an_envelope_write_wraps_the_volume() {
+        // Falling at full volume, then turned to rise: 15 + 2, then 16 - 17.
+        let mut e = Envelope::default();
+        e.write(0xF1, false);
+        e.trigger();
+        e.write(0x09, true);
+        assert_eq!(e.volume, 15);
     }
 }

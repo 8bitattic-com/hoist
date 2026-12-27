@@ -211,8 +211,6 @@ fn mooneye() {
             // Interrupt dispatch is atomic.
             "acceptance/interrupts/ie_push.gb",
             // OAM DMA is instant.
-            "acceptance/oam_dma/reg_read.gb",
-            "acceptance/oam_dma/sources-GS.gb",
             "acceptance/oam_dma_restart.gb",
             "acceptance/oam_dma_start.gb",
             "acceptance/oam_dma_timing.gb",
