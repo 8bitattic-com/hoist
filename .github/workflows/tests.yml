@@ -48,8 +48,21 @@ jobs:
           version=$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' Dockerfile)
           rustup toolchain install "$version" --profile minimal
           rustup default "$version"
+      # The test ROMs are kept until the script changes, or no run has used them for a week.
       - if: matrix.roms
+        id: kept
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: test-roms/${{ matrix.roms }}
+          key: test-roms-${{ matrix.roms }}-${{ hashFiles('scripts/fetch-test-roms.sh') }}
+      - if: matrix.roms && steps.kept.outputs.cache-hit != 'true'
         run: scripts/fetch-test-roms.sh "$ROMS"
+      # Before the tests, so that a failing one doesn't lose them.
+      - if: matrix.roms && steps.kept.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: test-roms/${{ matrix.roms }}
+          key: ${{ steps.kept.outputs.cache-primary-key }}
       # Cargo matches the names' `*` itself.
       - run: |
           set -f

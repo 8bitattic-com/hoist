@@ -28,7 +28,7 @@ fetch_gb() {
 # NES: nestest (with its log), CPU, picture chip, sound chip and MMC3 tests.
 fetch_nes() {
     nes=test-roms/nes
-    roms=https://raw.githubusercontent.com/christopherpow/nes-test-roms/master
+    roms=https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b
     get_all <<LIST
 $nes/nestest/nestest.nes|$roms/other/nestest.nes
 $nes/nestest/nestest.log|$roms/other/nestest.log
@@ -736,7 +736,8 @@ LIST
 # 1000 for every opcode.
 fetch_sms() {
     sms=test-roms/sms
-    get $sms/vdptest.zip "https://www.smspower.org/uploads/Homebrew/SMSVDPTest-SMS-1.31.zip"
+    # The Internet Archive's copy: smspower.org, which has it, refuses GitHub's runners.
+    get $sms/vdptest.zip "https://web.archive.org/web/20251228081807id_/https://www.smspower.org/uploads/Homebrew/SMSVDPTest-SMS-1.31.zip"
     get $sms/SMSTestSuite.sms "https://github.com/sverx/SMSTestSuite/releases/download/v0.38/SMSTestSuite.sms"
     sha256sum --quiet -c <<EOF
 6b8f113e54c084d542ae2f87951451724b4dfa85eae95f3b9a5121e6b1bd1179  $sms/vdptest.zip
