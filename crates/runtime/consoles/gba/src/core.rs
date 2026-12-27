@@ -127,6 +127,7 @@ impl GameCore for GbaCore {
         new.save = std::mem::take(&mut old.save);
         new.dirty = old.dirty;
         new.rtc = old.rtc.take();
+        gba.machine.set_buttons(self.gba.machine.buttons());
         gba.trace = self.gba.trace.take();
         gba.page_log = self.gba.page_log.take();
         self.gba = gba;
@@ -248,5 +249,19 @@ impl Runtime for GbaRuntime {
             Some(p) => core.with_program(p),
             None => core,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reset_leaves_the_held_buttons() {
+        let image = pack::write(&[1], &[0; 0x200]).leak();
+        let mut core = GbaCore::new(image, None).unwrap();
+        core.set_buttons(0, 0x81);
+        core.reset();
+        assert_eq!(core.gba.machine.buttons(), 0x81);
     }
 }

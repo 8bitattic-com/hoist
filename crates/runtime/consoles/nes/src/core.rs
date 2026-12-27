@@ -86,11 +86,13 @@ impl GameCore for NesCore {
         // Battery RAM survives a reset, and the controllers stay as they are;
         // the rest of the console starts over.
         let ram = std::mem::take(&mut self.nes.machine.cart.prg_ram);
+        let dirty = self.nes.machine.cart.prg_ram_dirty;
         let controllers = self.nes.machine.controllers();
         let misses = self.nes.trace.take();
         let pages = self.nes.pages.take();
         self.nes = Nes::new(self.rom).expect("ROM parsed before");
         self.nes.machine.cart.prg_ram = ram;
+        self.nes.machine.cart.prg_ram_dirty = dirty;
         self.nes.machine.set_controllers(controllers);
         self.nes.trace = misses;
         self.nes.pages = pages;
@@ -190,14 +192,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reset_leaves_the_controllers() {
+    fn a_reset_leaves_what_is_outside_the_console() {
         // A cartridge of one 16 KiB bank, and no code to speak of.
         let mut rom = b"NES\x1A\x01\x01".to_vec();
         rom.resize(16 + 0x4000 + 0x2000, 0);
         let mut core = NesCore::new(rom.leak(), String::new()).unwrap();
         core.set_buttons(0, 0x81);
         core.connect(1, false);
+        core.nes.machine.cart.prg_ram_dirty = true;
         core.reset();
+        assert!(
+            core.nes.machine.cart.prg_ram_dirty,
+            "the host hadn't kept it yet"
+        );
         assert_eq!(core.nes.machine.controllers(), ([0x81, 0], [true, false]));
     }
 }

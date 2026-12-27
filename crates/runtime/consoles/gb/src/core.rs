@@ -128,6 +128,8 @@ impl GameCore for GbCore {
 
     fn reset(&mut self) {
         self.import_rtc();
+        let controls = self.gb.machine.controls();
+        let dirty = self.gb.machine.cart.ram_dirty;
         let ram = std::mem::take(&mut self.gb.machine.cart.ram);
         let clock = self.gb.machine.cart.clock.take();
         let misses = self.gb.cpu.trace.take();
@@ -137,7 +139,9 @@ impl GameCore for GbCore {
         self.gb.cpu.pages = pages;
         if self.gb.machine.cart.ram.len() == ram.len() {
             self.gb.machine.cart.ram = ram;
+            self.gb.machine.cart.ram_dirty = dirty;
         }
+        self.gb.machine.hold(controls);
         // The clock is on the cartridge: it keeps running through a reset.
         self.gb.machine.cart.clock = clock;
         self.compiled = self.compiled.take().map(|c| c.restart(&self.gb.cpu));
@@ -192,8 +196,7 @@ impl GameCore for GbCore {
         let cart = &mut self.gb.machine.cart;
         match slot {
             0 => {
-                let dirty = cart.ram_dirty();
-                cart.clear_dirty();
+                let dirty = std::mem::take(&mut cart.ram_dirty);
                 // The clock is saved along with the game.
                 if dirty && let Some(clock) = &mut cart.clock {
                     *clock.dirty() = true;
@@ -307,5 +310,21 @@ mod tests {
         new.set_time(1_000.0 + 3_661.0);
         new.run_frame().unwrap();
         assert_eq!(new.save_mut(RTC_SLOT).unwrap()[..5], [1, 1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn a_reset_leaves_what_is_outside_the_console() {
+        let mut core = core();
+        core.gb.machine.cart.write_control(0x0000, 0x0A);
+        core.gb.machine.cart.write_ram(0xA000, 0x12);
+        core.set_buttons(0, 0x81);
+        let fresh = GameBoy::new(core.rom).unwrap().machine.iflag;
+        core.reset();
+        assert_eq!(core.save_mut(0).unwrap()[0], 0x12);
+        assert!(core.take_save_dirty(0), "the host hadn't kept it yet");
+        assert!(!core.take_save_dirty(0));
+        assert_eq!(core.gb.machine.controls().0, 0x81);
+        // Held, not pressed again.
+        assert_eq!(core.gb.machine.iflag, fresh);
     }
 }

@@ -41,7 +41,7 @@ host changes discs with `hoist_media_insert`.
 | `hoist_info() -> ptr`, `hoist_info_len()` | JSON: hoist's version (`hoist`), the interface's (`abi`), console and model, title, the ROM's SHA-1 (`sha1`), video size, fps and format, audio rate, channels and format, each controller port's `device`, `buttons` and `axes`, save slots, and `media`: the sector size and, in `discs`, each disc's `files` (names and sizes, end to end), or null. `media.files` repeats the first disc's. Empty when the module couldn't start: see `hoist_error` |
 | `hoist_set_threads(n) -> u32` | Run work the console can split on up to `n` threads, the calling one included; returns how many there are. Call before `hoist_init`. What the game does doesn't change with it, only how fast |
 | `hoist_init() -> i32` | Start; 0 on success, below 0 on failure. Fill save slots first |
-| `hoist_reset()` | Power-cycle, keeping saves and which controllers are plugged in |
+| `hoist_reset()` | Power-cycle, keeping saves, which controllers are plugged in, and what is held on them |
 | `hoist_run_frame() -> i32` | Advance one video frame; 0 on success, 1 when the game waits for disc sectors (supply them, then call again to finish the frame), below 0 when the game can't go on |
 | `hoist_media_first() -> u32`, `hoist_media_count() -> u32` | The disc sectors the game waits for: the first, and how many from there it would like |
 | `hoist_media_buffer(bytes) -> ptr`, `hoist_media_supply(first)` | Fill the buffer with whole sectors from `first`, of the disc in the drive, then hand them over |

@@ -72,6 +72,16 @@ impl Machine {
         }
     }
 
+    /// The buttons held on each controller.
+    pub fn buttons(&self) -> [u8; 2] {
+        self.buttons
+    }
+
+    /// Hold the buttons of a console before this one: nothing is pressed anew.
+    pub fn hold(&mut self, buttons: [u8; 2]) {
+        self.buttons = buttons;
+    }
+
     pub fn set_buttons(&mut self, port: usize, mask: u8) {
         let Some(held) = self.buttons.get_mut(port) else {
             return;

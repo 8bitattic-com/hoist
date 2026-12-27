@@ -104,12 +104,17 @@ impl GameCore for SmsCore {
     }
 
     fn reset(&mut self) {
-        // The cartridge's RAM survives a reset; the rest starts over.
+        // The cartridge's RAM survives a reset, and the controllers stay as
+        // they are; the rest starts over.
+        let buttons = self.console.machine.buttons();
+        let dirty = self.console.machine.cart.ram_dirty;
         let ram = std::mem::take(&mut self.console.machine.cart.ram);
         let misses = self.console.cpu.trace.take();
         let pages = self.console.cpu.pages.take();
         self.console = Console::new(self.rom).expect("ROM parsed before");
         self.console.machine.cart.ram = ram;
+        self.console.machine.cart.ram_dirty = dirty;
+        self.console.machine.hold(buttons);
         self.console.cpu.trace = misses;
         self.console.cpu.pages = pages;
         self.compiled = self.compiled.take().map(|c| c.restart(&self.console.cpu));
@@ -296,13 +301,17 @@ mod tests {
     }
 
     #[test]
-    fn a_save_outlives_a_reset() {
+    fn a_reset_leaves_what_is_outside_the_console() {
         let mut core = SmsCore::new(game(), None).unwrap();
         assert!(!core.take_save_dirty(0));
         core.run_frame().unwrap();
-        assert!(core.take_save_dirty(0));
         core.save_mut(0).unwrap()[0x7FFF] = 0x12;
+        core.set_buttons(0, START | 1);
         core.reset();
+        assert_eq!(core.console.machine.buttons(), [START as u8 | 1, 0]);
+        assert!(!core.console.machine.nmi, "held, not pressed again");
+        assert!(core.take_save_dirty(0), "the host hadn't kept it yet");
+        assert!(!core.take_save_dirty(0));
         assert_eq!(core.save_mut(0).unwrap()[..1], [8]);
         assert_eq!(core.save_mut(0).unwrap()[0x7FFF], 0x12);
         assert_eq!(core.save_mut(1), None);

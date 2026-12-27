@@ -46,7 +46,7 @@ pub struct Machine {
     wram_bank: u8,
     hram: [u8; 0x7F],
     ie: u8,
-    iflag: u8,
+    pub(crate) iflag: u8,
     // Timer
     div_counter: u16,
     tima: u8,
@@ -101,6 +101,20 @@ impl Machine {
             hdma_dst: 0,
             hdma_remaining: 0,
             hdma_active: false,
+        }
+    }
+
+    /// The buttons and tilt the host last gave.
+    pub fn controls(&self) -> (u8, [i32; 2]) {
+        (self.buttons, self.cart.tilt())
+    }
+
+    /// Hold the buttons and tilt of a console before this one: nothing is
+    /// pressed anew.
+    pub fn hold(&mut self, (buttons, tilt): (u8, [i32; 2])) {
+        self.buttons = buttons;
+        for (axis, value) in tilt.into_iter().enumerate() {
+            self.cart.set_tilt(axis, value);
         }
     }
 

@@ -47,7 +47,8 @@ pub struct Cartridge {
     /// to 0x0000..=0x1FFF).
     huc_mode: u8,
     rom_banks: usize,
-    ram_dirty: bool,
+    /// Save RAM has been written since the host last looked.
+    pub ram_dirty: bool,
     /// The real-time clock, on cartridges that have one.
     pub clock: Option<Clock>,
     /// MBC7's accelerometer and EEPROM pins.
@@ -621,6 +622,11 @@ impl Cartridge {
         self.mbc7.is_some()
     }
 
+    /// The host's tilt input on both axes.
+    pub fn tilt(&self) -> [i32; 2] {
+        self.mbc7.as_ref().map_or([0; 2], |m| m.tilt)
+    }
+
     /// Tilt on `axis` (0 = X, 1 = Y): ±32767 is the console tilted on its
     /// side (1 g), positive with the right side (X) or the bottom (Y)
     /// lower. Larger values, up to 4 g, are shakes.
@@ -630,15 +636,6 @@ impl Cartridge {
         {
             m.tilt[axis] = value;
         }
-    }
-
-    /// True once save RAM has been written since the last [`Cartridge::clear_dirty`].
-    pub fn ram_dirty(&self) -> bool {
-        self.ram_dirty
-    }
-
-    pub fn clear_dirty(&mut self) {
-        self.ram_dirty = false;
     }
 
     /// The ROM bank mapped at 0x0000..=0x3FFF (0, except in MBC1's mode 1).
@@ -1036,7 +1033,7 @@ mod tests {
         eeprom(&mut c, 0x0C0, None, 0);
         eeprom(&mut c, 0x105, Some(0x1234), 0);
         assert_eq!(c.ram[10..12], [0x34, 0x12]);
-        assert!(c.ram_dirty());
+        assert!(c.ram_dirty);
         // READ: the word's 16 bits, most significant first.
         let bits = eeprom(&mut c, 0x205, None, 16);
         let word = bits.iter().fold(0u16, |w, &b| w << 1 | b as u16);

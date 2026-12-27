@@ -531,6 +531,11 @@ impl Machine {
         }
     }
 
+    /// The buttons held, for [`Machine::set_buttons`].
+    pub fn buttons(&self) -> u32 {
+        self.keys as u32
+    }
+
     pub fn set_buttons(&mut self, mask: u32) {
         self.keys = mask as u16 & 0x3FF;
         self.check_keys();
