@@ -8,6 +8,11 @@
 //! give the same results with one thread as with many, so jobs write only
 //! what is theirs.
 //!
+//! Jobs should not allocate. In a module that can make its memory grow, and
+//! another thread may be given some of the new memory before its engine has
+//! noticed: clearing it then traps ("memory access out of bounds"), and `run`
+//! waits for that job for good. Allocate before calling `run`.
+//!
 //! Helpers are `std` threads: native threads in a native host, and in a
 //! module, workers the host starts on the module's shared memory. A helper
 //! takes a job only once it is running, and the caller takes jobs itself,

@@ -82,6 +82,9 @@ pub struct State {
     pub prim_dz: u16,
     pub convert: [i32; 6],
     /// The edge walker's spans and a span's coverage, kept between primitives.
+    /// Made with the state, as a job must not allocate them ([`jobs`]).
+    ///
+    /// [`jobs`]: hoist_core::jobs
     spans: Vec<raster::Span>,
     cvg: Vec<u8>,
     /// The lines this state draws: those whose number modulo `band.1` is
@@ -112,8 +115,8 @@ impl Default for State {
             prim_z: 0,
             prim_dz: 0,
             convert: [0; 6],
-            spans: Vec::new(),
-            cvg: Vec::new(),
+            spans: vec![raster::Span::default(); 1026],
+            cvg: vec![0; 1024],
             band: (0, 1),
         }
     }
@@ -673,6 +676,16 @@ mod tests {
             }
         }
         dp.flush(rdram);
+    }
+
+    #[test]
+    fn drawing_allocates_no_buffers() {
+        let mut rdram = vec![0; RAM];
+        let mut state = State::default();
+        let buffers = |s: &State| (s.spans.as_ptr(), s.cvg.as_ptr());
+        let before = buffers(&state);
+        state.execute(0x08, &[0x08 << 56, 0, 0, 0], Ram::new(&mut rdram));
+        assert_eq!(buffers(&state), before);
     }
 
     /// Small images, textures and depth buffers in a few KiB, so that they

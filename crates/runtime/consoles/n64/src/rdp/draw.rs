@@ -949,8 +949,6 @@ impl State {
         let mut su = self.setup();
         let mut spans = std::mem::take(&mut self.spans);
         let mut cvg = std::mem::take(&mut self.cvg);
-        spans.resize(1026, raster::Span::default());
-        cvg.resize(1024, 0);
         let clip = self.scissor.map(|v| v as i32);
         let lines = raster::walk(p, clip, cycle == COPY, &mut spans);
 
