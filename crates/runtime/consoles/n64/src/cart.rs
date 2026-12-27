@@ -83,6 +83,20 @@ impl Cic {
         }
     }
 
+    /// The part of the cart's boot code (as offsets in the ROM) that copies
+    /// itself to the bottom of RDRAM to run from there, and where to. It is
+    /// still there when the game starts: Banjo-Kazooie reads a word of it,
+    /// and draws with the wrong depth planes without. 6106's is encrypted,
+    /// and isn't left here.
+    pub const fn boot_code_in_ram(self) -> Option<(std::ops::Range<usize>, usize)> {
+        match self {
+            Cic::X102 => Some((0x4C0..0x774, 0)),
+            Cic::X103 => Some((0x4C0..0x768, 0)),
+            Cic::X105 => Some((0x554..0x888, 4)),
+            Cic::X106 => None,
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Cic::X102 => "6102",

@@ -135,8 +135,14 @@ impl Machine {
     }
 
     /// What the boot leaves: the game's first MiB in RDRAM at its entry,
-    /// the variables libultra reads from low RDRAM, and the CPU's state.
+    /// the end of the boot code and the variables libultra reads in low
+    /// RDRAM, and the CPU's state.
     fn boot(&mut self) {
+        if let Some((code, to)) = self.cic.boot_code_in_ram()
+            && let Some(code) = self.rom.get(code)
+        {
+            self.rdram[to..to + code.len()].copy_from_slice(code);
+        }
         let dst = (self.entry & 0x1FFF_FFFF) as usize;
         let src = self.rom.get(0x1000..).unwrap_or(&[]);
         let n = src.len().min(0x10_0000).min(RDRAM_SIZE - dst);
@@ -760,6 +766,27 @@ impl Bus for Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_boot_code_is_left_in_ram() {
+        let mut rom: Vec<u8> = (0..0x1000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        rom[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        let rom: &[u8] = rom.leak();
+        let mut m = Machine::new(rom).unwrap();
+        let word =
+            |m: &Machine, at: usize| u32::from_be_bytes(m.rdram[at..at + 4].try_into().unwrap());
+        m.cic = Cic::X103;
+        m.boot();
+        // The word Banjo-Kazooie reads.
+        assert_eq!(m.rdram[0x1D8..0x1DC], rom[0x698..0x69C]);
+        assert_eq!(word(&m, 0x310), 6103);
+        // The 6105's reaches past the variables, which are written later.
+        m.cic = Cic::X105;
+        m.boot();
+        assert_eq!(m.rdram[4..0x300], rom[0x554..0x850]);
+        assert_eq!(word(&m, 0x310), 6105);
+        assert_eq!(m.rdram[0x334..0x338], rom[0x884..0x888]);
+    }
 
     #[test]
     fn an_si_dma_past_the_end_of_rdram_reads_zeros_and_writes_nothing() {
