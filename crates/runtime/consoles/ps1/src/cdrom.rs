@@ -3,7 +3,8 @@
 //! with data), which goes to the SPU.
 //!
 //! Responses come as interrupts, one at a time: a new one waits until the
-//! CPU has acknowledged the last. Timing is approximate: a fixed delay
+//! CPU has acknowledged the last. Only the newest sector waits: a CPU that
+//! falls behind misses the ones before it. Timing is approximate: a fixed delay
 //! before each command's first response, seeks by distance, and sectors at
 //! the drive's speed.
 //!
@@ -288,13 +289,18 @@ impl Cdrom {
         self.spin_up.map_or(now, |at| at.max(now))
     }
 
-    /// Queue an interrupt. Returns whether it interrupts now.
+    /// Queue an interrupt. Returns whether it interrupts now. A sector (or
+    /// play report) takes the place of one still waiting.
     fn raise(&mut self, kind: u8, response: Vec<u8>, sector: Option<Box<[u8]>>) -> bool {
-        self.queue.push_back(Irq {
+        let irq = Irq {
             kind,
             response,
             sector,
-        });
+        };
+        match self.queue.iter_mut().find(|q| q.kind == 1 && kind == 1) {
+            Some(waiting) => *waiting = irq,
+            None => self.queue.push_back(irq),
+        }
         self.deliver()
     }
 
@@ -1010,6 +1016,37 @@ mod tests {
         cd.write(100_000, 2, 0x05);
         let got = ask(&mut cd, 100_000, 0x19, 200_000, d, ds);
         assert_eq!(got, vec![(3, vec![0, 0])]);
+    }
+
+    #[test]
+    fn unread_sectors_are_missed() {
+        let mut info = two_discs().disc(0).unwrap().info;
+        info.sectors = 100;
+        // Every byte of a sector is its number.
+        let data: Vec<u8> = (0..100 * SECTOR).map(|i| (i / SECTOR) as u8).collect();
+        let discs = Discs::new(vec![info], &data);
+        let (d, ds) = (&mut discs.disc(0), &discs);
+        let mut cd = Cdrom::new();
+        cd.irq_enable = 0x1F;
+        cd.write(0, 1, 0x06);
+        let ack = |cd: &mut Cdrom| {
+            cd.index = 1;
+            cd.write(0, 3, 0x1F);
+        };
+        cd.run(ACK_DELAY, d, ds);
+        ack(&mut cd);
+        // The first sector interrupts, and is left for twenty more.
+        let first = ACK_DELAY + 20_000 + SECTOR_TIME;
+        cd.run(first + 20 * SECTOR_TIME, d, ds);
+        assert_eq!((cd.irq_flags & 7, cd.sector[100]), (1, 0));
+        // Then comes the newest, and nothing after it.
+        ack(&mut cd);
+        assert_eq!((cd.irq_flags & 7, cd.sector[100]), (1, 20));
+        ack(&mut cd);
+        assert_eq!(cd.irq_flags & 7, 0);
+        // One read in time is not missed.
+        cd.run(first + 21 * SECTOR_TIME, d, ds);
+        assert_eq!((cd.irq_flags & 7, cd.sector[100]), (1, 21));
     }
 
     #[test]
