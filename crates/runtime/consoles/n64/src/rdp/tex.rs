@@ -9,7 +9,7 @@
 //! entry four times.
 
 use super::shared::Ram;
-use super::{State, Tmem};
+use super::{Image, State, Tmem};
 
 /// A tile: how one texture sits in TMEM, and how coordinates wrap on it.
 #[derive(Debug, Clone, Copy, Default)]
@@ -37,6 +37,7 @@ pub struct Tile {
 }
 
 pub mod format {
+    pub const RGBA: u32 = 0;
     pub const CI: u32 = 2;
     pub const IA: u32 = 3;
     pub const I: u32 = 4;
@@ -60,29 +61,67 @@ fn half_bytes(size: u32) -> u32 {
     1 << size
 }
 
+/// The palette entries a `LOAD_TLUT` reads from a texture image.
+pub(super) struct TlutRun {
+    /// The first one's address.
+    pub start: u32,
+    pub entries: u32,
+    /// Bytes from one to the next in RDRAM: past 16-bit texels, the RDP
+    /// takes one entry of every 64 bits.
+    pub step: u32,
+    /// Bytes from one to the next in TMEM, in a tile of 16-bit texels.
+    gap: u32,
+}
+
+impl TlutRun {
+    /// `None` when nothing is loaded. More than one line, or 4-bit texels,
+    /// hang the RDP: here the first line is loaded, or nothing.
+    pub fn new(image: &Image, bounds: [u32; 4]) -> Option<TlutRun> {
+        let [sl, tl, sh, th] = bounds.map(|v| v >> 2);
+        let (texels, step, gap) = match image.size {
+            1 => (8, 8, 64),
+            2 => (1, 2, 32),
+            3 => (2, 8, 16),
+            _ => return None,
+        };
+        (sl <= sh && tl <= th).then(|| TlutRun {
+            start: image.addr + (((tl * image.width + sl) << image.size) >> 1),
+            entries: (sh - sl + 1).div_ceil(texels),
+            step,
+            gap,
+        })
+    }
+}
+
 impl State {
     fn rd8(rdram: Ram<'_>, a: u32) -> u8 {
         rdram.get((a & 0x7F_FFFF) as usize).map_or(0, |[b]| b)
     }
 
-    /// `LOAD_TLUT`: palette entries `sl` to `sh` (quarter texels) of the
-    /// texture image, into TMEM at the tile, each four times.
-    pub fn load_tlut(&mut self, tile: usize, sl: u32, sh: u32, rdram: Ram<'_>) {
-        self.palette_ia = None;
-        let t = self.tiles[tile];
-        let (s0, s1) = (sl >> 2, sh >> 2);
-        if s1 < s0 {
+    /// `LOAD_TLUT`: palette entries from the texture image (bounds in quarter
+    /// texels, of one line), into TMEM from the tile on, each four times.
+    pub fn load_tlut(&mut self, tile: usize, bounds: [u32; 4], rdram: Ram<'_>) {
+        let t = &mut self.tiles[tile];
+        [t.sl, t.tl, t.sh, t.th] = bounds;
+        let t = *t;
+        let Some(run) = TlutRun::new(&self.texture, bounds) else {
             return;
-        }
-        let src = self.texture.addr + s0 * 2;
-        for i in 0..=(s1 - s0) {
-            let hi = Self::rd8(rdram, src + i * 2);
-            let lo = Self::rd8(rdram, src + i * 2 + 1);
-            let at = (t.tmem * 8 + i * 8) as usize;
-            for k in 0..4 {
-                let a = (at + k * 2) & 0xFFF;
-                self.tmem[a] = hi;
-                self.tmem[(a + 1) & 0xFFF] = lo;
+        };
+        self.palette_ia = None;
+        // Entries follow each other only in a tile of 4-bit texels.
+        let gap = run.gap >> 2u32.saturating_sub(t.size);
+        for i in 0..run.entries {
+            let src = run.start + i * run.step;
+            let entry = [Self::rd8(rdram, src), Self::rd8(rdram, src + 1)];
+            let at = (t.tmem * 8 + i * gap) as usize & 0xFF8;
+            for k in (0..8).step_by(2) {
+                // A 32-bit tile's words are split between TMEM's halves.
+                let a = if t.size == 3 && t.format == format::RGBA {
+                    (at & 0x7F8) | (k & 2) | (k & 4) << 9
+                } else {
+                    at | k
+                };
+                self.tmem[a..a + 2].copy_from_slice(&entry);
             }
         }
     }
@@ -546,6 +585,54 @@ mod tests {
         assert_eq!(s.place(2 * 32 + 5), (2, 5));
         assert_eq!(s.place(3 * 32 + 5), (3, 0));
         assert_eq!(s.place(-5), (0, 0));
+    }
+
+    /// Where in TMEM's high half each entry of a palette went, by its number,
+    /// loaded from an image of texels of `image` size through a tile of
+    /// `size`.
+    fn palette(image: u32, size: u32, bounds: [u32; 4]) -> Vec<(usize, u8)> {
+        let mut st = State {
+            texture: Image {
+                size: image,
+                width: 1,
+                ..Image::default()
+            },
+            ..State::default()
+        };
+        st.tiles[7].tmem = 0x100;
+        st.tiles[7].size = size;
+        // 16-bit entries, each its number from 1024 on.
+        let mut rdram = vec![0; 0x1000];
+        for i in 0..64 {
+            rdram[2048 + i * 2 + 1] = i as u8 + 1;
+        }
+        st.load_tlut(7, bounds, Ram::new(&mut rdram));
+        let words = st.tmem[0x800..].chunks(8).enumerate();
+        let loaded = words.filter(|(_, w)| w[1] != 0);
+        loaded
+            .map(|(i, w)| {
+                assert!(w.chunks(2).all(|e| e == [0, w[1]]), "{w:?}");
+                (i, w[1] - 1)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_palette_loads_from_its_line() {
+        // As GoldenEye does: 857 lines of one texel down, and 167 on.
+        let at = [167 << 2, 857 << 2, 170 << 2, 857 << 2];
+        assert_eq!(palette(2, 0, at), [(0, 0), (1, 1), (2, 2), (3, 3)]);
+    }
+
+    #[test]
+    fn a_palette_spreads_with_its_tile_and_image() {
+        let at = |line: u32, last: u32| [0, line << 2, last << 2, line << 2];
+        // Through tiles of 8 and 16 bits a texel.
+        assert_eq!(palette(2, 1, at(1024, 2)), [(0, 0), (2, 1), (4, 2)]);
+        assert_eq!(palette(2, 2, at(1024, 2)), [(0, 0), (4, 1), (8, 2)]);
+        // From images of 8 and 32 bits a texel: one entry of each four.
+        assert_eq!(palette(1, 0, at(2048, 23)), [(0, 0), (2, 4), (4, 8)]);
+        assert_eq!(palette(3, 1, at(512, 5)), [(0, 0), (1, 4), (2, 8)]);
     }
 
     #[test]

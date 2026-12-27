@@ -274,12 +274,14 @@ impl Track {
         let f = |shift: u32| (c >> shift) as u32 & 0xFFF;
         let (sl, tl, sh, th) = (f(44), f(32), f(12), f(0));
         let t = self.texture;
+        if id == 0x30 {
+            let run = tex::TlutRun::new(&t, [sl, tl, sh, th])?;
+            return Some(ram(run.start, run.entries * run.step));
+        }
         // Bytes to `n` texels, or to the end of the last of them.
         let to = |n: u32| (n << t.size) >> 1;
         let past = |n: u32| (n << t.size).div_ceil(2);
         let (start, end) = match id {
-            // A palette, always of 16-bit entries.
-            0x30 => ((sl >> 2) * 2, ((sh >> 2) + 1) * 2),
             // One run, in whole 64-bit words.
             0x33 => {
                 let start = to(tl * t.width + sl);
@@ -575,7 +577,11 @@ impl State {
                 s.prim_dz = f(0, 16) as u16;
             }
             0x2F => s.modes = c,
-            0x30 => s.load_tlut(f(24, 3) as usize, f(44, 12), f(12, 12), rdram),
+            0x30 => s.load_tlut(
+                f(24, 3) as usize,
+                [f(44, 12), f(32, 12), f(12, 12), f(0, 12)],
+                rdram,
+            ),
             0x32 | 0x35 => {
                 let t = &mut s.tiles[f(24, 3) as usize];
                 if id == 0x32 {
@@ -833,5 +839,11 @@ mod tests {
         // And after.
         assert!(!list(&[screen(a), fill, texture(a - 2048), load]));
         assert!(list(&[screen(a), fill, texture(a), load]));
+        // A palette is read from its own line: just past what may be drawn,
+        // which counts the line at the scissor's bottom, and in it.
+        let palette = |line: u64| 0x30 << 56 | (line * 4) << 32 | 15 << 14 | (line * 4);
+        let end = a + 640 * 201;
+        assert!(!list(&[screen(a), fill, texture(end - 1024), palette(512)]));
+        assert!(list(&[screen(a), fill, texture(end - 1024), palette(511)]));
     }
 }

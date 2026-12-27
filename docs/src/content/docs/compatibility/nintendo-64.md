@@ -97,10 +97,10 @@ bits and clamps only its end result, so the first of two cycles can leave the
 range a colour has. The blender weighs by the top five bits of its alphas, as
 the RDP's does.
 
-75 of PeterLemon's 127 RDP tests match their screenshots. 39 more differ in
-under 9% of their pixels, at edges and in how textures and palettes load and
-filter. The rest move their picture, use YUV textures or the chroma key, or
-draw to an 8-bit framebuffer.
+88 of PeterLemon's 127 RDP tests match their screenshots. 26 more differ in
+under 9% of their pixels, at edges and in how textures filter. The rest move
+their picture, use YUV textures or the chroma key, or draw to an 8-bit
+framebuffer.
 
 How a primitive's pixels go through the pipeline (the texture format and
 filter, the combiner's inputs, the blender) is worked out once for the
@@ -124,7 +124,7 @@ Not implemented:
 | Rectangles on the edge walker | Rectangles are still drawn pixel by pixel from their corner, so a filtered texture can sit a pixel apart at their edges |
 | Coverage in the framebuffer, anti-aliased edges and dither | Coverage decides which pixels are drawn, but isn't stored or blended into edges, and there is no dither |
 | YUV textures, noise and chroma key | Not done yet. The combiner reads noise and the key as 0 |
-| Some palette loads and 8-bit framebuffers | Not right yet, by PeterLemon's tests |
+| 8-bit framebuffers | Not right yet, by PeterLemon's tests |
 | Drawing taking time | The RDP reports a list done as soon as the game sends it, or ends a freeze |
 
 ## Video

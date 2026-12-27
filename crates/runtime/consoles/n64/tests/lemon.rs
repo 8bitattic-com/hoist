@@ -370,20 +370,6 @@ fn rdp() {
             "8BPP/Rectangle/TextureRectangle/TLUT/InternalPalette/InternalPalette.N64",
             "TEXRECT_Palette/TEXRECT_Palette.N64",
             "TextureCoordinates1/TextureCoordinates1.N64",
-            // Palettes loaded from unusual image sizes, and 8-bit framebuffers.
-            "LoadTLUT/LoadTLUT_b16_b16.N64",
-            "LoadTLUT/LoadTLUT_b16_b32.N64",
-            "LoadTLUT/LoadTLUT_b16_b8.N64",
-            "LoadTLUT/LoadTLUT_b16_b8_uls16.N64",
-            "LoadTLUT/LoadTLUT_b16_overflow.N64",
-            "LoadTLUT/LoadTLUT_b32_b16.N64",
-            "LoadTLUT/LoadTLUT_b32_b32.N64",
-            "LoadTLUT/LoadTLUT_b32_b4.N64",
-            "LoadTLUT/LoadTLUT_b32_b8.N64",
-            "LoadTLUT/LoadTLUT_b8_b16.N64",
-            "LoadTLUT/LoadTLUT_b8_b32.N64",
-            "LoadTLUT/LoadTLUT_b8_b4.N64",
-            "LoadTLUT/LoadTLUT_b8_b8.N64",
         ],
     );
 }
