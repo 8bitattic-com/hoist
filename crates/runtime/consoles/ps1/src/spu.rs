@@ -491,10 +491,10 @@ impl Spu {
         let rin = mul(sat(input[1]), v_rin);
         let mut writes: Vec<(u32, i32)> = Vec::with_capacity(8);
         let reflect = |s: &Self, inp: i32, m_at: u32, d_at: u32| {
-            sat(mul(
-                inp + mul(rd(s, d_at), v_wall) - rd(s, m_at.wrapping_sub(2)),
-                v_iir,
-            ) + rd(s, m_at.wrapping_sub(2)))
+            let was = rd(s, m_at.wrapping_sub(2));
+            // 17 bits by 16: any more would overflow.
+            let step = sat(inp + mul(rd(s, d_at), v_wall)) - was;
+            sat(mul(step, v_iir) + was)
         };
         writes.push((m_lsame, reflect(self, lin, m_lsame, d_lsame)));
         writes.push((m_rsame, reflect(self, rin, m_rsame, d_rsame)));
@@ -794,6 +794,27 @@ mod tests {
         assert!((cd - 4000.0 / 32768.0).abs() < 0.001, "{cd}");
         // And nothing with the drive's audio off.
         assert_eq!(hear(0x8000, 8000), 0.0);
+    }
+
+    #[test]
+    fn loud_reverb_does_not_overflow() {
+        let mut s = Spu::new();
+        s.write(0x1F80_1DAA, 0xC080);
+        s.write(0x1F80_1DA2, 0x1000); // work area at 8000h
+        let mut set = |i: u32, v: u16| s.write(0x1F80_1DC0 + i * 2, v);
+        set(2, 0x7FFF); // vIIR
+        set(7, 0x7FFF); // vWALL
+        set(10, 0x10); // mLSAME
+        set(16, 0x20); // dLSAME
+        set(30, 0x7FFF); // vLIN
+        // The wall as loud as the input, and the last sample its opposite.
+        let mut put = |a: usize, v: i16| s.ram[a..a + 2].copy_from_slice(&v.to_le_bytes());
+        put(0x8000 + 0x20 * 8, 0x7FFF);
+        put(0x8000 + 0x10 * 8 - 2, -0x8000);
+        s.reverb([0x7FFF, 0]);
+        let a = 0x8000 + 0x10 * 8;
+        let v = i16::from_le_bytes([s.ram[a], s.ram[a + 1]]);
+        assert!(v > 0x7FF0, "{v}");
     }
 
     #[test]
