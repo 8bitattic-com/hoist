@@ -712,6 +712,10 @@ impl Cdrom {
                 r
             }
             0x19 => match param(0) {
+                // How many licence strings the drive has read since 04h, and
+                // how many were right. They are only in the lead-in, which
+                // games leave the head outside of: any count is a modchip's.
+                0x05 => ack(self, vec![0, 0]),
                 0x20 => ack(self, vec![0x94, 0x09, 0x19, 0xC0]),
                 _ => ack(self, vec![stat]),
             },
@@ -990,6 +994,22 @@ mod tests {
         cd.insert(5000, Some(0), &mut disc, &discs);
         assert_eq!(cd.lid, Lid::Closed);
         assert_eq!(disc.as_ref().map(|d| d.number), Some(0));
+    }
+
+    #[test]
+    fn disc_check_counters() {
+        let discs = two_discs();
+        let (d, ds) = (&mut discs.disc(0), &discs);
+        let mut cd = Cdrom::new();
+        cd.irq_enable = 0x1F;
+        cd.write(0, 2, 0x04);
+        let got = ask(&mut cd, 0, 0x19, 100_000, d, ds);
+        assert_eq!(got, vec![(3, vec![0x02])]);
+        // Two counters, not the status.
+        cd.index = 0;
+        cd.write(100_000, 2, 0x05);
+        let got = ask(&mut cd, 100_000, 0x19, 200_000, d, ds);
+        assert_eq!(got, vec![(3, vec![0, 0])]);
     }
 
     #[test]
