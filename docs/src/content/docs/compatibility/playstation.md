@@ -136,6 +136,7 @@ Not implemented:
 | --- | --- |
 | The SPU interrupt from voices that have gone silent, or again from the block a voice is still in | Not done yet. On a console silent voices go on reading, and a voice in the interrupt address's block interrupts again as soon as it is acknowledged |
 | Reverb's resampling filter | Not done yet. Its tail sounds slightly different |
+| The reverb's buffer playing on while the reverb is switched off | Left out on purpose: the end of the BIOS's sound would repeat as some games start |
 | Key on and off timing; reading back the hardware's state | Key on and off take effect at once, and some registers read back what was written |
 
 ## CD-ROM drive

@@ -455,9 +455,23 @@ impl Spu {
         }
     }
 
+    /// One step of the reverb. Returns whether that interrupts.
+    ///
+    /// While it is switched off its buffer isn't written, and here it isn't
+    /// heard either. psx-spx has the buffer still play, but a game that
+    /// switches it off as the BIOS's sound fades would then repeat the last
+    /// second of that until it sets the SPU up. Other emulators do; on a
+    /// console it isn't known to be heard.
     fn reverb(&mut self, input: [i32; 2]) -> bool {
-        let r = |i: usize| self.regs[0xE0 + i];
+        let on = self.cnt & (1 << 7) != 0;
         let base = (self.regs[0xD1] as u32) * 8;
+        let next = ((self.reverb_addr + 2) & 0x7FFFE).max(base);
+        if !on && !self.irq_enabled() {
+            self.reverb_out = [0; 2];
+            self.reverb_addr = next;
+            return false;
+        }
+        let r = |i: usize| self.regs[0xE0 + i];
         let addr = |s: &Self, off: u32| -> usize {
             // The offset is taken as 19 bits, and wraps once, at the top.
             let mut a = s.reverb_addr + (off & 0x7FFFF);
@@ -521,8 +535,6 @@ impl Spu {
             v = sat(mul(v, v_apf2) + a2);
             *o = v;
         }
-        // Off, the reverb still plays its buffer, and only stops writing it.
-        let on = self.cnt & (1 << 7) != 0;
         for (off, v) in writes {
             let a = addr(self, off);
             hit.set(hit.get() | (a == irq_addr));
@@ -531,9 +543,11 @@ impl Spu {
             }
         }
         let irq = hit.get() && self.touch(irq_addr as u32, 2);
-        self.reverb_out = [mul(out[0], self.regs[0xC2]), mul(out[1], self.regs[0xC3])];
-        let next = (self.reverb_addr + 2) & 0x7FFFE;
-        self.reverb_addr = next.max(base);
+        self.reverb_out = match on {
+            true => [mul(out[0], self.regs[0xC2]), mul(out[1], self.regs[0xC3])],
+            false => [0; 2],
+        };
+        self.reverb_addr = next;
         irq
     }
 
@@ -831,6 +845,33 @@ mod tests {
             }
             // mLAPF1 - dAPF1.
             assert!(reach(BASE + 26 * 0x80, on));
+        }
+    }
+
+    #[test]
+    fn reverb_switched_off_goes_silent() {
+        const BASE: usize = 0x78000;
+        // With the interrupt off, and on for an address nothing uses.
+        for irq in [0, 0x40] {
+            let mut s = watching(0x1000);
+            s.ram[BASE..].fill(0x20);
+            s.write(0x1F80_1DA2, (BASE / 8) as u16);
+            // Straight from the buffer: vCOMB1, at full output volume.
+            s.write(0x1F80_1DC6, 0x7FFF);
+            for reg in [0x1F80_1D80, 0x1F80_1D82, 0x1F80_1D84, 0x1F80_1D86] {
+                s.write(reg, 0x3FFF);
+            }
+            let mut heard = |cnt: u16| {
+                s.write(0x1F80_1DAA, 0xC000 | irq | cnt);
+                s.take_samples();
+                let at = s.next_sample;
+                s.run(at + CYCLES_PER_SAMPLE * 9, &mut VecDeque::new());
+                // The first is from before the change.
+                s.take_samples()[4..].iter().any(|&v| v != 0.0)
+            };
+            assert!(heard(0x80), "{irq:x}");
+            assert!(!heard(0), "{irq:x}");
+            assert!(s.ram[BASE + 0x100..].iter().all(|&b| b == 0x20));
         }
     }
 
