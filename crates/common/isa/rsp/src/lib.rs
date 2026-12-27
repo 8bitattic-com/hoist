@@ -42,6 +42,8 @@ pub const VU_LOAD: u16 = 4;
 pub const VU_STORE: u16 = 5;
 /// A vector computation (`COP2` with bit 25 set): `args: [word]`.
 pub const VU_OP: u16 = 6;
+/// `BREAK` in a delay slot: halt, once the branch is done.
+pub const BREAK: u16 = 7;
 
 /// Register names, for assembly text.
 pub const NAMES: [&str; 32] = [

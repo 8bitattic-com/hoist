@@ -581,6 +581,14 @@ impl Machine {
         self.si.busy_until = Some(self.clock + si::DMA_CYCLES);
     }
 
+    /// Whether physical `p` is in the ISViewer's buffer. A cart as big as
+    /// the space below it has its ROM there instead.
+    fn in_isv(&self, p: u32) -> bool {
+        p >= ISV_BASE
+            && p < ISV_BASE + ISV_SIZE as u32
+            && self.rom.len() <= (ISV_BASE - 0x1000_0000) as usize
+    }
+
     /// Read `size` bytes at physical `p`.
     fn read_phys(&mut self, p: u32, size: Size) -> u32 {
         let pu = p as usize;
@@ -595,9 +603,7 @@ impl Machine {
                 let (mem, a) = self.sp.mem(p);
                 be(mem, a)
             }
-            0x1000_0000..=0x1FBF_FFFF if (ISV_BASE..ISV_BASE + ISV_SIZE as u32).contains(&p) => {
-                be(&self.isv, (p - ISV_BASE) as usize)
-            }
+            0x1000_0000..=0x1FBF_FFFF if self.in_isv(p) => be(&self.isv, (p - ISV_BASE) as usize),
             0x1000_0000..=0x1FBF_FFFF => {
                 let word = |a: u32| (0..4).fold(0, |v, i| v << 8 | self.cart_byte(a + i) as u32);
                 match n {
@@ -628,7 +634,9 @@ impl Machine {
         }
     }
 
-    /// Write the low `size` bytes of `v` at physical `p`.
+    /// Write the low `size` bytes of `v` at physical `p`. Outside RDRAM and
+    /// the cart everything is written a word at a time, whatever the size:
+    /// `v`, all 32 bits of it, shifted to where the narrower value goes.
     fn write_phys(&mut self, p: u32, size: Size, v: u32) {
         let pu = p as usize;
         let n = size.bytes() as usize;
@@ -638,6 +646,11 @@ impl Machine {
                 s[a + i] = (v >> (8 * (n - 1 - i))) as u8;
             }
         };
+        let word = v << ((4 - n - (pu & 3 & !(n - 1))) * 8);
+        let put_word = |s: &mut [u8], a: usize| {
+            let a = a & !3;
+            s[a..a + 4].copy_from_slice(&word.to_be_bytes());
+        };
         match p {
             _ if pu < RDRAM_SIZE => {
                 put(&mut self.rdram, pu);
@@ -645,13 +658,13 @@ impl Machine {
             }
             0x0400_0000..=0x0403_FFFF => {
                 let (mem, a) = self.sp.mem(p);
-                put(mem, a);
+                put_word(mem, a);
                 if p & 0x1000 != 0 {
                     self.sp.imem_written();
                 }
             }
             0x1000_0000..=0x1FBF_FFFF => {
-                if (ISV_BASE..ISV_BASE + ISV_SIZE as u32).contains(&p) {
+                if self.in_isv(p) {
                     let a = (p - ISV_BASE) as usize;
                     put(&mut self.isv, a);
                     // Writing the length prints the buffer from 0x20.
@@ -663,14 +676,10 @@ impl Machine {
                 }
             }
             0x1FC0_07C0..=0x1FC0_07FF => {
-                put(&mut self.si.ram, pu & 0x3F);
+                put_word(&mut self.si.ram, pu & 0x3F);
                 self.si.written();
             }
-            _ => {
-                // A narrower write to a register is shifted into place in a word.
-                let shift = (4 - n - (pu & 3 & !(n - 1))) * 8;
-                self.io_write(p & !3, v << shift);
-            }
+            _ => self.io_write(p & !3, word),
         }
     }
 }
@@ -682,6 +691,10 @@ impl Bus for Machine {
 
     fn write8(&mut self, addr: u32, value: u8) {
         self.write(addr, Size::Byte, value as u32);
+    }
+
+    fn store8(&mut self, addr: u32, value: u32) {
+        self.write(addr, Size::Byte, value);
     }
 
     fn read(&mut self, addr: u32, size: Size) -> u32 {
@@ -786,6 +799,60 @@ mod tests {
         assert_eq!(m.rdram[4..0x300], rom[0x554..0x850]);
         assert_eq!(word(&m, 0x310), 6105);
         assert_eq!(m.rdram[0x334..0x338], rom[0x884..0x888]);
+    }
+
+    #[test]
+    fn narrow_stores_write_whole_words_outside_rdram() {
+        let mut m = Machine::new(vec![0; 0x1000].leak()).unwrap();
+        for base in [0xA400_0000, 0xA400_1FF0, 0xBFC0_07C0] {
+            for (at, size, want) in [
+                (0, Size::Word, 0x1234_56AA),
+                (0, Size::Byte, 0xAA00_0000),
+                (1, Size::Byte, 0x56AA_0000),
+                (2, Size::Byte, 0x3456_AA00),
+                (3, Size::Byte, 0x1234_56AA),
+                (0, Size::Half, 0x56AA_0000),
+                (2, Size::Half, 0x1234_56AA),
+            ] {
+                m.write(base, Size::Word, u32::MAX);
+                m.write(base + at, size, 0x1234_56AA);
+                assert_eq!(m.read(base, Size::Word), want, "{base:x} {at} {size:?}");
+                assert_ne!(m.read(base + 4, Size::Word), want, "the next word");
+            }
+        }
+        // RDRAM takes the bytes given.
+        m.write(0xA000_0400, Size::Word, u32::MAX);
+        m.write(0xA000_0401, Size::Byte, 0x1234_56AA);
+        assert_eq!(m.read(0xA000_0400, Size::Word), 0xFFAA_FFFF);
+    }
+
+    #[test]
+    fn an_interpreted_byte_store_puts_the_whole_register_on_the_bus() {
+        use hoist_interp::{Registers, Scratch, execute};
+        use hoist_ir::Isa;
+        // sb r2, 0xf(r1): the MI's mask register, as compiled code does it.
+        let code = 0xA022_000Fu32.to_be_bytes();
+        let inst = isa::Vr4300.lift(0x8000_0000, &mut |a| code[a as usize & 3]);
+        let mut m = Machine::new(vec![0; 0x1000].leak()).unwrap();
+        let mut regs = Registers::new(isa::REGISTERS);
+        regs.set(isa::gpr(1), 0xA430_0000);
+        regs.set(isa::gpr(2), 0x1234_56AA);
+        execute(&inst, &mut regs, &mut m, &mut Scratch::default());
+        assert_eq!(m.mi_mask, 0x1F);
+    }
+
+    #[test]
+    fn a_64_mib_cart_has_its_rom_where_the_isviewer_would_be() {
+        for (size, there) in [(0x400_0000, true), (0x3FF_0000, false)] {
+            let mut rom = vec![0; size];
+            rom[size - 0x1_0000..].fill(0x5A);
+            let mut m = Machine::new(rom.leak()).unwrap();
+            let word = m.read(0xB3FF_0020, Size::Word);
+            assert_eq!(word == 0x5A5A_5A5A, there, "{size:x}");
+            m.write(0xB3FF_0020, Size::Word, 0x6869_0000);
+            m.write(0xB3FF_0014, Size::Word, 2);
+            assert_eq!(m.tty.is_empty(), there);
+        }
     }
 
     #[test]

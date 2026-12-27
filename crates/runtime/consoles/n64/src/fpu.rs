@@ -2,10 +2,12 @@
 //! arithmetic, conversions and compares.
 //!
 //! Arithmetic rounds to nearest, whatever the rounding mode; conversions
-//! to integers follow it. Results that are NaN are the VR4300's quiet NaN.
+//! follow it. Results that are NaN are the VR4300's quiet NaN.
 //! The cause and flag bits are set for invalid operations, division by
 //! zero and inexact conversions, but no exception is raised, and
 //! denormals are computed rather than trapped.
+
+use std::cmp::Ordering;
 
 /// The control and status register's bits.
 pub mod fcr31 {
@@ -128,6 +130,32 @@ impl Fpu {
         r
     }
 
+    /// Which way to move a result from the nearest one, which compares with
+    /// the exact value as `nearest`, for the rounding mode: down (-1), up (1)
+    /// or not at all. Notes inexact results.
+    fn direct(&mut self, nearest: Option<Ordering>, positive: bool) -> i32 {
+        let Some(nearest @ (Ordering::Less | Ordering::Greater)) = nearest else {
+            return 0;
+        };
+        self.raise(fcr31::CAUSE_INEXACT);
+        let up = match self.fcr31 & fcr31::RM {
+            0 => return 0,
+            1 => !positive,
+            mode => mode == 2,
+        };
+        match (nearest, up) {
+            (Ordering::Less, true) => 1,
+            (Ordering::Greater, false) => -1,
+            _ => 0,
+        }
+    }
+
+    /// `v` as a single, rounded in the rounding mode.
+    fn single(&mut self, v: f64) -> f32 {
+        let r = v as f32;
+        step32(r, self.direct((r as f64).partial_cmp(&v), v > 0.0))
+    }
+
     /// `v` rounded in `mode` as a 32-bit integer; NaN and out of range are invalid.
     fn int_w(&mut self, v: f64, mode: u32) -> u32 {
         if v.is_nan() || v >= 2147483648.0 || v < -2147483648.0 {
@@ -221,12 +249,26 @@ impl Fpu {
                     self.write32(fd, r);
                 }
             }
+            // From a long, rounded once: a double doesn't hold it all.
+            0x20 if fmt == 0x15 => {
+                let v = self.read64(fs) as i64;
+                let r = v as f32;
+                let by = self.direct(Some((r as i128).cmp(&(v as i128))), v > 0);
+                self.put_f32(fd, step32(r, by));
+            }
+            0x21 if fmt == 0x15 => {
+                let v = self.read64(fs) as i64;
+                let r = v as f64;
+                let r = match self.direct(Some((r as i128).cmp(&(v as i128))), v > 0) {
+                    1 => r.next_up(),
+                    -1 => r.next_down(),
+                    _ => r,
+                };
+                self.put_f64(fd, r);
+            }
             0x20 => {
                 let v = src(self, fs);
-                let r = v as f32;
-                if fmt != 0x10 && r as f64 != v && !v.is_nan() {
-                    self.raise(fcr31::CAUSE_INEXACT);
-                }
+                let r = self.single(v);
                 self.put_f32(fd, r);
             }
             0x21 => {
@@ -282,6 +324,15 @@ impl Fpu {
 
     fn sqrt(&mut self, a: f64) -> f64 {
         a.sqrt()
+    }
+}
+
+/// The single next to `v`: above it for 1, below it for -1, or `v`.
+fn step32(v: f32, by: i32) -> f32 {
+    match by {
+        1 => v.next_up(),
+        -1 => v.next_down(),
+        _ => v,
     }
 }
 
@@ -341,6 +392,67 @@ mod tests {
         f.op(op(S, 3, 11, 10, 10));
         assert_eq!(f.read32(11), NAN_S);
         assert_ne!(f.fcr31 & fcr31::FLAG_INVALID, 0);
+    }
+
+    #[test]
+    fn conversions_to_singles_follow_the_rounding_mode() {
+        const L: u32 = 0x15 << 21;
+        let mut f = Fpu {
+            fr: true,
+            ..Fpu::default()
+        };
+        // For each source, the results to nearest, toward zero, up and down.
+        let long = |v: i64| (L, v as u64);
+        let double = |v: f64| (D, v.to_bits());
+        let word = |v: i32| (W, v as u32 as u64);
+        let one = 1.0f32;
+        for ((fmt, bits), want) in [
+            (double(1.0 + 1e-9), [one, one, one.next_up(), one]),
+            (double(-1.0 - 1e-9), [-one, -one, -one, (-one).next_down()]),
+            (
+                double(1e300),
+                [f32::INFINITY, f32::MAX, f32::INFINITY, f32::MAX],
+            ),
+            (double(0.5), [0.5; 4]),
+            (
+                word(0x0100_0001),
+                [16777216.0, 16777216.0, 16777218.0, 16777216.0],
+            ),
+            // Just over half way between two singles: by way of a double it
+            // would be half way, and round to the even one below.
+            (
+                long((1 << 60) + (1 << 36) + 1),
+                [
+                    (2f32.powi(60)).next_up(),
+                    2f32.powi(60),
+                    (2f32.powi(60)).next_up(),
+                    2f32.powi(60),
+                ],
+            ),
+        ] {
+            f.write64(1, bits);
+            for (mode, want) in want.iter().enumerate() {
+                f.fcr31 = mode as u32;
+                f.op(op(fmt, 0x20, 2, 1, 0));
+                let got = f32::from_bits(f.read32(2));
+                assert_eq!(got, *want, "{bits:x} in mode {mode}");
+                let inexact = f.fcr31 & fcr31::CAUSE_INEXACT != 0;
+                assert_eq!(inexact, bits != 0.5f64.to_bits());
+            }
+        }
+        // To a double, only a long is inexact.
+        f.write64(1, (1 << 60) + 1);
+        for (mode, up) in [(0, 0), (1, 0), (2, 1), (3, 0)] {
+            f.fcr31 = mode;
+            f.op(op(L, 0x21, 2, 1, 0));
+            assert_eq!(f.read64(2), 2f64.powi(60).to_bits() + up);
+        }
+        // A NaN stays one, and isn't inexact.
+        f.fcr31 = 2;
+        f.write64(1, NAN_D);
+        f.op(op(D, 0x20, 2, 1, 0));
+        assert_eq!(f.read32(2), NAN_S);
+        assert_eq!(f.fcr31 & fcr31::CAUSE_INEXACT, 0);
     }
 
     #[test]

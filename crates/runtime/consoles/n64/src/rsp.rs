@@ -24,8 +24,12 @@ pub enum Irq {
 pub struct Sp {
     pub dmem: Vec<u8>,
     pub imem: Vec<u8>,
+    /// Where the next DMA starts, as written.
     mem_addr: u32,
     dram_addr: u32,
+    /// Where the last DMA got to, in the RSP's memory and in RDRAM: what
+    /// the address registers read as.
+    reached: (u32, u32),
     /// The last DMA's length register, as it reads after the transfer.
     len: u32,
     /// Halt, broke, single step, interrupt on break, and the 8 signals (bits 7 to 14).
@@ -53,6 +57,7 @@ impl Sp {
             imem: vec![0; 0x1000],
             mem_addr: 0,
             dram_addr: 0,
+            reached: (0, 0),
             len: 0,
             status: status::HALT,
             semaphore: false,
@@ -79,8 +84,8 @@ impl Sp {
 
     pub fn read(&mut self, reg: u32) -> u32 {
         match reg {
-            0x00 => self.mem_addr,
-            0x04 => self.dram_addr,
+            0x00 => self.reached.0,
+            0x04 => self.reached.1,
             0x08 | 0x0C => self.len,
             0x10 => self.status,
             0x14 | 0x18 => 0,
@@ -141,38 +146,43 @@ impl Sp {
     }
 
     /// A DMA of `count` rows of `len` bytes, `skip` bytes apart in RDRAM.
+    /// Past the end of RDRAM it reads zeros, and writes nothing.
     fn dma(&mut self, v: u32, rdram: &mut [u8], to_rsp: bool) {
         let len = ((v & 0xFFF) | 7) + 1;
         let count = (v >> 12 & 0xFF) + 1;
         let skip = v >> 20 & 0xFF8;
         let mut mem = self.mem_addr;
         let mut dram = self.dram_addr;
-        for _ in 0..count {
+        for row in 0..count {
             for i in (0..len).step_by(8) {
                 let m = (mem & 0x1000 | (mem + i) & 0xFFF) as usize & 0x1FFF;
-                let d = (dram + i) as usize & 0x7F_FFF8;
+                let d = (dram + i) as usize & 0xFF_FFF8;
+                let ram = rdram.get_mut(d..d + 8);
                 let (sp, a) = if m & 0x1000 == 0 {
                     (&mut self.dmem, m & 0xFFF)
                 } else {
                     (&mut self.imem, m & 0xFFF)
                 };
-                if to_rsp {
-                    sp[a..a + 8].copy_from_slice(&rdram[d..d + 8]);
-                } else {
-                    rdram[d..d + 8].copy_from_slice(&sp[a..a + 8]);
+                let sp = &mut sp[a..a + 8];
+                match ram {
+                    Some(ram) if to_rsp => sp.copy_from_slice(ram),
+                    Some(ram) => ram.copy_from_slice(sp),
+                    None if to_rsp => sp.fill(0),
+                    None => {}
                 }
             }
             if !to_rsp {
                 self.written.push((dram, len));
             }
             mem = mem & 0x1000 | (mem + len) & 0xFFF;
+            // The last row's skip is left out.
+            let skip = if row + 1 < count { skip } else { 0 };
             dram = (dram + len + skip) & 0xFF_FFF8;
         }
         if to_rsp && self.mem_addr & 0x1000 != 0 {
             self.imem_written();
         }
-        self.mem_addr = mem;
-        self.dram_addr = dram;
+        self.reached = (mem, dram);
         // Reads back as the last row's length, with a count of 0, done.
         self.len = 0xFF8 | (skip << 20);
     }
@@ -263,6 +273,10 @@ impl Bus for RspBus<'_> {
             }
             isa::VU_OP => {
                 self.vu.op(arg(0));
+                0
+            }
+            isa::BREAK => {
+                halt(self.sp, self.events);
                 0
             }
             _ => 0,
@@ -419,5 +433,66 @@ fn halt(sp: &mut Sp, events: &mut Events) {
     sp.status |= status::HALT | status::BROKE;
     if sp.status & status::INTR_BREAK != 0 {
         events.sp_irq = Some(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MEM_ADDR: u32 = 0x00;
+    const DRAM_ADDR: u32 = 0x04;
+    const TO_RSP: u32 = 0x08;
+    const FROM_RSP: u32 = 0x0C;
+
+    #[test]
+    fn dma_addresses_read_as_where_it_got_to_and_stay_as_written() {
+        let mut ram: Vec<u8> = (0..0x1000u32).map(|i| (i >> 3) as u8).collect();
+        let mut sp = Sp::new();
+        sp.write(MEM_ADDR, 0x20, &mut ram);
+        sp.write(DRAM_ADDR, 0x80, &mut ram);
+        // Three rows of 16 bytes, 8 apart.
+        let rows = 8 << 20 | 2 << 12 | 15;
+        for _ in 0..2 {
+            sp.dmem.fill(0);
+            sp.write(TO_RSP, rows, &mut ram);
+            let got: Vec<u8> = sp.dmem[0x20..0x50].iter().copied().step_by(8).collect();
+            assert_eq!(got, [0x10, 0x11, 0x13, 0x14, 0x16, 0x17]);
+            // Not counting the last row's skip.
+            assert_eq!(sp.read(MEM_ADDR), 0x50);
+            assert_eq!(sp.read(DRAM_ADDR), 0x80 + 3 * 16 + 2 * 8);
+            assert_eq!(sp.read(TO_RSP), 8 << 20 | 0xFF8);
+        }
+    }
+
+    #[test]
+    fn dma_past_the_end_of_rdram_reads_zeros_and_writes_nothing() {
+        let mut ram = vec![7; 0x80_0000];
+        let mut sp = Sp::new();
+        sp.dmem.fill(9);
+        sp.write(DRAM_ADDR, 0x7F_FFF8, &mut ram);
+        sp.write(TO_RSP, 15, &mut ram);
+        assert_eq!(sp.dmem[..8], [7; 8]);
+        assert_eq!(sp.dmem[8..16], [0; 8]);
+        sp.write(FROM_RSP, 15, &mut ram);
+        assert_eq!(sp.read(DRAM_ADDR), 0x80_0008);
+        sp.dmem.fill(9);
+        sp.write(FROM_RSP, 15, &mut ram);
+        assert_eq!(ram[0x7F_FFF8..], [9; 8]);
+        assert_eq!(ram[..8], [7; 8], "not the start");
+    }
+
+    #[test]
+    fn break_in_a_delay_slot_halts_at_the_branchs_target() {
+        let mut sp = Sp::new();
+        // j 0x100; break
+        sp.imem[..8].copy_from_slice(&[0x08, 0, 0, 0x40, 0, 0, 0, 0x0D]);
+        sp.status = status::INTR_BREAK;
+        let mut events = Events::default();
+        let (mut core, mut dp) = (RspCore::new(), Dp::default());
+        core.run(&mut sp, &mut dp, &mut [], 100, &mut events, None);
+        assert_eq!(sp.status, status::INTR_BREAK | status::HALT | status::BROKE);
+        assert_eq!(events.sp_irq, Some(true));
+        assert_eq!(sp.pc, 0x100);
     }
 }

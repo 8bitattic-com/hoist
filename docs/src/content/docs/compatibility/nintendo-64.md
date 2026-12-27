@@ -67,7 +67,7 @@ Implemented: the scalar core and the whole vector unit, with the
 accumulator, flags, the divide unit and its tables, and every load and
 store. It runs beside the CPU at the RCP's clock, its microcode compiled
 once play has found it (see [Compiled code](#compiled-code)) and on the
-interpreter until then. 45 of PeterLemon's 56 RSP tests show what a
+interpreter until then. 47 of PeterLemon's 56 RSP tests show what a
 console does.
 
 Not implemented:
@@ -75,7 +75,6 @@ Not implemented:
 | Gap | Why not |
 | --- | --- |
 | Some reserved vector opcodes, LWV, LFV from an element other than 0, and VMULQ's rounding | Graphics and sound microcode don't use them (VMULQ is for MPEG) |
-| SP DMA rows with skips that aren't whole doublewords | Not done yet |
 | Instruction and DMA timing | Every instruction costs a cycle, and SP DMA is instant |
 
 ## RDP

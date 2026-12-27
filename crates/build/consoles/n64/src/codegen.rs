@@ -153,12 +153,12 @@ impl Target for RspBus {
     }
 }
 
-/// Whether the ops write the SP's or DP's registers, which can halt the
-/// RSP or load IMEM.
-fn writes_registers(ops: &[Op]) -> bool {
+/// Whether the ops can halt the RSP or load IMEM: writes to the SP's or
+/// DP's registers, and a `BREAK` in a delay slot.
+fn can_halt(ops: &[Op]) -> bool {
     ops.iter().any(|op| match op {
-        Op::Call { func, .. } => *func == rsp::COP0_WRITE,
-        Op::If { ops, .. } => writes_registers(ops),
+        Op::Call { func, .. } => matches!(*func, rsp::COP0_WRITE | rsp::BREAK),
+        Op::If { ops, .. } => can_halt(ops),
         _ => false,
     })
 }
@@ -191,10 +191,10 @@ impl Space for Microcode {
         format!("{:#x}", next | HALTED)
     }
     fn leave(&self, inst: &Inst) -> Option<String> {
-        writes_registers(&inst.ops).then(|| "                break 'run pc;\n".to_string())
+        can_halt(&inst.ops).then(|| "                break 'run pc;\n".to_string())
     }
     fn may_fall(&self, inst: &Inst) -> bool {
-        !writes_registers(&inst.ops)
+        !can_halt(&inst.ops)
     }
 }
 

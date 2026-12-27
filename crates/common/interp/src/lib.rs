@@ -10,6 +10,11 @@ use hoist_ir::{Exit, Inst, Op, RegInfo, Size};
 pub trait Bus {
     fn read8(&mut self, addr: u32) -> u8;
     fn write8(&mut self, addr: u32, value: u8);
+    /// A store of `value`'s low byte. A console where more than that byte
+    /// reaches the bus says so here. By default, the byte.
+    fn store8(&mut self, addr: u32, value: u32) {
+        self.write8(addr, value as u8);
+    }
     /// Read `size` bytes, little-endian. By default, byte by byte.
     fn read(&mut self, addr: u32, size: Size) -> u32 {
         (0..size.bytes()).fold(0, |v, i| {
@@ -181,7 +186,7 @@ fn run_ops(ops: &[Op], regs: &mut Registers, bus: &mut dyn Bus, t: &mut [u64]) {
                 addr,
                 src,
                 size: Size::Byte,
-            } => bus.write8(w(t, addr), t[src.0 as usize] as u8),
+            } => bus.store8(w(t, addr), w(t, src)),
             Op::Store {
                 addr,
                 src,

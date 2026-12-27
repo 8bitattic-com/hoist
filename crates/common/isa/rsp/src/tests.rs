@@ -99,6 +99,16 @@ fn break_halts() {
 }
 
 #[test]
+fn break_in_a_delay_slot_halts_after_the_branch() {
+    // jal 0x400; break
+    let (regs, mem, pc, event) = run(&[0x0C00_0100, 0x0000_000D], 1, &[]);
+    assert_eq!(event, Event::None);
+    assert_eq!(mem.calls, [(BREAK, vec![])]);
+    assert_eq!(pc, 0x400);
+    assert_eq!(regs.get(gpr(31)), 8);
+}
+
+#[test]
 fn coprocessors_are_calls() {
     let mfc0 = 0x4002_2000; // mfc0 r2, $4
     let lqv = i(0x32, 3, 4, 0x2001);

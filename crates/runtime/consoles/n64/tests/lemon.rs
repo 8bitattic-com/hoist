@@ -312,10 +312,6 @@ fn rsp() {
             "CP2/RESERVED/VEXTT/RSPCP2VEXTT.N64",
             "CP2/RESERVED/VMULQ/RSPCP2VMULQ.N64",
             "CP2/RESERVED/VSAC/RSPCP2VSAC.N64",
-            // DMA rows with skips that aren't whole doublewords, and the
-            // registers after a DMA.
-            "DMAAlignment-SP/DMAAlignment-SP-FROM.N64",
-            "DMAAlignment-SP/DMAAlignment-SP-TO.N64",
             // Its picture, drawn over the XBUS, differs.
             "XBUS/RSPXBUSRDP.N64",
         ],

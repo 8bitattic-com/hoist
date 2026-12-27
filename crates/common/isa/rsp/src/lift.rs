@@ -312,8 +312,15 @@ pub fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8) -> Inst {
             let d = word(fetch, slot);
             let dflow = ops(&mut b, slot, d);
             let text = format!("{text}; {}", decode_asm(slot, d));
-            if matches!(dflow, Flow::Break | Flow::Illegal) {
-                return Builder::new().finish(addr, 8, 2, text, Exit::Illegal);
+            match dflow {
+                Flow::Next => {}
+                Flow::Break => {
+                    b.call(BREAK, &[]);
+                }
+                // A branch in a branch's slot is not modelled.
+                Flow::Jump { .. } | Flow::Illegal => {
+                    return Builder::new().finish(addr, 8, 2, text, Exit::Illegal);
+                }
             }
             let exit = match cond {
                 Some(cond) => Exit::Branch {
