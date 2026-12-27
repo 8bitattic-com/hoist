@@ -105,6 +105,7 @@ impl Combiner {
                     rows[k][..3].copy_from_slice(&c);
                     k
                 }
+                In::Combined if n == 2 => row::COMBINED_MUL,
                 In::Combined => row::COMBINED,
                 In::Tex0 => t0,
                 In::Tex1 => t1,
@@ -146,8 +147,10 @@ mod row {
     pub const COMBINED_A: usize = COMBINED + ALPHA;
     pub const SHADE_A: usize = SHADE + ALPHA;
     pub const LOD: usize = 8;
+    /// The combined input as the multiplier reads it ([`super::signed9`]).
+    pub const COMBINED_MUL: usize = 9;
     /// The first constant's row.
-    pub const KONST: usize = 9;
+    pub const KONST: usize = 10;
 }
 
 /// A cycle of the blender: one of its inputs as it is (P when blending
@@ -207,7 +210,8 @@ struct Setup {
 }
 
 impl Setup {
-    /// One cycle of the combiner, from the pixel's rows.
+    /// One cycle of the combiner, from the pixel's rows: 9 bits a channel,
+    /// as [`wide9`] gives them.
     #[inline(always)]
     fn combine(&self, cycle: usize) -> [i32; 4] {
         let r = &self.rows;
@@ -265,21 +269,29 @@ fn z_decompress(v: u16) -> u32 {
     Z_BASE[e] + (m << Z_SHIFT[e])
 }
 
-/// The combiner's (A - B) * C + D on all four channels, clamped ([`clamp9`]).
+/// The combiner's constant 1.
+const ONE: i32 = 0x100;
+
+/// The rows holding the combined input, a bit each.
+const COMBINED: u32 = 1 << row::COMBINED | 1 << row::COMBINED_A | 1 << row::COMBINED_MUL;
+
+/// The combiner's (A - B) * C + D on all four channels ([`wide9`]).
 #[inline(always)]
 fn mix(a: [i32; 4], b: [i32; 4], c: [i32; 4], d: [i32; 4]) -> [i32; 4] {
-    std::array::from_fn(|i| clamp9(((a[i] - b[i]) * c[i] + (d[i] << 8) + 0x80) >> 8))
+    std::array::from_fn(|i| wide9(((a[i] - b[i]) * c[i] + (d[i] << 8) + 0x80) >> 8))
 }
 
-/// The RDP's clamp of a combiner result, from 9 bits signed.
+/// The combiner's 9 bits as A, B, D and the final clamp read them: 180h to
+/// 1FFh are negative, the rest not.
 #[inline(always)]
-fn clamp9(v: i32) -> i32 {
-    let v = v & 0x1FF;
-    if v & 0x100 != 0 {
-        if v & 0x80 != 0 { 0 } else { 255 }
-    } else {
-        v
-    }
+fn wide9(v: i32) -> i32 {
+    ((v + 0x80) & 0x1FF) - 0x80
+}
+
+/// The combiner's 9 bits as C, the multiplier, reads them: signed.
+#[inline(always)]
+fn signed9(v: i32) -> i32 {
+    ((v + 0x100) & 0x1FF) - 0x100
 }
 
 impl State {
@@ -519,8 +531,8 @@ impl State {
                 (_, 3) => In::K([prim[0], prim[1], prim[2]]),
                 (_, 4) => In::Shade,
                 (_, 5) => In::K([env[0], env[1], env[2]]),
-                (0, 6) | (3, 6) => k3(255),
-                (1, 7) => k3(k[4]),
+                (0, 6) | (3, 6) => k3(ONE),
+                (1, 7) => k3(wide9(k[4])),
                 (2, 7) => In::CombinedA,
                 (2, 8) => In::Tex0A,
                 (2, 9) => In::Tex1A,
@@ -543,7 +555,7 @@ impl State {
                 (_, 3) => AIn::K(prim[3]),
                 (_, 4) => AIn::Shade,
                 (_, 5) => AIn::K(env[3]),
-                (false, 6) => AIn::K(255),
+                (false, 6) => AIn::K(ONE),
                 (true, 6) => AIn::K(self.prim_lod_frac as i32),
                 _ => AIn::K(0),
             }
@@ -773,21 +785,25 @@ impl State {
         // first's result being the second's combined input. The combined
         // input reads as nothing before then.
         let mut combined = if two {
-            if read(row::COMBINED) || read(row::COMBINED_A) {
+            if su.reads & COMBINED != 0 {
                 r[row::COMBINED] = [0; 4];
                 r[row::COMBINED_A] = [0; 4];
+                r[row::COMBINED_MUL] = [0; 4];
             }
             let first = su.combine(0);
             if su.pass {
                 first
             } else {
                 su.rows[row::COMBINED] = first;
-                su.rows[row::COMBINED_A] = [first[3]; 4];
+                su.rows[row::COMBINED_A] = [signed9(first[3]); 4];
+                su.rows[row::COMBINED_MUL] = first.map(signed9);
                 su.combine(1)
             }
         } else {
             su.combine(1)
-        };
+        }
+        // Only the end result is clamped: the second cycle sees all 9 bits.
+        .map(|v| v.clamp(0, 255));
         if su.cvg_x_alpha || su.alpha_cvg {
             let Some(alpha) = cover(su, combined[3], frag.cvg) else {
                 return;
@@ -1177,10 +1193,66 @@ mod tests {
         assert_eq!(cover(&su, 128, 1), None);
     }
 
+    /// The red of a two-cycle rectangle, given each cycle's A, B, C and D
+    /// as the command numbers them. The primitive's colour is 200 and its
+    /// alpha 255; the environment's colour is 100.
+    fn two_cycles(first: [u64; 4], second: [u64; 4]) -> i32 {
+        let [a0, b0, c0, d0] = first;
+        let [a1, b1, c1, d1] = second;
+        let st = &mut State {
+            modes: 1 << 52,
+            combine: a0 << 52
+                | b0 << 28
+                | c0 << 47
+                | d0 << 15
+                | a1 << 37
+                | b1 << 24
+                | c1 << 32
+                | d1 << 6,
+            prim: [200, 200, 200, 255],
+            env: [100, 100, 100, 128],
+            scissor: [0, 0, 4, 4],
+            color: crate::rdp::Image {
+                size: 3,
+                width: 1,
+                ..Default::default()
+            },
+            ..State::default()
+        };
+        let mut rdram = [0; 8];
+        st.fill_rectangle([0, 0, 4, 4], Ram::new(&mut rdram));
+        rdram[0] as i32
+    }
+
     #[test]
-    fn combiner_clamp() {
-        assert_eq!(clamp9(300), 255);
-        assert_eq!(clamp9(-5), 0);
-        assert_eq!(clamp9(128), 128);
+    fn the_first_cycle_is_not_clamped() {
+        const COMBINED: u64 = 0;
+        const PRIM: u64 = 3;
+        const ENV: u64 = 5;
+        const PRIM_A: u64 = 10;
+        const ONE: u64 = 6;
+        // As A, B, C or D, 15, 15, 31 and 7 are nothing.
+        let sum = [PRIM, 15, PRIM_A, ENV]; // 200 + 100 = 300
+        assert_eq!(two_cycles(sum, [15, 15, 31, COMBINED]), 255);
+        assert_eq!(two_cycles(sum, [COMBINED, PRIM, PRIM_A, 7]), 99);
+        // 100 - 200 = -100: an overflow below is kept too.
+        let under = [ENV, PRIM, PRIM_A, 7];
+        assert_eq!(two_cycles(under, [15, 15, 31, COMBINED]), 0);
+        assert_eq!(two_cycles(under, [COMBINED, 15, PRIM_A, PRIM]), 100);
+        // The multiplier reads the 9 bits as signed: 300 is -212 there.
+        assert_eq!(two_cycles(sum, [ENV, PRIM, COMBINED, 7]), 83);
+        // One is 256: it leaves what it multiplies as it was.
+        assert_eq!(
+            two_cycles([ONE, 15, PRIM_A, 7], [15, 15, 31, COMBINED]),
+            255
+        );
+    }
+
+    #[test]
+    fn combiner_nine_bits() {
+        let clamp = |v: i32| wide9(v).clamp(0, 255);
+        assert_eq!([300, -5, 128].map(clamp), [255, 0, 128]);
+        assert_eq!([0x17F, 0x180, 0x1FF].map(wide9), [0x17F, -0x80, -1]);
+        assert_eq!([0xFF, 0x100, 0x1FF].map(signed9), [0xFF, -0x100, -1]);
     }
 }

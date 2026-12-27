@@ -8,7 +8,7 @@
 //! through the RDP's own edge walker, coverage and fixed point
 //! ([`raster`]). It is not bit-exact: rectangles are drawn from their
 //! corner rather than walked, coverage isn't stored or blended into
-//! edges, the combiner rounds differently, and there is no dither.
+//! edges, and there is no dither.
 
 mod draw;
 mod raster;

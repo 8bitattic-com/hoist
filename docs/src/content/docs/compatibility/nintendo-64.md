@@ -92,13 +92,15 @@ cut the clear parts out of a texture, and the coverage can stand in for the
 alpha. Attributes step by addition as the RDP's do. Perspective divides through
 the RDP's reciprocal table, and the level of detail is worked out as the RDP
 works it out. A partly covered pixel takes its shade and depth at a sample it
-covers, so they aren't extrapolated past the triangle. The blender weighs by
-the top five bits of its alphas, as the RDP's does.
+covers, so they aren't extrapolated past the triangle. The combiner works in 9
+bits and clamps only its end result, so the first of two cycles can leave the
+range a colour has. The blender weighs by the top five bits of its alphas, as
+the RDP's does.
 
-68 of PeterLemon's 127 RDP tests match their screenshots. 39 more differ in
+71 of PeterLemon's 127 RDP tests match their screenshots. 38 more differ in
 under 9% of their pixels, at edges and in how textures and palettes load and
-filter. The rest move their picture, use YUV textures, or test clamping,
-combiner and 8-bit cases that aren't right yet.
+filter. The rest move their picture, use YUV textures or the chroma key, or
+test clamping cases that aren't right yet.
 
 How a primitive's pixels go through the pipeline (the texture format and
 filter, the combiner's inputs, the blender) is worked out once for the

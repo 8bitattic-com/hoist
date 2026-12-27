@@ -340,15 +340,14 @@ fn rdp() {
             "16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleYUV16B320x240/Cycle1TextureTriangle16BPPYUV16B320X240.N64",
             "32BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleYUV16B320x240/Cycle1TextureRectangle32BPPYUV16B320X240.N64",
             "32BPP/Triangle/TextureTriangle/Cycle1TextureTriangleYUV16B320x240/Cycle1TextureTriangle32BPPYUV16B320X240.N64",
-            // Coverage isn't blended into the picture and there is no dither,
-            // and the combiner rounds differently: edges and gradients differ
-            // a little.
+            // Coverage isn't blended into the picture and there is no dither:
+            // edges and gradients differ a little. The combiner reads the
+            // chroma key's constants as nothing.
             "16BPP/Triangle/FillZBufferTriangle320x240/Cycle1FillZBufferTriangle16BPP320X240.N64",
             "32BPP/Triangle/FillZBufferTriangle320x240/Cycle1FillZBufferTriangle32BPP320X240.N64",
             "AlphaCompare/AlphaCompare.N64",
             "AlphaCoverage/AlphaCoverage.N64",
             "CombinerLongTailConstants/CombinerLongTailConstants.N64",
-            "CombinerOverflow/CombinerOverflow.N64",
             "RDPModeInput/RDPModeInput.N64",
             "RDPTex0And1/RDPTex0And1.N64",
             // Texture rectangles are still sampled at pixel centres, and
