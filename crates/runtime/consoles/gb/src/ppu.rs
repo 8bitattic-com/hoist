@@ -395,7 +395,11 @@ impl Ppu {
                 }
                 _ => break,
             }
+            // What only holds for the line's first dots raises its interrupt
+            // even if the CPU's instruction ran past them.
+            let dot = std::mem::replace(&mut self.dot, 0);
             irq |= self.update_stat();
+            self.dot = dot;
         }
         irq | self.update_stat()
     }
@@ -812,5 +816,39 @@ mod tests {
             assert_eq!(sprite_line(|p| p.oam[0] = y), 8, "moved to y {y}");
         }
         assert_eq!(sprite_line(|p| p.oam[1] = 80), 8);
+    }
+
+    /// STAT interrupts in 6 frames, stepping `cycles` dots at a time.
+    fn stat_interrupts(cgb: bool, source: u8, lyc: u8, cycles: u32) -> usize {
+        let mut p = Ppu::new(cgb);
+        p.write_reg(0xFF45, lyc);
+        p.write_reg(0xFF41, source);
+        (0..6 * FRAME_CYCLES)
+            .step_by(cycles as usize)
+            .filter(|at| p.step(cycles.min(6 * FRAME_CYCLES - at)) & INT_STAT != 0)
+            .count()
+    }
+
+    #[test]
+    fn no_instruction_is_too_long_for_an_interrupt() {
+        for cgb in [false, true] {
+            // LY is 153 for 4 dots of its line, and a sprite scan starts
+            // line 144 for as long.
+            assert_eq!(stat_interrupts(cgb, 0x40, 153, 1), 6);
+            let sources = [
+                (0x40, 153),
+                (0x40, 0),
+                (0x40, 144),
+                (0x20, 200),
+                (0x60, 153),
+            ];
+            for (source, lyc) in sources {
+                let all = stat_interrupts(cgb, source, lyc, 1);
+                for cycles in 2..=40 {
+                    let raised = stat_interrupts(cgb, source, lyc, cycles);
+                    assert_eq!(raised, all, "{source:#x}, LYC {lyc}, {cycles} dots a step");
+                }
+            }
+        }
     }
 }
