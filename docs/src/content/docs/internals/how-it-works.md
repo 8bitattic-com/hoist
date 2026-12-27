@@ -13,8 +13,10 @@ sidebar:
 2. **Code generation** turns each instruction into Rust through a shared IR,
    as region functions. Each CPU is described once in that IR, and the
    interpreter is built from the same description.
-3. **`hoist-module`** is compiled with that Rust and the console's runtime,
-   itself compiled beforehand, into one `.wasm`. A small dispatcher calls
+3. **Compiling**: that Rust is compiled as many small crates, one on each CPU
+   at a time, so that a large game is quick and takes little memory.
+   `hoist-module` links them and the console's runtime, itself compiled
+   beforehand, into one `.wasm`. A small dispatcher calls
    regions and takes interrupts. The hardware catches up only when code
    touches I/O or a hardware event is due, so timing matches the interpreter
    exactly.

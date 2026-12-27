@@ -26,7 +26,7 @@ use hoist_ir::{Exit, Inst, Op, RegInfo};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Instructions per region function. Larger regions keep more loops inside
 /// one function; smaller ones compile faster.
@@ -42,6 +42,52 @@ pub struct Generated {
     pub regions: usize,
     pub banks: usize,
     pub lines: usize,
+    /// The files `root.rs` declares ([`Generated::declare`]).
+    pub files: Vec<Files>,
+}
+
+/// Files of a program that are modules in one place of its `root.rs`. The
+/// build compiles them as crates of their own, a few files each.
+#[derive(Debug)]
+pub struct Files {
+    /// What comes before them there: the names their code uses.
+    pub prelude: String,
+    /// Each file's path, and its module's name.
+    pub modules: Vec<(PathBuf, String)>,
+}
+
+impl Files {
+    /// The modules' declarations, with `vis` (such as `pub `) before each.
+    pub fn declarations(&self, vis: &str) -> String {
+        let mut s = String::new();
+        for (path, name) in &self.modules {
+            let _ = writeln!(s, "#[path = {path:?}]\n{vis}mod {name};");
+        }
+        s
+    }
+}
+
+impl Generated {
+    /// The start of `root.rs`, or of a module in it: `prelude`, then the
+    /// modules `names`, each in the file of its name in `dir`. Those `use`
+    /// all of the prelude, which must do as the start of another crate too.
+    pub fn declare(
+        &mut self,
+        dir: &Path,
+        prelude: &str,
+        names: impl IntoIterator<Item = String>,
+    ) -> String {
+        let files = Files {
+            prelude: prelude.to_string(),
+            modules: names
+                .into_iter()
+                .map(|n| (dir.join(format!("{n}.rs")), n))
+                .collect(),
+        };
+        let text = format!("{prelude}{}\n", files.declarations(""));
+        self.files.push(files);
+        text
+    }
 }
 
 /// One space's code as the CPU sees it: the console-specific parts of
@@ -511,9 +557,4 @@ pub fn write_ram<S: Space>(
     stats.regions += regions;
     stats.lines += text.lines().count();
     std::fs::write(dir.join("ram.rs"), text)
-}
-
-/// `dir/file` as a path Rust's `#[path]` accepts.
-pub fn source_path(dir: &Path, file: &str) -> String {
-    dir.join(file).display().to_string()
 }

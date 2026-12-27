@@ -7,7 +7,7 @@
 //! generated program to the console's runtime for `hoist-module`. Nothing
 //! here knows about a specific console.
 
-pub use hoist_codegen::regions::Generated;
+pub use hoist_codegen::regions::{Files, Generated};
 use hoist_core::files::CodePage;
 use hoist_discovery::play::{self, Play, RamImage};
 use hoist_discovery::{CodeMap, Loc, RAM_SPACE};

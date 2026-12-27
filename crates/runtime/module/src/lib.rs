@@ -40,7 +40,7 @@ pub mod game {
 }
 
 /// The game's ROM. Compiled code reads it directly, so reads at constant addresses fold.
-pub static ROM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rom.bin"));
+pub static ROM: &[u8] = include!(concat!(env!("OUT_DIR"), "/rom.rs"));
 static TITLE: &str = include_str!(concat!(env!("OUT_DIR"), "/title.txt"));
 static SHA1: &str = include_str!(concat!(env!("OUT_DIR"), "/sha1.txt"));
 

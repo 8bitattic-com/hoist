@@ -132,6 +132,9 @@ fn count_defs(ops: &[Op], depth: u32, defs: &mut [(u32, bool)]) {
     }
 }
 
+/// `op` as a value for one local: never in parentheses, which it doesn't need
+/// there. Looking at whether to warn of those, allowed or not, takes rustc a
+/// copy of the rest of the file each time.
 fn bin_expr(op: BinOp, a: &Val, b: &Val) -> Val {
     if let (Some(x), Some(y)) = (a.konst(), b.konst()) {
         return Val::Const(op.eval(x, y));
@@ -139,16 +142,16 @@ fn bin_expr(op: BinOp, a: &Val, b: &Val) -> Val {
     let e = match op {
         BinOp::Add => format!("{a}.wrapping_add({b})"),
         BinOp::Sub => format!("{a}.wrapping_sub({b})"),
-        BinOp::And => format!("({a} & {b})"),
-        BinOp::Or => format!("({a} | {b})"),
-        BinOp::Xor => format!("({a} ^ {b})"),
+        BinOp::And => format!("{a} & {b}"),
+        BinOp::Or => format!("{a} | {b}"),
+        BinOp::Xor => format!("{a} ^ {b}"),
         BinOp::Shl => match b.konst() {
-            Some(k) if k < 32 => format!("({a} << {k})"),
+            Some(k) if k < 32 => format!("{a} << {k}"),
             Some(_) => return Val::Const(0),
             None => format!("{a}.checked_shl({b}).unwrap_or(0)"),
         },
         BinOp::Shr => match b.konst() {
-            Some(k) if k < 32 => format!("({a} >> {k})"),
+            Some(k) if k < 32 => format!("{a} >> {k}"),
             Some(_) => return Val::Const(0),
             None => format!("{a}.checked_shr({b}).unwrap_or(0)"),
         },
@@ -186,16 +189,16 @@ fn bin64_expr(op: BinOp, a: &Val, b: &Val) -> Val {
     let e = match op {
         BinOp::Add => format!("{a}.wrapping_add({b})"),
         BinOp::Sub => format!("{a}.wrapping_sub({b})"),
-        BinOp::And => format!("({a} & {b})"),
-        BinOp::Or => format!("({a} | {b})"),
-        BinOp::Xor => format!("({a} ^ {b})"),
+        BinOp::And => format!("{a} & {b}"),
+        BinOp::Or => format!("{a} | {b}"),
+        BinOp::Xor => format!("{a} ^ {b}"),
         BinOp::Shl => match b.konst64() {
-            Some(k) if k < 64 => format!("({a} << {k})"),
+            Some(k) if k < 64 => format!("{a} << {k}"),
             Some(_) => return Val::Const64(0),
             None => format!("{a}.checked_shl(({b}).min(64) as u32).unwrap_or(0)"),
         },
         BinOp::Shr => match b.konst64() {
-            Some(k) if k < 64 => format!("({a} >> {k})"),
+            Some(k) if k < 64 => format!("{a} >> {k}"),
             Some(_) => return Val::Const64(0),
             None => format!("{a}.checked_shr(({b}).min(64) as u32).unwrap_or(0)"),
         },
@@ -332,15 +335,15 @@ impl Gen<'_> {
                     let v = match (self.val(*src), signed) {
                         (Val::Const(c), true) => Val::Const64(c as i32 as u64),
                         (Val::Const(c), false) => Val::Const64(c as u64),
-                        (e, true) => Val::Expr(format!("(({e}) as i32 as u64)")),
-                        (e, false) => Val::Expr(format!("(({e}) as u64)")),
+                        (e, true) => Val::Expr(format!("({e}) as i32 as u64")),
+                        (e, false) => Val::Expr(format!("({e}) as u64")),
                     };
                     self.define(indent, *dst, v);
                 }
                 Op::Trunc { dst, src } => {
                     let v = match self.val(*src) {
                         Val::Const64(c) => Val::Const(c as u32),
-                        e => Val::Expr(format!("(({e}) as u32)")),
+                        e => Val::Expr(format!("({e}) as u32")),
                     };
                     self.define(indent, *dst, v);
                 }
@@ -441,6 +444,58 @@ mod tests {
         );
     }
 
+    /// Such as `(a & b)` but not `(a) as u32`: see [`bin_expr`].
+    fn in_parentheses(e: &str) -> bool {
+        let mut depth = 0;
+        let end = e.find(|c| {
+            depth += (c == '(') as i32 - (c == ')') as i32;
+            depth == 0
+        });
+        end.is_some_and(|end| end > 0 && end + 1 == e.len())
+    }
+
+    #[test]
+    fn values_are_not_in_parentheses() {
+        assert!(in_parentheses("((a) & b)") && !in_parentheses("(a) & (b)"));
+        let ops = [
+            [BinOp::Add, BinOp::Sub, BinOp::And, BinOp::Or, BinOp::Xor],
+            [BinOp::Shl, BinOp::Shr, BinOp::Sar, BinOp::Eq, BinOp::LtU],
+            [
+                BinOp::GtU,
+                BinOp::LtS,
+                BinOp::Mul,
+                BinOp::MulHiU,
+                BinOp::MulHiS,
+            ],
+            [
+                BinOp::DivU,
+                BinOp::RemU,
+                BinOp::DivS,
+                BinOp::RemS,
+                BinOp::Add,
+            ],
+        ];
+        let mut b = Builder::new();
+        for op in ops.into_iter().flatten() {
+            for constant in [false, true] {
+                let x = b.get(Reg(0));
+                let y = if constant { b.konst(3) } else { b.get(Reg(1)) };
+                let narrow = b.bin(op, x, y);
+                b.set(Reg(0), narrow);
+                let (x, y) = (b.ext(x, true), b.ext(y, false));
+                let wide = b.bin64(op, x, y);
+                let narrow = b.trunc(wide);
+                b.set(Reg(1), narrow);
+            }
+        }
+        let inst = b.finish(0, 4, 1, "t".into(), Exit::Next);
+        let code = emit_ops(&inst, &T, &[RegInfo { bits: 32 }; 2], "").code;
+        for line in code.lines() {
+            let (_, value) = line.trim_end_matches(';').split_once(" = ").unwrap();
+            assert!(!in_parentheses(value), "{line}");
+        }
+    }
+
     #[test]
     fn effects_are_statements() {
         struct E;
@@ -496,9 +551,9 @@ mod tests {
             c.contains("t3: u64 = t2.wrapping_add(0xffffffffffff8000u64);"),
             "{c}"
         );
-        assert!(c.contains("t4: u32 = ((t3) as u32);"), "{c}");
+        assert!(c.contains("t4: u32 = (t3) as u32;"), "{c}");
         assert!(c.contains("t6: u64 = rd64(8u32);"), "{c}");
-        assert!(c.contains("t8: u64 = (t6 >> 32);"), "{c}");
-        assert!(c.contains("t9: u32 = ((t8) as u32);"), "{c}");
+        assert!(c.contains("t8: u64 = t6 >> 32;"), "{c}");
+        assert!(c.contains("t9: u32 = (t8) as u32;"), "{c}");
     }
 }

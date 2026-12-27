@@ -132,7 +132,7 @@ Never compiled:
 - Code in video memory, save memory, or past the cartridge's end.
 
 A large role-playing game has some 800,000 instructions, and its build takes
-several minutes and up to 16 GB of memory.
+about two minutes.
 
 ## Testing
 

@@ -8,7 +8,7 @@ mod rom;
 mod serve;
 
 use hoist_discovery::Loc;
-use hoist_toolchain::{Console, SavedPlay};
+use hoist_toolchain::{Console, Generated, SavedPlay};
 use hoist_util::json::Value;
 use rom::Rom;
 use std::os::unix::fs::DirBuilderExt as _;
@@ -22,8 +22,8 @@ usage:
       Build a game module from the ROM and its library. The build's own
       files, such as the Rust it generates, go in a temporary folder, or
       in --work, which is made if need be and kept. Builds in one folder
-      take turns. --optimise makes a faster module, and takes over twice
-      as long.
+      take turns. --optimise makes a faster module, and takes about
+      three times as long, and more memory.
   hoist learn [--bios <file>] [--delete] [--json] <rom> <misses dir>
       Merge the game's misses files, anywhere in a folder, into its
       library. Prints the files it used, one to a line, which are no
@@ -301,20 +301,29 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
     if gen_dir.exists() {
         std::fs::remove_dir_all(&gen_dir).map_err(|e| format!("{}: {e}", gen_dir.display()))?;
     }
-    let instructions = generate_program(console, rom.bytes(), &entry, &gen_dir)?;
+    let program = generate_program(console, rom.bytes(), &entry, &gen_dir)?;
     hoist_toolchain::write_runtime(console, &gen_dir)?;
-    let game_dir = work.dir.join("hoist-game");
-    let embedded = console.embedded(rom.bytes());
+    let sha1 = rom.sha1().to_string();
+    // A disc's image is large, and so is what the compiler needs.
+    let embedded = match console.embedded(rom.bytes()) {
+        Some(embedded) => embedded,
+        None => rom.bytes().to_vec(),
+    };
+    drop(rom);
     let game = compile::Game {
         title: &entry.meta.title,
-        sha1: rom.sha1(),
-        rom: embedded.as_deref().unwrap_or(rom.bytes()),
+        sha1: &sha1,
+        rom: embedded,
     };
-    compile::write_game(&game_dir, &game, &gen_dir)?;
-    // A disc's image is large, and so is what the compiler needs.
-    drop((embedded, rom));
     let built = work.dir.join("hoist_module.wasm");
-    compile::Compiler::new(&[console])?.compile(console, &game_dir, &built, optimise)?;
+    compile::Compiler::new(&[console])?.compile(
+        console,
+        game,
+        (&gen_dir, &program),
+        &work.dir,
+        &built,
+        optimise,
+    )?;
     std::fs::copy(&built, &out)
         .map_err(|e| format!("copying {} to {}: {e}", built.display(), out.display()))?;
     let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
@@ -324,7 +333,7 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
         let done = [
             ("module", out.display().to_string().into()),
             ("bytes", size.into()),
-            ("instructions", instructions.into()),
+            ("instructions", program.instructions.into()),
             ("optimised", optimise.into()),
         ];
         println!("{}", report(&entry, done));
@@ -339,7 +348,7 @@ fn generate_program(
     bytes: &[u8],
     entry: &library::Entry,
     dir: &Path,
-) -> Result<usize, String> {
+) -> Result<Generated, String> {
     let (symbols, learned) = entry.code()?;
     let pages = entry.pages()?;
     eprintln!(
@@ -383,7 +392,7 @@ fn generate_program(
         g.lines,
         dir.display()
     );
-    Ok(g.instructions)
+    Ok(g)
 }
 
 fn add_cmd(args: &[String]) -> Result<ExitCode, String> {

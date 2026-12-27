@@ -167,7 +167,7 @@ fn module(space: u16) -> String {
     }
 }
 
-fn root_rs(view: &RomView, rom_len: usize, banks: &[u16], dir: &Path) -> String {
+fn root_rs(view: &RomView, rom_len: usize, banks: &[u16], dir: &Path, g: &mut Generated) -> String {
     let fixed = match view.mapper {
         // The first 1 KiB is dealt with on its own.
         Mapper::Sega | Mapper::Codemasters => ["usize::MAX"; 3].join(", "),
@@ -215,12 +215,8 @@ fn rd<const B: usize, const P: usize>(cx: &mut Ctx, a: u32) -> u32 {{
 }}
 "#
     );
-    for &b in banks {
-        let path = regions::source_path(dir, &format!("{}.rs", module(b)));
-        let _ = writeln!(s, "#[path = \"{path}\"]\nmod {};", module(b));
-    }
-    let path = regions::source_path(dir, "ram.rs");
-    let _ = writeln!(s, "#[path = \"{path}\"]\nmod ram;\n");
+    let banked = banks.iter().map(|&b| module(b).to_string());
+    let mut s = g.declare(dir, &s, banked.chain(["ram".into()]));
     s.push_str(
         "pub fn run(cx: &mut Ctx, r: &mut [u32; REGS], pc: u32) -> u32 {\n    let a = pc & 0xFFFF;\n",
     );
@@ -290,6 +286,9 @@ pub fn generate(
         &mut g,
     )?;
     regions::write_ram(&dir, &space(0, true), &ram, &mut g)?;
-    std::fs::write(dir.join("root.rs"), root_rs(view, rom_len, &written, &dir))?;
+    std::fs::write(
+        dir.join("root.rs"),
+        root_rs(view, rom_len, &written, &dir, &mut g),
+    )?;
     Ok(g)
 }

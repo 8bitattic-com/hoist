@@ -25,6 +25,8 @@ fn main() {
         None => Vec::new(),
     };
     fs::write(out.join("rom.bin"), rom).unwrap();
+    let include = format!("include_bytes!({:?})", out.join("rom.bin"));
+    fs::write(out.join("rom.rs"), include).unwrap();
     for (file, name) in [("title.txt", "HOIST_TITLE"), ("sha1.txt", "HOIST_SHA1")] {
         fs::write(out.join(file), var(name).unwrap_or_default()).unwrap();
     }

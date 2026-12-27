@@ -146,7 +146,13 @@ pub fn lift_ram(r: &RamRoutine) -> Vec<Inst> {
     r.lift(0, |a, fetch| Sm83.lift(a, fetch))
 }
 
-fn root_rs(rom_len: usize, low_fixed: bool, banks: &[u16], dir: &Path) -> String {
+fn root_rs(
+    rom_len: usize,
+    low_fixed: bool,
+    banks: &[u16],
+    dir: &Path,
+    g: &mut Generated,
+) -> String {
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -174,12 +180,8 @@ fn rd<const B: usize>(cx: &mut Ctx, a: u32, at: u32) -> u32 {
 
 "#,
     );
-    for b in banks {
-        let path = regions::source_path(dir, &format!("b{b:02x}.rs"));
-        let _ = writeln!(s, "#[path = \"{path}\"]\nmod b{b:02x};");
-    }
-    let path = regions::source_path(dir, "ram.rs");
-    let _ = writeln!(s, "#[path = \"{path}\"]\nmod ram;\n");
+    let banked = banks.iter().map(|b| format!("b{b:02x}"));
+    let mut s = g.declare(dir, &s, banked.chain(["ram".into()]));
     s.push_str(
         "pub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {\n    let a = pc & 0xFFFF;\n",
     );
@@ -235,7 +237,7 @@ pub fn generate(
     let low_fixed = !matches!(header.cartridge.mapper, Mapper::Mbc1 | Mapper::Mbc1M);
     std::fs::write(
         dir.join("root.rs"),
-        root_rs(rom.len(), low_fixed, &written, &dir),
+        root_rs(rom.len(), low_fixed, &written, &dir, &mut g),
     )?;
     Ok(g)
 }

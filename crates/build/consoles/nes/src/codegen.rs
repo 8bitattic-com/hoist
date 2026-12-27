@@ -149,7 +149,13 @@ pub fn lift_ram(r: &RamRoutine) -> Vec<Inst> {
     r.lift(0x02, |a, fetch| cpu::lift_live(a, fetch))
 }
 
-fn root_rs(prg_offset: usize, fixed: [Option<u16>; 4], banks: &[u16], dir: &Path) -> String {
+fn root_rs(
+    prg_offset: usize,
+    fixed: [Option<u16>; 4],
+    banks: &[u16],
+    dir: &Path,
+    g: &mut Generated,
+) -> String {
     let fixed: Vec<String> = fixed
         .iter()
         .map(|f| f.map_or("usize::MAX".to_string(), |b| b.to_string()))
@@ -186,12 +192,8 @@ fn rd<const B: usize, const W: usize>(cx: &mut Ctx, a: u32) -> u32 {
 
 "#,
     );
-    for b in banks {
-        let path = regions::source_path(dir, &format!("b{b:03x}.rs"));
-        let _ = writeln!(s, "#[path = \"{path}\"]\nmod b{b:03x};");
-    }
-    let path = regions::source_path(dir, "ram.rs");
-    let _ = writeln!(s, "#[path = \"{path}\"]\nmod ram;\n");
+    let banked = banks.iter().map(|b| format!("b{b:03x}"));
+    let mut s = g.declare(dir, &s, banked.chain(["ram".into()]));
     s.push_str(
         "pub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {\n    let a = pc & 0xFFFF;\n    if a >= 0x8000 {\n        return match cx.bank(a as u16) {\n",
     );
@@ -238,7 +240,7 @@ pub fn generate(
     let fixed = std::array::from_fn(|w| cart.never_switched(w));
     std::fs::write(
         dir.join("root.rs"),
-        root_rs(prg_offset, fixed, &banks, &dir),
+        root_rs(prg_offset, fixed, &banks, &dir, &mut g),
     )
     .map_err(io)?;
     Ok(g)

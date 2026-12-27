@@ -49,15 +49,15 @@ Most cartridge games are fast from the first build. A
 [PlayStation](#playstation) or [Nintendo 64](#nintendo-64) game is slow until
 it has been round once, as nearly all its code runs from RAM.
 
-A build takes from under half a minute for an NES game to a few minutes for a
-large PlayStation or Nintendo 64 one, and up to 7 GB of memory. The largest
-[Game Boy Advance](#game-boy-advance) games need more.
+On five CPUs, a build takes from a few seconds for a small game to two minutes
+for the largest, Pokemon Emerald. It uses every CPU it may, and 1 to 3 GB of
+memory.
 
 ## Options
 
 - `-o <file>` is the module's own path.
-- `--optimise` makes a faster module, and takes about twice as long: for a
-  finished library. How much it gains depends on the game: Crash Bandicoot
+- `--optimise` makes a faster module, and takes about three times as long and
+  up to 10 GB of memory: for a finished library. How much it gains depends on the game: Crash Bandicoot
   runs 11% faster, Super Mario 64 5%, Metal Gear Solid 2%, and Super Mario
   Bros. 3 no faster.
 - `--bios <file>` is a PlayStation's or Game Boy Advance's BIOS. Every command
@@ -134,9 +134,6 @@ the module embeds:
 ```sh
 cargo run --release -p hoist-cli -- build --bios gba_bios.bin game.gba
 ```
-
-Large games take a lot of memory to build: Pokemon Emerald took 4 minutes and
-16 GB.
 
 ## Output for programs
 
