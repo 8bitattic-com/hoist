@@ -4,6 +4,7 @@
 //! timer is kept lazily: `Count` is worked out from the clock when read.
 
 use hoist_isa_vr4300::{cop0 as reg, exc};
+use std::cell::Cell;
 
 /// Status register bits.
 pub mod status {
@@ -49,11 +50,29 @@ impl Entry {
     }
 }
 
+/// Pages the TLB was lately found to map, so that running code there
+/// doesn't search it at every jump: `(key, physical page)` in the slot the
+/// virtual page's low bits pick, with a key of the virtual page, the address
+/// space it was looked up in, and a 1. Good until the TLB is written.
+#[derive(Debug, Clone, Default)]
+struct Recent([Cell<(u32, u32)>; Recent::SLOTS]);
+
+impl Recent {
+    const SLOTS: usize = 32;
+
+    fn slot(&self, vaddr: u32, asid: u8) -> (&Cell<(u32, u32)>, u32) {
+        let page = vaddr >> 12;
+        let key = page << 9 | (asid as u32) << 1 | 1;
+        (&self.0[page as usize % Self::SLOTS], key)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Cop0 {
     /// The registers, by number. `Count` and `Random` are worked out when read.
     pub r: [u64; 32],
-    pub tlb: [Entry; 32],
+    tlb: [Entry; 32],
+    recent: Recent,
     /// `Count` was `count_base` at clock `count_clock`.
     count_base: u32,
     count_clock: u64,
@@ -101,6 +120,7 @@ impl Cop0 {
         Cop0 {
             r,
             tlb: [Entry::default(); 32],
+            recent: Recent::default(),
             count_base: 0,
             count_clock: 0,
             random_clock: 0,
@@ -282,6 +302,7 @@ impl Cop0 {
                 let mask = self.r[reg::PAGE_MASK as usize] as u32;
                 let g = self.r[reg::ENTRY_LO0 as usize] & self.r[reg::ENTRY_LO1 as usize] & 1;
                 let lo = |n: u32| (self.r[n as usize] as u32 & !1) | g as u32;
+                self.recent = Recent::default();
                 self.tlb[i] = Entry {
                     page_mask: mask,
                     entry_hi: self.r[reg::ENTRY_HI as usize]
@@ -316,7 +337,22 @@ impl Cop0 {
     }
 
     /// The physical address the TLB maps `vaddr` to, if it does.
+    #[inline]
     pub fn translate(&self, vaddr: u32) -> Option<u32> {
+        let asid = self.r[reg::ENTRY_HI as usize] as u8;
+        let (slot, key) = self.recent.slot(vaddr, asid);
+        let (found, page) = slot.get();
+        if found == key {
+            return Some(page | vaddr & 0xFFF);
+        }
+        let p = self.search(vaddr)?;
+        slot.set((key, p & !0xFFF));
+        Some(p)
+    }
+
+    /// [`Cop0::translate`], from the TLB itself.
+    #[inline(never)]
+    fn search(&self, vaddr: u32) -> Option<u32> {
         let e = self.entry(vaddr)?;
         let page = (e.page_mask | 0x1FFF).div_ceil(2);
         let lo = e.lo[(vaddr & page != 0) as usize];
@@ -366,6 +402,13 @@ mod tests {
         assert_eq!(c.translate(0x0040_0123), Some(0x0010_0123));
         assert_eq!(c.translate(0x0040_1FFC), Some(0x0020_0FFC));
         assert_eq!(c.translate(0x0040_2000), None);
+        // Mapped elsewhere since it was last looked up.
+        c.write(reg::ENTRY_LO0, (0x300 << 6) | 2, 0);
+        c.tlb_command(hoist_isa_vr4300::tlb::WRITE_INDEXED, 0);
+        assert_eq!(c.translate(0x0040_0123), Some(0x0030_0123));
+        // Not every address space's now: this is another.
+        c.write(reg::ENTRY_HI, 0x0040_0001, 0);
+        assert_eq!(c.translate(0x0040_0123), None);
         c.write(reg::ENTRY_HI, 0x0040_1000, 0);
         c.tlb_command(hoist_isa_vr4300::tlb::PROBE, 0);
         assert_eq!(c.read(reg::INDEX, 0), 3);

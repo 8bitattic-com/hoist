@@ -5,6 +5,8 @@
 //! The semantics follow the RSP as ares and n64brew describe it; element
 //! 0 is a register's most significant lane (its first bytes in memory).
 
+use crate::lanes::{Lanes, SELECT};
+
 /// A vector register: eight 16-bit lanes, element 0 first. Loads and
 /// stores see it as 16 bytes, each lane's high byte first ([`byte`]).
 pub type Vreg = [u16; 8];
@@ -24,33 +26,6 @@ fn set_byte(v: &mut Vreg, i: usize, b: u8) {
     } else {
         (*l & 0xFF00) | b as u16
     };
-}
-
-/// Which lane each lane reads under each element selector.
-const SELECT: [[usize; 8]; 16] = {
-    let mut t = [[0; 8]; 16];
-    let mut e = 0;
-    while e < 16 {
-        let mut i = 0;
-        while i < 8 {
-            t[e][i] = match e {
-                0 | 1 => i,
-                2 | 3 => (i & !1) | (e & 1),
-                4..=7 => (i & !3) | (e & 3),
-                _ => e & 7,
-            };
-            i += 1;
-        }
-        e += 1;
-    }
-    t
-};
-
-/// `vt` with element selector `e` applied.
-#[inline(always)]
-fn select(v: &Vreg, e: u32) -> [u16; 8] {
-    let sel = &SELECT[e as usize & 15];
-    std::array::from_fn(|i| v[sel[i]])
 }
 
 fn clamp_s16(v: i32) -> u16 {
@@ -87,15 +62,18 @@ fn tables() -> &'static Tables {
 #[derive(Debug, Clone, Default)]
 pub struct Vu {
     pub v: [Vreg; 32],
-    /// The accumulator: 48 bits a lane, sign-extended.
-    pub acc: [i64; 8],
-    /// `VCO`: carry (low byte) and not-equal (high byte), a bit a lane.
-    pub vco_c: u8,
-    pub vco_ne: u8,
+    /// The accumulator's 48 bits a lane: bits 47 to 32, 31 to 16, and 15 to 0.
+    acc_h: Vreg,
+    acc_m: Vreg,
+    acc_l: Vreg,
+    /// `VCO`: carry (low byte) and not-equal (high byte). The flags are
+    /// kept as a mask a lane, as [`Lanes`] uses them.
+    vco_c: Vreg,
+    vco_ne: Vreg,
     /// `VCC`: compare (low byte) and clip (high byte).
-    pub vcc_lo: u8,
-    pub vcc_hi: u8,
-    pub vce: u8,
+    vcc_lo: Vreg,
+    vcc_hi: Vreg,
+    vce: Vreg,
     div_in: u16,
     div_out: u16,
     div_dp: bool,
@@ -109,6 +87,7 @@ struct Mem {
     op: u32,
 }
 
+#[inline(always)]
 fn mem_fields(w: u32, base: u32) -> Mem {
     let op = (w >> 11) & 31;
     let shift = match op {
@@ -127,60 +106,63 @@ fn mem_fields(w: u32, base: u32) -> Mem {
     }
 }
 
+/// Load `N` bytes at `a` into the `L` lanes from `lane`, if they all fit
+/// in the register and in `dmem`.
+#[inline(always)]
+fn load_lanes<const N: usize, const L: usize>(
+    v: &mut Vreg,
+    lane: usize,
+    dmem: &[u8],
+    a: usize,
+) -> bool {
+    let (Some(v), Some(b)) = (v.get_mut(lane..lane + L), dmem.get(a..a + N)) else {
+        return false;
+    };
+    for (v, b) in v.iter_mut().zip(b.as_chunks().0) {
+        *v = u16::from_be_bytes(*b);
+    }
+    true
+}
+
+/// Store the `L` lanes from `lane` as `N` bytes at `a`, as [`load_lanes`] does.
+#[inline(always)]
+fn store_lanes<const N: usize, const L: usize>(
+    v: &Vreg,
+    lane: usize,
+    dmem: &mut [u8],
+    a: usize,
+) -> bool {
+    let (Some(v), Some(b)) = (v.get(lane..lane + L), dmem.get_mut(a..a + N)) else {
+        return false;
+    };
+    for (v, b) in v.iter().zip(b.as_chunks_mut().0) {
+        *b = v.to_be_bytes();
+    }
+    true
+}
+
 impl Vu {
-    #[inline(always)]
+    /// Lane `i` of the accumulator, sign-extended.
     fn acc(&self, i: usize) -> i64 {
-        self.acc[i]
+        (self.acc_h[i] as i16 as i64) << 32 | (self.acc_m[i] as i64) << 16 | self.acc_l[i] as i64
     }
 
-    #[inline(always)]
     fn set_acc(&mut self, i: usize, v: i64) {
-        self.acc[i] = (v << 16) >> 16;
-    }
-
-    /// Set the accumulator's low 16 bits.
-    #[inline(always)]
-    fn set_acc_l(&mut self, i: usize, v: u16) {
-        self.acc[i] = (self.acc[i] & !0xFFFF) | v as i64;
-    }
-
-    /// The accumulator's middle, clamped to 16 signed bits.
-    fn clamp_mid(&self, i: usize) -> u16 {
-        clamp_s16((self.acc(i) >> 16) as i32)
-    }
-
-    /// The accumulator's low bits, saturated when the high and middle don't fit 16 signed bits.
-    fn clamp_low(&self, i: usize) -> u16 {
-        let hm = (self.acc(i) >> 16) as i32;
-        if hm < -32768 {
-            0
-        } else if hm > 32767 {
-            0xFFFF
-        } else {
-            self.acc[i] as u16
-        }
-    }
-
-    /// The accumulator's middle, clamped as unsigned (VMULU, VMACU).
-    fn clamp_unsigned(&self, i: usize) -> u16 {
-        let hm = (self.acc(i) >> 16) as i32;
-        if hm < 0 {
-            0
-        } else if hm > 32767 {
-            0xFFFF
-        } else {
-            hm as u16
-        }
+        self.acc_h[i] = (v >> 32) as u16;
+        self.acc_m[i] = (v >> 16) as u16;
+        self.acc_l[i] = v as u16;
     }
 
     /// `MFC2` (rs 0) and `CFC2` (rs 2).
     pub fn read(&self, w: u32) -> u32 {
         let rd = ((w >> 11) & 31) as usize;
         if (w >> 21) & 31 == 2 {
+            let bits = |v: &Vreg| Lanes::load(v).bits();
+            let both = |hi, lo| i16::from_be_bytes([bits(hi), bits(lo)]) as i32 as u32;
             return match rd & 3 {
-                0 => ((self.vco_ne as u16) << 8 | self.vco_c as u16) as i16 as i32 as u32,
-                1 => ((self.vcc_hi as u16) << 8 | self.vcc_lo as u16) as i16 as i32 as u32,
-                _ => self.vce as u32,
+                0 => both(&self.vco_ne, &self.vco_c),
+                1 => both(&self.vcc_hi, &self.vcc_lo),
+                _ => bits(&self.vce) as u32,
             };
         }
         let e = ((w >> 7) & 15) as usize;
@@ -192,16 +174,17 @@ impl Vu {
     pub fn write(&mut self, w: u32, x: u32) {
         let rd = ((w >> 11) & 31) as usize;
         if (w >> 21) & 31 == 6 {
+            let set = |v: &mut Vreg, b: u32| Lanes::from_bits(b as u8).store(v);
             match rd & 3 {
                 0 => {
-                    self.vco_c = x as u8;
-                    self.vco_ne = (x >> 8) as u8;
+                    set(&mut self.vco_c, x);
+                    set(&mut self.vco_ne, x >> 8);
                 }
                 1 => {
-                    self.vcc_lo = x as u8;
-                    self.vcc_hi = (x >> 8) as u8;
+                    set(&mut self.vcc_lo, x);
+                    set(&mut self.vcc_hi, x >> 8);
                 }
-                _ => self.vce = x as u8,
+                _ => set(&mut self.vce, x),
             }
             return;
         }
@@ -214,28 +197,33 @@ impl Vu {
     }
 
     /// A vector load (`LWC2`) from `dmem`, at `base` (the value of `rs`) plus the offset.
+    /// Inlined where the word is known, so that what it says is worked out then.
+    #[inline(always)]
     pub fn load(&mut self, w: u32, base: u32, dmem: &[u8]) {
         let Mem { vt, e, addr, op } = mem_fields(w, base);
-        let rd = |a: u32| dmem[(a & 0xFFF) as usize];
-        // Whole lanes from an even element: two bytes a lane.
-        if (1..=4).contains(&op) && e & 1 == 0 {
-            let n = if op == 4 {
-                16 - (addr & 15) as usize
-            } else {
-                1 << op
+        let a = (addr & 0xFFF) as usize;
+        // Whole lanes, from an even element.
+        if e & 1 == 0 {
+            let v = &mut self.v[vt];
+            let done = match op {
+                1 => load_lanes::<2, 1>(v, e / 2, dmem, a),
+                2 => load_lanes::<4, 2>(v, e / 2, dmem, a),
+                3 => load_lanes::<8, 4>(v, e / 2, dmem, a),
+                4 if a & 15 == 0 => load_lanes::<16, 8>(v, e / 2, dmem, a),
+                _ => false,
             };
-            if n & 1 == 0 {
-                let v = &mut self.v[vt];
-                for k in 0..n / 2 {
-                    let lane = e / 2 + k;
-                    if lane < 8 {
-                        let a = addr.wrapping_add(2 * k as u32);
-                        v[lane] = (rd(a) as u16) << 8 | rd(a.wrapping_add(1)) as u16;
-                    }
-                }
+            if done {
                 return;
             }
         }
+        self.load_bytes(w, base, dmem);
+    }
+
+    /// [`Vu::load`], a byte at a time.
+    #[inline(never)]
+    fn load_bytes(&mut self, w: u32, base: u32, dmem: &[u8]) {
+        let Mem { vt, e, addr, op } = mem_fields(w, base);
+        let rd = |a: u32| dmem[(a & 0xFFF) as usize];
         match op {
             // LBV, LSV, LLV, LDV: bytes from the element on, wrapping in the register.
             0..=3 => {
@@ -321,28 +309,34 @@ impl Vu {
         }
     }
 
-    /// A vector store (`SWC2`) to `dmem`.
+    /// A vector store (`SWC2`) to `dmem`, inlined as [`Vu::load`] is.
+    #[inline(always)]
     pub fn store(&self, w: u32, base: u32, dmem: &mut [u8]) {
         let Mem { vt, e, addr, op } = mem_fields(w, base);
-        let v = &self.v[vt];
-        let mut wr = |a: u32, b: u8| dmem[(a & 0xFFF) as usize] = b;
-        // Whole lanes from an even element, wrapping in the register.
-        if (1..=4).contains(&op) && e & 1 == 0 {
-            let n = if op == 4 {
-                16 - (addr & 15) as usize
-            } else {
-                1 << op
+        let a = (addr & 0xFFF) as usize;
+        // Whole lanes, from an even element.
+        if e & 1 == 0 {
+            let v = &self.v[vt];
+            let done = match op {
+                1 => store_lanes::<2, 1>(v, e / 2, dmem, a),
+                2 => store_lanes::<4, 2>(v, e / 2, dmem, a),
+                3 => store_lanes::<8, 4>(v, e / 2, dmem, a),
+                4 if a & 15 == 0 => store_lanes::<16, 8>(v, e / 2, dmem, a),
+                _ => false,
             };
-            if n & 1 == 0 {
-                for k in 0..n / 2 {
-                    let l = v[(e / 2 + k) & 7];
-                    let a = addr.wrapping_add(2 * k as u32);
-                    wr(a, (l >> 8) as u8);
-                    wr(a.wrapping_add(1), l as u8);
-                }
+            if done {
                 return;
             }
         }
+        self.store_bytes(w, base, dmem);
+    }
+
+    /// [`Vu::store`], a byte at a time.
+    #[inline(never)]
+    fn store_bytes(&self, w: u32, base: u32, dmem: &mut [u8]) {
+        let Mem { vt, e, addr, op } = mem_fields(w, base);
+        let v = &self.v[vt];
+        let mut wr = |a: u32, b: u8| dmem[(a & 0xFFF) as usize] = b;
         match op {
             0..=3 => {
                 for i in 0..1u32 << op {
@@ -440,317 +434,293 @@ impl Vu {
 
     /// [`Vu::op`] for one function (the word's low 6 bits), compiled for
     /// it alone: compiled code calls it directly.
-    #[inline(never)]
-    pub fn op_f<const F: u32>(&mut self, w: u32) {
-        self.compute(w, F)
-    }
-
     #[inline(always)]
-    fn compute(&mut self, w: u32, funct: u32) {
-        let e = (w >> 21) & 15;
-        let vt = ((w >> 16) & 31) as usize;
-        let vs = ((w >> 11) & 31) as usize;
-        let vd = ((w >> 6) & 31) as usize;
-        let s = self.v[vs];
-        let t = select(&self.v[vt], e);
-        let mut out = [0u16; 8];
-        match funct {
-            // Multiplies, and multiply-accumulates.
-            0x00..=0x0F => {
-                for i in 0..8 {
-                    let (si, ti) = (s[i] as i16 as i64, t[i] as i16 as i64);
-                    let (su, tu) = (s[i] as i64, t[i] as i64);
-                    let acc = self.acc(i);
-                    let v = match funct {
-                        0x00 | 0x01 => si * ti * 2 + 0x8000,
-                        0x04 => (su * tu) >> 16,
-                        0x05 => si * tu,
-                        0x06 => su * ti,
-                        0x07 => (si * ti) << 16,
-                        0x08 | 0x09 => acc + si * ti * 2,
-                        0x0C => acc + ((su * tu) >> 16),
-                        0x0D => acc + si * tu,
-                        0x0E => acc + su * ti,
-                        0x0F => acc + ((si * ti) << 16),
-                        // VMULQ, VMACQ, VRNDP, VRNDN: the MPEG ucode's.
-                        0x03 => {
-                            let p = (si * ti) << 16;
-                            if p < 0 { p + 31 } else { p }
-                        }
-                        0x0B => {
-                            let a = acc;
-                            if a & (1 << 32) != 0 && a & (1 << 21) == 0 {
-                                if a < 0 {
-                                    a + (32 << 16)
-                                } else {
-                                    a - (32 << 16)
-                                }
-                            } else {
-                                a
-                            }
-                        }
-                        0x02 | 0x0A => {
-                            let x = if vs & 1 != 0 { ti << 16 } else { ti };
-                            if (funct == 0x02) == (acc >= 0) {
-                                acc + x
-                            } else {
-                                acc
-                            }
-                        }
-                        _ => acc,
-                    };
-                    self.set_acc(i, v);
-                    out[i] = match funct {
-                        0x01 | 0x09 => self.clamp_unsigned(i),
-                        0x04 | 0x06 | 0x0C | 0x0E => self.clamp_low(i),
-                        0x03 | 0x0B => clamp_s16((self.acc(i) >> 17) as i32) & !15,
-                        _ => self.clamp_mid(i),
-                    };
-                }
-            }
+    pub fn op_f<const F: u32>(&mut self, w: u32) {
+        let e = (w >> 21) as usize & 15;
+        let vt = (w >> 16) as usize & 31;
+        let vs = (w >> 11) as usize & 31;
+        let vd = (w >> 6) as usize & 31;
+        let s = Lanes::load(&self.v[vs]);
+        let t = Lanes::load(&self.v[vt]).select(e);
+        let zero = Lanes::splat(0);
+        let out = match F {
+            0x02 | 0x03 | 0x0A | 0x0B => return self.mpeg(w),
+            0x00..=0x0F => self.multiply::<F>(s, t),
             // VADD, VSUB: with the carry, clamped.
             0x10 | 0x11 => {
-                for i in 0..8 {
-                    let c = (self.vco_c >> i & 1) as i32;
-                    let r = if funct == 0x10 {
-                        s[i] as i16 as i32 + t[i] as i16 as i32 + c
-                    } else {
-                        s[i] as i16 as i32 - t[i] as i16 as i32 - c
-                    };
-                    self.set_acc_l(i, r as u16);
-                    out[i] = clamp_s16(r);
-                }
-                self.vco_c = 0;
-                self.vco_ne = 0;
+                // The carry's mask is -1 where it is set.
+                let c = Lanes::load(&self.vco_c);
+                let (acc, out) = if F == 0x10 {
+                    let out = s.min(t).sub_clamped(c).add_clamped(s.max(t));
+                    (s.plus(t).minus(c), out)
+                } else {
+                    // The most `t` and the carry can take, then what is left of them.
+                    let most = t.sub_clamped(c);
+                    let rest = c.and(t.eq(Lanes::splat(0x7FFF)));
+                    let out = s.sub_clamped(most).add_clamped(rest);
+                    (s.minus(t).plus(c), out)
+                };
+                acc.store(&mut self.acc_l);
+                self.set_vco(zero, zero);
+                out
             }
             // VABS
             0x13 => {
-                for i in 0..8 {
-                    let (si, ti) = (s[i] as i16, t[i] as i16);
-                    let (acc, r) = match si {
-                        0 => (0, 0),
-                        _ if si < 0 => {
-                            if ti == i16::MIN {
-                                (0x8000, 0x7FFF)
-                            } else {
-                                (ti.wrapping_neg() as u16, ti.wrapping_neg() as u16)
-                            }
-                        }
-                        _ => (t[i], t[i]),
-                    };
-                    self.set_acc_l(i, acc);
-                    out[i] = r;
-                }
+                let neg = s.sign();
+                let some = s.eq(zero).flip();
+                let t = t.xor(neg);
+                t.minus(neg).and(some).store(&mut self.acc_l);
+                t.sub_clamped(neg).and(some)
             }
             // VADDC, VSUBC: unsigned, setting the carry (and not-equal).
             0x14 | 0x15 => {
-                let (mut c, mut ne) = (0u8, 0u8);
-                for i in 0..8 {
-                    let r = if funct == 0x14 {
-                        s[i] as i32 + t[i] as i32
-                    } else {
-                        s[i] as i32 - t[i] as i32
-                    };
-                    out[i] = r as u16;
-                    self.set_acc_l(i, r as u16);
-                    if funct == 0x14 {
-                        c |= ((r >> 16 != 0) as u8) << i;
-                    } else {
-                        c |= ((r < 0) as u8) << i;
-                        ne |= ((r != 0) as u8) << i;
-                    }
-                }
-                self.vco_c = c;
-                self.vco_ne = ne;
+                let out = if F == 0x14 {
+                    let sum = s.plus(t);
+                    self.set_vco(sum.below(s), zero);
+                    sum
+                } else {
+                    self.set_vco(s.below(t), s.eq(t).flip());
+                    s.minus(t)
+                };
+                out.store(&mut self.acc_l);
+                out
             }
             // VSAR: read a slice of the accumulator.
-            0x1D => {
-                out = match e {
-                    8 => self.acc.map(|a| (a >> 32) as u16),
-                    9 => self.acc.map(|a| (a >> 16) as u16),
-                    10 => self.acc.map(|a| a as u16),
-                    _ => [0; 8],
-                };
-            }
+            0x1D => match e {
+                8 => Lanes::load(&self.acc_h),
+                9 => Lanes::load(&self.acc_m),
+                10 => Lanes::load(&self.acc_l),
+                _ => zero,
+            },
             // VLT, VEQ, VNE, VGE
             0x20..=0x23 => {
-                let mut cc = 0u8;
-                for i in 0..8 {
-                    let (si, ti) = (s[i] as i16, t[i] as i16);
-                    let c = self.vco_c >> i & 1 != 0;
-                    let ne = self.vco_ne >> i & 1 != 0;
-                    let r = match funct {
-                        0x20 => si < ti || (si == ti && ne && c),
-                        0x21 => si == ti && !ne,
-                        0x22 => si != ti || ne,
-                        _ => si > ti || (si == ti && !(ne && c)),
-                    };
-                    cc |= (r as u8) << i;
-                    let v = if r { s[i] } else { t[i] };
-                    self.set_acc_l(i, v);
-                    out[i] = v;
-                }
-                self.vcc_lo = cc;
-                self.vcc_hi = 0;
-                self.vco_c = 0;
-                self.vco_ne = 0;
+                let (c, ne) = (Lanes::load(&self.vco_c), Lanes::load(&self.vco_ne));
+                let eq = s.eq(t);
+                let r = match F {
+                    0x20 => s.less(t).or(eq.and(ne).and(c)),
+                    0x21 => eq.and(ne.flip()),
+                    0x22 => eq.flip().or(ne),
+                    _ => t.less(s).or(eq.and(ne.and(c).flip())),
+                };
+                self.set_vcc(r, zero);
+                self.set_vco(zero, zero);
+                self.picked(r, s, t)
             }
             // VCL: the low half of a double-precision clip.
             0x24 => {
-                for i in 0..8 {
-                    let bit = 1u8 << i;
-                    let (su, tu) = (s[i] as u32, t[i] as u32);
-                    let sign = self.vco_c & bit != 0;
-                    let ne = self.vco_ne & bit != 0;
-                    let v = if sign {
-                        if !ne {
-                            let sum = su + tu;
-                            let carry = sum > 0xFFFF;
-                            let zero = sum & 0xFFFF == 0;
-                            let le = if self.vce & bit != 0 {
-                                zero || !carry
-                            } else {
-                                zero && !carry
-                            };
-                            set_bit(&mut self.vcc_lo, i, le);
-                        }
-                        if self.vcc_lo & bit != 0 {
-                            (t[i] as i16).wrapping_neg() as u16
-                        } else {
-                            s[i]
-                        }
-                    } else {
-                        if !ne {
-                            set_bit(&mut self.vcc_hi, i, su >= tu);
-                        }
-                        if self.vcc_hi & bit != 0 { t[i] } else { s[i] }
-                    };
-                    self.set_acc_l(i, v);
-                    out[i] = v;
-                }
-                self.vco_c = 0;
-                self.vco_ne = 0;
-                self.vce = 0;
+                let (sign, ne) = (Lanes::load(&self.vco_c), Lanes::load(&self.vco_ne));
+                let sum = s.plus(t);
+                let (none, fits) = (sum.eq(zero), sum.below(s).flip());
+                let vce = Lanes::load(&self.vce);
+                let le = vce.pick(none.or(fits), none.and(fits));
+                let ge = s.below(t).flip();
+                // Only the lanes found equal so far are decided here.
+                let lo = sign.and(ne.flip()).pick(le, Lanes::load(&self.vcc_lo));
+                let hi = sign.or(ne).pick(Lanes::load(&self.vcc_hi), ge);
+                self.set_vcc(lo, hi);
+                self.set_vco(zero, zero);
+                zero.store(&mut self.vce);
+                self.picked(sign.pick(lo, hi), sign.pick(zero.minus(t), t), s)
             }
             // VCH, VCR: clip against a range, two's or one's complement.
             0x25 | 0x26 => {
-                let (mut lo, mut hi, mut c, mut ne, mut ce) = (0u8, 0u8, 0u8, 0u8, 0u8);
-                for i in 0..8 {
-                    let (si, ti) = (s[i] as i16 as i32, t[i] as i16 as i32);
-                    let sign = (si ^ ti) < 0;
-                    let (le, ge, v) = if funct == 0x25 {
-                        if sign {
-                            let sum = si + ti;
-                            let le = sum <= 0;
-                            ce |= ((sum == -1) as u8) << i;
-                            ne |= ((sum != 0 && sum != -1) as u8) << i;
-                            (le, ti < 0, if le { (-ti) as u16 } else { s[i] })
-                        } else {
-                            let diff = si - ti;
-                            let ge = diff >= 0;
-                            ne |= ((diff != 0) as u8) << i;
-                            (ti < 0, ge, if ge { t[i] } else { s[i] })
-                        }
-                    } else if sign {
-                        let le = si + ti < 0;
-                        (le, ti < 0, if le { !t[i] } else { s[i] })
-                    } else {
-                        let ge = si - ti >= 0;
-                        (ti < 0, ge, if ge { t[i] } else { s[i] })
-                    };
-                    lo |= (le as u8) << i;
-                    hi |= (ge as u8) << i;
-                    if funct == 0x25 {
-                        c |= (sign as u8) << i;
-                    }
-                    self.set_acc_l(i, v);
-                    out[i] = v;
+                let sign = s.xor(t).sign();
+                let ones = Lanes::splat(0xFFFF);
+                // Neither can overflow where it is used.
+                let (sum, diff) = (s.plus(t), s.minus(t));
+                let below = if F == 0x25 {
+                    sum.sign().or(sum.eq(zero))
+                } else {
+                    sum.sign()
+                };
+                let le = sign.pick(below, t.sign());
+                let ge = sign.pick(t.sign(), diff.sign().flip());
+                let other = if F == 0x25 { zero.minus(t) } else { t.flip() };
+                let mut vce = zero;
+                if F == 0x25 {
+                    vce = sign.and(sum.eq(ones));
+                    let ne = sign.pick(sum, diff).eq(zero).or(vce).flip();
+                    self.set_vco(sign, ne);
+                } else {
+                    self.set_vco(zero, zero);
                 }
-                self.vcc_lo = lo;
-                self.vcc_hi = hi;
-                self.vco_c = c;
-                self.vco_ne = ne;
-                self.vce = ce;
+                self.set_vcc(le, ge);
+                vce.store(&mut self.vce);
+                self.picked(sign.pick(le, ge), sign.pick(other, t), s)
             }
             // VMRG
             0x27 => {
-                for i in 0..8 {
-                    let v = if self.vcc_lo >> i & 1 != 0 {
-                        s[i]
-                    } else {
-                        t[i]
-                    };
-                    self.set_acc_l(i, v);
-                    out[i] = v;
-                }
-                self.vco_c = 0;
-                self.vco_ne = 0;
+                self.set_vco(zero, zero);
+                self.picked(Lanes::load(&self.vcc_lo), s, t)
             }
             // VAND, VNAND, VOR, VNOR, VXOR, VNXOR
             0x28..=0x2D => {
-                for i in 0..8 {
-                    let v = match funct {
-                        0x28 => s[i] & t[i],
-                        0x29 => !(s[i] & t[i]),
-                        0x2A => s[i] | t[i],
-                        0x2B => !(s[i] | t[i]),
-                        0x2C => s[i] ^ t[i],
-                        _ => !(s[i] ^ t[i]),
-                    };
-                    self.set_acc_l(i, v);
-                    out[i] = v;
-                }
+                let v = match F & !1 {
+                    0x28 => s.and(t),
+                    0x2A => s.or(t),
+                    _ => s.xor(t),
+                };
+                let v = if F & 1 != 0 { v.flip() } else { v };
+                v.store(&mut self.acc_l);
+                v
             }
-            // The divide unit: VRCP, VRCPL, VRCPH, VMOV, VRSQ, VRSQL, VRSQH.
             0x30..=0x36 => {
                 let de = vs & 7;
-                let mut d = self.v[vd];
-                match funct {
-                    0x32 | 0x36 => {
-                        self.div_in = self.v[vt][e as usize & 7];
-                        self.div_dp = true;
-                        d[de] = self.div_out;
-                    }
-                    0x33 => d[de] = t[de],
-                    0x30 | 0x31 | 0x34 | 0x35 => {
-                        let x = self.v[vt][e as usize & 7];
-                        let long = matches!(funct, 0x31 | 0x35) && self.div_dp;
-                        let input = if long {
-                            ((self.div_in as u32) << 16 | x as u32) as i32
-                        } else {
-                            x as i16 as i32
-                        };
-                        let r = divide(input, funct >= 0x34);
-                        self.div_dp = false;
-                        self.div_out = (r >> 16) as u16;
-                        d[de] = r as u16;
-                    }
-                    _ => {}
-                }
-                for (i, &x) in t.iter().enumerate() {
-                    self.set_acc_l(i, x);
-                }
-                self.v[vd] = d;
+                let x = self.v[vt][e & 7];
+                let d = if F == 0x33 {
+                    self.v[vt][SELECT[e][de]]
+                } else {
+                    self.reciprocal(F, x)
+                };
+                t.store(&mut self.acc_l);
+                self.v[vd][de] = d;
                 return;
             }
             // VNOP, VNULL
             0x37 | 0x3F => return,
             // The reserved numbers: the accumulator gets the sum, the result is 0.
             _ => {
-                for i in 0..8 {
-                    self.set_acc_l(i, s[i].wrapping_add(t[i]));
+                s.plus(t).store(&mut self.acc_l);
+                zero
+            }
+        };
+        out.store(&mut self.v[vd]);
+    }
+
+    #[inline(always)]
+    fn set_vco(&mut self, c: Lanes, ne: Lanes) {
+        c.store(&mut self.vco_c);
+        ne.store(&mut self.vco_ne);
+    }
+
+    #[inline(always)]
+    fn set_vcc(&mut self, lo: Lanes, hi: Lanes) {
+        lo.store(&mut self.vcc_lo);
+        hi.store(&mut self.vcc_hi);
+    }
+
+    /// `a` where `mask` is set and `b` elsewhere, which the
+    /// accumulator's low bits get too.
+    #[inline(always)]
+    fn picked(&mut self, mask: Lanes, a: Lanes, b: Lanes) -> Lanes {
+        let v = mask.pick(a, b);
+        v.store(&mut self.acc_l);
+        v
+    }
+
+    /// The multiplies (`F` below 8) and multiply-accumulates, but for the
+    /// MPEG microcode's ([`Vu::mpeg`]).
+    #[inline(always)]
+    fn multiply<const F: u32>(&mut self, s: Lanes, t: Lanes) -> Lanes {
+        let zero = Lanes::splat(0);
+        // The product, where its bits go in the accumulator.
+        let (mut h, mut m, mut l) = match F & 7 {
+            // Signed fractions, doubled.
+            0 | 1 => {
+                let (l, m) = (s.mul_low(t), s.mul_high_signed(t));
+                (m.sign(), m.double().or(l.top_bit()), l.double())
+            }
+            4 => (zero, zero, s.mul_high_unsigned(t)),
+            5 => {
+                let m = s.mul_high_mixed(t);
+                (m.sign(), m, s.mul_low(t))
+            }
+            6 => {
+                let m = t.mul_high_mixed(s);
+                (m.sign(), m, s.mul_low(t))
+            }
+            _ => (s.mul_high_signed(t), s.mul_low(t), zero),
+        };
+        if F <= 1 {
+            // Rounded: half of the middle's lowest bit.
+            let half = Lanes::splat(0x8000);
+            let carry = l.sign();
+            l = l.xor(half);
+            m = m.minus(carry);
+            h = h.minus(carry.and(m.eq(zero)));
+        } else if F >= 8 {
+            // Each mask of carries is -1 where there is one.
+            l = l.plus(Lanes::load(&self.acc_l));
+            let low = l.below(Lanes::load(&self.acc_l));
+            let sum = m.plus(Lanes::load(&self.acc_m));
+            let middle = sum.below(m);
+            m = sum.minus(low);
+            let middle = middle.or(low.and(m.eq(zero)));
+            h = h.plus(Lanes::load(&self.acc_h)).minus(middle);
+        }
+        h.store(&mut self.acc_h);
+        m.store(&mut self.acc_m);
+        l.store(&mut self.acc_l);
+        match F {
+            // Clamped as unsigned.
+            0x01 | 0x09 => {
+                let over = h.eq(zero).flip().or(m.sign());
+                m.or(over).and(h.sign().flip())
+            }
+            // The low bits, unless the rest doesn't fit 16 signed bits.
+            0x04 | 0x06 | 0x0C | 0x0E => h.eq(m.sign()).pick(l, h.sign().flip()),
+            _ => h.clamp(m),
+        }
+    }
+
+    /// VMULQ, VMACQ, VRNDP and VRNDN: the MPEG microcode's.
+    #[inline(never)]
+    fn mpeg(&mut self, w: u32) {
+        let (funct, e) = (w & 63, (w >> 21) as usize & 15);
+        let (vt, vs) = ((w >> 16) as usize & 31, (w >> 11) as usize & 31);
+        let mut out = [0; 8];
+        for (i, out) in out.iter_mut().enumerate() {
+            let s = self.v[vs][i] as i16 as i64;
+            let t = self.v[vt][SELECT[e][i]] as i16 as i64;
+            let acc = self.acc(i);
+            let v = match funct {
+                0x03 => {
+                    let p = (s * t) << 16;
+                    if p < 0 { p + 31 } else { p }
                 }
+                0x0B if acc & (1 << 32) != 0 && acc & (1 << 21) == 0 => {
+                    if acc < 0 {
+                        acc + (32 << 16)
+                    } else {
+                        acc - (32 << 16)
+                    }
+                }
+                0x02 | 0x0A if (funct == 0x02) == (acc >= 0) => {
+                    acc + if vs & 1 != 0 { t << 16 } else { t }
+                }
+                _ => acc,
+            };
+            self.set_acc(i, v);
+            *out = match funct {
+                0x03 | 0x0B => clamp_s16((self.acc(i) >> 17) as i32) & !15,
+                _ => clamp_s16((self.acc(i) >> 16) as i32),
+            };
+        }
+        self.v[(w >> 6) as usize & 31] = out;
+    }
+
+    /// The divide unit: VRCP, VRCPL, VRCPH, VRSQ, VRSQL and VRSQH of `x`.
+    #[inline(never)]
+    fn reciprocal(&mut self, funct: u32, x: u16) -> u16 {
+        match funct {
+            0x32 | 0x36 => {
+                self.div_in = x;
+                self.div_dp = true;
+                self.div_out
+            }
+            _ => {
+                let long = matches!(funct, 0x31 | 0x35) && self.div_dp;
+                let input = if long {
+                    ((self.div_in as u32) << 16 | x as u32) as i32
+                } else {
+                    x as i16 as i32
+                };
+                let r = divide(input, funct >= 0x34);
+                self.div_dp = false;
+                self.div_out = (r >> 16) as u16;
+                r as u16
             }
         }
-        self.v[vd] = out;
-    }
-}
-
-fn set_bit(b: &mut u8, i: usize, on: bool) {
-    if on {
-        *b |= 1 << i;
-    } else {
-        *b &= !(1 << i);
     }
 }
 
@@ -814,18 +784,10 @@ mod tests {
         u.v[2] = [1, 1, 2, 0, 0, 0, 0, 0];
         u.op(vop(0x14, 3, 1, 2, 0)); // vaddc
         assert_eq!(u.v[3][..3], [0, 0x8000, 3]);
-        assert_eq!(u.vco_c, 1);
+        assert_eq!(Lanes::load(&u.vco_c).bits(), 1);
         u.op(vop(0x10, 4, 1, 2, 0)); // vadd, with the carry
         assert_eq!(u.v[4][..3], [1, 0x7FFF, 3]);
-        assert_eq!(u.vco_c, 0);
-    }
-
-    #[test]
-    fn element_selection() {
-        let v = [0, 1, 2, 3, 4, 5, 6, 7];
-        assert_eq!(select(&v, 2), [0, 0, 2, 2, 4, 4, 6, 6]);
-        assert_eq!(select(&v, 5), [1, 1, 1, 1, 5, 5, 5, 5]);
-        assert_eq!(select(&v, 11), [3; 8]);
+        assert_eq!(Lanes::load(&u.vco_c).bits(), 0);
     }
 
     #[test]

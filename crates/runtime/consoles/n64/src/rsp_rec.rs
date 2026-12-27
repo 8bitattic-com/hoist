@@ -105,13 +105,13 @@ impl RspCtx<'_> {
     }
 
     /// A vector load ([`isa::VU_LOAD`]).
-    #[inline]
+    #[inline(always)]
     pub fn vu_load(&mut self, w: u32, base: u32) {
         self.vu.load(w, base, &self.sp.dmem);
     }
 
     /// A vector store ([`isa::VU_STORE`]).
-    #[inline]
+    #[inline(always)]
     pub fn vu_store(&mut self, w: u32, base: u32) {
         self.vu.store(w, base, &mut self.sp.dmem);
     }
