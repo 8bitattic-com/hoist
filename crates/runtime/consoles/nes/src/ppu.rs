@@ -253,6 +253,8 @@ impl Ppu {
             (_, 257) if rendering => {
                 // Copy horizontal scroll from t.
                 self.v = (self.v & !0x041F) | (self.t & 0x041F);
+                // Fetching the next line's sprites clears OAMADDR.
+                self.oam_addr = 0;
             }
             (PRERENDER, 280) if rendering => {
                 // Copy vertical scroll from t (the hardware does it over dots 280-304).
@@ -588,4 +590,25 @@ fn palette_index(addr: u16) -> usize {
     let i = addr as usize & 0x1F;
     // $3F10/$3F14/$3F18/$3F1C mirror the backdrop entries.
     if i & 0x13 == 0x10 { i & 0x0F } else { i }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rendering_clears_the_sprite_address() {
+        let mut rom = b"NES\x1A\x01\x01".to_vec();
+        rom.resize(16 + 0x4000 + 0x2000, 0);
+        let mut cart = Cartridge::new(&rom).unwrap();
+        for (mask, left) in [(0x00, 0x42), (0x08, 0), (0x10, 0)] {
+            let mut ppu = Ppu::new();
+            ppu.write_register(1, mask, &mut cart);
+            ppu.write_register(3, 0x42, &mut cart);
+            ppu.run_to(250, &mut cart);
+            assert_eq!(ppu.oam_addr, 0x42);
+            ppu.run_to(300, &mut cart);
+            assert_eq!(ppu.oam_addr, left, "mask {mask:#x}");
+        }
+    }
 }

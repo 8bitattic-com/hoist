@@ -87,6 +87,7 @@ Not implemented:
 | Changes part way along a line (scroll, mask, CHR bank switches) | Each line is drawn whole at its start. Splits between lines, like status bars and MMC3 IRQ splits, are exact |
 | Mid-frame palette and greyscale changes | They apply once per frame, so the whole frame shows the final palette |
 | Colour emphasis | Not done yet. Tints and flashes made with it don't show |
+| The 8 bytes of sprite memory overwritten if `$2003` is 8 or more as drawing starts | Games set it to 0 before copying their sprites |
 | Sprite overflow's scan bug | Overflow is idealised, and set a line late |
 | The colour shown while rendering is off, `$2007` accesses and `$2004` reads during rendering, OAM decay | Not done yet |
 | PAL and Dendy timing; RGB palettes for VS System and PlayChoice | NTSC only, so PAL releases run fast with high music |
