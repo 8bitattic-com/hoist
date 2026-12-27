@@ -167,8 +167,14 @@ function hoistWorker() {
     schedule();
   };
 
+  // By a message: a timer that keeps setting itself waits 4 ms at least,
+  // which a game that takes most of a frame's time hasn't got.
+  const soon = new MessageChannel();
+  soon.port1.onmessage = autoStep;
   const schedule = () => {
-    if (auto && !autoTimer) autoTimer = setTimeout(autoStep, 0);
+    if (!auto || autoTimer) return;
+    autoTimer = true;
+    soon.port2.postMessage(null);
   };
 
   const drain = () => {
