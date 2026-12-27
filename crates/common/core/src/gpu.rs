@@ -146,7 +146,9 @@ pub struct Ring {
 }
 
 impl Ring {
-    /// A ring of `bytes` (its header included).
+    /// A ring of `bytes` (its header included). It should hold twice the
+    /// largest batch: a larger one may not fit even when the host has read
+    /// everything, depending on where the last one ended.
     pub fn new(bytes: usize) -> Self {
         let words: Box<[AtomicU32]> = (0..bytes / 4).map(|_| AtomicU32::new(0)).collect();
         words[SIZE].store((words.len() - HEADER) as u32, Ordering::Relaxed);
@@ -180,6 +182,12 @@ impl Ring {
         let skip = if at + len > size { size - at } else { 0 };
         let free = size - 1 - (at + size - read) % size;
         if skip + len > free {
+            if at == read && skip > 0 {
+                // Nothing to read, and it doesn't fit on either side of
+                // here: it will from the start.
+                self.words[HEADER + at].store(WRAP, Ordering::Relaxed);
+                self.words[WRITE].store(0, Ordering::Release);
+            }
             batch.words.truncate(batch.words.len() - 3);
             self.words[DROPPED].fetch_add(1, Ordering::Relaxed);
             return false;
@@ -263,5 +271,19 @@ mod tests {
         drain(&ring);
         assert!(ring.push(&mut batch));
         assert_eq!(drain(&ring)[1], [FRAME, 3, 3], "frames count dropped ones");
+    }
+
+    #[test]
+    fn a_batch_over_half_the_ring_still_goes_in() {
+        // Batches of 18 words: two don't fit, nor one from where one ends.
+        let mut ring = Ring::new((HEADER + 30) * 4);
+        let mut batch = Batch::default();
+        batch.uniforms(2, &[0; 12]);
+        let mut frames = Vec::new();
+        for _ in 0..10 {
+            ring.push(&mut batch);
+            frames.extend(drain(&ring).iter().filter(|r| r[0] == FRAME).map(|r| r[2]));
+        }
+        assert_eq!(frames, [1, 3, 5, 7, 9], "every other one");
     }
 }

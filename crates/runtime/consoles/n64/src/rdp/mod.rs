@@ -81,6 +81,8 @@ pub struct State {
     pub prim_z: u16,
     pub prim_dz: u16,
     pub convert: [i32; 6],
+    /// Primitives drawn so far: what the noise of each comes from.
+    noise: u32,
     /// The edge walker's spans and a span's coverage, kept between primitives.
     /// Made with the state, as a job must not allocate them ([`jobs`]).
     ///
@@ -115,6 +117,7 @@ impl Default for State {
             prim_z: 0,
             prim_dz: 0,
             convert: [0; 6],
+            noise: 0,
             spans: vec![raster::Span::default(); 1026],
             cvg: vec![0; 1024],
             band: (0, 1),
@@ -532,6 +535,7 @@ impl State {
         self.prim_z = other.prim_z;
         self.prim_dz = other.prim_dz;
         self.convert = other.convert;
+        self.noise = other.noise;
     }
 
     /// Whether this state draws line `y`.

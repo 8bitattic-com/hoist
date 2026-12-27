@@ -370,8 +370,7 @@ fn rdp() {
             "8BPP/Rectangle/TextureRectangle/TLUT/InternalPalette/InternalPalette.N64",
             "TEXRECT_Palette/TEXRECT_Palette.N64",
             "TextureCoordinates1/TextureCoordinates1.N64",
-            // Palettes loaded from unusual image sizes, clamping in some mask and
-            // shift cases, and 8-bit framebuffers.
+            // Palettes loaded from unusual image sizes, and 8-bit framebuffers.
             "LoadTLUT/LoadTLUT_b16_b16.N64",
             "LoadTLUT/LoadTLUT_b16_b32.N64",
             "LoadTLUT/LoadTLUT_b16_b8.N64",
@@ -385,12 +384,6 @@ fn rdp() {
             "LoadTLUT/LoadTLUT_b8_b32.N64",
             "LoadTLUT/LoadTLUT_b8_b4.N64",
             "LoadTLUT/LoadTLUT_b8_b8.N64",
-            "TexturesMaskShiftMirror/TexturesMaskCMShiftT0_3.N64",
-            "TexturesMaskShiftMirror/TexturesMaskCMShiftT0_4.N64",
-            "TexturesMaskShiftMirror/TexturesMaskCMShiftT15_3.N64",
-            "TexturesMaskShiftMirror/TexturesMaskCMShiftT15_4.N64",
-            "TexturesMaskShiftMirror/TexturesMaskCMShiftT1_3.N64",
-            "TexturesMaskShiftMirror/TexturesMaskCMShiftT1_4.N64",
         ],
     );
 }

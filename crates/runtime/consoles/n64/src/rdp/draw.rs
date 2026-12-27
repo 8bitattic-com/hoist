@@ -23,9 +23,8 @@ struct Fragment {
     lod_frac: i32,
     tile0: usize,
     tile1: usize,
-    /// Depth, 18 bits, and its slope.
+    /// Depth, 18 bits.
     z: u32,
-    dz: u32,
     /// How many of the pixel's eight samples the primitive covers.
     cvg: i32,
 }
@@ -187,8 +186,9 @@ struct Setup {
     /// it is.
     pass: bool,
     alpha_compare: bool,
-    /// With alpha compare, a pixel with no alpha is dropped.
-    alpha_zero: bool,
+    /// Alpha compare is against noise ([`Setup::threshold`]), made from
+    /// this, not the blend colour's alpha.
+    noise: Option<u32>,
     /// With anti-aliasing, a pixel left with no coverage is dropped.
     antialias: bool,
     /// The pixel's alpha scales its coverage: how cutout textures are drawn.
@@ -198,7 +198,10 @@ struct Setup {
     z_prim: bool,
     z_compare: bool,
     z_update: bool,
-    decal: bool,
+    /// How depths compare: opaque, interpenetrating, translucent or decal.
+    z_mode: u32,
+    /// How far the primitive's depth moves from one pixel to the next.
+    dz: u32,
     image_read: bool,
     /// What the blender does in each cycle it runs, and whether that
     /// leaves the pixel as the combiner gave it.
@@ -221,6 +224,17 @@ impl Setup {
             [c[0], c[1], c[2], r[a as usize & 31][3]]
         };
         mix(input(0), input(1), input(2), input(3))
+    }
+
+    /// The least alpha that alpha compare draws at (`x`, `y`).
+    #[inline(always)]
+    fn threshold(&self, x: i32, y: i32) -> i32 {
+        let Some(seed) = self.noise else {
+            return self.blend[3];
+        };
+        // The same whichever thread draws the pixel.
+        let v = (seed ^ (x as u32) << 10 ^ y as u32).wrapping_mul(0x9E37_79B1);
+        ((v ^ v >> 15).wrapping_mul(0x85EB_CA77) >> 24) as i32
     }
 
     /// A texel of `tile` ([`State::sample`]).
@@ -267,6 +281,43 @@ fn z_decompress(v: u16) -> u32 {
     let e = (v >> 13) as usize;
     let m = ((v >> 2) & 0x7FF) as u32;
     Z_BASE[e] + (m << Z_SHIFT[e])
+}
+
+/// The farthest depth, which a cleared depth buffer holds: anything is in
+/// front of it.
+const Z_FAR: u32 = 0x3_FFFF;
+/// The depth mode of decals.
+const DECAL: u32 = 3;
+/// The depth mode of translucent surfaces.
+const TRANSLUCENT: u32 = 2;
+
+/// A triangle's depth slope as the RDP compares it: a power of two over it.
+fn whole_slope(dz: u32) -> u32 {
+    match dz & 0xFFFF {
+        0 => 1,
+        1 => 3,
+        dz if dz & 0xC000 != 0 => 0x8000,
+        dz => 2 << dz.ilog2(),
+    }
+}
+
+/// What the depth buffer keeps of a slope beside the depth: the top two bits
+/// of its exponent. The other two are in RDRAM's ninth bits, which aren't
+/// kept here.
+fn slope_bits(dz: u32) -> u16 {
+    ((dz & 0xFF00 != 0) as u16) << 1 | (dz & 0xF0F0 != 0) as u16
+}
+
+/// How far a decal of slope `dz` may be from the depth `stored` in the
+/// buffer. The surface there counts as steep as the decal, unless what is
+/// kept of its slope says more, and as steeper where depths are coarse.
+fn decal_reach(dz: u32, stored: u16) -> u32 {
+    let mut there = dz.max(1 << ((stored & 3) * 4));
+    let exponent = stored >> 13;
+    if exponent < 3 {
+        there = (there * 2).max(16 >> exponent);
+    }
+    8 << (dz | there).ilog2()
 }
 
 /// The combiner's constant 1.
@@ -478,33 +529,30 @@ impl State {
     /// Copy mode: the texel straight to the framebuffer.
     #[allow(clippy::too_many_arguments)]
     fn copy_pixel(&self, su: &Setup, rdram: Ram<'_>, x: i32, y: i32, tile: usize, s: i32, t: i32) {
-        let tl = self.tiles[tile];
-        let texel = su.sample(self, tile & 7, s, t);
-        // Alpha compare in copy mode skips texels with no alpha.
-        if self.modes & 1 != 0 && texel[3] == 0 {
+        let tile = &su.samplers[tile & 7];
+        let (s, t) = tile.copied(s, t);
+        let bytes = self.color.pixel_bytes();
+        if bytes == 2
+            && let Some(raw) = tile.raw16(&self.tmem, s, t)
+        {
+            // 16 bits are written as they are. Alpha compare looks at the
+            // last of them, a colour's alpha.
+            if !su.alpha_compare || raw & 1 != 0 {
+                self.put_raw(rdram, x, y, raw.to_be_bytes());
+            }
             return;
         }
-        if self.color.pixel_bytes() == 2 && tl.size == 2 && self.modes >> 47 & 1 == 0 {
-            // A 16-bit texel is written as it is.
-            let st = |v: i32, shift: u32, lo: u32| {
-                let v = match shift {
-                    0 => v,
-                    1..=10 => v >> shift,
-                    _ => v << (16 - shift),
-                };
-                ((v - ((lo as i32) << 3)) >> 5).max(0) as u32
-            };
-            let (si, ti) = (st(s, tl.shift_s, tl.sl), st(t, tl.shift_t, tl.tl));
-            let row = (tl.tmem * 8 + ti * tl.line * 8) as usize;
-            let swap = if ti & 1 != 0 { 4 } else { 0 };
-            let mask = |m: u32, v: u32| if m == 0 { v } else { v & ((1 << m) - 1) };
-            let si = mask(tl.mask_s, si);
-            let a = (row + si as usize * 2) ^ swap;
-            let raw = [self.tmem[a & 0xFFF], self.tmem[(a + 1) & 0xFFF]];
-            self.put_raw(rdram, x, y, raw);
-            return;
+        let texel = tile
+            .whole(&self.tmem, &self.palette, s, t)
+            .map(|v| v as i32);
+        let drawn = match bytes {
+            // 8 bits are compared themselves.
+            1 => texel[0] >= su.threshold(x, y),
+            _ => texel[3] != 0,
+        };
+        if !su.alpha_compare || drawn {
+            self.put_color(rdram, x, y, texel);
         }
-        self.put_color(rdram, x, y, texel.map(|v| v as i32));
     }
 
     /// How the pipeline treats a primitive's pixels under the current
@@ -657,6 +705,8 @@ impl State {
             };
             two && rgb && alpha
         };
+        self.noise = self.noise.wrapping_add(1);
+        let z_prim = m >> 2 & 1 != 0;
         Setup {
             two,
             tex0,
@@ -670,14 +720,16 @@ impl State {
             reads,
             pass,
             alpha_compare: m & 1 != 0,
-            alpha_zero: m >> 1 & 1 == 0,
+            noise: (m >> 1 & 1 != 0).then_some(self.noise << 20),
             antialias: m >> 3 & 1 != 0,
             cvg_x_alpha: m >> 12 & 1 != 0,
             alpha_cvg: m >> 13 & 1 != 0,
-            z_prim: m >> 2 & 1 != 0,
+            z_prim,
             z_compare: m >> 4 & 1 != 0,
             z_update: m >> 5 & 1 != 0,
-            decal: m >> 10 & 3 == 3,
+            z_mode: (m >> 10 & 3) as u32,
+            // A rectangle's own depth doesn't change.
+            dz: if z_prim { self.prim_dz as u32 } else { 1 },
             image_read: m >> 6 & 1 != 0,
             blends,
             blend_cycles,
@@ -689,7 +741,7 @@ impl State {
 
     /// One pixel through the pipeline, in one or two cycles.
     fn pixel(&self, su: &mut Setup, rdram: Ram<'_>, x: i32, y: i32, frag: &Fragment) {
-        if let Some(depth) = self.depth(su, rdram, x, y, frag.z, frag.dz) {
+        if let Some(depth) = self.depth(su, rdram, x, y, frag.z, true) {
             self.color(su, rdram, x, y, frag, depth);
         }
     }
@@ -697,7 +749,9 @@ impl State {
     /// The depth test, which comes first: a pixel that fails it is dropped
     /// whatever its colour, so its texels and combining needn't be worked
     /// out. Gives the pixel's depth and where it goes in the depth buffer,
-    /// or `None` when it fails.
+    /// or `None` when it fails. `full` is whether the primitive covers the
+    /// whole pixel: only then is one at the depth already there hidden, as
+    /// two triangles meet at pixels they each cover part of.
     #[inline(always)]
     fn depth(
         &self,
@@ -706,7 +760,7 @@ impl State {
         x: i32,
         y: i32,
         z: u32,
-        dz: u32,
+        full: bool,
     ) -> Option<(u32, usize)> {
         let z = if su.z_prim {
             (self.prim_z as u32) << 3
@@ -715,12 +769,12 @@ impl State {
         };
         let za = self.z_at(x, y);
         if su.z_compare {
-            let old = z_decompress(rdram.get(za).map_or(0, u16::from_be_bytes));
-            let pass = if su.decal {
-                // Decal: on the surface already there.
-                z.abs_diff(old) <= dz.max(8) * 2
-            } else {
-                z <= old
+            let stored = rdram.get(za).map_or(0, u16::from_be_bytes);
+            let old = z_decompress(stored);
+            let pass = match su.z_mode {
+                // On the surface already there, if there is one.
+                DECAL => old != Z_FAR && z.abs_diff(old) <= decal_reach(su.dz, stored),
+                mode => z < old || old == Z_FAR || z == old && !full && mode != TRANSLUCENT,
             };
             if !pass {
                 return None;
@@ -810,14 +864,13 @@ impl State {
             };
             combined[3] = alpha;
         }
-        // Alpha compare: against the blend colour's alpha.
-        if su.alpha_compare && (combined[3] < su.blend[3] || combined[3] == 0 && su.alpha_zero) {
+        if su.alpha_compare && combined[3] < su.threshold(x, y) {
             return;
         }
         let out = self.blend_pixel(su, rdram, x, y, combined, frag.shade[3]);
         self.put_color(rdram, x, y, out);
         if su.z_update {
-            rdram.put(za, z_compress(z).to_be_bytes());
+            rdram.put(za, (z_compress(z) | slope_bits(su.dz)).to_be_bytes());
         }
     }
 
@@ -970,7 +1023,9 @@ impl State {
             let v = (v >> 16) & 0xFFFF;
             if v & 0x8000 != 0 { !v & 0x7FFF } else { v }
         };
-        let dz = (slope(p.ddx[Z]) + slope(p.ddy[Z])) as u32;
+        if !su.z_prim {
+            su.dz = whole_slope((slope(p.ddx[Z]) + slope(p.ddy[Z])) as u32);
+        }
         let min_level = self.prim_min_level as i32;
         // For partly covered pixels: shade and depth steps to a sample, in
         // quarters of a pixel and quarter lines.
@@ -1030,12 +1085,11 @@ impl State {
                             3 => 0,
                             _ => z & 0x3_FFFF,
                         } as u32;
-                        let Some(depth) = self.depth(&su, rdram, x, y, z, dz) else {
+                        let Some(depth) = self.depth(&su, rdram, x, y, z, full) else {
                             break 'pixel;
                         };
                         let mut frag = Fragment {
                             z,
-                            dz,
                             cvg: c.count_ones() as i32,
                             tile0: tile,
                             tile1: tile_next,
@@ -1138,8 +1192,15 @@ mod tests {
     /// Whether a one-cycle rectangle of the primitive colour, with `alpha`,
     /// draws its pixel in `modes`.
     fn draws(modes: u64, alpha: u8) -> bool {
+        draws_over(modes, alpha, &mut [0; 8], |_| {})
+    }
+
+    /// [`draws`], over the pixel in the first half of `rdram`, whose depth is
+    /// in the second, with the state changed by `with`.
+    fn draws_over(modes: u64, alpha: u8, rdram: &mut [u8; 8], with: impl Fn(&mut State)) -> bool {
         let mut st = State {
             modes,
+            z_addr: 4,
             // The combiner's second cycle: nothing times nothing, plus the
             // primitive colour.
             combine: 31 << 32 | 7 << 18 | 3 << 6 | 3,
@@ -1153,9 +1214,155 @@ mod tests {
             },
             ..State::default()
         };
-        let mut rdram = [0; 8];
-        st.fill_rectangle([0, 0, 4, 4], Ram::new(&mut rdram));
+        with(&mut st);
+        rdram[..4].fill(0);
+        st.fill_rectangle([0, 0, 4, 4], Ram::new(rdram));
         rdram[0] != 0
+    }
+
+    #[test]
+    fn alpha_compare_draws_from_its_threshold_up() {
+        const COMPARE: u64 = 1;
+        const NOISE: u64 = 1 << 1;
+        let at = |alpha, threshold| {
+            draws_over(COMPARE, alpha, &mut [0; 8], |st| st.blend[3] = threshold)
+        };
+        assert!(at(100, 100) && !at(99, 100));
+        assert!(at(0, 0), "even with no alpha");
+        // Against noise, more of it is drawn the more alpha there is.
+        let drawn = |alpha| {
+            (0..1000)
+                .filter(|&n| {
+                    draws_over(COMPARE | NOISE, alpha, &mut [0; 8], |st| {
+                        st.noise = n;
+                        st.blend[3] = 255;
+                    })
+                })
+                .count()
+        };
+        assert_eq!(drawn(255), 1000);
+        assert!((400..600).contains(&drawn(128)), "{}", drawn(128));
+        assert!(drawn(0) < 20, "{}", drawn(0));
+    }
+
+    /// The depth modes: comparing with the primitive's own depth.
+    const Z_PRIM: u64 = 1 << 2;
+    const Z_COMPARE: u64 = 1 << 4;
+    const Z_UPDATE: u64 = 1 << 5;
+    const Z_MODE: u32 = 10;
+
+    /// Whether a rectangle at depth `z` (18 bits, the last 3 clear) and of
+    /// slope `dz` is drawn over depth `old` in depth mode `mode`.
+    fn passes(mode: u32, z: u32, dz: u16, old: u32) -> bool {
+        let mut rdram = [0; 8];
+        rdram[4..6].copy_from_slice(&z_compress(old).to_be_bytes());
+        let modes = Z_PRIM | Z_COMPARE | (mode as u64) << Z_MODE;
+        draws_over(modes, 255, &mut rdram, |st| {
+            st.prim_z = (z >> 3) as u16;
+            st.prim_dz = dz;
+        })
+    }
+
+    #[test]
+    fn equal_depths_hide_whole_pixels() {
+        for mode in [0, 1, TRANSLUCENT] {
+            assert!(passes(mode, 0x3_9000, 0, 0x3_9010));
+            assert!(!passes(mode, 0x3_9000, 0, 0x3_9000), "mode {mode}");
+            // Nothing is behind a cleared buffer.
+            assert!(passes(mode, 0x3_FFF8, 0, Z_FAR));
+        }
+        // Part of a pixel, at the seam of two triangles.
+        let mut st = State {
+            modes: Z_PRIM | Z_COMPARE,
+            prim_z: 0x3_9000u32.div_euclid(8) as u16,
+            ..State::default()
+        };
+        let mut rdram = [0; 8];
+        rdram[..2].copy_from_slice(&z_compress(0x3_9000).to_be_bytes());
+        for (mode, seam) in [(0, true), (TRANSLUCENT, false)] {
+            st.modes = Z_PRIM | Z_COMPARE | (mode as u64) << Z_MODE;
+            let su = st.setup();
+            let mut meets = |full| st.depth(&su, Ram::new(&mut rdram), 0, 0, 0, full).is_some();
+            assert!(!meets(true));
+            assert_eq!(meets(false), seam);
+        }
+    }
+
+    #[test]
+    fn decals_reach_as_far_as_their_slope() {
+        const AT: u32 = 0x3_9000;
+        // The slope given is a power of two, 8 depths to each step.
+        for (dz, reach) in [(1, 8), (16, 128), (0x40, 0x200)] {
+            for (z, drawn) in [
+                (AT, true),
+                (AT + reach, true),
+                (AT - reach, true),
+                (AT + reach + 8, false),
+                (AT - reach - 8, false),
+            ] {
+                assert_eq!(passes(DECAL, z, dz, AT), drawn, "{dz:x} at {z:x}");
+            }
+        }
+        // Only on a surface.
+        assert!(!passes(DECAL, 0x3_FFF8, 0x40, Z_FAR));
+        // Near depths are stored coarsely, and reach farther.
+        assert!(passes(DECAL, 0x1000 + 0x80, 1, 0x1000));
+    }
+
+    #[test]
+    fn the_depth_buffer_keeps_the_slope() {
+        for (dz, bits) in [(1, 0), (8, 0), (0x10, 1), (0x100, 2), (0x8000, 3)] {
+            let mut rdram = [0xFF, 0xFF, 0, 0, 0xFF, 0xFC, 0, 0];
+            assert!(draws_over(
+                Z_PRIM | Z_COMPARE | Z_UPDATE,
+                255,
+                &mut rdram,
+                |st| {
+                    st.prim_z = 0x7200;
+                    st.prim_dz = dz;
+                }
+            ));
+            let stored = u16::from_be_bytes([rdram[4], rdram[5]]);
+            assert_eq!(z_decompress(stored), 0x3_9000);
+            assert_eq!(stored & 3, bits, "{dz:x}");
+        }
+        assert_eq!(
+            [0, 1, 2, 3, 5, 0x4000].map(whole_slope),
+            [1, 3, 4, 4, 8, 0x8000]
+        );
+    }
+
+    /// Copying one 16-bit texel, `raw`, to a framebuffer of `size`.
+    fn copies(raw: u16, size: u32, low: u64) -> Option<u16> {
+        let mut st = State {
+            modes: (COPY as u64) << 52 | low,
+            blend: [0, 0, 0, 0x80],
+            scissor: [0, 0, 4, 4],
+            color: crate::rdp::Image {
+                size,
+                width: 1,
+                ..Default::default()
+            },
+            ..State::default()
+        };
+        st.tiles[0].size = 2;
+        st.tiles[0].line = 1;
+        st.tmem[..2].copy_from_slice(&raw.to_be_bytes());
+        let mut rdram = [0x55; 8];
+        st.texture_rectangle(
+            &[0x24 << 56, 4 << 26 | 1 << 10],
+            false,
+            Ram::new(&mut rdram),
+        );
+        let got = u16::from_be_bytes([rdram[0], rdram[1]]);
+        (got != 0x5555).then_some(got)
+    }
+
+    #[test]
+    fn copy_mode_compares_the_texel_it_copies() {
+        assert_eq!(copies(0x1234, 2, 0), Some(0x1234));
+        assert_eq!(copies(0x1235, 2, 1), Some(0x1235));
+        assert_eq!(copies(0x1234, 2, 1), None);
     }
 
     #[test]

@@ -188,23 +188,22 @@ impl State {
             (_, format::IA) => Kind::Ia4,
             _ => Kind::I4,
         };
-        let axis = |span: i32, mask: u32, mirror: bool, clamp: bool| Axis {
+        let axis = |[lo, hi]: [u32; 2], shift: u32, mask: u32, mirror: bool, clamp: bool| Axis {
+            shift,
+            start: (lo << 3) as i32,
             clamp: clamp || mask == 0,
-            max: (span >> 2).max(0),
+            end: hi as i32,
+            max: ((hi >> 2) as i32 - (lo >> 2) as i32) & 0x3FF,
             mask: mask.min(10),
             mirror,
         };
-        let s = axis(tl.sh as i32 - tl.sl as i32, tl.mask_s, tl.ms, tl.cs);
-        let t = axis(tl.th as i32 - tl.tl as i32, tl.mask_t, tl.mt, tl.ct);
+        let s = axis([tl.sl, tl.sh], tl.shift_s, tl.mask_s, tl.ms, tl.cs);
+        let t = axis([tl.tl, tl.th], tl.shift_t, tl.mask_t, tl.mt, tl.ct);
         Sampler {
             kind,
             base: (tl.tmem * 8) as usize,
             line: (tl.line * 8) as usize,
             palette: tl.palette,
-            shift_s: tl.shift_s,
-            shift_t: tl.shift_t,
-            sl: (tl.sl as i32) << 3,
-            tl: (tl.tl as i32) << 3,
             s,
             t,
             bilinear: self.modes >> 45 & 1 != 0,
@@ -271,23 +270,47 @@ const fn kind(k: u8) -> Kind {
     }
 }
 
-/// One axis of a tile: clamped to `0..=max`, then mirrored and masked to
-/// `mask` bits (none when 0).
+/// One axis of a tile: a coordinate is shifted, taken from the tile's
+/// start, clamped, then mirrored and masked to `mask` bits (none when 0).
 #[derive(Debug, Clone, Copy)]
 struct Axis {
+    shift: u32,
+    /// The tile's first texel, in s10.5.
+    start: i32,
     clamp: bool,
+    /// The tile's last texel, in quarter texels: a coordinate from there on
+    /// clamps to `max`, whole texels from the start. The tile's end may be
+    /// before its start, and `max` is then a long way on.
+    end: i32,
     max: i32,
     mask: u32,
     mirror: bool,
 }
 
 impl Axis {
-    /// A whole texel coordinate on the tile.
+    /// Where the coordinate `v`, in s10.5, falls from the tile's start, once
+    /// clamped: whole texels, and 32nds of one.
+    #[inline(always)]
+    fn place(&self, v: i32) -> (i32, i32) {
+        let v = shift(v, self.shift);
+        let from = v - self.start;
+        if self.clamp {
+            if v >> 3 >= self.end {
+                return (self.max, 0);
+            }
+            if from < 0 {
+                return (0, 0);
+            }
+        }
+        (from >> 5, from & 31)
+    }
+
+    /// Whole texels from the tile's start, as a texel of the tile.
     #[inline(always)]
     fn wrap(&self, v: i32) -> u32 {
-        let v = if self.clamp { v.clamp(0, self.max) } else { v };
         if self.mask == 0 {
-            return v as u32;
+            // No more reaches an address in TMEM.
+            return v as u32 & 0x1FFF;
         }
         let mut u = v as u32;
         if self.mirror && (u >> self.mask) & 1 != 0 {
@@ -304,11 +327,6 @@ pub(super) struct Sampler {
     base: usize,
     line: usize,
     palette: u32,
-    shift_s: u32,
-    shift_t: u32,
-    /// The tile's top-left corner, in s10.5.
-    sl: i32,
-    tl: i32,
     s: Axis,
     t: Axis,
     bilinear: bool,
@@ -361,6 +379,49 @@ impl Sampler {
         }
     }
 
+    /// The texel copy mode takes at (`s`, `t`) in s10.5, which it neither
+    /// clamps nor filters.
+    pub(super) fn copied(&self, s: i32, t: i32) -> (u32, u32) {
+        let at = |a: &Axis, v: i32| a.wrap((shift(v, a.shift) - a.start) >> 5);
+        (at(&self.s, s), at(&self.t, t))
+    }
+
+    /// The 16 bits of the texel at whole texel coordinates, as a texture of
+    /// 16-bit texels or a palette holds them. `None` for other textures.
+    pub(super) fn raw16(&self, tmem: &Tmem, s: u32, t: u32) -> Option<u16> {
+        let row = self.base + t as usize * self.line;
+        let swap = if t & 1 != 0 { 4 } else { 0 };
+        let byte = |off: usize| tmem[((row + off) ^ swap) & 0xFFF];
+        let s = s as usize;
+        let entry = |i: usize| u16::from_be_bytes([tmem[0x800 | (i * 8)], tmem[0x801 | (i * 8)]]);
+        match self.kind {
+            Kind::Rgba16 | Kind::Ia16 => Some(u16::from_be_bytes([byte(s * 2), byte(s * 2 + 1)])),
+            Kind::Tlut16 => Some(entry(byte(s * 2) as usize)),
+            Kind::Tlut8 => Some(entry(byte(s) as usize)),
+            Kind::Tlut4 => {
+                let n = (byte(s / 2) >> if s & 1 == 0 { 4 } else { 0 }) & 15;
+                Some(entry(((self.palette << 4) as usize | n as usize) & 0xFF))
+            }
+            _ => None,
+        }
+    }
+
+    /// The texel at whole texel coordinates, as RGBA.
+    pub(super) fn whole(&self, tmem: &Tmem, pal: &Palette, s: u32, t: u32) -> [u8; 4] {
+        match self.kind {
+            Kind::Rgba32 => self.texel::<0>(tmem, pal, s, t),
+            Kind::Rgba16 => self.texel::<1>(tmem, pal, s, t),
+            Kind::Ia16 => self.texel::<2>(tmem, pal, s, t),
+            Kind::Tlut16 => self.texel::<3>(tmem, pal, s, t),
+            Kind::Tlut8 => self.texel::<4>(tmem, pal, s, t),
+            Kind::Ia8 => self.texel::<5>(tmem, pal, s, t),
+            Kind::I8 => self.texel::<6>(tmem, pal, s, t),
+            Kind::Tlut4 => self.texel::<7>(tmem, pal, s, t),
+            Kind::Ia4 => self.texel::<8>(tmem, pal, s, t),
+            Kind::I4 => self.texel::<9>(tmem, pal, s, t),
+        }
+    }
+
     /// The texel at (`s`, `t`) in s10.5: see [`State::sample`].
     #[inline]
     pub(super) fn sample(&self, tmem: &Tmem, pal: &Palette, s: i32, t: i32) -> [u8; 4] {
@@ -380,15 +441,12 @@ impl Sampler {
 
     #[inline(never)]
     fn sample_k<const K: u8>(&self, tmem: &Tmem, pal: &Palette, s: i32, t: i32) -> [u8; 4] {
-        let s = shift(s, self.shift_s) - self.sl;
-        let t = shift(t, self.shift_t) - self.tl;
+        let ((s0, fs), (t0, ft)) = (self.s.place(s), self.t.place(t));
         if !self.bilinear {
-            return self.texel::<K>(tmem, pal, self.s.wrap(s >> 5), self.t.wrap(t >> 5));
+            return self.texel::<K>(tmem, pal, self.s.wrap(s0), self.t.wrap(t0));
         }
         // The RDP's three-point filter: the texel under the point and its
         // two neighbours on the side the fraction leans to.
-        let (s0, t0) = (s >> 5, t >> 5);
-        let (fs, ft) = (s & 31, t & 31);
         let (x0, x1) = (self.s.wrap(s0), self.s.wrap(s0 + 1));
         let (y0, y1) = (self.t.wrap(t0), self.t.wrap(t0 + 1));
         let b = self.texel::<K>(tmem, pal, x1, y0);
@@ -413,12 +471,109 @@ fn filter(base: [u8; 4], p: [u8; 4], q: [u8; 4], wp: i32, wq: i32) -> [u8; 4] {
     })
 }
 
-/// A coordinate after a tile's shift: right by 1 to 10, or left by 1 to 5 (11 to 15).
+/// A coordinate, 16 bits, after a tile's shift: right by 1 to 10, or left
+/// by 1 to 5 (11 to 15), which drops what leaves the 16 bits.
 #[inline(always)]
 fn shift(v: i32, by: u32) -> i32 {
     match by {
-        0 => v,
-        1..=10 => v >> by,
-        _ => v << (16 - by),
+        0..=10 => v as i16 as i32 >> by,
+        _ => (v << (16 - by)) as i16 as i32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tile over an 8 by 8 texture of 16-bit texels, each its own
+    /// coordinates: `t * 8 + s`.
+    fn tile(t: Tile) -> State {
+        let mut st = State::default();
+        for y in 0..8 {
+            for x in 0..8 {
+                let a = (y * 16 + x * 2) ^ if y & 1 != 0 { 4 } else { 0 };
+                st.tmem[a + 1] = (y * 8 + x) as u8;
+            }
+        }
+        st.tiles[0] = Tile {
+            size: 2,
+            line: 2,
+            mask_s: 3,
+            mask_t: 3,
+            ..t
+        };
+        st
+    }
+
+    /// The lines of the texture seen at whole texels `at` down it.
+    fn lines(st: &State, at: std::ops::Range<i32>) -> Vec<u32> {
+        let s = st.sampler(0);
+        at.map(|t| {
+            let (t, _) = s.t.place(t * 32);
+            s.t.wrap(t)
+        })
+        .collect()
+    }
+
+    #[test]
+    fn a_tile_whose_end_is_before_its_start() {
+        // Lines 7 to 0, clamped: the end is reached at once, at line
+        // 0 - 7, which is 1017 of 1024, and 1 of 8.
+        let up = tile(Tile {
+            tl: 7 << 2,
+            ct: true,
+            ..Tile::default()
+        });
+        assert_eq!(lines(&up, -2..3), [0, 0, 1, 1, 1]);
+        // The right way round, lines 1 to 3.
+        let down = tile(Tile {
+            tl: 1 << 2,
+            th: 3 << 2,
+            ct: true,
+            ..Tile::default()
+        });
+        assert_eq!(lines(&down, -1..6), [0, 0, 0, 1, 2, 2, 2]);
+    }
+
+    #[test]
+    fn a_clamped_edge_is_not_filtered_with_what_is_past_it() {
+        let st = tile(Tile {
+            sh: 3 << 2,
+            cs: true,
+            ..Tile::default()
+        });
+        let s = st.sampler(0).s;
+        assert_eq!(s.place(2 * 32 + 5), (2, 5));
+        assert_eq!(s.place(3 * 32 + 5), (3, 0));
+        assert_eq!(s.place(-5), (0, 0));
+    }
+
+    #[test]
+    fn shifts_keep_16_bits() {
+        assert_eq!(shift(0x7000, 15), 0x7000 * 2 - 0x1_0000);
+        assert_eq!(shift(-64, 1), -32);
+        assert_eq!(shift(0x1_0020, 0), 0x20);
+    }
+
+    #[test]
+    fn copy_mode_masks_and_mirrors_but_does_not_clamp() {
+        let mirrored = tile(Tile {
+            ms: true,
+            cs: true,
+            sh: 3 << 2,
+            ..Tile::default()
+        });
+        let s = mirrored.sampler(0);
+        let seen: Vec<u32> = (-2..10).map(|x| s.copied(x * 32, 0).0).collect();
+        assert_eq!(seen, [1, 0, 0, 1, 2, 3, 4, 5, 6, 7, 7, 6]);
+        let plain = tile(Tile::default()).sampler(0);
+        assert_eq!(plain.copied(-32, -64), (7, 6));
+        // No mask, nor a crash.
+        let mut bare = tile(Tile::default());
+        (bare.tiles[0].mask_s, bare.tiles[0].mask_t) = (0, 0);
+        bare.tiles[0].line = 511;
+        let s = bare.sampler(0);
+        let (x, y) = s.copied(-32, -32);
+        assert!(s.raw16(&bare.tmem, x, y).is_some());
     }
 }

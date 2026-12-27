@@ -77,8 +77,9 @@ pub struct Gpu {
 impl Gpu {
     pub fn new(pixels_too: bool) -> Self {
         Gpu {
-            // Several of the largest pictures (640 by 576, 32-bit).
-            ring: Ring::new(8 << 20),
+            // Several of the largest pictures games show (640 by 576,
+            // 32-bit), and two of the largest [`Vi::picture`] gives.
+            ring: Ring::new(9 << 20),
             batch: Batch::default(),
             pixels_too,
         }
