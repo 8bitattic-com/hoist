@@ -35,6 +35,7 @@ impl Consts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Store {
     pub addr: Option<u32>,
+    /// Unknown too when the store may not happen, as what is there then isn't known.
     pub value: Option<u32>,
 }
 
@@ -94,7 +95,9 @@ fn run(
                 for i in 0..size.bytes() {
                     out.stores.push(Store {
                         addr: w(t, addr).map(|a| a.wrapping_add(i)),
-                        value: t[src.0 as usize].map(|v| (v >> (8 * i) & 0xFF) as u32),
+                        value: t[src.0 as usize]
+                            .filter(|_| certain)
+                            .map(|v| (v >> (8 * i) & 0xFF) as u32),
                     })
                 }
             }
@@ -127,8 +130,90 @@ fn run(
             Op::If { cond, ref ops } => match t[cond.0 as usize] {
                 Some(0) => {}
                 Some(_) => run(ops, c, t, out, load, certain),
-                None => run(ops, c, t, out, load, false),
+                None => {
+                    // What it works out holds only if it ran.
+                    let before = t.to_vec();
+                    run(ops, c, t, out, load, false);
+                    for (now, before) in t.iter_mut().zip(before) {
+                        *now = now.filter(|_| *now == before);
+                    }
+                }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hoist_ir::{Reg, Size, Temp};
+
+    /// Set register 0 and store to $10 from a temporary that is 5, and 7
+    /// once an `If` on register 1 has run.
+    fn eval_with(flag: Option<u64>) -> (Consts, Evaluated) {
+        const FIVE: Temp = Temp(0);
+        const FLAG: Temp = Temp(1);
+        const ADDR: Temp = Temp(2);
+        let seven = Op::Const {
+            dst: FIVE,
+            value: 7,
+        };
+        let store = |src| Op::Store {
+            addr: ADDR,
+            src,
+            size: Size::Byte,
+        };
+        let inst = Inst {
+            addr: 0,
+            len: 1,
+            cycles: 1,
+            asm: String::new(),
+            ops: vec![
+                Op::Const {
+                    dst: FIVE,
+                    value: 5,
+                },
+                Op::Const {
+                    dst: ADDR,
+                    value: 0x10,
+                },
+                Op::Get {
+                    dst: FLAG,
+                    reg: Reg(1),
+                },
+                Op::If {
+                    cond: FLAG,
+                    ops: vec![seven, store(FIVE)],
+                },
+                Op::Set {
+                    reg: Reg(0),
+                    src: FIVE,
+                },
+            ],
+            exit: Exit::Next,
+            temps: 3,
+        };
+        let mut consts = Consts {
+            regs: vec![None, flag],
+            masks: vec![u64::MAX; 2],
+        };
+        let out = eval(&inst, &mut consts, &|_| None);
+        (consts, out)
+    }
+
+    #[test]
+    fn what_an_if_that_may_not_run_does_is_unknown() {
+        let stored = |value| {
+            vec![Store {
+                addr: Some(0x10),
+                value,
+            }]
+        };
+        let (consts, out) = eval_with(Some(0));
+        assert_eq!((consts.regs[0], out.stores), (Some(5), vec![]));
+        let (consts, out) = eval_with(Some(1));
+        assert_eq!((consts.regs[0], out.stores), (Some(7), stored(Some(7))));
+        let (consts, out) = eval_with(None);
+        assert_eq!((consts.regs[0], out.stores), (None, stored(None)));
     }
 }

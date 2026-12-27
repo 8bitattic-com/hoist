@@ -18,7 +18,7 @@
 //! takes a job only once it is running, and the caller takes jobs itself,
 //! so `run` never waits on a helper that hasn't started.
 
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, TryLockError};
 
 /// A job function, its lifetime erased: [`run`] waits for every call to
 /// it before returning, so it outlives them all.
@@ -137,9 +137,13 @@ pub fn run(n: usize, f: &(dyn Fn(usize) + Sync)) {
     if n <= 1 || threads() == 1 {
         return serial();
     }
-    // A job calling `run`, or a second caller: run the jobs here.
-    let Ok(_running) = POOL.running.try_lock() else {
-        return serial();
+    let _running = match POOL.running.try_lock() {
+        Ok(guard) => guard,
+        // A job panicked in an earlier `run`, which passed it on once every
+        // job was done: the pool is as good as before.
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        // A job calling `run`, or a second caller: run the jobs here.
+        Err(TryLockError::WouldBlock) => return serial(),
     };
     // SAFETY: erases the lifetime; every call to `f` ends before this
     // function returns (it waits for `left` to reach 0 below).
@@ -176,6 +180,7 @@ pub fn run(n: usize, f: &(dyn Fn(usize) + Sync)) {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn runs_every_job_once() {
@@ -187,6 +192,36 @@ mod tests {
             });
             assert!(seen.iter().all(|s| s.load(Ordering::Relaxed) == 1));
         }
+    }
+
+    /// Whether two jobs run side by side: each waits a while for the other.
+    fn side_by_side() -> bool {
+        let started = AtomicUsize::new(0);
+        let met = AtomicUsize::new(0);
+        run(2, &|_| {
+            started.fetch_add(1, Ordering::SeqCst);
+            let until = Instant::now() + Duration::from_millis(200);
+            while started.load(Ordering::SeqCst) < 2 && Instant::now() < until {
+                std::thread::yield_now();
+            }
+            if started.load(Ordering::SeqCst) == 2 {
+                met.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        met.load(Ordering::SeqCst) == 2
+    }
+
+    #[test]
+    fn a_panic_leaves_the_pool_working() {
+        set_threads(3);
+        // Another test may have the pool, and then the jobs run in place.
+        let poisoned = || {
+            let r = std::panic::catch_unwind(|| run(2, &|i| assert_ne!(i, 1, "on purpose")));
+            assert!(r.is_err());
+            POOL.running.is_poisoned()
+        };
+        assert!((0..50).any(|_| poisoned()));
+        assert!((0..50).any(|_| side_by_side()));
     }
 
     #[test]

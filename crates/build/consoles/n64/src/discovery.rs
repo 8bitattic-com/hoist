@@ -183,7 +183,7 @@ impl Platform for PagePlatform<'_> {
 pub fn discover(images: &[RamImage], seeds: &[Loc]) -> CodeMap {
     let mut map = CodeMap::default();
     for (k, image) in images.iter().enumerate() {
-        let space = k as u16 + 1;
+        let space = RamImage::space(k);
         let p = PagePlatform::new(image, space);
         let mut d = Discovery::new(&p);
         let at = |addr| Loc { space, addr };

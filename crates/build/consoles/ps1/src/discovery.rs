@@ -196,7 +196,7 @@ pub fn discover(bios: &[u8], images: &[RamImage], seeds: &[Loc]) -> CodeMap {
         merge(d.finish());
     }
     for (k, image) in images.iter().enumerate() {
-        let space = k as u16 + 1;
+        let space = RamImage::space(k);
         let p = Ps1Platform {
             bios,
             ram: &image.bytes,

@@ -404,7 +404,7 @@ pub fn discover(bios: &[u8], rom: &[u8], images: &[RamImage], seeds: &[Loc]) -> 
         .collect();
     let mut from_ram = BTreeSet::new();
     for (k, image) in images.iter().enumerate() {
-        let space = k as u16 + 1;
+        let space = RamImage::space(k);
         let p = GbaPlatform::new(bios, rom, Some((image, space)));
         let mut d = Discovery::new(&p);
         for &a in &image.ran {

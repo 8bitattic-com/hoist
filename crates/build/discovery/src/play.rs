@@ -22,6 +22,16 @@ pub struct RamImage {
     pub ran: Vec<u32>,
 }
 
+impl RamImage {
+    /// The space of code in the `k`th image, for consoles that number them:
+    /// 0 is what isn't in one, and the last few are free for other uses.
+    pub fn space(k: usize) -> u16 {
+        const LAST: usize = RAM_SPACE as usize - 16;
+        assert!(k < LAST, "over {LAST} copies of RAM hold code");
+        k as u16 + 1
+    }
+}
+
 /// Code that runs from RAM, with the bytes it is compiled from, for
 /// consoles that compile it a routine at a time.
 #[derive(Debug, Clone, PartialEq, Eq)]
