@@ -16,20 +16,21 @@ pub const INTERNAL: u64 = 6;
 ///
 /// The program counter wraps within its bank, so an instruction that ends
 /// at the bank's last byte carries on at the bank's start: it is lifted as
-/// a jump there.
+/// a jump there. Where a branch isn't taken, or `WAI` ends, whoever runs
+/// the instruction carries on at [`next_addr`].
 pub fn lift(mode: Mode, addr: u32, fetch: &mut dyn FnMut(u32) -> u8) -> Inst {
     let mut inst = W65816 { mode }.lift(addr, fetch);
     inst.cycles *= INTERNAL as u32;
     if let Exit::Branch { taken_cycles, .. } = &mut inst.exit {
         *taken_cycles *= INTERNAL as u32;
     }
-    let next = inst.next_addr();
-    if inst.exit == Exit::Next && next & 0xFF_0000 != addr & 0xFF_0000 {
+    let next = next_addr(&inst);
+    if inst.exit == Exit::Next && next != inst.next_addr() {
         let target = Temp(inst.temps);
         inst.temps += 1;
         inst.ops.push(Op::Const {
             dst: target,
-            value: (addr & 0xFF_0000) | (next & 0xFFFF),
+            value: next,
         });
         inst.exit = Exit::Jump {
             target,
@@ -37,6 +38,11 @@ pub fn lift(mode: Mode, addr: u32, fetch: &mut dyn FnMut(u32) -> u8) -> Inst {
         };
     }
     inst
+}
+
+/// The address after `inst`, in its own bank.
+pub fn next_addr(inst: &Inst) -> u32 {
+    (inst.addr & 0xFF_0000) | (inst.next_addr() & 0xFFFF)
 }
 
 /// Where ROM code is, in traces, misses and labels: the space is the mode

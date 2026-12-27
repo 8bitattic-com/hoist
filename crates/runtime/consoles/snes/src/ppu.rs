@@ -1017,11 +1017,12 @@ impl Ppu {
         // when there are too many.
         let mut tiles = 0;
         'sprites: for &s in found[..count].iter().rev() {
-            let (x, y, w, h) = place(&self.oam, s);
+            let (x, y, w, _) = place(&self.oam, s);
             let attr = self.oam[s * 4 + 3];
             let (hflip, vflip) = (attr & 0x40 != 0, attr & 0x80 != 0);
             let line = (row as u32).wrapping_sub(y) & 0xFF;
-            let line = if vflip { h - 1 - line } else { line };
+            // A sprite taller than it is wide flips as two squares.
+            let line = if vflip { line ^ (w - 1) } else { line };
             let chr = self.oam[s * 4 + 2] as u32;
             let base = self.obj_base as u32
                 + if attr & 1 != 0 {
@@ -1526,5 +1527,29 @@ mod tests {
         p.render_line(0);
         assert_eq!((pixel(&p, 8, 0), pixel(&p, 16, 0)), (RED, BLUE));
         assert_eq!(pixel(&p, 24, 0), RED);
+    }
+
+    #[test]
+    fn a_tall_sprite_flips_as_two_squares() {
+        let mut p = Ppu::new();
+        p.write(0x00, 0x0F);
+        p.write(0x01, 6 << 5); // 16x32
+        p.write(0x2C, 0x10);
+        // Four rows of tiles, each its own colour.
+        for row in 0..4 {
+            color(&mut p, 129 + row as u8, row + 1);
+            vram(&mut p, row * 0x100, &solid4(row + 1));
+        }
+        for (attr, want) in [(0x00, [1, 2, 3, 4]), (0x80, [2, 1, 4, 3])] {
+            for n in 0..128 {
+                sprite(&mut p, n, 0, 224, 0, 0);
+            }
+            sprite(&mut p, 0, 0, 8, 0, attr);
+            let drawn = [0, 1, 2, 3].map(|row| {
+                p.render_line(8 + row * 8);
+                pixel(&p, 0, 8 + row * 8)
+            });
+            assert_eq!(drawn, want, "attributes {attr:#x}");
+        }
     }
 }

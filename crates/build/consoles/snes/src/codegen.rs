@@ -80,6 +80,9 @@ impl Space for Code {
     fn pc_mask(&self) -> u32 {
         0xFF_FFFF
     }
+    fn next(&self, inst: &Inst) -> u32 {
+        cpu::next_addr(inst)
+    }
     fn before(&self, inst: &Inst, out: &mut String) {
         // The fetches, where their cost is not fixed (and so not already in
         // the instruction's own).

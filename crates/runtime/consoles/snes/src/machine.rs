@@ -21,7 +21,7 @@ use crate::ppu::{self, Ppu};
 use hoist_core::pages::PageLog;
 use hoist_core::{Loc, RAM_SPACE};
 use hoist_interp::{Bus, Event, Registers, Scratch, execute};
-use hoist_ir::Inst;
+use hoist_ir::{Exit, Inst};
 use hoist_isa_65816::{self as isa, Mode};
 use std::collections::{HashMap, HashSet};
 
@@ -143,6 +143,8 @@ pub struct Machine {
     // Interrupts.
     nmitimen: u8,
     nmi_flag: bool,
+    /// Whether the beam is at or past the line vertical blank starts on.
+    in_vblank: bool,
     nmi_pending: bool,
     irq_flag: bool,
     irq_time: Option<u64>,
@@ -203,6 +205,7 @@ impl Machine {
             in_sync: false,
             nmitimen: 0,
             nmi_flag: false,
+            in_vblank: false,
             nmi_pending: false,
             irq_flag: false,
             irq_time: None,
@@ -443,8 +446,11 @@ impl Machine {
         match reg {
             0x00..=0x33 => {
                 // SETINI can move the start of vertical blank.
-                self.replan |= reg == 0x33;
                 self.ppu.write(reg, v);
+                if reg == 0x33 {
+                    self.replan = true;
+                    self.check_vblank();
+                }
             }
             0x40..=0x7F => {
                 self.sync_apu();
@@ -764,6 +770,22 @@ impl Machine {
         }
     }
 
+    /// Start or end vertical blank if the beam is on the other side of its
+    /// first line than it was: it moved, or SETINI moved the line.
+    fn check_vblank(&mut self) {
+        let vblank = self.v >= self.vblank_line();
+        if vblank == std::mem::replace(&mut self.in_vblank, vblank) {
+            return;
+        }
+        self.nmi_flag = vblank;
+        if vblank {
+            self.frame_done = true;
+            if self.nmitimen & 0x80 != 0 {
+                self.nmi_pending = true;
+            }
+        }
+    }
+
     /// The next of the two things that happen on every line: the start of
     /// its horizontal blank, and the start of the line after it.
     fn sequence(&mut self) {
@@ -784,16 +806,12 @@ impl Machine {
             self.v = 0;
             self.frame_time = self.line_time;
             self.ppu.frame_start();
-            self.nmi_flag = false;
+            self.check_vblank();
             self.hdma_init();
         }
         if self.v == self.vblank_line() {
             self.ppu.vblank_start();
-            self.frame_done = true;
-            self.nmi_flag = true;
-            if self.nmitimen & 0x80 != 0 {
-                self.nmi_pending = true;
-            }
+            self.check_vblank();
             if self.nmitimen & 1 != 0 {
                 // The automatic controller read: the buttons arrive
                 // first-out in the top bit.
@@ -923,6 +941,13 @@ impl Machine {
 fn page(cart: &Cartridge, addr: u32) -> Page {
     let (bank, a) = (addr >> 16, addr & 0xFFFF);
     let system = bank & 0x40 == 0;
+    // The upper half of the system banks and all of the others run at the
+    // ROM's speed, which the game can raise in banks $80 and up.
+    let rom_speed = if (!system || a >= 0x8000) && bank >= 0x80 {
+        SPEED_ROM
+    } else {
+        8
+    };
     let (kind, speed, base) = if bank == 0x7E || bank == 0x7F {
         (Kind::Wram, 8, addr & 0x1_FFFF)
     } else if system && a < 0x2000 {
@@ -931,18 +956,11 @@ fn page(cart: &Cartridge, addr: u32) -> Page {
         let speed = if a == 0x4000 { SPEED_JOYPAD } else { 6 };
         (Kind::Io, speed, 0)
     } else if let Some(at) = cart.sram_offset(addr) {
-        (Kind::Sram, 8, at as u32)
+        (Kind::Sram, rom_speed, at as u32)
     } else {
-        // The upper half of the system banks and all of the others run at
-        // the ROM's speed, which the game can raise in banks $80 and up.
-        let speed = if (!system || a >= 0x8000) && bank >= 0x80 {
-            SPEED_ROM
-        } else {
-            8
-        };
         match cart.rom_offset(addr) {
-            Some(at) => (Kind::Rom, speed, at as u32),
-            None => (Kind::Open, speed, 0),
+            Some(at) => (Kind::Rom, rom_speed, at as u32),
+            None => (Kind::Open, rom_speed, 0),
         }
     };
     Page { kind, speed, base }
@@ -1099,7 +1117,12 @@ impl Snes {
             Event::Halt => self.waiting = true,
             Event::None | Event::Illegal => {}
         }
-        self.pc = out.next_pc & 0xFF_FFFF;
+        self.pc = match inst.exit {
+            Exit::Branch { .. } | Exit::Halt if out.next_pc == inst.next_addr() => {
+                cpu::next_addr(inst)
+            }
+            _ => out.next_pc & 0xFF_FFFF,
+        };
         Ok(())
     }
 
@@ -1129,13 +1152,17 @@ mod tests {
     use super::*;
 
     fn machine() -> Machine {
+        Machine::new(Cartridge::new(&test_rom()).unwrap())
+    }
+
+    fn test_rom() -> Vec<u8> {
         let mut rom = vec![0; 0x8000];
         rom[0x7FC0..0x7FD5].fill(b' ');
         rom[0x7FD5..0x7FDA].copy_from_slice(&[0x20, 0, 0x08, 0, 0x01]);
         rom[0x7FDC..0x7FE0].copy_from_slice(&[0xFF, 0xFF, 0, 0]);
         rom[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
         rom[0] = 0x78;
-        Machine::new(Cartridge::new(&rom).unwrap())
+        rom
     }
 
     /// Run to `clock` into line `v` of the frame `frame`.
@@ -1205,6 +1232,61 @@ mod tests {
         write(&mut m, 0x4209, 5);
         write(&mut m, 0x420A, 1);
         assert!(raised(&mut m));
+    }
+
+    #[test]
+    fn overscan_turned_off_in_its_lines_starts_the_blank() {
+        let mut m = machine();
+        write(&mut m, 0x2133, 0x04);
+        write(&mut m, 0x4200, 0x80);
+        run_to(&mut m, 0, 230, 0);
+        assert!(!m.frame_done && m.poll(true).is_none());
+        write(&mut m, 0x2133, 0x00);
+        assert!(m.frame_done && m.poll(true) == Some(Interrupt::Nmi));
+        // Once: not on the lines after, but in the next frame.
+        m.frame_done = false;
+        run_to(&mut m, 1, 224, 0);
+        assert!(!m.frame_done && m.poll(true).is_none());
+        run_to(&mut m, 1, 225, 0);
+        assert!(m.frame_done && m.poll(true) == Some(Interrupt::Nmi));
+    }
+
+    #[test]
+    fn the_high_save_ram_banks_run_at_the_roms_speed() {
+        let mut rom = test_rom();
+        // 2 KiB of save RAM.
+        rom[0x7FD6] = 0x02;
+        rom[0x7FD8] = 0x01;
+        let mut m = Machine::new(Cartridge::new(&rom).unwrap());
+        let speeds = |m: &Machine| [0x70_0000, 0x7D_0000, 0xF0_0000, 0xFF_7000].map(|a| m.speed(a));
+        assert!(
+            [0x70_0000, 0xF0_0000]
+                .iter()
+                .all(|&a| m.cart.sram_offset(a).is_some())
+        );
+        assert_eq!(speeds(&m), [8, 8, 8, 8]);
+        write(&mut m, 0x420D, 1);
+        assert_eq!(speeds(&m), [8, 8, 6, 6]);
+    }
+
+    #[test]
+    fn code_wraps_at_the_end_of_its_bank() {
+        // `bne`, not taken and taken, and `wai`, as bank 1 ends.
+        let mut rom = vec![0; 0x1_0000];
+        rom[..0x8000].copy_from_slice(&test_rom());
+        rom[0xFFFC..].copy_from_slice(&[0xEA, 0xCB, 0xD0, 0x10]);
+        let mut snes = Snes::new(&rom).unwrap();
+        for (zero, next) in [(1, 0x01_0000), (0, 0x01_0010)] {
+            snes.pc = 0x01_FFFE;
+            snes.regs.set(isa::FZ, zero);
+            snes.step().unwrap();
+            assert_eq!(snes.pc, next);
+        }
+        rom[0xFFFF] = 0xCB;
+        let mut snes = Snes::new(&rom).unwrap();
+        snes.pc = 0x01_FFFF;
+        snes.step().unwrap();
+        assert_eq!((snes.pc, snes.waiting), (0x01_0000, true));
     }
 
     #[test]

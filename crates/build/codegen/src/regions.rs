@@ -113,6 +113,12 @@ pub trait Space {
     fn pc_mask(&self) -> u32 {
         0xFFFF
     }
+    /// The address after the instruction, where it carries on if it doesn't
+    /// jump: for a CPU whose addresses are wider than its program counter,
+    /// not always the next one up.
+    fn next(&self, inst: &Inst) -> u32 {
+        inst.next_addr() & self.pc_mask()
+    }
     /// Code before the instruction's ops.
     fn before(&self, _inst: &Inst, _out: &mut String) {}
     /// Code after the instruction's ops.
@@ -233,7 +239,7 @@ impl<S: Space> Emitter<'_, S> {
             let _ = writeln!(out, "                {cyc} += {};", inst.cycles);
         }
         let mask = space.pc_mask();
-        let next = inst.next_addr() & mask;
+        let next = space.next(inst);
         if tail == Tail::Fall {
             let _ = writeln!(
                 out,
