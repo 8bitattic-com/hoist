@@ -6,7 +6,7 @@
 //! to 24 bits.
 
 use crate::files::CodePage;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Code is kept in pages of this many bytes: small, as these consoles' RAM
 /// is, and so that a page of high RAM holds little else.
@@ -126,8 +126,9 @@ impl Copies {
 /// Pages of RAM code ran from ([`Copies`]).
 pub struct PageLog {
     copies: Copies,
-    /// What each kept page's `ran` holds, to keep each once.
-    seen: Vec<HashSet<u32>>,
+    /// What each kept page's `ran` holds, to keep each once: a bit for each
+    /// low byte, by what is above it (which differs only by the mode).
+    seen: Vec<Vec<(u32, [u64; PAGE as usize / 64])>>,
     /// Pages kept and instructions noted so far: a cheap sign of change.
     pub changes: u64,
 }
@@ -171,10 +172,18 @@ impl PageLog {
             return;
         };
         if i == self.seen.len() {
-            self.seen.push(HashSet::new());
+            self.seen.push(Vec::new());
             self.changes += 1;
         }
-        if self.seen[i].insert(at) {
+        let seen = &mut self.seen[i];
+        let above = at & !(PAGE - 1);
+        let k = seen.iter().position(|s| s.0 == above).unwrap_or_else(|| {
+            seen.push((above, Default::default()));
+            seen.len() - 1
+        });
+        let word = &mut seen[k].1[(at % PAGE) as usize >> 6];
+        if *word >> (at & 63) & 1 == 0 {
+            *word |= 1 << (at & 63);
             self.copies.pages[i].ran.push(at);
             self.changes += 1;
         }

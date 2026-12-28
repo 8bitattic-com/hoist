@@ -9,8 +9,8 @@ use crate::vdp::WIDTH;
 use crate::ym2612::SAMPLE;
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::loc::Trace;
 use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime, to_bytes};
-use std::collections::HashSet;
 
 pub struct GenesisCore {
     genesis: Genesis,
@@ -44,7 +44,7 @@ impl GenesisCore {
     /// and keeps the pages of RAM it ran from.
     pub fn with_program(mut self, run: RunFn) -> Self {
         self.compiled = Some(Compiled::new(run, &self.genesis));
-        self.genesis.trace = Some(HashSet::new());
+        self.genesis.trace = Some(Trace::default());
         self.genesis.pages = Some(PageLog::default());
         self
     }

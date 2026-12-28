@@ -18,12 +18,13 @@ use crate::apu::Apu;
 use crate::cart::{CartError, Cartridge, Region};
 use crate::cpu;
 use crate::ppu::{self, Ppu};
+use hoist_core::loc::{LocHash, Trace};
 use hoist_core::pages::PageLog;
 use hoist_core::{Loc, RAM_SPACE};
-use hoist_interp::{Bus, Event, Registers, Scratch, execute};
+use hoist_interp::{Bus, Decoded, Event, Registers, Scratch, execute};
 use hoist_ir::{Exit, Inst};
 use hoist_isa_65816::{self as isa, Mode};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// The controller's buttons in the bit order of [`Machine::set_buttons`]
 /// masks, which is the order the pad shifts them out.
@@ -1012,10 +1013,12 @@ pub struct Snes {
     pub waiting: bool,
     scratch: Scratch,
     /// Lifted ROM instructions, by mode and address.
-    cache: HashMap<(u16, u32), Inst>,
+    cache: HashMap<(u16, u32), Inst, LocHash>,
+    /// Lifted RAM instructions.
+    ram_cache: Decoded<Inst>,
     /// When set, every executed instruction: ROM code as its mode and
     /// `K:PC` ([`cpu::loc`]), RAM code in space [`RAM_SPACE`].
-    pub trace: Option<HashSet<Loc>>,
+    pub trace: Option<Trace>,
     /// When set, the pages of RAM code ran from, as they were then, each
     /// instruction noted with its mode above `K:PC` ([`ram_loc`]).
     pub pages: Option<PageLog>,
@@ -1052,7 +1055,8 @@ impl Snes {
             pc: lo | hi << 8,
             waiting: false,
             scratch: Scratch::default(),
-            cache: HashMap::new(),
+            cache: HashMap::default(),
+            ram_cache: Decoded::default(),
             trace: None,
             pages: None,
         })
@@ -1097,19 +1101,21 @@ impl Snes {
                 }
             });
         }
-        let lifted;
         let inst = if rom {
             let m = &self.machine;
             self.cache
                 .entry((mode.bits(), pc))
                 .or_insert_with(|| cpu::lift(mode, pc, &mut |a| m.peek(a)))
         } else {
-            lifted = cpu::lift(mode, pc, &mut |a| self.machine.peek(a));
+            let m = &self.machine;
+            let at = ram_loc(mode, pc);
+            let inst =
+                self.ram_cache
+                    .get(at, pc, |a| m.peek(a), |fetch| cpu::lift(mode, pc, fetch));
             if let Some(log) = &mut self.pages {
-                let m = &self.machine;
-                log.note(pc, ram_loc(mode, pc), lifted.len, |a| m.peek(a & 0xFF_FFFF));
+                log.note(pc, at, inst.len, |a| m.peek(a & 0xFF_FFFF));
             }
-            &lifted
+            inst
         };
         self.machine.clock += inst.cycles as u64 + inst.len as u64 * self.machine.speed(pc);
         let out = execute(inst, &mut self.regs, &mut self.machine, &mut self.scratch);

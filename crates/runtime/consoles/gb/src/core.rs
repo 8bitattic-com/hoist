@@ -6,9 +6,9 @@ use crate::ppu::{FRAME_CYCLES, HEIGHT, WIDTH};
 use crate::rec::{Compiled, RunFn};
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::loc::Trace;
 use hoist_core::pages::PageLog;
 use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime};
-use std::collections::HashSet;
 
 pub struct GbCore {
     rom: &'static [u8],
@@ -54,7 +54,7 @@ impl GbCore {
     /// and keeps the pages of RAM it ran from.
     pub fn with_program(mut self, run: RunFn) -> Self {
         self.compiled = Some(Compiled::new(run, &self.gb.cpu));
-        self.gb.cpu.trace = Some(HashSet::new());
+        self.gb.cpu.trace = Some(Trace::default());
         self.gb.cpu.pages = Some(PageLog::default());
         self
     }

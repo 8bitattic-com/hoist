@@ -2,12 +2,14 @@
 //! the `EI` delay, and a decode cache.
 
 use crate::machine::Machine;
+use hoist_core::loc::{LocHash, Trace};
 use hoist_core::pages::PageLog;
 use hoist_core::{Loc, RAM_SPACE};
-use hoist_interp::{Bus, Event, Registers, Scratch, execute};
+use hoist_interp::{Bus, Decoded, Event, Registers, Scratch, execute};
 use hoist_ir::Isa;
 use hoist_isa_z80::{self as z80, Timed, Z80};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::rc::Rc;
 
 /// T-states into a port access's machine cycle when its byte moves.
 pub const PORT_MOVES: u32 = 3;
@@ -65,12 +67,14 @@ pub struct Cpu {
     pub pc: u16,
     pub halted: bool,
     scratch: Scratch,
-    cache: HashMap<(u16, u16), Timed>,
+    /// Lifted instructions, of ROM and of RAM.
+    cache: HashMap<(u16, u16), Timed, LocHash>,
+    ram_cache: Decoded<Rc<Timed>>,
     /// Total T-states run.
     pub cycles: u64,
     /// When set, where every instruction run was: its bank, or
     /// [`RAM_SPACE`], and address.
-    pub trace: Option<HashSet<Loc>>,
+    pub trace: Option<Trace>,
     /// When set, the pages of RAM code ran from, as they were then.
     pub pages: Option<PageLog>,
 }
@@ -86,7 +90,8 @@ impl Cpu {
             pc: 0,
             halted: false,
             scratch: Scratch::default(),
-            cache: HashMap::new(),
+            cache: HashMap::default(),
+            ram_cache: Decoded::default(),
             cycles: 0,
             trace: None,
             pages: None,
@@ -123,7 +128,15 @@ impl Cpu {
         // can have other bytes after the next bank switch.
         let key = bank.filter(|_| in_one_slot(pc)).map(|bank| (bank, pc));
         let Some(key) = key else {
-            let timed = lift(bus);
+            let timed = self
+                .ram_cache
+                .get(
+                    pc as u32,
+                    pc as u32,
+                    |a| bus.peek(a as u16),
+                    |fetch| Rc::new(Z80.lift_timed(pc as u32, fetch)),
+                )
+                .clone();
             if bank.is_none()
                 && let Some(log) = &mut self.pages
             {

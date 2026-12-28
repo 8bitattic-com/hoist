@@ -10,12 +10,13 @@
 use crate::apu::Apu;
 use crate::cart::{CartError, Cartridge};
 use crate::ppu::Ppu;
+use hoist_core::loc::{LocHash, Trace};
 use hoist_core::pages::PageLog;
 use hoist_core::{Loc, RAM_SPACE};
-use hoist_interp::{Bus, Event, Registers, Scratch, execute};
+use hoist_interp::{Bus, Decoded, Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa};
 use hoist_isa_6502::{self as cpu, Mos6502};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// The controller's buttons in the bit order of [`Machine::set_buttons`]
 /// masks, which is the order the pad shifts them out.
@@ -263,9 +264,11 @@ pub struct Nes {
     /// The I flag as the next interrupt poll sees it.
     irq_mask: bool,
     scratch: Scratch,
-    cache: HashMap<(u16, u16), Inst>,
+    /// Lifted instructions, of ROM and of RAM.
+    cache: HashMap<(u16, u16), Inst, LocHash>,
+    ram_cache: Decoded<Inst>,
     /// When set, every executed instruction's (bank, address); RAM is bank [`RAM_SPACE`].
-    pub trace: Option<HashSet<Loc>>,
+    pub trace: Option<Trace>,
     /// When set, the pages of RAM code ran from, as they were then.
     pub pages: Option<PageLog>,
 }
@@ -287,7 +290,8 @@ impl Nes {
             pc: lo | hi << 8,
             irq_mask: true,
             scratch: Scratch::default(),
-            cache: HashMap::new(),
+            cache: HashMap::default(),
+            ram_cache: Decoded::default(),
             trace: None,
             pages: None,
         })
@@ -338,7 +342,6 @@ impl Nes {
         // The bytes of an instruction that may run past its bank can change
         // with the bank after it.
         let in_bank = (self.pc ^ self.pc.wrapping_add(2)) & 0xE000 == 0;
-        let lifted;
         let inst = match key {
             Some(key) if in_bank => {
                 if !self.cache.contains_key(&key) {
@@ -348,18 +351,22 @@ impl Nes {
                 &self.cache[&key]
             }
             _ => {
-                lifted = lift_at(&self.machine, self.pc);
+                let pc = self.pc as u32;
+                let inst = self.ram_cache.get(
+                    pc,
+                    pc,
+                    |a| self.machine.peek(a as u16),
+                    |fetch| Mos6502.lift(pc, fetch),
+                );
                 if key.is_none()
                     && let Some(log) = &mut self.pages
                 {
                     // A build reads RAM code's operands as it runs, so only
                     // the opcode (and a branch's offset) decide its code.
                     let fixed = cpu::fixed_len(self.machine.peek(self.pc));
-                    log.note(self.pc as u32, self.pc as u32, fixed, |a| {
-                        self.machine.peek(a as u16)
-                    });
+                    log.note(pc, pc, fixed, |a| self.machine.peek(a as u16));
                 }
-                &lifted
+                inst
             }
         };
         let opcode = self.machine.peek(self.pc);

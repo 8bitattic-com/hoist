@@ -4,6 +4,10 @@
 //! (through [`hoist_ir::Isa`]) and a [`Bus`] for memory, then calls
 //! [`execute`] once per instruction.
 
+mod decoded;
+
+pub use decoded::Decoded;
+
 use hoist_ir::{Exit, Inst, Op, RegInfo, Size};
 
 /// Guest memory as seen by the CPU. Accesses may have side effects (I/O registers).

@@ -6,9 +6,9 @@ use crate::ppu::{HEIGHT, WIDTH};
 use crate::rec::{Compiled, RunFn};
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::loc::Trace;
 use hoist_core::pages::PageLog;
 use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime, to_bytes};
-use std::collections::HashSet;
 
 pub struct SnesCore {
     rom: &'static [u8],
@@ -36,7 +36,7 @@ impl SnesCore {
     /// and keeps the pages of RAM it ran from.
     pub fn with_program(mut self, run: RunFn) -> Self {
         self.compiled = Some(Compiled::new(run, &self.snes));
-        self.snes.trace = Some(HashSet::new());
+        self.snes.trace = Some(Trace::default());
         self.snes.pages = Some(PageLog::default());
         self
     }

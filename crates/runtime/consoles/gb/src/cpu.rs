@@ -1,9 +1,10 @@
+use hoist_core::loc::{LocHash, Trace};
 use hoist_core::pages::PageLog;
 use hoist_core::{Loc, RAM_SPACE};
-use hoist_interp::{Bus, Event, Registers, Scratch, execute};
+use hoist_interp::{Bus, Decoded, Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa};
 use hoist_isa_sm83::{self as sm83, Sm83};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// What the CPU loop needs from a Game Boy memory bus beyond plain reads and writes.
 pub trait GbBus: Bus {
@@ -86,12 +87,14 @@ pub struct Cpu {
     pub pc: u16,
     pub halted: bool,
     scratch: Scratch,
-    cache: HashMap<(u16, u16), Inst>,
+    /// Lifted instructions, of ROM and of RAM.
+    cache: HashMap<(u16, u16), Inst, LocHash>,
+    ram_cache: Decoded<Inst>,
     /// Total T-cycles executed.
     pub cycles: u64,
     /// When set, every executed instruction's (bank, address) is recorded.
     /// RAM addresses are recorded with bank [`RAM_SPACE`].
-    pub trace: Option<HashSet<Loc>>,
+    pub trace: Option<Trace>,
     /// When set, the pages of RAM code ran from, as they were then.
     pub pages: Option<PageLog>,
 }
@@ -103,7 +106,8 @@ impl Cpu {
             pc: 0,
             halted: false,
             scratch: Scratch::default(),
-            cache: HashMap::new(),
+            cache: HashMap::default(),
+            ram_cache: Decoded::default(),
             cycles: 0,
             trace: None,
             pages: None,
@@ -176,7 +180,6 @@ impl Cpu {
         // The bytes of an instruction that may run past its bank can change
         // with the bank after it.
         let in_bank = (self.pc ^ self.pc.wrapping_add(2)) & 0xC000 == 0;
-        let uncached;
         let inst = match key {
             Some(key) if in_bank => {
                 if !self.cache.contains_key(&key) {
@@ -187,15 +190,19 @@ impl Cpu {
             }
             _ => {
                 bus.settle(self.pc);
-                uncached = self.lift_at(bus);
+                let pc = self.pc as u32;
+                let inst = self.ram_cache.get(
+                    pc,
+                    pc,
+                    |a| bus.peek(a as u16),
+                    |fetch| Sm83.lift(pc, fetch),
+                );
                 if key.is_none()
                     && let Some(log) = &mut self.pages
                 {
-                    log.note(self.pc as u32, self.pc as u32, uncached.len, |a| {
-                        bus.peek(a as u16)
-                    });
+                    log.note(pc, pc, inst.len, |a| bus.peek(a as u16));
                 }
-                &uncached
+                inst
             }
         };
         let mut timed = Timed {

@@ -6,9 +6,9 @@ use crate::psg::{SAMPLE_RATE, clock_rate};
 use crate::rec::{Compiled, RunFn};
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::loc::Trace;
 use hoist_core::pages::PageLog;
 use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime};
-use std::collections::HashSet;
 
 pub struct SmsCore {
     rom: &'static [u8],
@@ -45,7 +45,7 @@ impl SmsCore {
     /// and keeps the pages of RAM it ran from.
     pub fn with_program(mut self, run: RunFn) -> Self {
         self.compiled = Some(Compiled::new(run, &self.console.cpu));
-        self.console.cpu.trace = Some(HashSet::new());
+        self.console.cpu.trace = Some(Trace::default());
         self.console.cpu.pages = Some(PageLog::default());
         self
     }

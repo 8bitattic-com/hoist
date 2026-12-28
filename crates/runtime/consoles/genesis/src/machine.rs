@@ -21,11 +21,10 @@ use crate::pads::{Pad, Port};
 use crate::sound::Sound;
 use crate::vdp::{Transfer, Vdp};
 use crate::z80::Z80;
-use hoist_core::Loc;
+use hoist_core::loc::Trace;
 use hoist_interp::{Bus, Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Size};
 use hoist_isa_68000::{self as isa, access_time, exception, sys};
-use std::collections::HashSet;
 use std::rc::Rc;
 
 /// What an open bus reads.
@@ -520,7 +519,7 @@ pub struct Genesis {
     /// Waiting for an interrupt (`STOP`).
     pub stopped: bool,
     /// Every instruction the interpreter ran, when set.
-    pub trace: Option<HashSet<Loc>>,
+    pub trace: Option<Trace>,
     /// The pages of RAM they ran from, when set.
     pub pages: Option<PageLog>,
     scratch: Scratch,

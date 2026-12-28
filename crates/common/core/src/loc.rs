@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 
 /// The space (bank) of code that runs from RAM, in traces, misses and labels.
 pub const RAM_SPACE: u16 = 0xFFFF;
@@ -35,9 +36,41 @@ impl fmt::Display for Loc {
     }
 }
 
+/// A runtime's trace: where each instruction its interpreter ran was.
+pub type Trace = HashSet<Loc, LocHash>;
+
+/// Hashes where code is, for the tables interpreters look in at every
+/// instruction: much quicker than the default, which guards against keys
+/// chosen to collide.
+pub type LocHash = BuildHasherDefault<LocHasher>;
+
+#[derive(Default)]
+pub struct LocHasher(u64);
+
+impl Hasher for LocHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(b as u32);
+        }
+    }
+
+    fn write_u16(&mut self, v: u16) {
+        self.write_u32(v as u32);
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0.rotate_left(16) ^ v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn finish(&self) -> u64 {
+        // The table looks at the lowest bits, and the product's best are high.
+        self.0 ^ self.0 >> 32
+    }
+}
+
 /// A runtime's trace of instructions run, sorted, as [`crate::GameCore::misses`]
 /// returns it.
-pub fn sorted(trace: Option<&HashSet<Loc>>) -> Vec<Loc> {
+pub fn sorted<S: BuildHasher>(trace: Option<&HashSet<Loc, S>>) -> Vec<Loc> {
     let mut v: Vec<Loc> = trace.into_iter().flatten().copied().collect();
     v.sort_unstable();
     v

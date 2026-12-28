@@ -10,9 +10,9 @@ use crate::rec::{Compiled, Program};
 use crate::rtc::STATE_SIZE;
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::loc::Trace;
 use hoist_core::pages::PageLog;
 use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime};
-use std::collections::HashSet;
 
 /// Switch the console on with a pack's BIOS and ROM ([`pack`]).
 pub fn boot(image: &'static [u8]) -> Result<Gba, String> {
@@ -58,7 +58,7 @@ impl GbaCore {
     /// and keeps the pages of RAM it ran from.
     pub fn with_program(mut self, program: Program) -> Self {
         self.compiled = Some(Compiled::new(program, &mut self.gba));
-        self.gba.trace = Some(HashSet::new());
+        self.gba.trace = Some(Trace::default());
         self.gba.page_log = Some(PageLog::default());
         self
     }
