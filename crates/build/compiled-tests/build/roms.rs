@@ -61,7 +61,7 @@ pub const SUITES: &[Suite] = &[
     ),
     suite("n64", "RSPTest/MEM", 60),
     suite("n64", "RSPTest/XBUS", 60),
-    suite("gba", "fuzzarm", 400),
+    suite("gba", "fuzzarm", 800),
     suite("gba", "hw-test/irq-delay.gba", 400),
     suite("gba", "jsmolka", 400),
 ];

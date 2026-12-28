@@ -1,6 +1,6 @@
-//! JaCzekanski's ps1-tests, run when present in `test-roms/ps1/`, with a
-//! BIOS from `HOIST_PS1_BIOS` (a BIOS can't be fetched). Fetch the tests
-//! with `scripts/fetch-test-roms.sh` (they are not committed).
+//! JaCzekanski's ps1-tests, run when present in `test-roms/ps1/`, on
+//! OpenBIOS, a free BIOS. Fetch them with `scripts/fetch-test-roms.sh` (they
+//! are not committed).
 //!
 //! The tests that print `pass - <case>` and `fail - <case>` are checked
 //! against the log of a real console that comes with each (`psx.log`):
@@ -29,10 +29,6 @@ fn load(rel: &str) -> Option<(Vec<u8>, Exe, String)> {
 
 /// The BIOS and the test program `rel`, or `None` to skip.
 fn load_exe(rel: &str) -> Option<(Vec<u8>, Exe)> {
-    let Some(bios) = std::env::var_os("HOIST_PS1_BIOS") else {
-        eprintln!("skipping {rel}: set HOIST_PS1_BIOS to a BIOS file");
-        return None;
-    };
     let name = rel.rsplit('/').next().unwrap_or(rel);
     let path = dir().join(rel).join(format!("{name}.exe"));
     let Ok(exe) = std::fs::read(&path) else {
@@ -42,7 +38,8 @@ fn load_exe(rel: &str) -> Option<(Vec<u8>, Exe)> {
         );
         return None;
     };
-    let bios = std::fs::read(bios).expect("HOIST_PS1_BIOS");
+    let bios = std::fs::read(dir().join("bios/openbios.bin"))
+        .expect("its BIOS (run scripts/fetch-test-roms.sh ps1)");
     Some((bios, Exe::parse(&exe).expect("a PS-X EXE")))
 }
 

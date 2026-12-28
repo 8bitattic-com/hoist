@@ -12,13 +12,15 @@ cargo test --release
 
 Name consoles to fetch only theirs, as in `scripts/fetch-test-roms.sh gb n64`,
 and test one alone with `cargo test --release -p 'hoist-gb*'`. Tests that need
-the test ROMs are skipped when they are missing. The PlayStation's also need a
-BIOS, which can't be fetched: set `HOIST_PS1_BIOS` to a BIOS file to run them.
-Most of the Game Boy Advance's need its own: `HOIST_GBA_BIOS`.
+the test ROMs are skipped when they are missing. The PlayStation's and the Game
+Boy Advance's come with a free BIOS to run on,
+[OpenBIOS](https://github.com/pcsx-redux/nugget/tree/main/openbios) and
+[Cult of GBA's](https://github.com/Cult-of-GBA/BIOS).
 
 The archives come from `test-roms.8bitattic.com` and are checked against the
 SHA-256 in the script. `scripts/pack-test-roms.sh` made them from where each
-suite is published, with its licence in `licences/`. To change one, run it with
+suite is published, with its licence in `licences/`. It builds OpenBIOS from its
+source, in Docker, with `scripts/openbios.Dockerfile`. To change one, run it with
 the next version (`scripts/pack-test-roms.sh 2 nes`), upload
 `out/test-roms/nes/roms-v2.tar.gz` as `nes/roms-v2.tar.gz`, and put the line it
 prints in `scripts/fetch-test-roms.sh`.
@@ -31,8 +33,9 @@ another one does, or if a known failure passes.
 
 `hoist-compiled-tests` builds some of the test ROMs as `hoist build` does a
 game, runs each both ways at once, and compares the picture, sound, saves and
-CPU after every frame. The Mega Drive and the PlayStation have no free ones
-that suit, so theirs is a made up game of random instructions. It is part of
+CPU after every frame. The PlayStation's is OpenBIOS, up to its menu. The Mega
+Drive has no free one that suits: it runs a made up game of random
+instructions, as the PlayStation does too. It is part of
 `cargo test --release`; for one console:
 
 ```sh

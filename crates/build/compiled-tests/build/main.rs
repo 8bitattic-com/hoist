@@ -5,7 +5,6 @@
 //! Writes a file per console, which its test includes: `ROMS`, and a module of
 //! compiled code for each. Without test ROMs there are none.
 
-mod bios;
 #[cfg(feature = "genesis")]
 mod genesis;
 #[cfg(feature = "ps1")]
@@ -136,15 +135,17 @@ fn find(path: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-/// Write the ROM at `path` and its program into `dir`.
-fn generate(build: &Build, path: &Path, frames: u32, dir: &Path) -> Result<(), String> {
-    let image = match build.console.load(path, Some(&bios::gba())) {
+/// Write `rom` and its program into `dir`. `root` is the test ROMs' folder.
+fn generate(build: &Build, rom: &Rom, root: &Path, dir: &Path) -> Result<(), String> {
+    let path = &rom.path;
+    let bios = fs::read(root.join("gba/bios/cult-of-gba.bin")).ok();
+    let image = match build.console.load(path, bios.as_deref()) {
         Some(loaded) => loaded?.0,
         None => fs::read(path).map_err(|e| e.to_string())?,
     };
     let image: &'static [u8] = image.leak();
     let mut core = (build.start)(image)?;
-    for _ in 0..frames {
+    for _ in 0..rom.frames {
         // Some test what stops the console. The tests check that it does.
         if core.run_frame().is_err() {
             break;
@@ -208,7 +209,7 @@ fn main() {
         #[cfg(feature = "genesis")]
         ("genesis", genesis::rom),
         #[cfg(feature = "ps1")]
-        ("ps1", ps1::rom),
+        ("ps1", ps1::random),
     ];
     for &(console, rom) in made {
         let path = out.join(format!("{console}.random"));
@@ -218,6 +219,22 @@ fn main() {
             name: format!("{console}/random instructions"),
             path,
             frames: 60,
+        });
+    }
+
+    #[cfg(feature = "ps1")]
+    println!("cargo:rerun-if-changed={}", root.join("ps1").display());
+    #[cfg(feature = "ps1")]
+    if root.join("ps1").exists() {
+        let bios = fs::read(root.join("ps1/bios/openbios.bin"))
+            .expect("the PlayStation's BIOS (run scripts/fetch-test-roms.sh ps1)");
+        let path = out.join("openbios.image");
+        fs::write(&path, ps1::image(bios)).unwrap();
+        roms.push(Rom {
+            console: "ps1",
+            name: "ps1/bios/openbios.bin".to_string(),
+            path,
+            frames: 600,
         });
     }
 
@@ -234,7 +251,7 @@ fn main() {
                     };
                     let build = build_of(rom.console).unwrap();
                     let dir = out.join(format!("rom{n}"));
-                    if let Err(e) = generate(&build, &rom.path, rom.frames, &dir) {
+                    if let Err(e) = generate(&build, rom, &root, &dir) {
                         let failed = &mut failed.lock().unwrap();
                         failed.push(format!("{}: {e}", rom.name));
                     }
@@ -243,7 +260,11 @@ fn main() {
         }
     });
     let failed = failed.into_inner().unwrap();
-    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(
+        failed.is_empty(),
+        "{}\n(if one is missing something, run scripts/fetch-test-roms.sh again)",
+        failed.join("\n")
+    );
 
     for id in CONSOLES {
         let mut modules = String::new();

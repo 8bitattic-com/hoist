@@ -1,11 +1,11 @@
-//! A made up PlayStation game, as the free test programs need a real BIOS:
-//! a BIOS of blocks of random instructions, each with its own registers, that
-//! run one after another for ever. Interrupts come as they will. An
-//! instruction that fails, as one that reads a word from an odd address does,
-//! goes on to the next block.
+//! PlayStation games, each a BIOS alone: a free one, and one made up of blocks
+//! of random instructions. Each block has its own registers, and they run one
+//! after another for ever. Interrupts come as they will. An instruction that
+//! fails, as one that reads a word from an odd address does, goes on to the
+//! next block.
 
 use crate::random::Random;
-use hoist_ps1::disc::{BootPack, DiscInfo, Track};
+use hoist_ps1::disc::{BootPack, DiscInfo, SECTOR, Track};
 
 const BLOCKS: u32 = 800;
 /// Where the BIOS is, and what fails or interrupts goes to.
@@ -227,8 +227,8 @@ impl Writer {
     }
 }
 
-/// The image `hoist build` would make of it.
-pub fn rom() -> Vec<u8> {
+/// The image `hoist build` would make of the made up one.
+pub fn random() -> Vec<u8> {
     let mut w = Writer {
         bios: Vec::new(),
         random: Random(0x2545_F491),
@@ -340,7 +340,12 @@ pub fn rom() -> Vec<u8> {
     let mut bios: Vec<u8> = w.bios.iter().flat_map(|w| w.to_le_bytes()).collect();
     assert!(bios.len() <= SIZE, "{} bytes", bios.len());
     bios.resize(SIZE, 0);
-    // There has to be a disc. The game never looks at it.
+    image(bios)
+}
+
+/// The image of a console with `bios`, and a blank disc in.
+pub fn image(bios: Vec<u8>) -> Vec<u8> {
+    const SECTORS: u32 = 100;
     let disc = DiscInfo {
         tracks: vec![Track {
             number: 1,
@@ -348,11 +353,11 @@ pub fn rom() -> Vec<u8> {
             pregap: 0,
             start: 0,
         }],
-        sectors: 100,
+        sectors: SECTORS,
         gaps: vec![],
         files: vec![],
         licence: String::new(),
     };
     let discs = vec![disc];
-    BootPack { bios, discs }.write(&[])
+    BootPack { bios, discs }.write(&[&[0; SECTORS as usize * SECTOR]])
 }

@@ -1,8 +1,8 @@
 //! Third-party test ROMs run on the real machine, from the BIOS on: jsmolka's
 //! gba-tests, FuzzARM, and the hardware tests NanoBoyAdvance's author wrote
-//! against a console. Fetch them with `scripts/fetch-test-roms.sh gba`, and
-//! give the BIOS, which isn't in the repository, as `HOIST_GBA_BIOS`. Tests
-//! are skipped, with a note, without them.
+//! against a console. The BIOS is Cult of GBA's, a free one. Fetch them all
+//! with `scripts/fetch-test-roms.sh gba`. Tests are skipped, with a note,
+//! without them.
 //!
 //! What is known to fail is listed; a test also fails when one of those
 //! passes, so the lists (and the compatibility page) stay accurate.
@@ -20,14 +20,8 @@ fn rom_dir() -> PathBuf {
         .join("gba")
 }
 
-/// The console with a test ROM in, or `None` (and a note) without the ROM
-/// or the BIOS.
+/// The console with a test ROM in, or `None` (and a note) without the ROM.
 fn boot(rom: &str) -> Option<Gba> {
-    let Some(bios) = std::env::var_os("HOIST_GBA_BIOS") else {
-        eprintln!("skipping: HOIST_GBA_BIOS is not set");
-        return None;
-    };
-    let bios = std::fs::read(bios).expect("HOIST_GBA_BIOS can be read");
     let path = rom_dir().join(rom);
     let Ok(rom) = std::fs::read(&path) else {
         eprintln!(
@@ -36,6 +30,8 @@ fn boot(rom: &str) -> Option<Gba> {
         );
         return None;
     };
+    let bios = std::fs::read(rom_dir().join("bios/cult-of-gba.bin"))
+        .expect("its BIOS (run scripts/fetch-test-roms.sh gba)");
     Some(hoist_gba::core::boot(pack::write(&bios, &rom).leak()).unwrap())
 }
 
@@ -86,7 +82,8 @@ fn jsmolka() {
     for (name, failed) in [
         ("arm", 0),
         ("thumb", 0),
-        ("bios", 0),
+        // Looks for what Nintendo's BIOS leaves behind, and passes on it.
+        ("bios", 1),
         ("memory", 0),
         ("unsafe", 0),
         ("flash64", 0),
@@ -151,7 +148,17 @@ fn hardware_timing() {
         ("burst-into-tears", &[]),
         ("start-stop", &[]),
         ("reload", &[]),
-        ("haltcnt", &[]),
+        // Times the BIOS's own code, and passes on Nintendo's.
+        (
+            "haltcnt",
+            &[
+                "HALTCNT CPUSET: FAIL 4146",
+                "POSTFLG: FAIL 0",
+                "HALTCNT CPUSET DMA: FAIL 4145",
+                "HALTCNT TIME IWRAM: FAIL 92",
+                "HALTCNT TIME ROM: FAIL 216",
+            ],
+        ),
         ("irq-delay", &[]),
         ("vram-mirror", &[]),
         ("cancel-irq-if", &[]),

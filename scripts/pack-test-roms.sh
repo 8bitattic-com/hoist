@@ -5,10 +5,12 @@
 #   pack-test-roms.sh <version> [gb|nes|snes|ps1|n64|sms|genesis|gba]...
 # Hosts and caches keep an archive for good, so a change needs a new version. The
 # same files always make the same archive. Prints fetch-test-roms.sh's list of them.
+# The PlayStation's needs Docker, to build its BIOS.
 set -euo pipefail
 version=${1:?usage: pack-test-roms.sh <version> [console]...}
 shift
 cd "$(dirname "$0")/.."
+scripts=$PWD/scripts
 packed=$PWD/out/test-roms
 mkdir -p out/test-rom-sources "$packed"
 cd out/test-rom-sources
@@ -117,14 +119,18 @@ fetch_snes() {
     from snes gilyon/snes-tests v1.4
 }
 
-# PlayStation: JaCzekanski's ps1-tests, each with a real console's log. They
-# run on a BIOS, which can't be fetched: point HOIST_PS1_BIOS at one.
+# PlayStation: JaCzekanski's ps1-tests, each with a real console's log, and the
+# free BIOS they run on, built here.
 fetch_ps1() {
     ps1=test-roms/ps1
     get $ps1/tests.zip "https://github.com/JaCzekanski/ps1-tests/releases/download/build-158/tests.zip"
     unzip -q -o $ps1/tests.zip -d $ps1
     rm $ps1/tests.zip
     from ps1 JaCzekanski/ps1-tests build-158
+    docker build -q -o $ps1/bios - < "$scripts/openbios.Dockerfile"
+    commit=$(sed -n 's|.*/nugget/tar.gz/\([0-9a-f]*\).*|\1|p' "$scripts/openbios.Dockerfile")
+    from ps1 pcsx-redux/nugget "$commit"
+    rm $ps1/bios/LICENSE
 }
 
 # Nintendo 64: PeterLemon's tests, which draw a pass or fail per case, each
@@ -818,8 +824,8 @@ fetch_genesis() {
 }
 
 # Game Boy Advance: single-step CPU tests (the first 512 KiB, about 450 tests,
-# of each instruction's 22 MiB), jsmolka's tests, FuzzARM, and NanoBoyAdvance's
-# hardware tests.
+# of each instruction's 22 MiB), jsmolka's tests, FuzzARM, NanoBoyAdvance's
+# hardware tests, and the free BIOS they run on.
 fetch_gba() {
     gba=test-roms/gba
     steps=https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1
@@ -850,6 +856,9 @@ fetch_gba() {
             echo "$gba/hw-test/${f##*/}.gba|$nba/$f/${f##*/}.gba"
         done
     } | get_all
+    bios=61158c3ca38e5742425c65ae3d7080c02f59df57
+    get $gba/bios/cult-of-gba.bin https://raw.githubusercontent.com/Cult-of-GBA/BIOS/$bios/bios.bin
+    from gba Cult-of-GBA/BIOS $bios
     from gba SingleStepTests/ARM7TDMI e3097d88d428752736b949d94c094d5da50f0db6
     from gba jsmolka/gba-tests a7113b67e63f83a9b321696ddd7042ccfad6c881
     from gba DenSinH/FuzzARM a675329cd57da48e3e406216ba2d79dd7e09ee20

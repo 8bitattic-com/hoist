@@ -213,8 +213,9 @@ Never compiled:
 
 ## Testing
 
-`scripts/fetch-test-roms.sh` fetches JaCzekanski's ps1-tests, and
-`HOIST_PS1_BIOS=<file> cargo test --release -p hoist-ps1` runs them on that
+`scripts/fetch-test-roms.sh ps1` fetches JaCzekanski's ps1-tests, and
+`cargo test --release -p hoist-ps1` runs them on
+[OpenBIOS](https://github.com/pcsx-redux/nugget/tree/main/openbios), a free
 BIOS. Tests that print a pass or fail for each case are checked against the log
 of a real console that comes with them, with the cases known to fail listed:
 GTE commands (all 1150 pass), the mask bit, DMA priorities and the ordering

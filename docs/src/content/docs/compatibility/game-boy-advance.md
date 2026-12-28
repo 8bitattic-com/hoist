@@ -137,16 +137,16 @@ about two minutes.
 ## Testing
 
 `scripts/fetch-test-roms.sh gba` fetches the tests, and
-`HOIST_GBA_BIOS=<file> cargo test --release -p hoist-isa-arm7tdmi -p hoist-gba -p hoist-gba-build`
-runs them, on that BIOS. A test that is known to fail is listed, and the run
-fails if it passes.
+`cargo test --release -p hoist-isa-arm7tdmi -p hoist-gba -p hoist-gba-build`
+runs them, on [Cult of GBA's BIOS](https://github.com/Cult-of-GBA/BIOS), a free
+one. A test that is known to fail is listed, and the run fails if it passes.
 
 | Suite | Passing |
 | --- | --- |
 | [SingleStepTests](https://github.com/SingleStepTests/ARM7TDMI), a sample of each kind of instruction | All 55,854, with every access to the bus and its cycle |
-| [jsmolka's gba-tests](https://github.com/jsmolka/gba-tests) | `arm`, `thumb`, `bios`, `memory`, `unsafe`, the four save tests and the three pictures; not `nes`, which writes over instructions already fetched |
+| [jsmolka's gba-tests](https://github.com/jsmolka/gba-tests) | `arm`, `thumb`, `memory`, `unsafe`, the four save tests and the three pictures; not `nes`, which writes over instructions already fetched, nor `bios`, which passes on Nintendo's BIOS |
 | [FuzzARM](https://github.com/DenSinH/FuzzARM) | `ARM_Any` and `THUMB_Any` |
-| [NanoBoyAdvance's hardware tests](https://github.com/nba-emu/hw-test), timing: timers, DMA, interrupts, halting, the picture's events | 12 of 14: not one of the cases in `cancel-irq-ie`, nor two in `128kb-boundary` |
+| [NanoBoyAdvance's hardware tests](https://github.com/nba-emu/hw-test), timing: timers, DMA, interrupts, halting, the picture's events | 11 of 14: not one of the cases in `cancel-irq-ie`, nor two in `128kb-boundary`, nor five in `haltcnt`, which times the BIOS and passes on Nintendo's |
 | The same, pictures: affine reference points, mosaic, layers switched on, green swap | 4 of 5: not `greenswap`, which changes the register in the middle of lines |
 
 Not run: the hardware tests that time the CPU's access to video memory, which
