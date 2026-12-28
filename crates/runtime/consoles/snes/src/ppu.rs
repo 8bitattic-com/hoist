@@ -1201,6 +1201,8 @@ impl Scene<'_> {
         let row = row_at(y + bg.vofs as u32);
 
         let mut any = 0;
+        // The last tile drawn: its tilemap entry, pixels and depths.
+        let mut drawn = (!0, 0, 0);
         out.left = (hscroll & 7) as usize * width / 8;
         for column in 0..(out.left + W).div_ceil(width) {
             // The 8 pixels of one tile column.
@@ -1213,6 +1215,15 @@ impl Scene<'_> {
             }
             let (map_row, line) = row;
             let entry = self.vram[bg.map_at(wide, px, map_row)] as u32;
+            // In hi-res, the next column goes over the second half.
+            let at = column * width;
+            // Backgrounds repeat tiles side by side. The entry is all that
+            // changes along the line here: no offsets, no wide tiles.
+            if PLAIN && BPP < 8 && !bg.big && entry == drawn.0 {
+                out.color[at..at + 8].copy_from_slice(&u64::to_le_bytes(drawn.1));
+                out.depth[at..at + 8].copy_from_slice(&u64::to_le_bytes(drawn.2));
+                continue;
+            }
             let (hflip, vflip) = (entry & 0x4000 != 0, entry & 0x8000 != 0);
             let line = if vflip { line ^ last } else { line };
             // The right half of a wide tile, or the left of a flipped one.
@@ -1234,8 +1245,7 @@ impl Scene<'_> {
                 pixels = even_bytes(pixels);
                 depth = even_bytes(depth);
             }
-            // In hi-res, the next column goes over the second half.
-            let at = column * width;
+            drawn = (entry, pixels, depth);
             out.color[at..at + 8].copy_from_slice(&pixels.to_le_bytes());
             out.depth[at..at + 8].copy_from_slice(&depth.to_le_bytes());
             if BPP == 8 {
@@ -1962,12 +1972,17 @@ mod tests {
             self.below(n) == 0
         }
 
-        /// Video memory as games have it: empty tiles, solid ones and others.
+        /// Video memory as games have it: empty tiles, solid ones and others,
+        /// and tilemap entries that repeat, or differ in one bit.
         fn vram(&mut self) -> Vec<u16> {
             let mut vram = vec![0; VRAM_MASK + 1];
             for row in vram.chunks_mut(8) {
-                match self.below(4) {
+                match self.below(6) {
                     0 => {}
+                    2 | 3 => {
+                        let (entry, other) = (self.next() as u16, 1 << self.below(16));
+                        row.fill_with(|| entry ^ if self.one_in(3) { other } else { 0 });
+                    }
                     1 => row.fill([0x00FF, 0xFF00, 0xFFFF][self.below(3) as usize]),
                     _ => row.fill_with(|| self.next() as u16),
                 }
