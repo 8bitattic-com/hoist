@@ -3,8 +3,10 @@
 //! the blender into the framebuffer.
 
 use super::State;
+use super::eight::{Eight, four};
 use super::raster::{self, Prim, S, T, W, Z, sign};
 use super::shared::Ram;
+use super::span::{Along, RectTexture, Triangle};
 use super::tex::Sampler;
 
 /// The cycle types of the other modes.
@@ -129,6 +131,71 @@ impl Combiner {
             (rgb as u8, alpha as u8)
         })
     }
+
+    /// Where each channel's four inputs are in the [`Planes`], constants going
+    /// from `konst` on. The `second` of two cycles sees the two texels swapped,
+    /// and the first's result; otherwise that reads as nothing. In `one` cycle
+    /// both texels are the first.
+    fn planes(&self, planes: &mut Planes, konst: usize, second: bool, one: bool) -> [[u8; 4]; 4] {
+        let (t0, t1) = match (second, one) {
+            (_, true) => (plane::TEX0, plane::TEX0),
+            (true, _) => (plane::TEX1, plane::TEX0),
+            (false, _) => (plane::TEX0, plane::TEX1),
+        };
+        let before = |p: usize| if second { p } else { plane::NOTHING };
+        std::array::from_fn(|c| {
+            std::array::from_fn(|n| {
+                let mut constant = |v: i32| {
+                    let k = konst + c * 4 + n;
+                    planes[k] = Eight::splat(v);
+                    k
+                };
+                let p = if c < 3 {
+                    match self.rgb[n] {
+                        In::K(k) => constant(k[c]),
+                        In::Combined if n == 2 => before(plane::COMBINED_MUL + c),
+                        In::Combined => before(plane::COMBINED + c),
+                        In::Tex0 => t0 + c,
+                        In::Tex1 => t1 + c,
+                        In::Shade => plane::SHADE + c,
+                        In::CombinedA => before(plane::COMBINED_MUL + 3),
+                        In::Tex0A => t0 + 3,
+                        In::Tex1A => t1 + 3,
+                        In::ShadeA => plane::SHADE + 3,
+                        In::Lod => plane::LOD,
+                    }
+                } else {
+                    match self.alpha[n] {
+                        AIn::K(k) => constant(k),
+                        AIn::Combined => before(plane::COMBINED + 3),
+                        AIn::Tex0 => t0 + 3,
+                        AIn::Tex1 => t1 + 3,
+                        AIn::Shade => plane::SHADE + 3,
+                        AIn::Lod => plane::LOD,
+                    }
+                };
+                p as u8
+            })
+        })
+    }
+}
+
+/// Eight pixels' combiner inputs, a channel each: what the pixels bring, then
+/// the primitive's constants.
+type Planes = [Eight; 64];
+
+/// The channels of [`Planes`]: red's place, for a colour.
+pub(super) mod plane {
+    pub const TEX0: usize = 0;
+    pub const TEX1: usize = 4;
+    pub const SHADE: usize = 8;
+    pub const COMBINED: usize = 12;
+    /// The combined input as the multiplier reads it ([`super::signed9`]).
+    pub const COMBINED_MUL: usize = 16;
+    pub const LOD: usize = 20;
+    pub const NOTHING: usize = 21;
+    /// The first cycle's first constant, and the second's.
+    pub const KONST: [usize; 2] = [32, 48];
 }
 
 /// A pixel's combiner inputs, a row each: what the pixel brings (written
@@ -156,60 +223,63 @@ mod row {
 /// isn't forced, or M when P is weighed by nothing and M by all), or
 /// (P * A + M * B). Inputs are numbered as the modes number them.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Blend {
+pub(super) enum Blend {
     Take(u8),
     Mix([u8; 4]),
 }
 
 /// How the pipeline treats a primitive's pixels ([`State::setup`]).
-struct Setup {
-    two: bool,
+pub(super) struct Setup {
+    pub two: bool,
     /// Whether the combiner reads the primitive's texel, and (in two
     /// cycles) the next level's: what it doesn't read isn't sampled.
-    tex0: bool,
-    tex1: bool,
+    pub tex0: bool,
+    pub tex1: bool,
     /// Whether the combiner or blender reads the shade: what nothing reads
     /// isn't worked out.
-    shade: bool,
-    samplers: [Sampler; 8],
+    pub shade: bool,
+    pub samplers: [Sampler; 8],
     /// Mipmapping: the level of detail picks the tiles.
-    lod: bool,
+    pub lod: bool,
     /// Whether the level of detail is worked out: for mipmapping, or for
     /// the combiner.
-    dolod: bool,
+    pub dolod: bool,
     /// Each cycle's inputs, as rows of `rows` ([`Combiner::select`]).
     select: [[(u8, u8); 4]; 2],
     rows: Rows,
+    /// The same for eight pixels ([`Combiner::planes`]).
+    select_eight: [[[u8; 4]; 4]; 2],
+    pub planes: Planes,
     /// The rows of `rows` either cycle reads, a bit each.
     reads: u32,
     /// Whether the second of two cycles passes the first's result on as
     /// it is.
-    pass: bool,
-    alpha_compare: bool,
+    pub pass: bool,
+    pub alpha_compare: bool,
     /// Alpha compare is against noise ([`Setup::threshold`]), made from
     /// this, not the blend colour's alpha.
-    noise: Option<u32>,
+    pub noise: Option<u32>,
     /// With anti-aliasing, a pixel left with no coverage is dropped.
-    antialias: bool,
+    pub antialias: bool,
     /// The pixel's alpha scales its coverage: how cutout textures are drawn.
-    cvg_x_alpha: bool,
+    pub cvg_x_alpha: bool,
     /// The pixel's coverage is its alpha.
-    alpha_cvg: bool,
-    z_prim: bool,
-    z_compare: bool,
-    z_update: bool,
+    pub alpha_cvg: bool,
+    pub z_prim: bool,
+    pub z_compare: bool,
+    pub z_update: bool,
     /// How depths compare: opaque, interpenetrating, translucent or decal.
-    z_mode: u32,
+    pub z_mode: u32,
     /// How far the primitive's depth moves from one pixel to the next.
-    dz: u32,
-    image_read: bool,
+    pub dz: u32,
+    pub image_read: bool,
     /// What the blender does in each cycle it runs, and whether that
     /// leaves the pixel as the combiner gave it.
-    blends: [Blend; 2],
-    blend_cycles: usize,
-    blend_none: bool,
-    fog: [i32; 4],
-    blend: [i32; 4],
+    pub blends: [Blend; 2],
+    pub blend_cycles: usize,
+    pub blend_none: bool,
+    pub fog: [i32; 4],
+    pub blend: [i32; 4],
 }
 
 impl Setup {
@@ -226,9 +296,20 @@ impl Setup {
         mix(input(0), input(1), input(2), input(3))
     }
 
+    /// [`Setup::combine`] for eight pixels, from their planes.
+    #[inline(always)]
+    pub(super) fn combine_eight(&self, cycle: usize) -> [Eight; 4] {
+        four(|i| {
+            let input = |n: usize| self.planes[self.select_eight[cycle][i][n] as usize & 63];
+            let (a, b, c, d) = (input(0), input(1), input(2), input(3));
+            // [`wide9`]
+            (((((a - b) * c + (d << 8) + 0x80) >> 8) + 0x80) & 0x1FF) - 0x80
+        })
+    }
+
     /// The least alpha that alpha compare draws at (`x`, `y`).
     #[inline(always)]
-    fn threshold(&self, x: i32, y: i32) -> i32 {
+    pub(super) fn threshold(&self, x: i32, y: i32) -> i32 {
         let Some(seed) = self.noise else {
             return self.blend[3];
         };
@@ -283,13 +364,33 @@ fn z_decompress(v: u16) -> u32 {
     Z_BASE[e] + (m << Z_SHIFT[e])
 }
 
+/// [`z_compress`] for eight depths of 19 bits at most.
+#[inline(always)]
+pub(super) fn z_compress_eight(z: Eight) -> Eight {
+    let z = z.min(Eight::splat(Z_FAR as i32));
+    // Bits 17 to 11 count: the first that is clear, or else 10.
+    let e = Eight::splat(17) - ((z ^ Z_FAR as i32) | 0x400).log2();
+    // Shifted right by 6, or by the exponent less.
+    let m = (z * e.min(Eight::splat(6)).power()) >> 6;
+    (e << 11 | m & 0x7FF) << 2
+}
+
+/// [`z_decompress`] for eight.
+#[inline(always)]
+pub(super) fn z_decompress_eight(v: Eight) -> Eight {
+    let e = v >> 13;
+    let m = (v >> 2) & 0x7FF;
+    let base = Eight::splat(1 << 18) - (Eight::splat(18) - e).power();
+    base + m * (Eight::splat(6) - e.min(Eight::splat(6))).power()
+}
+
 /// The farthest depth, which a cleared depth buffer holds: anything is in
 /// front of it.
-const Z_FAR: u32 = 0x3_FFFF;
+pub(super) const Z_FAR: u32 = 0x3_FFFF;
 /// The depth mode of decals.
-const DECAL: u32 = 3;
+pub(super) const DECAL: u32 = 3;
 /// The depth mode of translucent surfaces.
-const TRANSLUCENT: u32 = 2;
+pub(super) const TRANSLUCENT: u32 = 2;
 
 /// A triangle's depth slope as the RDP compares it: a power of two over it.
 fn whole_slope(dz: u32) -> u32 {
@@ -304,14 +405,14 @@ fn whole_slope(dz: u32) -> u32 {
 /// What the depth buffer keeps of a slope beside the depth: the top two bits
 /// of its exponent. The other two are in RDRAM's ninth bits, which aren't
 /// kept here.
-fn slope_bits(dz: u32) -> u16 {
+pub(super) fn slope_bits(dz: u32) -> u16 {
     ((dz & 0xFF00 != 0) as u16) << 1 | (dz & 0xF0F0 != 0) as u16
 }
 
 /// How far a decal of slope `dz` may be from the depth `stored` in the
 /// buffer. The surface there counts as steep as the decal, unless what is
 /// kept of its slope says more, and as steeper where depths are coarse.
-fn decal_reach(dz: u32, stored: u16) -> u32 {
+pub(super) fn decal_reach(dz: u32, stored: u16) -> u32 {
     let mut there = dz.max(1 << ((stored & 3) * 4));
     let exponent = stored >> 13;
     if exponent < 3 {
@@ -408,7 +509,7 @@ impl State {
         }
     }
 
-    fn z_at(&self, x: i32, y: i32) -> usize {
+    pub(super) fn z_at(&self, x: i32, y: i32) -> usize {
         ((self.z_addr + (y as u32 * self.color.width + x as u32) * 2) & 0x7F_FFFE) as usize
     }
 
@@ -434,6 +535,12 @@ impl State {
         let mut su = self.setup();
         for y in y0..y1 {
             if !self.owns(y) {
+                continue;
+            }
+            if cycle != FILL
+                && let Some(row) = self.row(&su, rdram, y, x0, x1 - 1)
+            {
+                self.rectangle_span(&mut su, rdram, row, None);
                 continue;
             }
             for x in x0..x1 {
@@ -496,14 +603,34 @@ impl State {
         // Copy mode moves four texels a pixel's time: its step is four times too big.
         let dsdx = if cycle == COPY { dsdx >> 2 } else { dsdx };
         let mut su = self.setup();
+        let (x0, x1) = ((xh >> 2).max(cx0), x1.min(cx1));
         for y in (yh >> 2).max(cy0)..y1.min(cy1) {
             if !self.owns(y) {
                 continue;
             }
-            for x in (xh >> 2).max(cx0)..x1.min(cx1) {
-                // s5.10 steps on s10.5 coordinates, from the rectangle's corner.
+            // s5.10 steps on s10.5 coordinates, from the rectangle's corner.
+            let dy = y - (yh >> 2);
+            if cycle != COPY
+                && let Some(row) = self.row(&su, rdram, y, x0, x1 - 1)
+            {
+                // One steps along the line, and the other down.
+                let along = |start: i32, step: i32| Along {
+                    start,
+                    step,
+                    from: xh >> 2,
+                };
+                let down = |start: i32, step: i32| along(start + ((step * dy) >> 5), 0);
+                let (s, t) = if flip {
+                    (down(s0, dsdx), along(t0, dtdy))
+                } else {
+                    (along(s0, dsdx), down(t0, dtdy))
+                };
+                let tile = tile as usize;
+                self.rectangle_span(&mut su, rdram, row, Some(RectTexture { tile, s, t }));
+                continue;
+            }
+            for x in x0..x1 {
                 let dx = x - (xh >> 2);
-                let dy = y - (yh >> 2);
                 let (a, b) = if flip { (dy, dx) } else { (dx, dy) };
                 let s = s0 + ((dsdx * a) >> 5);
                 let t = t0 + ((dtdy * b) >> 5);
@@ -684,6 +811,11 @@ impl State {
             combiner[0].select(&mut rows, row::KONST, false),
             combiner[1].select(&mut rows, row::KONST + 4, two),
         ];
+        let mut planes = [Eight::splat(0); 64];
+        let select_eight = [
+            combiner[0].planes(&mut planes, plane::KONST[0], false, !two),
+            combiner[1].planes(&mut planes, plane::KONST[1], two, !two),
+        ];
         let used = if two { &select[..] } else { &select[1..] };
         let reads = used
             .iter()
@@ -717,6 +849,8 @@ impl State {
             dolod,
             select,
             rows,
+            select_eight,
+            planes,
             reads,
             pass,
             alpha_compare: m & 1 != 0,
@@ -1033,6 +1167,7 @@ impl State {
         let sample_dy: [i32; 4] = std::array::from_fn(|i| sign(p.ddy[i] >> 14, 13));
         let (zdx, zdy) = (sign(p.ddx[Z] >> 10, 22), sign(p.ddy[Z] >> 10, 22));
         let (tile, tile_next) = (p.tile, p.tile + 1);
+        let tri = Triangle::new(p, m, shaded, textured);
 
         for y in lines.first.max(0)..=lines.last.min(1023) {
             let sp = &spans[y as usize];
@@ -1049,6 +1184,11 @@ impl State {
             }
             if cycle < COPY {
                 raster::coverage(sp, flip, &mut cvg);
+                let (x0, x1) = (sp.lx.min(sp.rx), sp.lx.max(sp.rx));
+                if let Some(row) = self.row(&su, rdram, y, x0, x1) {
+                    self.triangle_span(&mut su, rdram, &tri, sp, &cvg, row);
+                    continue;
+                }
             }
             let mut a = sp.attr;
             if scdiff != 0 {
@@ -1144,21 +1284,8 @@ impl State {
                                 );
                                 frag.lod_frac = l.frac;
                                 if su.lod {
-                                    let lt = if l.distant { p.levels } else { l.level } as usize;
-                                    let base = tile + lt;
-                                    (frag.tile0, frag.tile1) = if !detail {
-                                        let same = l.distant || (!sharpen && l.magnify);
-                                        (base, if same { base } else { base + 1 })
-                                    } else {
-                                        (
-                                            if l.magnify { base } else { base + 1 },
-                                            if !l.distant && !l.magnify {
-                                                base + 2
-                                            } else {
-                                                base + 1
-                                            },
-                                        )
-                                    };
+                                    [frag.tile0, frag.tile1] =
+                                        l.tiles(tile, p.levels, sharpen, detail);
                                 }
                             }
                         }
@@ -1187,6 +1314,20 @@ mod tests {
             assert!(back <= z && z - back < 64, "{z:#x} -> {back:#x}");
         }
         assert!(z_compress(0x3_FFFF) > z_compress(0x2_0000));
+    }
+
+    #[test]
+    fn eight_depths_are_as_one() {
+        for z in (0..1 << 19).step_by(8) {
+            let eight = z_compress_eight(Eight::from_fn(|i| z + i as i32)).array();
+            let one = std::array::from_fn(|i| z_compress(z as u32 + i as u32) as i32);
+            assert_eq!(eight, one, "{z:x}");
+        }
+        for v in (0..1 << 16).step_by(8) {
+            let eight = z_decompress_eight(Eight::from_fn(|i| v + i as i32)).array();
+            let one = std::array::from_fn(|i| z_decompress((v + i as i32) as u16) as i32);
+            assert_eq!(eight, one, "{v:x}");
+        }
     }
 
     /// Whether a one-cycle rectangle of the primitive colour, with `alpha`,

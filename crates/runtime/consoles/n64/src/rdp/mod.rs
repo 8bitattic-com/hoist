@@ -11,8 +11,10 @@
 //! edges, and there is no dither.
 
 mod draw;
+mod eight;
 mod raster;
 mod shared;
+mod span;
 mod tex;
 
 use shared::{Ram, Shared};
@@ -92,6 +94,12 @@ pub struct State {
     /// The lines this state draws: those whose number modulo `band.1` is
     /// `band.0` ([`Dp::flush`]).
     band: (u32, u32),
+    /// Draw every pixel on its own ([`State::pixel`]), to compare with.
+    #[cfg(test)]
+    singly: bool,
+    /// How many spans were drawn eight pixels at a time.
+    #[cfg(test)]
+    together: std::cell::Cell<u32>,
 }
 
 impl Default for State {
@@ -121,6 +129,10 @@ impl Default for State {
             spans: vec![raster::Span::default(); 1026],
             cvg: vec![0; 1024],
             band: (0, 1),
+            #[cfg(test)]
+            singly: false,
+            #[cfg(test)]
+            together: Default::default(),
         }
     }
 }
@@ -768,6 +780,175 @@ mod tests {
             assert_eq!(wrong, 0, "round {round}: {list:x?}");
         }
         assert!(one == many, "drawn outside the window");
+    }
+
+    /// Random numbers, the same ones each run.
+    fn random(mut seed: u64) -> impl FnMut(u64) -> u64 {
+        move |n| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 8) % n
+        }
+    }
+
+    /// Triangle command `id` in some 64 by 64 pixels: edges at random, mostly
+    /// whole ones, and coefficients of every size.
+    fn triangle(id: u64, rng: &mut impl FnMut(u64) -> u64) -> Vec<u64> {
+        let flip = rng(2);
+        let mut lines = [0; 3].map(|_| rng(64 * 4));
+        lines.sort();
+        let [yh, ym, yl] = lines;
+        let mut edge = |x: u64| {
+            let slope = (rng(1 << 19) as i64 - (1 << 18)) >> rng(12);
+            (x << 16 | rng(1 << 16)) << 32 | (slope as u64 & 0xFFFF_FFFF)
+        };
+        // The major edge is on the left when flipped.
+        let (l, r) = (edge(8 + yh % 24), edge(32 + ym % 32));
+        let low = edge(16 + yl % 40);
+        let (major, minor) = if flip != 0 { (l, r) } else { (r, l) };
+        let head = rng(8) << 51 | rng(8) << 48 | flip << 55;
+        let mut w = vec![
+            id << 56 | head | yl << 32 | ym << 16 | yh,
+            low,
+            major,
+            minor,
+        ];
+        // Each number in two words, its whole part and its fraction: a value,
+        // its step in x, along the edge, and in y.
+        let mut group = |sizes: [u32; 4]| {
+            let mut words = [0u64; 8];
+            for (lane, size) in sizes.into_iter().enumerate() {
+                for step in 0..4 {
+                    let small = if step == 0 { 0 } else { 5 + rng(10) as u32 };
+                    let v = (rng(1 << 32) as u32 as i32) >> (size + small).min(31);
+                    let (int, frac) = [(0, 2), (1, 3), (4, 6), (5, 7)][step];
+                    // Shade and w start positive, mostly.
+                    let v = if step == 0 && size > 0 {
+                        v & i32::MAX
+                    } else {
+                        v
+                    };
+                    let at = 48 - lane * 16;
+                    words[int] |= (v as u32 as u64 >> 16) << at;
+                    words[frac] |= (v as u32 as u64 & 0xFFFF) << at;
+                }
+            }
+            words
+        };
+        if id & 4 != 0 {
+            w.extend(group([7; 4]));
+        }
+        if id & 2 != 0 {
+            w.extend(group([0, 0, 1, 0]));
+        }
+        if id & 1 != 0 {
+            let z = rng(1 << 31) >> rng(4);
+            let step = |v: u64| (v as i64 - (1 << 23)) as u64 & 0xFFFF_FFFF;
+            w.push(z << 32 | step(rng(1 << 24)));
+            w.push(step(rng(1 << 24)) << 32 | step(rng(1 << 24)));
+        }
+        w
+    }
+
+    /// Every pixel drawn at once with others is as it is drawn on its own,
+    /// whatever the modes, the combiner, the tiles and the primitive.
+    #[test]
+    fn eight_pixels_are_drawn_as_one_is() {
+        const AT: u64 = 0x1_0000;
+        let windows = [0xF000..0x1_E000, RAM - 0x9000..RAM, 0..0x9000];
+        let mut rng = random(3);
+        let mut singly = vec![0u8; RAM];
+        let mut eight = vec![0u8; RAM];
+        let (mut drawn, mut spans) = (0, 0);
+        for round in 0..6000 {
+            // The images: anywhere, or one after the other.
+            let size = [2, 2, 2, 3, 1][rng(5) as usize];
+            let width = 64 + rng(3) * 8;
+            let (color, z) = match rng(12) {
+                0 => (AT + rng(1 << 13), AT + rng(1 << 13)),
+                1 => (RAM as u64 - 0x2000, AT),
+                2 => (AT, RAM as u64 - 0x1000),
+                _ => (AT + rng(16) * 2, AT + 0x8000 + rng(16) * 2),
+            };
+            let mut state = [State::default(), State::default()];
+            state[0].singly = true;
+            for (i, b) in state[0].tmem.iter_mut().enumerate() {
+                *b = (rng(256) >> (i as u64 / 64 % 4)) as u8;
+            }
+            state[1].tmem = state[0].tmem.clone();
+            let memory = [0, 0, 0xFF, 1][rng(4) as usize];
+            for w in windows.clone() {
+                for b in &mut singly[w.clone()] {
+                    *b = if memory == 1 { rng(256) as u8 } else { memory };
+                }
+                eight[w.clone()].copy_from_slice(&singly[w]);
+            }
+            let mut list = vec![
+                vec![image(0x3F, size, width, color)],
+                vec![0x3E << 56 | z],
+                vec![scissor(48 + rng(17), 48 + rng(17)) | rng(40) << 44 | rng(40) << 32],
+            ];
+            for tile in 0..8 {
+                let format = rng(5) << 53 | rng(4) << 51;
+                let place = rng(17) << 41 | rng(512) << 32;
+                list.push(vec![
+                    0x35 << 56 | format | place | tile << 24 | rng(1 << 24) & 0xF_FFFF,
+                ]);
+                let bounds = rng(256) << 44 | rng(256) << 32 | rng(1024) << 12 | rng(1024);
+                list.push(vec![0x32 << 56 | bounds | tile << 24]);
+            }
+            for _ in 0..4 {
+                for id in [0x38, 0x39, 0x3B] {
+                    list.push(vec![id << 56 | rng(1 << 32)]);
+                }
+                list.push(vec![0x3A << 56 | rng(1 << 45)]);
+                list.push(vec![0x2E << 56 | rng(1 << 32)]);
+                list.push(vec![0x2C << 56 | rng(1 << 54)]);
+                list.push(vec![0x3C << 56 | rng(1 << 56)]);
+                // One or two cycles, and any other modes. Most have perspective,
+                // and no alpha compare.
+                let most = (rng(4) != 0) as u64;
+                let compare = if rng(4) == 3 { rng(4) } else { 0 };
+                let other = rng(1 << 52) & !(1 << 51 | 3);
+                list.push(vec![
+                    0x2F << 56 | rng(2) << 52 | most << 51 | other | compare,
+                ]);
+                let (x, y) = (rng(40), rng(40));
+                let area = bounds(x, y, x + rng(40), y + rng(40)) + rng(16);
+                list.push(match rng(10) {
+                    0 => vec![0x36 << 56 | area],
+                    1 | 2 => {
+                        let steps = rng(1 << 32) & 0x8FFF_8FFF;
+                        vec![
+                            (0x24 + rng(2)) << 56 | area | rng(8) << 24,
+                            rng(1 << 32) << 32 | steps,
+                        ]
+                    }
+                    _ => triangle(0x08 + rng(8), &mut rng),
+                });
+            }
+            let before = singly[windows[0].clone()].to_vec();
+            for (state, rdram) in state.iter_mut().zip([&mut singly, &mut eight]) {
+                for w in &list {
+                    state.execute((w[0] >> 56) as u32, w, Ram::new(rdram));
+                }
+            }
+            for w in windows.clone() {
+                let wrong = w.clone().find(|&i| singly[i] != eight[i]);
+                assert_eq!(wrong, None, "round {round}: {list:x?}");
+            }
+            let changed = |w: &std::ops::Range<usize>| singly[w.clone()] != before[..];
+            drawn += changed(&windows[0]) as u32;
+            spans += state[1].together.get();
+            assert_eq!(state[0].together.get(), 0);
+        }
+        assert!(drawn > 4000, "{drawn} rounds drew");
+        assert!(
+            spans > 100_000,
+            "{spans} spans drawn eight pixels at a time"
+        );
+        assert!(singly == eight, "drawn outside the windows");
     }
 
     /// Banjo-Kazooie freezes the RDP until the picture it drew last is

@@ -8,6 +8,7 @@
 //! high 2 KiB; palettes (TLUTs) live in the high 2 KiB, each
 //! entry four times.
 
+use super::eight::Eight;
 use super::shared::Ram;
 use super::{Image, State, Tmem};
 
@@ -344,6 +345,39 @@ impl Axis {
         (from >> 5, from & 31)
     }
 
+    /// [`Axis::place`] for eight pixels.
+    #[inline(always)]
+    fn place_eight(&self, v: Eight) -> (Eight, Eight) {
+        let v = match self.shift {
+            0..=10 => v.sign(16) >> self.shift,
+            by => (v << (16 - by)).sign(16),
+        };
+        let from = v - self.start;
+        let (whole, part) = (from >> 5, from & 31);
+        if !self.clamp {
+            return (whole, part);
+        }
+        let past = !(v >> 3).less(Eight::splat(self.end));
+        let before = from.less(Eight::splat(0));
+        let held = past & self.max;
+        let outside = past | before;
+        (outside.pick(held, whole), part & !outside)
+    }
+
+    /// [`Axis::wrap`] for eight pixels.
+    #[inline(always)]
+    fn wrap_eight(&self, v: Eight) -> Eight {
+        if self.mask == 0 {
+            return v & 0x1FFF;
+        }
+        let v = if self.mirror {
+            v ^ v.has(1 << self.mask)
+        } else {
+            v
+        };
+        v & ((1 << self.mask) - 1)
+    }
+
     /// Whole texels from the tile's start, as a texel of the tile.
     #[inline(always)]
     fn wrap(&self, v: i32) -> u32 {
@@ -459,6 +493,135 @@ impl Sampler {
             Kind::Ia4 => self.texel::<8>(tmem, pal, s, t),
             Kind::I4 => self.texel::<9>(tmem, pal, s, t),
         }
+    }
+
+    /// [`Sampler::texel`] for eight pixels, each a number with red in its low
+    /// byte.
+    #[inline(always)]
+    fn texel_eight<const K: u8>(&self, tmem: &Tmem, pal: &Palette, s: Eight, t: Eight) -> Eight {
+        let row = t * self.line as i32 + self.base as i32;
+        let swap = (t & 1) << 2;
+        let at = match kind(K) {
+            Kind::Rgba32 => ((row + (s << 1)) ^ swap) & 0x7FE,
+            Kind::Rgba16 | Kind::Ia16 | Kind::Tlut16 => ((row + (s << 1)) ^ swap) & 0xFFE,
+            Kind::Tlut8 | Kind::Ia8 | Kind::I8 => ((row + s) ^ swap) & 0xFFF,
+            Kind::Tlut4 | Kind::Ia4 | Kind::I4 => ((row + (s >> 1)) ^ swap) & 0xFFF,
+        }
+        .array();
+        let byte = |i: usize| tmem[at[i] as usize & 0xFFF] as i32;
+        let half = || {
+            Eight::from_fn(|i| {
+                let a = at[i] as usize & 0xFFE;
+                u16::from_be_bytes([tmem[a], tmem[a + 1]]) as i32
+            })
+        };
+        let entries = |n: &dyn Fn(usize) -> i32| {
+            Eight::from_fn(|i| i32::from_le_bytes(pal[n(i) as usize & 0xFF]))
+        };
+        // The four bits of each, the first of two being a byte's high ones.
+        let nibbles = || {
+            let v = Eight::from_fn(byte);
+            s.has(1).pick(v, v >> 4) & 15
+        };
+        let grey = |i: Eight| i | i << 8 | i << 16;
+        match kind(K) {
+            Kind::Rgba32 => Eight::from_fn(|i| {
+                let a = at[i] as usize & 0x7FE;
+                i32::from_le_bytes([tmem[a], tmem[a + 1], tmem[a | 0x800], tmem[a | 0x801]])
+            }),
+            Kind::Rgba16 => {
+                let v = half();
+                let c = |s: u32| {
+                    let x = (v >> s) & 31;
+                    x << 3 | x >> 2
+                };
+                c(11) | c(6) << 8 | c(1) << 16 | v.has(1) << 24
+            }
+            Kind::Ia16 => {
+                let v = half();
+                grey(v >> 8) | v << 24
+            }
+            Kind::Tlut16 | Kind::Tlut8 => entries(&byte),
+            Kind::Ia8 => {
+                let v = Eight::from_fn(byte);
+                grey((v >> 4) * 17) | ((v & 15) * 17) << 24
+            }
+            Kind::I8 => Eight::from_fn(byte) * 0x0101_0101,
+            Kind::Tlut4 => {
+                let n = (nibbles() | (self.palette << 4) as i32).array();
+                entries(&|i| n[i])
+            }
+            Kind::Ia4 => {
+                let v = nibbles();
+                let i = v >> 1;
+                grey(i << 5 | i << 2 | i >> 1) | v.has(1) << 24
+            }
+            Kind::I4 => nibbles() * 0x1111_1111,
+        }
+    }
+
+    /// [`Sampler::sample`] for eight pixels, a channel at a time.
+    #[inline]
+    pub(super) fn sample_eight(
+        &self,
+        tmem: &Tmem,
+        pal: &Palette,
+        s: Eight,
+        t: Eight,
+    ) -> [Eight; 4] {
+        match self.kind {
+            Kind::Rgba32 => self.sample_eight_k::<0>(tmem, pal, s, t),
+            Kind::Rgba16 => self.sample_eight_k::<1>(tmem, pal, s, t),
+            Kind::Ia16 => self.sample_eight_k::<2>(tmem, pal, s, t),
+            Kind::Tlut16 => self.sample_eight_k::<3>(tmem, pal, s, t),
+            Kind::Tlut8 => self.sample_eight_k::<4>(tmem, pal, s, t),
+            Kind::Ia8 => self.sample_eight_k::<5>(tmem, pal, s, t),
+            Kind::I8 => self.sample_eight_k::<6>(tmem, pal, s, t),
+            Kind::Tlut4 => self.sample_eight_k::<7>(tmem, pal, s, t),
+            Kind::Ia4 => self.sample_eight_k::<8>(tmem, pal, s, t),
+            Kind::I4 => self.sample_eight_k::<9>(tmem, pal, s, t),
+        }
+    }
+
+    #[inline(never)]
+    fn sample_eight_k<const K: u8>(
+        &self,
+        tmem: &Tmem,
+        pal: &Palette,
+        s: Eight,
+        t: Eight,
+    ) -> [Eight; 4] {
+        // `f` of each channel, or of the ones that differ in this kind.
+        let channels = |f: &dyn Fn(u32) -> Eight| match kind(K) {
+            Kind::I8 | Kind::I4 => [f(0); 4],
+            Kind::Ia16 | Kind::Ia8 | Kind::Ia4 => {
+                let i = f(0);
+                [i, i, i, f(24)]
+            }
+            _ => [f(0), f(8), f(16), f(24)],
+        };
+        let ((s0, fs), (t0, ft)) = (self.s.place_eight(s), self.t.place_eight(t));
+        let (x0, y0) = (self.s.wrap_eight(s0), self.t.wrap_eight(t0));
+        if !self.bilinear {
+            let v = self.texel_eight::<K>(tmem, pal, x0, y0);
+            return channels(&|c| (v >> c) & 255);
+        }
+        let (x1, y1) = (self.s.wrap_eight(s0 + 1), self.t.wrap_eight(t0 + 1));
+        let b = self.texel_eight::<K>(tmem, pal, x1, y0);
+        let c = self.texel_eight::<K>(tmem, pal, x0, y1);
+        // Which are filtered from the far corner.
+        let far = !(fs + ft).less(Eight::splat(32));
+        let base = self.texel_eight::<K>(tmem, pal, far.pick(x1, x0), far.pick(y1, y0));
+        let (p, q) = (far.pick(c, b), far.pick(b, c));
+        let (wp, wq) = (
+            far.pick(Eight::splat(32) - fs, fs),
+            far.pick(Eight::splat(32) - ft, ft),
+        );
+        channels(&|c| {
+            let channel = |v: Eight| (v >> c) & 255;
+            let (b, p, q) = (channel(base), channel(p), channel(q));
+            (b + (((p - b) * wp + (q - b) * wq + 16) >> 5)).clamp(0, 255)
+        })
     }
 
     /// The texel at (`s`, `t`) in s10.5: see [`State::sample`].

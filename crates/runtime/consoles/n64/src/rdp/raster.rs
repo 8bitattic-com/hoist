@@ -6,6 +6,8 @@
 //! Attributes are kept as the RDP keeps them, s15.16, and stepped by
 //! addition: shade (red, green, blue, alpha), texture (s, t, w) and depth.
 
+use super::eight::Eight;
+
 /// Attribute lanes.
 pub(super) const S: usize = 4;
 pub(super) const T: usize = 5;
@@ -254,10 +256,10 @@ pub(super) fn coverage(s: &Span, flip: bool, cvg: &mut [u8]) {
             (s.minor[i], s.major[i])
         };
         let (li, ri) = ((l >> 3) as usize, (r >> 3) as usize);
-        for c in cvg.iter_mut().take(li + 1).skip(start) {
+        for c in &mut cvg[start..(li + 1).max(start)] {
             *c &= clear;
         }
-        for c in cvg.iter_mut().take(end + 1).skip(ri) {
+        for c in &mut cvg[ri.min(end + 1)..=end] {
             *c &= clear;
         }
         if ri > li {
@@ -399,6 +401,64 @@ pub(super) fn clamp_coord(v: i32) -> i32 {
     sign(v, 16)
 }
 
+/// [`divide`] for eight pixels. All it does with a pixel's shift, but for the
+/// flags, is done by multiplying: the quotient's 17 bits are the product's
+/// from `13 - shift` up.
+#[inline(always)]
+pub(super) fn divide_eight(
+    rcp: &Reciprocals,
+    persp: bool,
+    s: Eight,
+    t: Eight,
+    w: Eight,
+) -> (Eight, Eight) {
+    if !persp {
+        return (s & 0x1FFFF, t & 0x1FFFF);
+    }
+    let carry = !Eight::splat(0).less(w) & (2 << 17);
+    let w = w.array();
+    let e = Eight::from_fn(|i| rcp[(w[i] & 0x7FFF) as usize] as i32);
+    let (r, shift) = (e >> 4, e & 0xF);
+    let up = shift.power();
+    // The product's bits above the quotient's must all be its sign's, up to
+    // bit 29, which no product is past.
+    let limit = (Eight::splat(29) - shift).power();
+    let one = |v: Eight| {
+        let product = v * r;
+        let negative = product.less(Eight::splat(0));
+        let out = !(product ^ negative).less(limit);
+        let flags = out & negative.pick(Eight::splat(1 << 17), Eight::splat(2 << 17));
+        ((product * up) >> 13) & 0x1FFFF | flags | carry
+    };
+    (one(s), one(t))
+}
+
+/// [`clamp_coord`] for eight pixels. Without a flag, the coordinate has 17 bits,
+/// and only the clamp to 16 is left.
+#[inline(always)]
+pub(super) fn clamp_coord_eight(v: Eight) -> Eight {
+    let held = v.sign(17).clamp(-0x8000, 0x7FFF);
+    let held = v.has(0x20000).pick(Eight::splat(-0x8000), held);
+    v.has(0x40000).pick(Eight::splat(0x7FFF), held)
+}
+
+/// [`lod_between`] for eight pixels.
+#[inline(always)]
+pub(super) fn lod_between_eight(
+    s0: Eight,
+    t0: Eight,
+    s1: Eight,
+    t1: Eight,
+    previous: Eight,
+) -> Eight {
+    let delta = |a: Eight, b: Eight| {
+        let d = b.sign(17) - a.sign(17);
+        d.has(0x20000).pick(!d & 0x1FFFF, d)
+    };
+    let d = delta(s0, s1).max(delta(t0, t1)).max(previous);
+    d & 0x7FFF | d.has(0x1C000) & 0x4000
+}
+
 /// The level of detail from the change in s and t to the next pixel or
 /// line (divided coordinates), as 15 bits; bit 14 flags it too large.
 #[inline(always)]
@@ -423,6 +483,28 @@ pub(super) struct Level {
     pub frac: i32,
     pub magnify: bool,
     pub distant: bool,
+}
+
+impl Level {
+    /// The tiles of a pixel's two texels, on a primitive whose first level is
+    /// `tile` and highest `max_level`.
+    #[inline(always)]
+    pub fn tiles(&self, tile: usize, max_level: u32, sharpen: bool, detail: bool) -> [usize; 2] {
+        let level = if self.distant { max_level } else { self.level };
+        let base = tile + level as usize;
+        if !detail {
+            let same = self.distant || (!sharpen && self.magnify);
+            return [base, if same { base } else { base + 1 }];
+        }
+        [
+            if self.magnify { base } else { base + 1 },
+            if !self.distant && !self.magnify {
+                base + 2
+            } else {
+                base + 1
+            },
+        ]
+    }
 }
 
 /// [`Level`] for `lod`, with mipmaps up to `max_level`, the primitive's
@@ -472,6 +554,43 @@ pub(super) fn level(
         magnify: false,
         distant,
     }
+}
+
+/// [`Level`] and its tiles for eight pixels: the fraction, and the two texels'
+/// tiles. `clamped` is a mask.
+#[inline(always)]
+pub(super) fn level_eight(
+    lod: Eight,
+    clamped: Eight,
+    tile: usize,
+    max_level: u32,
+    min_level: i32,
+    sharpen: bool,
+    detail: bool,
+) -> (Eight, [Eight; 2]) {
+    let plain = !sharpen && !detail;
+    let (none, all, full) = (Eight::splat(0), Eight::splat(-1), Eight::splat(0xFF));
+    let when = |c: bool| if c { all } else { none };
+    let far = lod.has(0x4000) | clamped;
+    let magnify = lod.less(Eight::splat(32)) & !far;
+    let level = (((lod >> 5) & 0xFF) | 1).log2();
+    let distant = far | lod.has(0x6000) | !level.less(Eight::splat(max_level as i32));
+    // Shifted right by the level.
+    let mut frac = (((lod << 3) * (Eight::splat(7) - level).power()) >> 7) & 0xFF;
+    if plain {
+        frac = distant.pick(full, frac & !magnify);
+    } else {
+        let near = lod.max(Eight::splat(min_level)) << 3 | when(sharpen) & 0x100;
+        frac = far.pick(full, magnify.pick(near, frac));
+    }
+    let base = distant.pick(Eight::splat(max_level as i32), level) + tile as i32;
+    let tiles = if !detail {
+        let same = distant | when(!sharpen) & magnify;
+        [base, base + 1 + same]
+    } else {
+        [base + 1 + magnify, base + 2 + (distant | magnify)]
+    };
+    (frac, tiles)
 }
 
 #[cfg(test)]

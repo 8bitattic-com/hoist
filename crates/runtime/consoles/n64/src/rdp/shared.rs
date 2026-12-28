@@ -22,6 +22,10 @@ impl<'a> Ram<'a> {
         }
     }
 
+    pub fn len(self) -> usize {
+        self.len
+    }
+
     /// Where `N` bytes at `at` are, if RDRAM has them all.
     #[inline(always)]
     fn at<const N: usize>(self, at: usize) -> Option<*mut [u8; N]> {
