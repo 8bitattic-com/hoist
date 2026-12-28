@@ -38,6 +38,7 @@ pub struct Fpu {
 impl Fpu {
     /// Register `n` as a word: in 16-pair mode an odd register is the high
     /// half of the even one.
+    #[inline(always)]
     pub fn read32(&self, n: u32) -> u32 {
         let n = n as usize & 31;
         if !self.fr && n & 1 != 0 {
@@ -47,6 +48,7 @@ impl Fpu {
         }
     }
 
+    #[inline(always)]
     pub fn write32(&mut self, n: u32, v: u32) {
         let n = n as usize & 31;
         if !self.fr && n & 1 != 0 {
@@ -59,15 +61,18 @@ impl Fpu {
     }
 
     /// Register `n` as a doubleword: in 16-pair mode, the even register of its pair.
+    #[inline(always)]
     pub fn read64(&self, n: u32) -> u64 {
         self.r[self.index64(n)]
     }
 
+    #[inline(always)]
     pub fn write64(&mut self, n: u32, v: u64) {
         let i = self.index64(n);
         self.r[i] = v;
     }
 
+    #[inline(always)]
     fn index64(&self, n: u32) -> usize {
         let n = n as usize & 31;
         if self.fr { n } else { n & !1 }
@@ -87,6 +92,7 @@ impl Fpu {
         }
     }
 
+    #[inline(always)]
     pub fn condition(&self) -> bool {
         self.fcr31 & fcr31::CONDITION != 0
     }
@@ -180,11 +186,20 @@ impl Fpu {
 
     /// Run the arithmetic, conversion or compare instruction `w`.
     pub fn op(&mut self, w: u32) {
-        let fmt = (w >> 21) & 31;
+        self.run(w >> 21 & 31, w & 63, w);
+    }
+
+    /// [`Fpu::op`] for one format and function (the word's bits 21 to 25, and
+    /// its low 6), compiled for them alone: compiled code calls it directly.
+    pub fn op_f<const FMT: u32, const FUNCT: u32>(&mut self, w: u32) {
+        self.run(FMT, FUNCT, w);
+    }
+
+    #[inline(always)]
+    fn run(&mut self, fmt: u32, funct: u32, w: u32) {
         let ft = (w >> 16) & 31;
         let fs = (w >> 11) & 31;
         let fd = (w >> 6) & 31;
-        let funct = w & 63;
         self.fcr31 &= !fcr31::CAUSE;
         let rm = self.fcr31 & fcr31::RM;
         // The source as a double, whatever its format (exact for all but

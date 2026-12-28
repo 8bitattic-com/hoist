@@ -65,7 +65,7 @@ fn direct(addr: u32) -> Option<usize> {
 
 impl Ctx<'_> {
     #[inline(always)]
-    fn after_io(&mut self) {
+    pub fn after_io(&mut self) {
         if self.m.replan || self.m.code.hit {
             self.budget = 0;
         }

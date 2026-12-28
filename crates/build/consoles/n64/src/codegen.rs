@@ -44,8 +44,34 @@ impl Target for Bus {
         }
     }
     fn call(&self, func: u16, args: &[Val]) -> String {
+        // The FPU's functions reach nothing else: they are called directly,
+        // and checked after as `Ctx::call` does, here and in `effect`.
+        let read = match (func, args) {
+            (isa::FPU_READ, [n]) => Some(format!("cx.m.fpu.read32({n})")),
+            (isa::FPU_READ_HI, [n]) => Some(format!("(cx.m.fpu.read64({n}) >> 32) as u32")),
+            (isa::FPU_CONDITION, []) => Some("cx.m.fpu.condition() as u32".to_string()),
+            _ => None,
+        };
+        if let Some(read) = read {
+            return format!("{{ cx.after_io(); {read} }}");
+        }
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         format!("cx.call({func}, &[{}])", args.join(", "))
+    }
+    fn effect(&self, func: u16, args: &[Val]) -> Option<String> {
+        let done = match (func, args) {
+            (isa::FPU_OP, [w]) => {
+                let w = w.konst()?;
+                let (fmt, funct) = (w >> 21 & 31, w & 63);
+                format!("cx.m.fpu.op_f::<{fmt}, {funct}>({w:#x})")
+            }
+            (isa::FPU_WRITE, [n, v]) => format!("cx.m.fpu.write32({n}, {v})"),
+            (isa::FPU_WRITE64, [n, lo, hi]) => {
+                format!("cx.m.fpu.write64({n}, u64::from({hi}) << 32 | u64::from({lo}))")
+            }
+            _ => return None,
+        };
+        Some(format!("{done}; cx.after_io()"))
     }
 }
 
