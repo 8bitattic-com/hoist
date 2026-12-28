@@ -100,13 +100,13 @@ impl Ppu {
         }
 
         // The sub screen only shows through colour math that adds it.
-        let add_sub = self.cgwsel & 0x02 != 0;
-        let need_sub = add_sub && self.cgadsub & 0x3F != 0;
-        let mut shown = self.tm | if need_sub { self.ts } else { 0 };
-        if self.mode == 7 && self.setini & 0x40 == 0 {
+        let add_sub = self.regs.cgwsel & 0x02 != 0;
+        let need_sub = add_sub && self.regs.cgadsub & 0x3F != 0;
+        let mut shown = self.regs.tm | if need_sub { self.regs.ts } else { 0 };
+        if self.regs.mode == 7 && self.regs.setini & 0x40 == 0 {
             shown &= !0x02;
         }
-        shown &= match self.mode {
+        shown &= match self.regs.mode {
             0 => 0x1F,
             1 => 0x17,
             6 => 0x11,
@@ -115,11 +115,11 @@ impl Ppu {
 
         let mut layers = [const { Layer::new() }; 5];
         let y = row as u32 + 1;
-        if self.mode == 7 {
+        if self.regs.mode == 7 {
             let [bg1, bg2, ..] = &mut layers;
             self.reference_mode7(y, bg1, (shown & 0x02 != 0).then_some(bg2));
         } else {
-            let bits: &[u32] = match self.mode {
+            let bits: &[u32] = match self.regs.mode {
                 0 => &[2, 2, 2, 2],
                 1 => &[4, 4, 2],
                 2 => &[4, 4],
@@ -146,9 +146,9 @@ impl Ppu {
         }
 
         let windows = self.reference_windows(shown);
-        let order = match self.mode {
+        let order = match self.regs.mode {
             0 => ORDER_0,
-            1 if self.bg3_priority => ORDER_1_BG3,
+            1 if self.regs.bg3_priority => ORDER_1_BG3,
             1 => ORDER_1,
             2..=5 => ORDER_2_TO_5,
             6 => ORDER_6,
@@ -169,21 +169,21 @@ impl Ppu {
             }
             screen
         };
-        let main = compose(self.cgram[0], self.tm, self.tmw);
+        let main = compose(self.cgram[0], self.regs.tm, self.regs.tmw);
         // Where the sub screen is empty it shows the fixed colour.
         let sub = if need_sub {
-            compose(self.fixed, self.ts, self.tsw)
+            compose(self.regs.fixed, self.regs.ts, self.regs.tsw)
         } else {
-            Screen::new(self.fixed)
+            Screen::new(self.regs.fixed)
         };
 
         let level: [u8; 32] = std::array::from_fn(|c| {
             let c8 = (c << 3 | c >> 2) as u32;
-            (c8 * self.brightness as u32 / 15) as u8
+            (c8 * self.regs.brightness as u32 / 15) as u8
         });
-        let clip_mode = self.cgwsel >> 6;
-        let prevent_mode = (self.cgwsel >> 4) & 3;
-        let subtract = self.cgadsub & 0x80 != 0;
+        let clip_mode = self.regs.cgwsel >> 6;
+        let prevent_mode = (self.regs.cgwsel >> 4) & 3;
+        let subtract = self.regs.cgadsub & 0x80 != 0;
         let out = &mut self.frame[at..at + W * 4];
         for (x, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let inside = windows.on[COLOR] && windows.inside[COLOR][x];
@@ -191,13 +191,14 @@ impl Ppu {
             let mut c = if clip { 0 } else { main.color[x] };
             let layer = main.layer[x];
             if layer != OBJ_NO_MATH
-                && self.cgadsub & (1 << layer) != 0
+                && self.regs.cgadsub & (1 << layer) != 0
                 && !in_region(prevent_mode, inside)
             {
                 // The result is not halved where the main screen was clipped
                 // or the sub screen is empty.
-                let halve =
-                    self.cgadsub & 0x40 != 0 && !clip && !(add_sub && sub.layer[x] == BACKDROP);
+                let halve = self.regs.cgadsub & 0x40 != 0
+                    && !clip
+                    && !(add_sub && sub.layer[x] == BACKDROP);
                 c = blend(c, sub.color[x], subtract, halve);
             }
             px[0] = level[c as usize & 31];
@@ -215,20 +216,21 @@ impl Ppu {
             inside: [[false; W]; 6],
         };
         // The colour window matters when it picks where to clip or prevent math.
-        let color_used = [self.cgwsel >> 6, (self.cgwsel >> 4) & 3]
+        let color_used = [self.regs.cgwsel >> 6, (self.regs.cgwsel >> 4) & 3]
             .iter()
             .any(|m| matches!(m, 1 | 2));
-        let used = ((self.tmw | self.tsw) & shown) | (color_used as u8) << COLOR;
+        let used = ((self.regs.tmw | self.regs.tsw) & shown) | (color_used as u8) << COLOR;
         for l in 0..6 {
-            let sel = self.win_sel[l];
+            let sel = self.regs.win_sel[l];
             if used & (1 << l) == 0 || sel & 0b1010 == 0 {
                 continue;
             }
             w.on[l] = true;
-            let logic = self.win_logic[l];
+            let logic = self.regs.win_logic[l];
             for (x, inside) in w.inside[l].iter_mut().enumerate() {
                 let one = |n: usize| {
-                    let within = x >= self.win_left[n] as usize && x <= self.win_right[n] as usize;
+                    let within =
+                        x >= self.regs.win_left[n] as usize && x <= self.regs.win_right[n] as usize;
                     within ^ (sel & (1 << (n * 2)) != 0)
                 };
                 *inside = match (sel & 0b0010 != 0, sel & 0b1000 != 0) {
@@ -248,9 +250,9 @@ impl Ppu {
 
     /// The tilemap entry of background `l` at pixel (`px`, `py`) of its plane.
     fn reference_map_entry(&self, l: usize, px: u32, py: u32) -> u16 {
-        let bg = &self.bg[l];
+        let bg = &self.regs.bg[l];
         // Modes 5 and 6 always use 16-pixel-wide tiles.
-        let tx = px >> if bg.big || self.mode >= 5 { 4 } else { 3 };
+        let tx = px >> if bg.big || self.regs.mode >= 5 { 4 } else { 3 };
         let ty = py >> if bg.big { 4 } else { 3 };
         let mut a = bg.map_base as u32 + ((ty & 31) << 5) + (tx & 31);
         if bg.map_wide && tx & 32 != 0 {
@@ -264,17 +266,21 @@ impl Ppu {
 
     /// Draw background `l` of modes 0 to 6 on scanline `y`, `BPP` bits deep.
     fn reference_bg<const BPP: u32>(&self, l: usize, y: u32, out: &mut Layer) {
-        let bg = &self.bg[l];
-        let mosaic = self.mosaic_size as u32;
+        let bg = &self.regs.bg[l];
+        let mosaic = self.regs.mosaic_size as u32;
         let y = if bg.mosaic { y - (y - 1) % mosaic } else { y };
         // Modes 5 and 6 are 512 pixels wide: every other one is drawn.
-        let hires = self.mode >= 5;
+        let hires = self.regs.mode >= 5;
         let step = if hires { 2 } else { 1 };
         let hscroll = (bg.hofs as u32) << (hires as u32);
         let vscroll = bg.vofs as u32;
-        let offset_per_tile = matches!(self.mode, 2 | 4 | 6) && l < 2;
-        let direct = BPP == 8 && l == 0 && self.cgwsel & 1 != 0;
-        let palette_base = if self.mode == 0 { l as u32 * 32 } else { 0 };
+        let offset_per_tile = matches!(self.regs.mode, 2 | 4 | 6) && l < 2;
+        let direct = BPP == 8 && l == 0 && self.regs.cgwsel & 1 != 0;
+        let palette_base = if self.regs.mode == 0 {
+            l as u32 * 32
+        } else {
+            0
+        };
         let (wide, tall) = (bg.big || hires, bg.big);
 
         let mut x = 0;
@@ -285,11 +291,11 @@ impl Ppu {
             let mut py = y + vscroll;
             if offset_per_tile && offset_x >= 8 {
                 // BG3's tilemap holds scroll values for every column but the first.
-                let bg3 = &self.bg[2];
+                let bg3 = &self.regs.bg[2];
                 let lx = (offset_x - 8) + (bg3.hofs as u32 & !7);
                 let h = self.reference_map_entry(2, lx, bg3.vofs as u32) as u32;
                 let valid = 0x2000 << l;
-                if self.mode == 4 {
+                if self.regs.mode == 4 {
                     // One entry, which says whether it is horizontal or vertical.
                     if h & valid != 0 {
                         if h & 0x8000 == 0 {
@@ -365,16 +371,19 @@ impl Ppu {
     fn reference_mode7(&self, y: u32, bg1: &mut Layer, mut bg2: Option<&mut Layer>) {
         let sext13 = |v: u16| ((v as i32) << 19) >> 19;
         let clip = |n: i32| if n & 0x2000 != 0 { n | !1023 } else { n & 1023 };
-        let [a, b, c, d] = [0, 1, 2, 3].map(|i| self.m7[i] as i32);
-        let (cx, cy) = (sext13(self.m7[4] as u16), sext13(self.m7[5] as u16));
-        let (h, v) = (sext13(self.m7_hofs), sext13(self.m7_vofs));
-        let mosaic = self.mosaic_size as u32;
-        let y = if self.bg[0].mosaic {
+        let [a, b, c, d] = [0, 1, 2, 3].map(|i| self.regs.m7[i] as i32);
+        let (cx, cy) = (
+            sext13(self.regs.m7[4] as u16),
+            sext13(self.regs.m7[5] as u16),
+        );
+        let (h, v) = (sext13(self.regs.m7_hofs), sext13(self.regs.m7_vofs));
+        let mosaic = self.regs.mosaic_size as u32;
+        let y = if self.regs.bg[0].mosaic {
             y - (y - 1) % mosaic
         } else {
             y
         };
-        let y = if self.m7_vflip {
+        let y = if self.regs.m7_vflip {
             255 - y as i32
         } else {
             y as i32
@@ -383,9 +392,9 @@ impl Ppu {
             ((a * clip(h - cx)) & !63) + ((b * clip(v - cy)) & !63) + ((b * y) & !63) + (cx << 8);
         let origin_y =
             ((c * clip(h - cx)) & !63) + ((d * clip(v - cy)) & !63) + ((d * y) & !63) + (cy << 8);
-        let direct = self.cgwsel & 1 != 0;
+        let direct = self.regs.cgwsel & 1 != 0;
         for x in 0..W {
-            let sx = if self.m7_hflip {
+            let sx = if self.regs.m7_hflip {
                 255 - x as i32
             } else {
                 x as i32
@@ -393,13 +402,13 @@ impl Ppu {
             let px = (origin_x + a * sx) >> 8;
             let py = (origin_y + c * sx) >> 8;
             let outside = (px | py) & !1023 != 0;
-            let tile = if outside && self.m7_over == 3 {
+            let tile = if outside && self.regs.m7_over == 3 {
                 0
             } else {
                 let at = ((py >> 3) & 127) << 7 | ((px >> 3) & 127);
                 self.vram[at as usize] as usize & 0xFF
             };
-            let pixel = if outside && self.m7_over == 2 {
+            let pixel = if outside && self.regs.m7_over == 2 {
                 0
             } else {
                 let at = tile << 6 | (py as usize & 7) << 3 | (px as usize & 7);
@@ -425,11 +434,11 @@ impl Ppu {
             }
         }
         if mosaic > 1 {
-            if self.bg[0].mosaic {
+            if self.regs.bg[0].mosaic {
                 bg1.mosaic(mosaic as usize);
             }
             if let Some(bg2) = bg2
-                && self.bg[1].mosaic
+                && self.regs.bg[1].mosaic
             {
                 bg2.mosaic(mosaic as usize);
             }
@@ -439,15 +448,15 @@ impl Ppu {
     /// Draw the sprites on screen row `row`, and note when there are more
     /// than the chip can show: 32 sprites, or 34 of their 8-pixel tiles.
     fn reference_sprites(&mut self, row: usize, out: &mut Layer) {
-        let first = if self.oam_rotate {
-            (self.oam_addr as usize >> 2) & 127
+        let first = if self.regs.oam_rotate {
+            (self.regs.oam_addr as usize >> 2) & 127
         } else {
             0
         };
         // A sprite's X (9 bits), Y and size in pixels.
         let place = |oam: &[u8; 544], s: usize| {
             let high = oam[0x200 + (s >> 2)] >> ((s & 3) * 2);
-            let (w, h) = OBJ_SIZES[self.obj_size as usize][(high >> 1) as usize & 1];
+            let (w, h) = OBJ_SIZES[self.regs.obj_size as usize][(high >> 1) as usize & 1];
             let x = oam[s * 4] as u32 | (high as u32 & 1) << 8;
             (x, oam[s * 4 + 1] as u32, w, h)
         };
@@ -455,7 +464,7 @@ impl Ppu {
         let mut count = 0;
         for i in 0..128 {
             let s = (first + i) & 127;
-            let (x, y, w, h) = place(&self.oam, s);
+            let (x, y, w, h) = place(&self.sprites.oam, s);
             if (row as u32).wrapping_sub(y) & 0xFF >= h || (x > 256 && x + w - 1 < 512) {
                 continue;
             }
@@ -471,16 +480,16 @@ impl Ppu {
         // when there are too many.
         let mut tiles = 0;
         'sprites: for &s in found[..count].iter().rev() {
-            let (x, y, w, _) = place(&self.oam, s);
-            let attr = self.oam[s * 4 + 3];
+            let (x, y, w, _) = place(&self.sprites.oam, s);
+            let attr = self.sprites.oam[s * 4 + 3];
             let (hflip, vflip) = (attr & 0x40 != 0, attr & 0x80 != 0);
             let line = (row as u32).wrapping_sub(y) & 0xFF;
             // A sprite taller than it is wide flips as two squares.
             let line = if vflip { line ^ (w - 1) } else { line };
-            let chr = self.oam[s * 4 + 2] as u32;
-            let base = self.obj_base as u32
+            let chr = self.sprites.oam[s * 4 + 2] as u32;
+            let base = self.regs.obj_base as u32
                 + if attr & 1 != 0 {
-                    self.obj_gap as u32
+                    self.regs.obj_gap as u32
                 } else {
                     0
                 };

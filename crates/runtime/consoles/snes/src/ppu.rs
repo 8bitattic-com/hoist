@@ -11,9 +11,16 @@
 //! when colour math reads it). Colour math then combines the two. Pixels are
 //! bytes, palette entries, until then, so eight of them move as one `u64`.
 //!
+//! When the host has threads to help ([`hoist_core::jobs`]), lines wait and
+//! are drawn many at once ([`Ppu::flush`]), each from the registers, palette
+//! and sprites as they were on it.
+//!
 //! Not drawn: interlace, pseudo-hires, and the 512-pixel output of modes 5
 //! and 6. Those two modes are drawn 256 pixels wide from every other column
 //! of their 512, main screen only.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const WIDTH: u32 = 256;
 pub const HEIGHT: u32 = 224;
@@ -220,30 +227,9 @@ impl Screen {
     }
 }
 
-/// What drawing the sprites on a line came to.
-struct Drawn {
-    /// Whether there were any.
-    any: bool,
-    /// There were more than the chip can show: 32 sprites, or 34 of their
-    /// 8-pixel tiles.
-    range_over: bool,
-    time_over: bool,
-}
-
-pub struct Ppu {
-    /// RGBA8888, WIDTH x HEIGHT, rows top to bottom.
-    pub frame: Vec<u8>,
-    /// Set by the machine for PAL consoles (STAT78 bit 4).
-    pub pal: bool,
-    vram: Box<[u16; VRAM_MASK + 1]>,
-    cgram: [u16; 256],
-    oam: [u8; 544],
-    /// The sprites on each row, a bit for each: worked out from the sprite
-    /// memory when a line is drawn after it or the sizes changed.
-    sprites: Box<[u128; HEIGHT as usize]>,
-    sprites_moved: bool,
-
-    forced_blank: bool,
+/// The registers lines are drawn from.
+#[derive(Clone, Copy)]
+struct Regs {
     brightness: u8,
 
     obj_size: u8,
@@ -251,11 +237,8 @@ pub struct Ppu {
     obj_base: u16,
     /// Words from there to the second name table.
     obj_gap: u16,
-    /// The OAM address as written (in words), reloaded at vertical blank.
-    oam_reload: u16,
     /// The OAM address in bytes.
     oam_addr: u16,
-    oam_latch: u8,
     /// Sprite priority rotation: the sprite at the OAM address is drawn first.
     oam_rotate: bool,
 
@@ -265,20 +248,7 @@ pub struct Ppu {
     bg: [Bg; 4],
     /// Mosaic block size, 1 to 16.
     mosaic_size: u8,
-    /// The scroll registers' shared write latches.
-    bgofs_latch: u8,
-    bgofs_latch_h: u8,
 
-    /// VMAIN: the address steps after the high byte is accessed, not the low.
-    vram_step_high: bool,
-    vram_step: u16,
-    vram_remap: u8,
-    vram_addr: u16,
-    /// The word VMDATAREAD returns: read ahead of the address.
-    vram_buf: u16,
-
-    /// The mode 7 registers' shared write latch.
-    m7_latch: u8,
     /// M7A, M7B, M7C, M7D, M7X, M7Y.
     m7: [i16; 6],
     m7_hofs: u16,
@@ -287,10 +257,6 @@ pub struct Ppu {
     m7_vflip: bool,
     /// What is outside the mode 7 map: 0 and 1 wrap, 2 transparent, 3 tile 0.
     m7_over: u8,
-
-    cg_addr: u8,
-    cg_latch: u8,
-    cg_high: bool,
 
     /// Window settings per layer (backgrounds, sprites, colour): bit 0
     /// inverts window 1, bit 1 enables it, bits 2 and 3 the same for window 2.
@@ -309,6 +275,96 @@ pub struct Ppu {
     /// COLDATA's fixed colour.
     fixed: u16,
     setini: u8,
+}
+
+/// The sprite memory.
+#[derive(Clone)]
+struct Sprites {
+    oam: [u8; 544],
+    /// The sprites on each row, a bit for each.
+    rows: [u128; HEIGHT as usize],
+}
+
+/// A line to draw, from the registers as they were on it.
+struct Line {
+    row: usize,
+    regs: Regs,
+    /// Which of [`Ppu::palettes`] and [`Ppu::sprite_lists`] it is drawn
+    /// from: past their ends, what is there now.
+    palette: usize,
+    sprites: usize,
+}
+
+/// What a line is drawn from.
+struct Scene<'a> {
+    /// A copy: the compiler knows that drawing doesn't change it.
+    regs: Regs,
+    vram: &'a [u16; VRAM_MASK + 1],
+    cgram: &'a [u16; 256],
+    sprites: &'a Sprites,
+}
+
+/// How many lines a job draws: few enough that threads which start late
+/// leave little to wait for.
+const JOB_LINES: usize = 8;
+
+/// What drawing the sprites on a line came to.
+struct Drawn {
+    /// Whether there were any.
+    any: bool,
+    /// There were more than the chip can show: 32 sprites, or 34 of their
+    /// 8-pixel tiles.
+    range_over: bool,
+    time_over: bool,
+}
+
+pub struct Ppu {
+    /// RGBA8888, WIDTH x HEIGHT, rows top to bottom, without lines that
+    /// still wait ([`Ppu::flush`]).
+    pub frame: Vec<u8>,
+    /// Set by the machine for PAL consoles (STAT78 bit 4).
+    pub pal: bool,
+    vram: Box<[u16; VRAM_MASK + 1]>,
+    cgram: [u16; 256],
+    sprites: Box<Sprites>,
+    /// The sprite memory or sizes changed since [`Sprites::rows`] was
+    /// worked out.
+    sprites_moved: bool,
+
+    /// Whether lines wait, in `lines`, to be drawn many at once. With one
+    /// thread that gains nothing, so each is drawn when it comes.
+    batch: bool,
+    lines: Vec<Line>,
+    /// The palettes and sprites that waiting lines are drawn from, where
+    /// those changed after them.
+    palettes: Vec<[u16; 256]>,
+    sprite_lists: Vec<Sprites>,
+
+    regs: Regs,
+    forced_blank: bool,
+
+    /// The OAM address as written (in words), reloaded at vertical blank.
+    oam_reload: u16,
+    oam_latch: u8,
+
+    /// The scroll registers' shared write latches.
+    bgofs_latch: u8,
+    bgofs_latch_h: u8,
+
+    /// VMAIN: the address steps after the high byte is accessed, not the low.
+    vram_step_high: bool,
+    vram_step: u16,
+    vram_remap: u8,
+    vram_addr: u16,
+    /// The word VMDATAREAD returns: read ahead of the address.
+    vram_buf: u16,
+
+    /// The mode 7 registers' shared write latch.
+    m7_latch: u8,
+
+    cg_addr: u8,
+    cg_latch: u8,
+    cg_high: bool,
 
     ophct: u16,
     opvct: u16,
@@ -334,7 +390,7 @@ impl Default for Ppu {
 impl Ppu {
     /// Video memory, the palette and the sprites.
     pub fn memory(&self) -> (&[u16], &[u16], &[u8]) {
-        (&self.vram[..], &self.cgram, &self.oam)
+        (&self.vram[..], &self.cgram, &self.sprites.oam)
     }
 
     pub fn new() -> Self {
@@ -347,22 +403,48 @@ impl Ppu {
             pal: false,
             vram: vec![0; VRAM_MASK + 1].try_into().unwrap(),
             cgram: [0; 256],
-            oam: [0; 544],
-            sprites: Box::new([0; HEIGHT as usize]),
+            sprites: Box::new(Sprites {
+                oam: [0; 544],
+                rows: [0; HEIGHT as usize],
+            }),
             sprites_moved: true,
+            batch: false,
+            lines: Vec::new(),
+            palettes: Vec::new(),
+            sprite_lists: Vec::new(),
+            regs: Regs {
+                brightness: 0,
+                obj_size: 0,
+                obj_base: 0,
+                obj_gap: 0x1000,
+                oam_addr: 0,
+                oam_rotate: false,
+                mode: 0,
+                bg3_priority: false,
+                bg: [Bg::default(); 4],
+                mosaic_size: 1,
+                m7: [0; 6],
+                m7_hofs: 0,
+                m7_vofs: 0,
+                m7_hflip: false,
+                m7_vflip: false,
+                m7_over: 0,
+                win_sel: [0; 6],
+                win_logic: [0; 6],
+                win_left: [0; 2],
+                win_right: [0; 2],
+                tm: 0,
+                ts: 0,
+                tmw: 0,
+                tsw: 0,
+                cgwsel: 0,
+                cgadsub: 0,
+                fixed: 0,
+                setini: 0,
+            },
             forced_blank: true,
-            brightness: 0,
-            obj_size: 0,
-            obj_base: 0,
-            obj_gap: 0x1000,
             oam_reload: 0,
-            oam_addr: 0,
             oam_latch: 0,
-            oam_rotate: false,
-            mode: 0,
-            bg3_priority: false,
-            bg: [Bg::default(); 4],
-            mosaic_size: 1,
             bgofs_latch: 0,
             bgofs_latch_h: 0,
             vram_step_high: false,
@@ -371,27 +453,9 @@ impl Ppu {
             vram_addr: 0,
             vram_buf: 0,
             m7_latch: 0,
-            m7: [0; 6],
-            m7_hofs: 0,
-            m7_vofs: 0,
-            m7_hflip: false,
-            m7_vflip: false,
-            m7_over: 0,
             cg_addr: 0,
             cg_latch: 0,
             cg_high: false,
-            win_sel: [0; 6],
-            win_logic: [0; 6],
-            win_left: [0; 2],
-            win_right: [0; 2],
-            tm: 0,
-            ts: 0,
-            tmw: 0,
-            tsw: 0,
-            cgwsel: 0,
-            cgadsub: 0,
-            fixed: 0,
-            setini: 0,
             ophct: 0,
             opvct: 0,
             ophct_high: false,
@@ -408,7 +472,7 @@ impl Ppu {
     /// $2133 bit 2: 239-line mode (vertical blank starts at line 240, not
     /// 225). The frame stays 224 rows; rows beyond are not drawn.
     pub fn overscan(&self) -> bool {
-        self.setini & 0x04 != 0
+        self.regs.setini & 0x04 != 0
     }
 
     /// Video RAM, as its 32 KiB words (for tools and tests that look at
@@ -428,6 +492,8 @@ impl Ppu {
     /// Start of a frame (scanline 0): clears the sprite range and time over
     /// flags and toggles the interlace field.
     pub fn frame_start(&mut self) {
+        self.flush();
+        self.batch = hoist_core::jobs::threads() > 1;
         self.range_over = false;
         self.time_over = false;
         self.field = !self.field;
@@ -437,7 +503,7 @@ impl Ppu {
     /// forced blank.
     pub fn vblank_start(&mut self) {
         if !self.forced_blank {
-            self.oam_addr = self.oam_reload << 1;
+            self.regs.oam_addr = self.oam_reload << 1;
         }
     }
 
@@ -459,12 +525,12 @@ impl Ppu {
 
     /// Where OAMDATA reads and writes: the high table repeats above its 32 bytes.
     fn oam_index(&self) -> usize {
-        let a = self.oam_addr as usize;
+        let a = self.regs.oam_addr as usize;
         if a >= 0x200 { 0x200 | (a & 0x1F) } else { a }
     }
 
     fn step_oam(&mut self) {
-        self.oam_addr = (self.oam_addr + 1) & 0x3FF;
+        self.regs.oam_addr = (self.regs.oam_addr + 1) & 0x3FF;
     }
 
     /// The CPU writes $2100-$2133 (`reg` is the low byte, 0x00..=0x33).
@@ -473,22 +539,22 @@ impl Ppu {
         match reg {
             0x00 => {
                 self.forced_blank = v & 0x80 != 0;
-                self.brightness = v & 0x0F;
+                self.regs.brightness = v & 0x0F;
             }
             0x01 => {
-                self.obj_size = v >> 5;
-                self.sprites_moved = true;
-                self.obj_base = (w & 7) << 13;
-                self.obj_gap = (((w >> 3) & 3) + 1) << 12;
+                self.move_sprites();
+                self.regs.obj_size = v >> 5;
+                self.regs.obj_base = (w & 7) << 13;
+                self.regs.obj_gap = (((w >> 3) & 3) + 1) << 12;
             }
             0x02 => {
                 self.oam_reload = (self.oam_reload & 0x100) | w;
-                self.oam_addr = self.oam_reload << 1;
+                self.regs.oam_addr = self.oam_reload << 1;
             }
             0x03 => {
                 self.oam_reload = (self.oam_reload & 0xFF) | ((w & 1) << 8);
-                self.oam_rotate = v & 0x80 != 0;
-                self.oam_addr = self.oam_reload << 1;
+                self.regs.oam_rotate = v & 0x80 != 0;
+                self.regs.oam_addr = self.oam_reload << 1;
             }
             0x04 => {
                 // The low table is written a word at a time, on the second byte.
@@ -496,38 +562,38 @@ impl Ppu {
                 if a & 1 == 0 {
                     self.oam_latch = v;
                 }
-                self.sprites_moved = true;
+                self.move_sprites();
                 if a >= 0x200 {
-                    self.oam[a] = v;
+                    self.sprites.oam[a] = v;
                 } else if a & 1 == 1 {
-                    self.oam[a - 1] = self.oam_latch;
-                    self.oam[a] = v;
+                    self.sprites.oam[a - 1] = self.oam_latch;
+                    self.sprites.oam[a] = v;
                 }
                 self.step_oam();
             }
             0x05 => {
-                self.mode = v & 7;
-                self.bg3_priority = v & 0x08 != 0;
-                for (i, bg) in self.bg.iter_mut().enumerate() {
+                self.regs.mode = v & 7;
+                self.regs.bg3_priority = v & 0x08 != 0;
+                for (i, bg) in self.regs.bg.iter_mut().enumerate() {
                     bg.big = v & (0x10 << i) != 0;
                 }
             }
             0x06 => {
-                self.mosaic_size = (v >> 4) + 1;
-                for (i, bg) in self.bg.iter_mut().enumerate() {
+                self.regs.mosaic_size = (v >> 4) + 1;
+                for (i, bg) in self.regs.bg.iter_mut().enumerate() {
                     bg.mosaic = v & (1 << i) != 0;
                 }
             }
             0x07..=0x0A => {
-                let bg = &mut self.bg[(reg - 0x07) as usize];
+                let bg = &mut self.regs.bg[(reg - 0x07) as usize];
                 bg.map_base = (w & 0xFC) << 8;
                 bg.map_wide = v & 1 != 0;
                 bg.map_tall = v & 2 != 0;
             }
             0x0B | 0x0C => {
                 let i = (reg - 0x0B) as usize * 2;
-                self.bg[i].char_base = (w & 0x0F) << 12;
-                self.bg[i + 1].char_base = (w >> 4) << 12;
+                self.regs.bg[i].char_base = (w & 0x0F) << 12;
+                self.regs.bg[i + 1].char_base = (w >> 4) << 12;
             }
             0x0D..=0x14 => {
                 let i = (reg - 0x0D) as usize;
@@ -536,12 +602,12 @@ impl Ppu {
                     let m7 = (w << 8) | self.m7_latch as u16;
                     self.m7_latch = v;
                     if i == 0 {
-                        self.m7_hofs = m7;
+                        self.regs.m7_hofs = m7;
                     } else {
-                        self.m7_vofs = m7;
+                        self.regs.m7_vofs = m7;
                     }
                 }
-                let bg = &mut self.bg[i >> 1];
+                let bg = &mut self.regs.bg[i >> 1];
                 if i & 1 == 0 {
                     let low = (self.bgofs_latch & !7) | (self.bgofs_latch_h & 7);
                     bg.hofs = ((w << 8) | low as u16) & 0x3FF;
@@ -565,6 +631,7 @@ impl Ppu {
                 self.vram_buf = self.vram[self.vram_index()];
             }
             0x18 => {
+                self.flush();
                 let a = self.vram_index();
                 self.vram[a] = (self.vram[a] & 0xFF00) | w;
                 if !self.vram_step_high {
@@ -572,6 +639,7 @@ impl Ppu {
                 }
             }
             0x19 => {
+                self.flush();
                 let a = self.vram_index();
                 self.vram[a] = (self.vram[a] & 0x00FF) | (w << 8);
                 if self.vram_step_high {
@@ -579,12 +647,12 @@ impl Ppu {
                 }
             }
             0x1A => {
-                self.m7_hflip = v & 1 != 0;
-                self.m7_vflip = v & 2 != 0;
-                self.m7_over = v >> 6;
+                self.regs.m7_hflip = v & 1 != 0;
+                self.regs.m7_vflip = v & 2 != 0;
+                self.regs.m7_over = v >> 6;
             }
             0x1B..=0x20 => {
-                self.m7[(reg - 0x1B) as usize] = ((w << 8) | self.m7_latch as u16) as i16;
+                self.regs.m7[(reg - 0x1B) as usize] = ((w << 8) | self.m7_latch as u16) as i16;
                 self.m7_latch = v;
             }
             0x21 => {
@@ -593,6 +661,7 @@ impl Ppu {
             }
             0x22 => {
                 if self.cg_high {
+                    self.keep_palette();
                     self.cgram[self.cg_addr as usize] = ((w & 0x7F) << 8) | self.cg_latch as u16;
                     self.cg_addr = self.cg_addr.wrapping_add(1);
                 } else {
@@ -602,37 +671,37 @@ impl Ppu {
             }
             0x23..=0x25 => {
                 let i = (reg - 0x23) as usize * 2;
-                self.win_sel[i] = v & 0x0F;
-                self.win_sel[i + 1] = v >> 4;
+                self.regs.win_sel[i] = v & 0x0F;
+                self.regs.win_sel[i + 1] = v >> 4;
             }
-            0x26 => self.win_left[0] = v,
-            0x27 => self.win_right[0] = v,
-            0x28 => self.win_left[1] = v,
-            0x29 => self.win_right[1] = v,
+            0x26 => self.regs.win_left[0] = v,
+            0x27 => self.regs.win_right[0] = v,
+            0x28 => self.regs.win_left[1] = v,
+            0x29 => self.regs.win_right[1] = v,
             0x2A => {
-                for (i, logic) in self.win_logic[..4].iter_mut().enumerate() {
+                for (i, logic) in self.regs.win_logic[..4].iter_mut().enumerate() {
                     *logic = (v >> (i * 2)) & 3;
                 }
             }
             0x2B => {
-                self.win_logic[OBJ] = v & 3;
-                self.win_logic[COLOR] = (v >> 2) & 3;
+                self.regs.win_logic[OBJ] = v & 3;
+                self.regs.win_logic[COLOR] = (v >> 2) & 3;
             }
-            0x2C => self.tm = v & 0x1F,
-            0x2D => self.ts = v & 0x1F,
-            0x2E => self.tmw = v & 0x1F,
-            0x2F => self.tsw = v & 0x1F,
-            0x30 => self.cgwsel = v,
-            0x31 => self.cgadsub = v,
+            0x2C => self.regs.tm = v & 0x1F,
+            0x2D => self.regs.ts = v & 0x1F,
+            0x2E => self.regs.tmw = v & 0x1F,
+            0x2F => self.regs.tsw = v & 0x1F,
+            0x30 => self.regs.cgwsel = v,
+            0x31 => self.regs.cgadsub = v,
             0x32 => {
                 // Each of bits 5-7 picks a channel the intensity is written to.
                 for (bit, shift) in [(0x20, 0), (0x40, 5), (0x80, 10)] {
                     if v & bit != 0 {
-                        self.fixed = (self.fixed & !(31 << shift)) | ((w & 31) << shift);
+                        self.regs.fixed = (self.regs.fixed & !(31 << shift)) | ((w & 31) << shift);
                     }
                 }
             }
-            0x33 => self.setini = v,
+            0x33 => self.regs.setini = v,
             _ => {}
         }
     }
@@ -644,11 +713,11 @@ impl Ppu {
         let v = match reg {
             0x34..=0x36 => {
                 // M7A times the byte last written to M7B, both signed.
-                let product = self.m7[0] as i32 * ((self.m7[1] >> 8) as i8) as i32;
+                let product = self.regs.m7[0] as i32 * ((self.regs.m7[1] >> 8) as i8) as i32;
                 (product >> (8 * (reg - 0x34))) as u8
             }
             0x38 => {
-                let v = self.oam[self.oam_index()];
+                let v = self.sprites.oam[self.oam_index()];
                 self.step_oam();
                 v
             }
@@ -687,6 +756,7 @@ impl Ppu {
                 v
             }
             0x3E => {
+                self.flush();
                 (self.time_over as u8) << 7
                     | (self.range_over as u8) << 6
                     | (self.ppu1_bus & 0x10)
@@ -713,39 +783,157 @@ impl Ppu {
         Some(v)
     }
 
+    /// The palette is about to change: keep it for the lines that wait.
+    fn keep_palette(&mut self) {
+        let palettes = self.palettes.len();
+        if self.lines.last().is_some_and(|l| l.palette == palettes) {
+            self.palettes.push(self.cgram);
+        }
+    }
+
+    /// The sprite memory or sizes are about to change: keep them likewise.
+    fn move_sprites(&mut self) {
+        let lists = self.sprite_lists.len();
+        if !self.sprites_moved && self.lines.last().is_some_and(|l| l.sprites == lists) {
+            self.sprite_lists.push(Sprites::clone(&self.sprites));
+        }
+        self.sprites_moved = true;
+    }
+
     /// Draw screen row `row` (0..224; hardware scanline `row + 1`) from the
-    /// registers, VRAM, OAM and CGRAM as they are now.
+    /// registers, VRAM, OAM and CGRAM as they are now: at once, or with
+    /// others by the next [`Ppu::flush`].
     pub fn render_line(&mut self, row: usize) {
         if row >= HEIGHT as usize {
             return;
         }
-        let at = row * W * 4;
+        if self.lines.last().is_some_and(|l| l.row >= row) {
+            self.flush();
+        }
+        let out = &mut self.frame.as_chunks_mut::<{ W * 4 }>().0[row];
         if self.forced_blank {
-            for px in self.frame[at..at + W * 4].as_chunks_mut::<4>().0 {
+            for px in out.as_chunks_mut::<4>().0 {
                 *px = [0, 0, 0, 0xFF];
             }
             return;
         }
+        if std::mem::take(&mut self.sprites_moved) {
+            self.sprites.place(self.regs.obj_size);
+        }
+        if self.batch {
+            self.lines.push(Line {
+                row,
+                regs: self.regs,
+                palette: self.palettes.len(),
+                sprites: self.sprite_lists.len(),
+            });
+            return;
+        }
+        let scene = Scene {
+            regs: self.regs,
+            vram: &self.vram,
+            cgram: &self.cgram,
+            sprites: &self.sprites,
+        };
+        let (range_over, time_over) = scene.draw(row, out);
+        self.range_over |= range_over;
+        self.time_over |= time_over;
+    }
 
+    /// Draw the lines that wait. Needed before VRAM changes, of which they
+    /// have no copy, and before anything drawing sets is read: the frame and
+    /// the sprite overflow flags.
+    #[inline]
+    pub fn flush(&mut self) {
+        // Asked at every write to VRAM.
+        if !self.lines.is_empty() {
+            self.draw_lines();
+        }
+    }
+
+    #[inline(never)]
+    fn draw_lines(&mut self) {
+        // Each job's lines, and the rows of the frame from its first to its last.
+        let mut jobs = Vec::with_capacity(self.lines.len().div_ceil(JOB_LINES));
+        let (mut rows, mut top) = (&mut self.frame.as_chunks_mut::<{ W * 4 }>().0[..], 0);
+        for lines in self.lines.chunks(JOB_LINES) {
+            let end = lines[lines.len() - 1].row + 1;
+            let (mine, rest) = rows.split_at_mut(end - top);
+            jobs.push(Mutex::new((lines, &mut mine[lines[0].row - top..])));
+            (rows, top) = (rest, end);
+        }
+        let range_over = AtomicBool::new(false);
+        let time_over = AtomicBool::new(false);
+        hoist_core::jobs::run(jobs.len(), &|j| {
+            let (lines, rows) = &mut *jobs[j].lock().unwrap_or_else(|e| e.into_inner());
+            for line in *lines {
+                let scene = Scene {
+                    regs: line.regs,
+                    vram: &self.vram,
+                    cgram: self.palettes.get(line.palette).unwrap_or(&self.cgram),
+                    sprites: self.sprite_lists.get(line.sprites).unwrap_or(&self.sprites),
+                };
+                let over = scene.draw(line.row, &mut rows[line.row - lines[0].row]);
+                range_over.fetch_or(over.0, Ordering::Relaxed);
+                time_over.fetch_or(over.1, Ordering::Relaxed);
+            }
+        });
+        drop(jobs);
+        self.range_over |= range_over.into_inner();
+        self.time_over |= time_over.into_inner();
+        self.lines.clear();
+        self.palettes.clear();
+        self.sprite_lists.clear();
+    }
+}
+
+impl Sprites {
+    /// Sprite `s`'s X (9 bits), Y, width and height in pixels, with the
+    /// sizes at OBSEL setting `sizes`.
+    fn sprite(&self, s: usize, sizes: u8) -> (u32, u32, u32, u32) {
+        let high = self.oam[0x200 + (s >> 2)] >> ((s & 3) * 2);
+        let (w, h) = OBJ_SIZES[sizes as usize][(high >> 1) as usize & 1];
+        let x = self.oam[s * 4] as u32 | (high as u32 & 1) << 8;
+        (x, self.oam[s * 4 + 1] as u32, w, h)
+    }
+
+    /// Work out which sprites are on each row.
+    fn place(&mut self, sizes: u8) {
+        self.rows.fill(0);
+        for s in 0..128 {
+            let (x, y, w, h) = self.sprite(s, sizes);
+            if x > 256 && x + w - 1 < 512 {
+                continue;
+            }
+            for line in y..y + h {
+                if let Some(row) = self.rows.get_mut(line as usize & 0xFF) {
+                    *row |= 1 << s;
+                }
+            }
+        }
+    }
+}
+
+impl Scene<'_> {
+    /// Draw screen row `row`. Returns whether there are more sprites on it
+    /// than the chip can show, and more of their tiles.
+    fn draw(&self, row: usize, out: &mut [u8; W * 4]) -> (bool, bool) {
         // The sub screen only shows through colour math that adds it.
-        let add_sub = self.cgwsel & 0x02 != 0;
-        let need_sub = add_sub && self.cgadsub & 0x3F != 0;
-        let mut shown = self.tm | if need_sub { self.ts } else { 0 };
-        if self.mode == 7 && self.setini & 0x40 == 0 {
+        let add_sub = self.regs.cgwsel & 0x02 != 0;
+        let need_sub = add_sub && self.regs.cgadsub & 0x3F != 0;
+        let mut shown = self.regs.tm | if need_sub { self.regs.ts } else { 0 };
+        if self.regs.mode == 7 && self.regs.setini & 0x40 == 0 {
             shown &= !0x02;
         }
-        shown &= match self.mode {
+        shown &= match self.regs.mode {
             0 => 0x1F,
             1 => 0x17,
             6 => 0x11,
             _ => 0x13,
         };
-        if shown & (1 << OBJ) != 0 && std::mem::take(&mut self.sprites_moved) {
-            self.place_sprites();
-        }
-        let order = match self.mode {
+        let order = match self.regs.mode {
             0 => ORDER_0,
-            1 if self.bg3_priority => ORDER_1_BG3,
+            1 if self.regs.bg3_priority => ORDER_1_BG3,
             1 => ORDER_1,
             2..=5 => ORDER_2_TO_5,
             6 => ORDER_6,
@@ -757,13 +945,13 @@ impl Ppu {
         }
 
         let math = |l: usize| {
-            if self.cgadsub & (1 << l) != 0 {
+            if self.regs.cgadsub & (1 << l) != 0 {
                 MATH
             } else {
                 0
             }
         };
-        let direct = self.cgwsel & 1 != 0 && matches!(self.mode, 3 | 4 | 7);
+        let direct = self.regs.cgwsel & 1 != 0 && matches!(self.regs.mode, 3 | 4 | 7);
         let mut main = Screen::new(math(BACKDROP));
         let mut sub = Screen::new(0);
         // Each layer is drawn, then painted on the screens it is on.
@@ -772,7 +960,8 @@ impl Ppu {
         let mut sub_empty = true;
         let mut paint = |l: usize, layer: &Layer| {
             let bit = 1 << l;
-            let windowed = (self.tmw | self.tsw) & bit != 0 && self.window(l, &mut window);
+            let windowed =
+                (self.regs.tmw | self.regs.tsw) & bit != 0 && self.window(l, &mut window);
             let hidden = |on: u8| match windowed && on & bit != 0 {
                 true => &window,
                 false => &NOWHERE,
@@ -783,18 +972,18 @@ impl Ppu {
                 0 if direct => [DIRECT | math(0); 2],
                 _ => [math(l); 2],
             };
-            if self.tm & bit != 0 {
-                main.paint(layer, kind, hidden(self.tmw));
+            if self.regs.tm & bit != 0 {
+                main.paint(layer, kind, hidden(self.regs.tmw));
             }
-            if need_sub && self.ts & bit != 0 {
-                sub.paint(layer, kind, hidden(self.tsw));
+            if need_sub && self.regs.ts & bit != 0 {
+                sub.paint(layer, kind, hidden(self.regs.tsw));
                 sub_empty = false;
             }
         };
         let y = row as u32 + 1;
         // The tile palettes of BG1's pixels, for direct colour.
         let mut palettes = [0; W];
-        if self.mode == 7 {
+        if self.regs.mode == 7 {
             let pixels = if shown & 0x03 != 0 {
                 self.mode7_pixels(y)
             } else {
@@ -807,7 +996,7 @@ impl Ppu {
                 }
             }
         } else {
-            let bits: &[u32] = match self.mode {
+            let bits: &[u32] = match self.regs.mode {
                 0 => &[2, 2, 2, 2],
                 1 => &[4, 4, 2],
                 2 => &[4, 4],
@@ -823,7 +1012,7 @@ impl Ppu {
                 // One copy of the code per bit depth, so each decodes only
                 // its planes, and per kind of mode, as most are plain.
                 let depths = &depths[l];
-                let drawn = match (bpp, matches!(self.mode, 0 | 1 | 3)) {
+                let drawn = match (bpp, matches!(self.regs.mode, 0 | 1 | 3)) {
                     (2, true) => self.draw_bg::<2, true>(l, y, depths, &mut layer),
                     (2, false) => self.draw_bg::<2, false>(l, y, depths, &mut layer),
                     (4, true) => self.draw_bg::<4, true>(l, y, depths, &mut layer),
@@ -839,21 +1028,21 @@ impl Ppu {
                 }
             }
         }
+        let mut over = (false, false);
         if shown & (1 << OBJ) != 0 {
             let drawn = self.draw_sprites(row, &depths[OBJ], &mut layer);
             if drawn.any {
                 paint(OBJ, &layer);
             }
-            self.range_over |= drawn.range_over;
-            self.time_over |= drawn.time_over;
+            over = (drawn.range_over, drawn.time_over);
         }
 
         let direct = direct.then_some(&palettes);
-        let mut colors = main.colors(&self.cgram, direct);
+        let mut colors = main.colors(self.cgram, direct);
         let sub = (!sub_empty).then_some(&sub);
         self.color_math(&main, &mut colors, sub, direct);
-        let out = self.frame[at..].first_chunk_mut().unwrap();
-        shade(&colors, self.brightness, out);
+        shade(&colors, self.regs.brightness, out);
+        over
     }
 
     /// Clip the main screen's `colors` to black and add or subtract the sub
@@ -866,16 +1055,16 @@ impl Ppu {
         sub: Option<&Screen>,
         direct: Option<&[u8; W]>,
     ) {
-        let (clip_mode, prevent_mode) = (self.cgwsel >> 6, (self.cgwsel >> 4) & 3);
-        let add_sub = self.cgwsel & 0x02 != 0;
-        let (subtract, halve) = (self.cgadsub & 0x80 != 0, self.cgadsub & 0x40 != 0);
+        let (clip_mode, prevent_mode) = (self.regs.cgwsel >> 6, (self.regs.cgwsel >> 4) & 3);
+        let add_sub = self.regs.cgwsel & 0x02 != 0;
+        let (subtract, halve) = (self.regs.cgadsub & 0x80 != 0, self.regs.cgadsub & 0x40 != 0);
         // Where the sub screen is empty it shows the fixed colour, and the
         // result is not halved.
         let halve = halve && (!add_sub || sub.is_some());
         // Many games leave on math that changes nothing.
-        let no_math = self.cgadsub & 0x3F == 0
+        let no_math = self.regs.cgadsub & 0x3F == 0
             || prevent_mode == 3
-            || (sub.is_none() && self.fixed == 0 && !halve);
+            || (sub.is_none() && self.regs.fixed == 0 && !halve);
         if no_math && clip_mode == 0 {
             return;
         }
@@ -894,10 +1083,10 @@ impl Ppu {
         let prevent = region(prevent_mode, &window);
         // What is added, and where the result is not halved: also where the
         // main screen was clipped.
-        let (mut other, mut whole) = ([self.fixed; W], clip);
+        let (mut other, mut whole) = ([self.regs.fixed; W], clip);
         if let Some(sub) = sub {
-            let mut cgram = self.cgram;
-            cgram[0] = self.fixed;
+            let mut cgram = *self.cgram;
+            cgram[0] = self.regs.fixed;
             other = sub.colors(&cgram, direct);
             for x in 0..W {
                 whole[x] |= if sub.color[x] == 0 { 0xFF } else { 0 };
@@ -918,11 +1107,14 @@ impl Ppu {
     /// Work out where layer `l`'s windows cover the line. Returns whether
     /// it has any; `out` is left alone if not.
     fn window(&self, l: usize, out: &mut Mask) -> bool {
-        let sel = self.win_sel[l];
+        let sel = self.regs.win_sel[l];
         let one = |n: usize, out: &mut Mask| {
             let invert = if sel & (1 << (n * 2)) != 0 { 0xFF } else { 0 };
             out.fill(invert);
-            let (left, right) = (self.win_left[n] as usize, self.win_right[n] as usize);
+            let (left, right) = (
+                self.regs.win_left[n] as usize,
+                self.regs.win_right[n] as usize,
+            );
             if left <= right {
                 out[left..=right].fill(!invert);
             }
@@ -935,7 +1127,7 @@ impl Ppu {
                 let mut other = NOWHERE;
                 one(0, out);
                 one(1, &mut other);
-                let logic = self.win_logic[l];
+                let logic = self.regs.win_logic[l];
                 for (a, b) in out.iter_mut().zip(other) {
                     *a = match logic {
                         0 => *a | b,
@@ -952,15 +1144,15 @@ impl Ppu {
     /// The tilemap entry of background `l` at pixel (`px`, `py`) of its plane.
     fn map_entry(&self, l: usize, px: u32, py: u32) -> u16 {
         // Modes 5 and 6 always use 16-pixel-wide tiles.
-        let wide = self.bg[l].big || self.mode >= 5;
-        self.vram[self.bg[l].map_at(wide, px, self.bg[l].map_row(py))]
+        let wide = self.regs.bg[l].big || self.regs.mode >= 5;
+        self.vram[self.regs.bg[l].map_at(wide, px, self.regs.bg[l].map_row(py))]
     }
 
     /// Where offset-per-tile moves column `x` (in pixels, past the first)
     /// of background `l`: its position in the plane, each way it does.
     fn tile_offset(&self, l: usize, x: u32, y: u32) -> (Option<u32>, Option<u32>) {
         // BG3's tilemap holds the scroll values.
-        let bg3 = &self.bg[2];
+        let bg3 = &self.regs.bg[2];
         let lx = (x - 8) + (bg3.hofs as u32 & !7);
         let entry = |row: u32| {
             let v = self.map_entry(2, lx, bg3.vofs as u32 + row) as u32;
@@ -969,7 +1161,7 @@ impl Ppu {
         let across = |h: u32| x + (h & !7);
         let down = |v: u32| y + v;
         let h = entry(0);
-        if self.mode != 4 {
+        if self.regs.mode != 4 {
             return (h.map(across), entry(8).map(down));
         }
         // One entry, which says whether it is horizontal or vertical.
@@ -989,15 +1181,19 @@ impl Ppu {
         depths: &Depths,
         out: &mut Layer,
     ) -> bool {
-        let bg = &self.bg[l];
-        let mosaic = self.mosaic_size as u32;
+        let bg = &self.regs.bg[l];
+        let mosaic = self.regs.mosaic_size as u32;
         let y = if bg.mosaic { y - (y - 1) % mosaic } else { y };
         // Modes 5 and 6 are 512 pixels wide: every other one is drawn.
-        let hires = !PLAIN && self.mode >= 5;
+        let hires = !PLAIN && self.regs.mode >= 5;
         let width = if hires { 4 } else { 8 };
         let hscroll = (bg.hofs as u32) << (hires as u32);
-        let offset_per_tile = !PLAIN && matches!(self.mode, 2 | 4 | 6) && l < 2;
-        let palette_base = if self.mode == 0 { l as u32 * 32 } else { 0 };
+        let offset_per_tile = !PLAIN && matches!(self.regs.mode, 2 | 4 | 6) && l < 2;
+        let palette_base = if self.regs.mode == 0 {
+            l as u32 * 32
+        } else {
+            0
+        };
         let wide = bg.big || hires;
         // The tilemap's row at `py`, and the line within its tiles.
         let last = if bg.big { 15 } else { 7 };
@@ -1075,15 +1271,18 @@ impl Ppu {
     fn mode7_pixels(&self, y: u32) -> [u8; W] {
         let sext13 = |v: u16| ((v as i32) << 19) >> 19;
         let clip = |n: i32| if n & 0x2000 != 0 { n | !1023 } else { n & 1023 };
-        let [a, b, c, d] = [0, 1, 2, 3].map(|i| self.m7[i] as i32);
-        let (cx, cy) = (sext13(self.m7[4] as u16), sext13(self.m7[5] as u16));
-        let (h, v) = (sext13(self.m7_hofs), sext13(self.m7_vofs));
-        let y = if self.bg[0].mosaic {
-            y - (y - 1) % self.mosaic_size as u32
+        let [a, b, c, d] = [0, 1, 2, 3].map(|i| self.regs.m7[i] as i32);
+        let (cx, cy) = (
+            sext13(self.regs.m7[4] as u16),
+            sext13(self.regs.m7[5] as u16),
+        );
+        let (h, v) = (sext13(self.regs.m7_hofs), sext13(self.regs.m7_vofs));
+        let y = if self.regs.bg[0].mosaic {
+            y - (y - 1) % self.regs.mosaic_size as u32
         } else {
             y
         };
-        let y = if self.m7_vflip {
+        let y = if self.regs.m7_vflip {
             255 - y as i32
         } else {
             y as i32
@@ -1093,7 +1292,7 @@ impl Ppu {
         let origin_y =
             ((c * clip(h - cx)) & !63) + ((d * clip(v - cy)) & !63) + ((d * y) & !63) + (cy << 8);
         std::array::from_fn(|x| {
-            let sx = if self.m7_hflip {
+            let sx = if self.regs.m7_hflip {
                 255 - x as i32
             } else {
                 x as i32
@@ -1101,10 +1300,10 @@ impl Ppu {
             let px = (origin_x + a * sx) >> 8;
             let py = (origin_y + c * sx) >> 8;
             let outside = (px | py) & !1023 != 0;
-            if outside && self.m7_over == 2 {
+            if outside && self.regs.m7_over == 2 {
                 return 0;
             }
-            let tile = if outside && self.m7_over == 3 {
+            let tile = if outside && self.regs.m7_over == 3 {
                 0
             } else {
                 let at = ((py >> 3) & 127) << 7 | ((px >> 3) & 127);
@@ -1126,44 +1325,20 @@ impl Ppu {
             out.color[x] = color;
             out.depth[x] = if color != 0 { depth } else { 0 };
         }
-        if self.bg[l].mosaic && self.mosaic_size > 1 {
-            out.mosaic(self.mosaic_size as usize);
-        }
-    }
-
-    /// Sprite `s`'s X (9 bits), Y, width and height in pixels.
-    fn sprite(&self, s: usize) -> (u32, u32, u32, u32) {
-        let high = self.oam[0x200 + (s >> 2)] >> ((s & 3) * 2);
-        let (w, h) = OBJ_SIZES[self.obj_size as usize][(high >> 1) as usize & 1];
-        let x = self.oam[s * 4] as u32 | (high as u32 & 1) << 8;
-        (x, self.oam[s * 4 + 1] as u32, w, h)
-    }
-
-    /// Work out which sprites are on each row.
-    fn place_sprites(&mut self) {
-        self.sprites.fill(0);
-        for s in 0..128 {
-            let (x, y, w, h) = self.sprite(s);
-            if x > 256 && x + w - 1 < 512 {
-                continue;
-            }
-            for line in y..y + h {
-                if let Some(row) = self.sprites.get_mut(line as usize & 0xFF) {
-                    *row |= 1 << s;
-                }
-            }
+        if self.regs.bg[l].mosaic && self.regs.mosaic_size > 1 {
+            out.mosaic(self.regs.mosaic_size as usize);
         }
     }
 
     /// Draw the sprites on screen row `row`.
     fn draw_sprites(&self, row: usize, depths: &Depths, out: &mut Layer) -> Drawn {
-        let first = if self.oam_rotate {
-            (self.oam_addr as usize >> 2) & 127
+        let first = if self.regs.oam_rotate {
+            (self.regs.oam_addr as usize >> 2) & 127
         } else {
             0
         };
         // From the first on, a bit for each on this row.
-        let mut on_row = self.sprites[row].rotate_right(first as u32);
+        let mut on_row = self.sprites.rows[row].rotate_right(first as u32);
         let mut drawn = Drawn {
             any: on_row != 0,
             range_over: on_row.count_ones() > 32,
@@ -1187,16 +1362,16 @@ impl Ppu {
         // when there are too many.
         let mut tiles = 0;
         'sprites: for &s in found[..count].iter().rev() {
-            let (x, y, w, _) = self.sprite(s);
-            let attr = self.oam[s * 4 + 3];
+            let (x, y, w, _) = self.sprites.sprite(s, self.regs.obj_size);
+            let attr = self.sprites.oam[s * 4 + 3];
             let (hflip, vflip) = (attr & 0x40 != 0, attr & 0x80 != 0);
             let line = (row as u32).wrapping_sub(y) & 0xFF;
             // A sprite taller than it is wide flips as two squares.
             let line = if vflip { line ^ (w - 1) } else { line };
-            let chr = self.oam[s * 4 + 2] as u32;
-            let base = self.obj_base as u32
+            let chr = self.sprites.oam[s * 4 + 2] as u32;
+            let base = self.regs.obj_base as u32
                 + if attr & 1 != 0 {
-                    self.obj_gap as u32
+                    self.regs.obj_gap as u32
                 } else {
                     0
                 };
@@ -1409,14 +1584,14 @@ mod tests {
         let mut p = Ppu::new();
         p.write(0x0D, 0x34);
         p.write(0x0D, 0x01);
-        assert_eq!(p.bg[0].hofs, 0x134);
+        assert_eq!(p.regs.bg[0].hofs, 0x134);
         // The vertical register's low byte is whatever was written last.
         p.write(0x0E, 0x56);
-        assert_eq!(p.bg[0].vofs, (0x56 << 8 | 0x01) & 0x3FF);
+        assert_eq!(p.regs.bg[0].vofs, (0x56 << 8 | 0x01) & 0x3FF);
         p.write(0x0E, 0x02);
-        assert_eq!(p.bg[0].vofs, 0x256);
+        assert_eq!(p.regs.bg[0].vofs, 0x256);
         // Mode 7's scroll is written through the same registers.
-        assert_eq!(p.m7_vofs, 0x0256);
+        assert_eq!(p.regs.m7_vofs, 0x0256);
     }
 
     #[test]
@@ -1465,23 +1640,23 @@ mod tests {
         p.write(0x02, 0x01);
         p.write(0x03, 0x00);
         p.write(0x04, 0x12);
-        assert_eq!(p.oam[2], 0);
+        assert_eq!(p.sprites.oam[2], 0);
         p.write(0x04, 0x34);
-        assert_eq!(p.oam[2..4], [0x12, 0x34]);
+        assert_eq!(p.sprites.oam[2..4], [0x12, 0x34]);
         // The high table is written a byte at a time.
         p.write(0x02, 0x00);
         p.write(0x03, 0x01);
         p.write(0x04, 0x55);
-        assert_eq!(p.oam[0x200], 0x55);
+        assert_eq!(p.sprites.oam[0x200], 0x55);
         p.write(0x02, 0x01);
         p.write(0x03, 0x00);
         assert_eq!((p.read(0x38), p.read(0x38)), (Some(0x12), Some(0x34)));
         // Vertical blank reloads the address, unless the screen is blanked.
         p.vblank_start();
-        assert_eq!(p.oam_addr, 4);
+        assert_eq!(p.regs.oam_addr, 4);
         p.write(0x00, 0x0F);
         p.vblank_start();
-        assert_eq!(p.oam_addr, 2);
+        assert_eq!(p.regs.oam_addr, 2);
     }
 
     #[test]
@@ -1830,9 +2005,11 @@ mod tests {
     }
 
     /// Frames of random video memory, with registers and memory changing
-    /// between lines, are what [`Ppu::reference_line`] draws.
+    /// between lines, are what [`Ppu::reference_line`] draws, whether each
+    /// line is drawn at once or many together on several threads.
     #[test]
     fn draws_what_the_reference_draws() {
+        hoist_core::jobs::set_threads(4);
         let mut r = Random(0x1234_5678);
         for n in 0..1200 {
             let mode = n as u8 & 7;
@@ -1851,7 +2028,7 @@ mod tests {
             p.both(|p| {
                 p.vram.copy_from_slice(&vram);
                 p.cgram = cgram;
-                p.oam = oam;
+                p.sprites.oam = oam;
                 p.write(0x00, 0x0F);
                 p.write(0x05, mode);
             });
@@ -1862,6 +2039,7 @@ mod tests {
             // How often something changes: from never to on every line.
             let changes = [0, 50, 8, 1][r.below(4) as usize];
             p.both(Ppu::frame_start);
+            p.new.batch = n / 8 % 3 != 0;
             for row in 0..HEIGHT as usize {
                 p.line(row);
                 if changes > 0 && r.one_in(changes) {
@@ -1875,6 +2053,7 @@ mod tests {
                     assert_eq!(p.new.read(reg), p.old.read(reg), "register {reg:#x}");
                 }
             }
+            p.new.flush();
             let at = p
                 .new
                 .frame

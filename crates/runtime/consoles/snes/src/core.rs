@@ -100,10 +100,13 @@ impl GameCore for SnesCore {
     }
 
     fn run_frame(&mut self) -> Result<(), String> {
-        match &mut self.compiled {
-            Some(c) => c.run_frame(&mut self.snes).map_err(|e| e.to_string())?,
-            None => self.snes.run_frame().map_err(|e| e.to_string())?,
-        }
+        let ran = match &mut self.compiled {
+            Some(c) => c.run_frame(&mut self.snes),
+            None => self.snes.run_frame(),
+        };
+        // Also what a frame that stopped part way had drawn.
+        self.snes.machine.ppu.flush();
+        ran.map_err(|e| e.to_string())?;
         self.audio = self.snes.machine.apu.take_samples();
         Ok(())
     }

@@ -817,6 +817,7 @@ impl Machine {
         }
         self.nmi_flag = vblank;
         if vblank {
+            self.ppu.flush();
             self.frame_done = true;
             if self.nmitimen & 0x80 != 0 {
                 self.nmi_pending = true;
