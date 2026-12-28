@@ -9,6 +9,8 @@ use std::collections::{HashMap, HashSet};
 pub trait GbBus: Bus {
     /// Read a byte without side effects, for instruction decoding.
     fn peek(&self, addr: u16) -> u8;
+    /// Make the memory from `addr` on ready for [`GbBus::peek`].
+    fn settle(&mut self, _addr: u16) {}
     /// Which ROM bank is mapped at `addr`, if the code there can be cached.
     /// Return `None` for RAM, where code can change.
     fn code_bank(&self, addr: u16) -> Option<u16>;
@@ -184,6 +186,7 @@ impl Cpu {
                 &self.cache[&key]
             }
             _ => {
+                bus.settle(self.pc);
                 uncached = self.lift_at(bus);
                 if key.is_none()
                     && let Some(log) = &mut self.pages

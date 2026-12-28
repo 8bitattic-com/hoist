@@ -176,6 +176,15 @@ impl Machine {
         }
     }
 
+    /// Before [`GbBus::peek`] looks at the memory around `addr`, which may be
+    /// the sound chip's registers: catch it up.
+    #[inline]
+    pub(crate) fn settle(&mut self, addr: u16) {
+        if addr >= 0xFE00 {
+            self.apu.catch_up();
+        }
+    }
+
     /// Work RAM and high RAM, which reads and writes reach with no side
     /// effects: compiled code's fast path for its most common accesses.
     #[inline(always)]
@@ -295,6 +304,7 @@ impl Machine {
     }
 
     fn hdma_block(&mut self) {
+        self.settle(self.hdma_src);
         for _ in 0..16 {
             let b = self.peek(self.hdma_src);
             self.ppu.write_vram(0x8000 | (self.hdma_dst & 0x1FFF), b);
@@ -360,7 +370,11 @@ impl Machine {
 
 impl Bus for Machine {
     fn read8(&mut self, addr: u32) -> u8 {
-        self.peek(addr as u16)
+        let addr = addr as u16;
+        if matches!(addr, 0xFF10..=0xFF3F | 0xFF76 | 0xFF77) {
+            self.apu.catch_up();
+        }
+        self.peek(addr)
     }
 
     fn write8(&mut self, addr: u32, v: u8) {
@@ -417,6 +431,10 @@ impl GbBus for Machine {
         Machine::stop(self);
     }
 
+    fn settle(&mut self, addr: u16) {
+        Machine::settle(self, addr);
+    }
+
     fn tick(&mut self, cycles: u32) {
         // Timer and DIV run at CPU speed.
         // TIMA counts falling edges of one DIV bit, i.e. crossings of multiples of
@@ -453,7 +471,7 @@ impl GbBus for Machine {
             self.ppu.hblank_entered = false;
             self.hdma_step();
         }
-        self.apu.step(dots);
+        self.apu.tick(dots);
     }
 }
 
@@ -503,10 +521,12 @@ impl GameBoy {
     /// worth of cycles if the screen is off.
     pub fn run_frame(&mut self) -> Result<(), CpuError> {
         let budget = self.cpu.cycles + self.machine.start_frame();
-        while !self.machine.ppu.frame_done && self.cpu.cycles < budget {
-            self.cpu.step(&mut self.machine)?;
+        let mut r = Ok(());
+        while r.is_ok() && !self.machine.ppu.frame_done && self.cpu.cycles < budget {
+            r = self.cpu.step(&mut self.machine).map(|_| ());
         }
-        Ok(())
+        self.machine.apu.catch_up();
+        r
     }
 
     pub fn set_buttons(&mut self, mask: u8) {
@@ -526,6 +546,7 @@ impl GameBoy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::apu::tests::random;
 
     fn machine(model: Model) -> Machine {
         let rom = vec![0; 0x8000];
@@ -561,6 +582,55 @@ mod tests {
             for i in 0..0xA0 {
                 assert_eq!(m.ppu.oam[i as usize], (page ^ i) as u8, "page {page:#x}");
             }
+        }
+    }
+    /// Whatever looks at the sound chip finds it as if it had run all along:
+    /// register accesses, DIV, speed switches, DMA and code.
+    #[test]
+    fn the_sound_chip_is_never_seen_late() {
+        let mut both = [machine(Model::Cgb), machine(Model::Cgb)];
+        let mut seed = 1;
+        for turn in 0..40_000 {
+            let r = random(&mut seed);
+            let v = (r >> 16) as u8;
+            let cycles = (r >> 8 & 0xFF) * 4;
+            let mut seen = [(); 2].map(|_| Vec::new());
+            for (i, (m, seen)) in both.iter_mut().zip(&mut seen).enumerate() {
+                m.tick(cycles);
+                if i == 1 {
+                    m.apu.catch_up();
+                }
+                match r % 16 {
+                    0 => m.write8(0xFF04, 0),
+                    1 => {
+                        // A transfer from the sound chip's registers.
+                        m.write8(0xFF51, 0xFF);
+                        m.write8(0xFF52, 0x10 + (v & 0x20));
+                        m.write8(0xFF54, v);
+                        m.write8(0xFF55, 0x80 * (v & 1));
+                    }
+                    2 if turn % 8 == 0 => {
+                        m.write8(0xFF4D, 1);
+                        m.stop();
+                    }
+                    3 => {
+                        GbBus::settle(m, 0xFF80);
+                        seen.extend((0xFF00..=0xFF7F).map(|a| m.peek(a)));
+                    }
+                    4..=8 => m.write8(0xFF10 + (r >> 8) % 0x16, v | 0x80),
+                    9 => m.write8(0xFF30 + (v & 15) as u32, v),
+                    10 => m.write8(0xFF26, 0x80),
+                    _ => seen.push(m.read8(0xFF10 + v as u32 % 0x30)),
+                }
+                seen.push(m.read8(0xFF76 + (v & 1) as u32));
+                if turn % 64 == 0 {
+                    m.apu.catch_up();
+                    seen.extend(m.apu.samples.iter().flat_map(|s| s.to_le_bytes()));
+                    m.start_frame();
+                }
+            }
+            assert!(seen[0] == seen[1], "turn {turn}, {}", r % 16);
+            assert!(both[0].ppu.vram == both[1].ppu.vram, "turn {turn}");
         }
     }
 }

@@ -89,7 +89,7 @@ impl<'a> Ctx<'a> {
         if is_io(a) {
             self.sync_at(at);
         }
-        self.m.peek(a)
+        self.m.read8(a as u32)
     }
 
     /// Write a byte for compiled code; see [`Ctx::read`].
@@ -215,10 +215,19 @@ impl Compiled {
     /// CPU's `trace`, when set, collects every instruction the interpreter ran.
     pub fn run_frame(&mut self, gb: &mut GameBoy) -> Result<(), RecError> {
         self.start_frame(&mut gb.machine);
-        while let Stop::Uncompiled = self.resume(&mut gb.machine)? {
-            self.interpret_one(gb)?;
-        }
-        Ok(())
+        let r = loop {
+            match self.resume(&mut gb.machine) {
+                Ok(Stop::Uncompiled) => {
+                    if let Err(e) = self.interpret_one(gb) {
+                        break Err(e);
+                    }
+                }
+                Ok(Stop::FrameDone) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        gb.machine.apu.catch_up();
+        r
     }
 
     fn start_frame(&mut self, m: &mut Machine) {
@@ -310,6 +319,8 @@ impl Compiled {
             // entry unchanged without any found no code there. Count total time:
             // an I/O access syncs mid-region, which resets `cyc`.
             let before = cx.total + cx.cyc as u64;
+            // Code in RAM is checked against its bytes.
+            cx.m.settle(self.pc);
             let out = (self.run)(cx, &mut self.regs, entry);
             if out == entry && cx.total + cx.cyc as u64 == before {
                 return Ok(Stop::Uncompiled);

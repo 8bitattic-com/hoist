@@ -16,6 +16,23 @@ const DUTY: [[u8; 8]; 4] = [
     [0, 1, 1, 1, 1, 1, 1, 0],
 ];
 
+/// `DUTY_HOLDS[d][i]`: how many steps on from step `i` of duty `d` the output
+/// first differs.
+const DUTY_HOLDS: [[u8; 8]; 4] = {
+    let mut holds = [[0; 8]; 4];
+    let mut at = 0;
+    while at < 32 {
+        let (d, i) = (at / 8, at % 8);
+        let mut n = 1;
+        while DUTY[d][(i + n) % 8] == DUTY[d][i] {
+            n += 1;
+        }
+        holds[d][i] = n as u8;
+        at += 1;
+    }
+    holds
+};
+
 /// Run a channel timer that counts down `timer` cycles, then reloads with
 /// `period`, for `cycles` cycles. Returns how many times it expired and the new
 /// timer, in constant time. Same result as stepping cycle by cycle.
@@ -170,6 +187,15 @@ impl Square {
         self.timer = timer;
         self.step = ((self.step as u32 + steps) & 7) as u8;
     }
+    /// Cycles until the output changes, unless a register or the frame
+    /// sequencer changes it first; `None` if nothing else will.
+    fn holds(&self) -> Option<u32> {
+        let sounds = self.enabled && self.env.dac_on() && self.env.volume > 0;
+        sounds.then(|| {
+            let steps = DUTY_HOLDS[self.duty as usize][self.step as usize] as u32;
+            self.timer + (steps - 1) * self.period()
+        })
+    }
     /// The digital output, 0..=15; `None` when the DAC is off.
     fn output(&self) -> Option<u8> {
         if !self.env.dac_on() {
@@ -295,6 +321,10 @@ impl Wave {
             };
         }
     }
+    /// As [`Square::holds`], but no more than until the next sample.
+    fn holds(&self) -> Option<u32> {
+        (self.enabled && self.dac && self.volume_code != 0).then_some(self.timer)
+    }
     fn output(&self) -> Option<u8> {
         if !self.dac {
             return None;
@@ -369,6 +399,17 @@ impl Noise {
                 self.lfsr = (self.lfsr & !0x40) | (bit << 6);
             }
         }
+    }
+    /// As [`Square::holds`], but looks no further than the bits that shift
+    /// down to bit 0, the output, before any fed back in does.
+    fn holds(&self) -> Option<u32> {
+        let sounds = self.enabled && self.env.dac_on() && self.env.volume > 0 && !self.frozen();
+        sounds.then(|| {
+            let known = if self.width7 { 7 } else { 15 };
+            let differs = (self.lfsr ^ (self.lfsr & 1).wrapping_neg()) >> 1;
+            let steps = (differs.trailing_zeros() + 1).min(known);
+            self.timer + (steps - 1) * self.period()
+        })
     }
     fn output(&self) -> Option<u8> {
         if !self.env.dac_on() {
@@ -460,8 +501,9 @@ struct Output {
     clock: u32,
     /// The level being output, per side.
     level: [f32; 2],
-    /// Changes still to be added to the coming samples, from `head` on.
-    deltas: [[f32; 2]; TAPS],
+    /// Changes still to be added to the coming samples, per side: the next
+    /// sample's is at `head`, which is below `TAPS`.
+    deltas: [[f32; 2 * TAPS]; 2],
     head: usize,
     sum: [f32; 2],
     hp: [f32; 2],
@@ -472,7 +514,7 @@ impl Output {
         Output {
             clock: 0,
             level: [0.0; 2],
-            deltas: [[0.0; 2]; TAPS],
+            deltas: [[0.0; 2 * TAPS]; 2],
             head: 0,
             sum: [0.0; 2],
             hp: [0.0; 2],
@@ -485,37 +527,38 @@ impl Output {
             return;
         }
         let phase = (self.clock as u64 * PHASES as u64 / CPU_HZ as u64) as usize;
-        let delta = [level[0] - self.level[0], level[1] - self.level[1]];
+        let kernel = &KERNEL[phase];
+        for (side, deltas) in self.deltas.iter_mut().enumerate() {
+            let delta = level[side] - self.level[side];
+            for (d, k) in deltas[self.head..][..TAPS].iter_mut().zip(kernel) {
+                *d += delta * k;
+            }
+        }
         self.level = level;
-        for (j, k) in KERNEL[phase].iter().enumerate() {
-            let d = &mut self.deltas[(self.head + j) % TAPS];
-            d[0] += delta[0] * k;
-            d[1] += delta[1] * k;
-        }
     }
 
-    /// Advance by `cycles` normal-speed cycles, which must not pass more
-    /// than one sample, adding the sample if one is complete to `samples`.
+    /// Advance by `cycles` normal-speed cycles, adding the samples that
+    /// complete to `samples`.
     fn advance(&mut self, cycles: u32, samples: &mut Vec<f32>) {
-        self.clock += cycles * SAMPLE_RATE;
-        if self.clock < CPU_HZ {
-            return;
+        let clock = self.clock as u64 + cycles as u64 * SAMPLE_RATE as u64;
+        self.clock = (clock % CPU_HZ as u64) as u32;
+        for _ in 0..clock / CPU_HZ as u64 {
+            for i in 0..2 {
+                self.sum[i] += std::mem::take(&mut self.deltas[i][self.head]);
+                // DC-blocking high-pass, like the capacitor on real hardware.
+                let out = self.sum[i] - self.hp[i];
+                self.hp[i] = self.sum[i] - out * 0.996;
+                samples.push(out);
+            }
+            self.head += 1;
+            if self.head == TAPS {
+                self.head = 0;
+                for deltas in &mut self.deltas {
+                    deltas.copy_within(TAPS.., 0);
+                    deltas[TAPS..].fill(0.0);
+                }
+            }
         }
-        self.clock -= CPU_HZ;
-        let d = std::mem::take(&mut self.deltas[self.head]);
-        self.head = (self.head + 1) % TAPS;
-        for i in 0..2 {
-            self.sum[i] += d[i];
-            // DC-blocking high-pass, like the capacitor on real hardware.
-            let out = self.sum[i] - self.hp[i];
-            self.hp[i] = self.sum[i] - out * 0.996;
-            samples.push(out);
-        }
-    }
-
-    /// Cycles until the next sample, rounded up to whole 4-cycle steps.
-    fn steps_to_sample(&self) -> u32 {
-        (CPU_HZ - 1 - self.clock) / (4 * SAMPLE_RATE)
     }
 }
 
@@ -534,6 +577,8 @@ pub struct Apu {
     seq_step: u8,
     /// Cycles not yet processed (the APU works in steps of 4).
     carry: u32,
+    /// Cycles [`Apu::tick`] was given that [`Apu::catch_up`] has still to run.
+    owed: u32,
     /// The mix as of the last step, valid until a channel or register changes.
     mix_cache: Option<[f32; 2]>,
     out: Output,
@@ -556,6 +601,7 @@ impl Apu {
             seq_timer: FRAME_SEQ_PERIOD - (div as u32 % FRAME_SEQ_PERIOD),
             seq_step: 0,
             carry: 0,
+            owed: 0,
             mix_cache: None,
             out: Output::new(),
             samples: Vec::with_capacity(2048),
@@ -573,7 +619,9 @@ impl Apu {
         self.seq_step.is_multiple_of(2)
     }
 
+    /// Read a register. The APU must be caught up.
     pub fn read(&self, addr: u16) -> u8 {
+        debug_assert_eq!(self.owed, 0);
         let c1 = &self.ch1;
         let c2 = &self.ch2;
         match addr {
@@ -622,7 +670,9 @@ impl Apu {
     }
 
     /// `PCM12` and `PCM34` (Game Boy Color): the channels' digital outputs.
+    /// The APU must be caught up.
     pub fn read_pcm(&self, addr: u16) -> u8 {
+        debug_assert_eq!(self.owed, 0);
         let d = |o: Option<u8>| o.unwrap_or(0);
         if addr == 0xFF76 {
             d(self.ch1.output()) | (d(self.ch2.output()) << 4)
@@ -635,6 +685,7 @@ impl Apu {
     /// its fall clocks it now; either way the next clock is a full period
     /// away.
     pub fn div_reset(&mut self, bit_was_set: bool) {
+        self.catch_up();
         if bit_was_set && self.on {
             self.mix_cache = None;
             self.clock_sequencer();
@@ -671,6 +722,7 @@ impl Apu {
     }
 
     pub fn write(&mut self, addr: u16, v: u8) {
+        self.catch_up();
         self.mix_cache = None;
         if (0xFF30..=0xFF3F).contains(&addr) {
             if let Some(i) = self.wave_ram_index(addr) {
@@ -792,42 +844,51 @@ impl Apu {
         [level(lr[0], vol[0]), level(lr[1], vol[1])]
     }
 
-    /// How many 4-cycle steps can pass before any channel's output, the frame
-    /// sequencer or the sample clock changes something.
+    /// How many 4-cycle steps can pass before the mix changes or the frame
+    /// sequencer runs.
     fn quiet_steps(&self) -> u32 {
         // Steps j = 1, 2, ... keep `timer > 4j` while j <= (timer - 1) / 4.
         let until = |timer: u32| timer.saturating_sub(1) / 4;
-        let n = self.out.steps_to_sample().min(until(self.seq_timer));
+        let n = until(self.seq_timer);
         if !self.on {
             return n;
         }
-        let mut n = n;
-        let c1 = &self.ch1;
-        if c1.enabled && c1.env.dac_on() && c1.env.volume > 0 {
-            n = n.min(until(c1.timer));
-        }
-        let c2 = &self.ch2;
-        if c2.enabled && c2.env.dac_on() && c2.env.volume > 0 {
-            n = n.min(until(c2.timer));
-        }
-        let c3 = &self.ch3;
-        if c3.enabled && c3.dac && c3.volume_code != 0 {
-            n = n.min(until(c3.timer));
-        }
-        let c4 = &self.ch4;
-        if c4.enabled && c4.env.dac_on() && c4.env.volume > 0 && !c4.frozen() {
-            n = n.min(until(c4.timer));
-        }
-        n
+        [
+            self.ch1.holds(),
+            self.ch2.holds(),
+            self.ch3.holds(),
+            self.ch4.holds(),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(n, |n, timer| n.min(until(timer)))
     }
 
-    /// Advance by `cycles` T-cycles (at normal speed).
+    /// `cycles` T-cycles (at normal speed) pass. Nothing sees what the APU
+    /// does with them until something reads or writes it, so they are only
+    /// counted, for [`Apu::catch_up`] to run in one go.
+    #[inline]
+    pub fn tick(&mut self, cycles: u32) {
+        self.owed += cycles;
+    }
+
+    /// Run the cycles passed since the last time: before a register is read
+    /// or written, before DIV is reset, and at the end of each frame.
+    #[inline]
+    pub fn catch_up(&mut self) {
+        if self.owed != 0 {
+            let cycles = std::mem::take(&mut self.owed);
+            self.step(cycles);
+        }
+    }
+
+    /// Advance by `cycles` T-cycles.
     ///
     /// The APU works in steps of 4 cycles and any remainder carries over, so
-    /// `step(a); step(b)` is identical to `step(a + b)`. Compiled code relies
-    /// on that to catch the hardware up lazily. Runs of steps where nothing
+    /// `step(a); step(b)` is identical to `step(a + b)`. Catching up lazily
+    /// relies on that. Runs of steps where nothing
     /// audible changes are processed in one go.
-    pub fn step(&mut self, cycles: u32) {
+    fn step(&mut self, cycles: u32) {
         self.carry += cycles;
         let mut steps = self.carry / 4;
         self.carry %= 4;
@@ -871,7 +932,7 @@ impl Apu {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The amplitude of frequency `f` in `x` (sampled at SAMPLE_RATE).
@@ -896,7 +957,8 @@ mod tests {
         apu.write(0xFF18, 0xF9);
         apu.write(0xFF19, 0x87); // frequency 2041 (18.7 kHz), trigger
         for _ in 0..64 {
-            apu.step(CPU_HZ / 64);
+            apu.tick(CPU_HZ / 64);
+            apu.catch_up();
         }
         // Skip the start, where the high-pass filter settles.
         let left: Vec<f32> = apu.samples.iter().step_by(2).skip(4800).copied().collect();
@@ -921,5 +983,65 @@ mod tests {
         e.trigger();
         e.write(0x09, true);
         assert_eq!(e.volume, 15);
+    }
+    /// Random numbers (xorshift).
+    pub(crate) fn random(seed: &mut u32) -> u32 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 17;
+        *seed ^= *seed << 5;
+        *seed
+    }
+
+    /// Running long quiet spans in one go gives what mixing afresh at every
+    /// 4-cycle step does, whatever the registers hold.
+    #[test]
+    fn quiet_spans_miss_no_change() {
+        for (seed, cgb) in [(1, true), (2, true), (3, false), (4, false)] {
+            let mut seed = seed;
+            let (mut spans, mut steps) = (Apu::new(cgb, 0), Apu::new(cgb, 0));
+            let mut sounds = 0;
+            for turn in 0..6000 {
+                let r = random(&mut seed);
+                // Mostly the channels' own registers; power off now and then.
+                let addr = match r % 32 {
+                    0 if turn % 8 == 0 => 0xFF26,
+                    0..=5 => 0xFF30 + (r >> 8 & 15) as u16,
+                    6 => 0xFF25,
+                    _ => 0xFF10 + (r >> 8) as u16 % 0x16,
+                };
+                let v = match addr {
+                    0xFF14 | 0xFF19 | 0xFF1E | 0xFF23 if r & 32 != 0 => (r >> 16) as u8 | 0x87,
+                    0xFF26 => (r >> 16) as u8 | ((turn & 8) as u8 * 16),
+                    _ => (r >> 16) as u8,
+                };
+                spans.write(addr, v);
+                steps.write(addr, v);
+                if r >> 24 == 0 {
+                    let set = r & 1 != 0;
+                    spans.div_reset(set);
+                    steps.div_reset(set);
+                }
+                let cycles = random(&mut seed) % [40, 400, 4000, 40000][r as usize >> 5 & 3];
+                spans.tick(cycles);
+                spans.catch_up();
+                for _ in 0..cycles {
+                    steps.step(1);
+                    steps.mix_cache = None;
+                }
+                for addr in (0xFF10..=0xFF3F).chain([0xFF76, 0xFF77]) {
+                    let read = |a: &Apu| match addr {
+                        0xFF76.. => a.read_pcm(addr),
+                        _ => a.read(addr),
+                    };
+                    assert_eq!(read(&spans), read(&steps), "turn {turn}: {addr:x}");
+                }
+                sounds += (spans.mix_cache != Some([0.0; 2])) as u32;
+                let bits = |a: &Apu| a.samples.iter().map(|s| s.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&spans), bits(&steps), "turn {turn}");
+                spans.samples.clear();
+                steps.samples.clear();
+            }
+            assert!(sounds > 3000, "mostly silent ({sounds})");
+        }
     }
 }
