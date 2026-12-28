@@ -6,7 +6,7 @@
 //!   sectors come from (the host, or an image), and the boot pack a module
 //!   embeds (the BIOS and what it knows of the discs).
 //! - [`machine`]: memory map, interrupts, DMA, and lazy catch-up of the
-//!   devices: [`gpu`], [`gte`], [`cdrom`], [`spu`], [`mdec`], [`timers`]
+//!   devices: [`gpu`] (which draws with [`draw`]), [`gte`], [`cdrom`], [`spu`], [`mdec`], [`timers`]
 //!   and [`sio`] (controller and memory card).
 //! - [`cpu`]: the R3000A (lifted by `hoist-isa-r3000`) at the console's
 //!   costs, interrupts, and [`Ps1`], the interpreter.
@@ -18,6 +18,7 @@ pub mod cdrom;
 pub mod core;
 pub mod cpu;
 pub mod disc;
+pub mod draw;
 pub mod gpu;
 pub mod gte;
 pub mod machine;

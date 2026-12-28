@@ -63,42 +63,8 @@ pub mod video {
     }
 }
 
+use crate::draw::{self, Mode, Paint, VRAM_H, VRAM_W, Varying, Vertex, Vram};
 use video::Timing;
-
-pub const VRAM_W: usize = 1024;
-pub const VRAM_H: usize = 512;
-
-/// The ordered dither, added to 8-bit colours before they drop to 5 bits.
-const DITHER: [[i32; 4]; 4] = [
-    [-4, 0, -3, 1],
-    [2, -2, 3, -1],
-    [-3, 1, -4, 0],
-    [3, -1, 2, -2],
-];
-
-#[derive(Clone, Copy, Default, Debug)]
-struct Vertex {
-    x: i32,
-    y: i32,
-    r: i32,
-    g: i32,
-    b: i32,
-    u: i32,
-    v: i32,
-}
-
-/// How a primitive's pixels are coloured.
-#[derive(Clone, Copy, Default)]
-struct Shade {
-    textured: bool,
-    /// Texture colours as they are, not modulated by the vertex colour.
-    raw: bool,
-    semi: bool,
-    dither: bool,
-    /// Texture page (as in `GP0(E1h)`) and CLUT position.
-    page: u32,
-    clut: u32,
-}
 
 enum Transfer {
     None,
@@ -114,7 +80,7 @@ enum Transfer {
 
 pub struct Gpu {
     pub timing: Timing,
-    pub vram: Vec<u16>,
+    pub vram: Box<Vram>,
     // Drawing state.
     texpage: u32,
     window: u32,
@@ -154,7 +120,8 @@ impl Gpu {
     pub fn new(timing: Timing) -> Gpu {
         let mut g = Gpu {
             timing,
-            vram: vec![0; VRAM_W * VRAM_H],
+            // Made on the heap: it is too large for a stack.
+            vram: vec![0; VRAM_W * VRAM_H].try_into().expect("VRAM's size"),
             texpage: 0,
             window: 0,
             area: (0, 0, 0, 0),
@@ -552,16 +519,18 @@ impl Gpu {
     }
 
     fn fill(&mut self, c: &[u32]) {
-        let x = c[1] & 0x3F0;
+        let x = (c[1] & 0x3F0) as usize;
         let y = (c[1] >> 16) & 0x1FF;
-        let w = ((c[2] & 0x3FF) + 0xF) & !0xF;
+        let w = (((c[2] & 0x3FF) + 0xF) & !0xF) as usize;
         let h = (c[2] >> 16) & 0x1FF;
         let colour = to15(c[0]);
         for j in 0..h {
             let row = ((y + j) as usize % VRAM_H) * VRAM_W;
-            for i in 0..w {
-                self.vram[row + (x + i) as usize % VRAM_W] = colour;
-            }
+            let row = &mut self.vram[row..row + VRAM_W];
+            // What is past the right of VRAM goes round to its left.
+            let round = (x + w).saturating_sub(VRAM_W);
+            row[x..x + w - round].fill(colour);
+            row[..round].fill(colour);
         }
     }
 
@@ -646,17 +615,17 @@ impl Gpu {
             };
             self.texpage = (self.texpage & !bits) | (page & bits);
         }
-        let shade = Shade {
-            textured: textured && self.texpage & (1 << 11) == 0,
+        let paint = self.paint(Mode {
+            textured,
             raw: op & 1 != 0,
             semi: op & 2 != 0,
             dither: self.texpage & (1 << 9) != 0 && (gouraud || (textured && op & 1 == 0)),
-            page: self.texpage,
             clut,
-        };
-        self.triangle([vs[0], vs[1], vs[2]], shade);
+            ..Default::default()
+        });
+        draw::triangle(&mut self.vram, self.area, [vs[0], vs[1], vs[2]], &paint);
         if quad {
-            self.triangle([vs[1], vs[2], vs[3]], shade);
+            draw::triangle(&mut self.vram, self.area, [vs[1], vs[2], vs[3]], &paint);
         }
     }
 
@@ -679,14 +648,13 @@ impl Gpu {
             2 => (8, 8),
             _ => (16, 16),
         };
-        let shade = Shade {
-            textured: textured && self.texpage & (1 << 11) == 0,
+        let paint = self.paint(Mode {
+            textured,
             raw: op & 1 != 0,
             semi: op & 2 != 0,
-            dither: false,
-            page: self.texpage,
             clut,
-        };
+            ..Default::default()
+        });
         let (x0, y0) = (v.x.max(self.area.0), v.y.max(self.area.1));
         let (x1, y1) = (
             (v.x + w - 1).min(self.area.2),
@@ -701,11 +669,13 @@ impl Gpu {
             (1, v.u)
         };
         let dv = if self.texpage & (1 << 13) != 0 { -1 } else { 1 };
+        let step = Varying::new(0, 0, 0, du, 0);
         for y in y0..=y1 {
-            for x in x0..=x1 {
-                let tu = (u0 + (x - v.x) * du) & 0xFF;
-                let tv = (v.v + (y - v.y) * dv) & 0xFF;
-                self.pixel(x, y, (v.r, v.g, v.b), (tu, tv), shade);
+            let (tu, tv) = (u0 + (x0 - v.x) * du, v.v + (y - v.y) * dv);
+            let at = Varying::new(v.r, v.g, v.b, tu, tv);
+            if x0 <= x1 {
+                let n = (x1 - x0 + 1) as usize;
+                paint.row(&mut self.vram, x0, y, n, at, step);
             }
         }
     }
@@ -729,17 +699,17 @@ impl Gpu {
             points.push(v);
             i += 1;
         }
-        let shade = Shade {
+        let paint = self.paint(Mode {
             semi: op & 2 != 0,
             dither: gouraud && self.texpage & (1 << 9) != 0,
             ..Default::default()
-        };
+        });
         for pair in points.windows(2) {
-            self.line(pair[0], pair[1], shade);
+            self.line(pair[0], pair[1], &paint);
         }
     }
 
-    fn line(&mut self, a: Vertex, b: Vertex, shade: Shade) {
+    fn line(&mut self, a: Vertex, b: Vertex, paint: &Paint) {
         let dx = b.x - a.x;
         let dy = b.y - a.y;
         if dx.abs() >= 1024 || dy.abs() >= 512 {
@@ -758,163 +728,23 @@ impl Gpu {
             if x < self.area.0 || x > self.area.2 || y < self.area.1 || y > self.area.3 {
                 continue;
             }
-            let rgb = (
-                a.r + (b.r - a.r) * k / steps.max(1),
-                a.g + (b.g - a.g) * k / steps.max(1),
-                a.b + (b.b - a.b) * k / steps.max(1),
-            );
-            self.pixel(x, y, rgb, (0, 0), shade);
+            let colour = |p: i32, q: i32| p + (q - p) * k / steps.max(1);
+            let rgb = (colour(a.r, b.r), colour(a.g, b.g), colour(a.b, b.b));
+            let at = Varying::new(rgb.0, rgb.1, rgb.2, 0, 0);
+            paint.row(&mut self.vram, x, y, 1, at, Varying::default());
         }
     }
 
-    fn triangle(&mut self, mut v: [Vertex; 3], shade: Shade) {
-        let cross = |a: &Vertex, b: &Vertex, c: &Vertex| {
-            (b.x - a.x) as i64 * (c.y - a.y) as i64 - (b.y - a.y) as i64 * (c.x - a.x) as i64
-        };
-        let mut area = cross(&v[0], &v[1], &v[2]);
-        if area == 0 {
-            return;
-        }
-        if area < 0 {
-            v.swap(1, 2);
-            area = -area;
-        }
-        let min_x = v.iter().map(|p| p.x).min().unwrap_or(0);
-        let max_x = v.iter().map(|p| p.x).max().unwrap_or(0);
-        let min_y = v.iter().map(|p| p.y).min().unwrap_or(0);
-        let max_y = v.iter().map(|p| p.y).max().unwrap_or(0);
-        if max_x - min_x >= 1024 || max_y - min_y >= 512 {
-            return;
-        }
-        let x0 = min_x.max(self.area.0);
-        let x1 = max_x.min(self.area.2);
-        let y0 = min_y.max(self.area.1);
-        let y1 = max_y.min(self.area.3);
-        if x0 > x1 || y0 > y1 {
-            return;
-        }
-        // Gradients of each attribute, in 1/4096ths.
-        let (dx1, dy1) = ((v[1].x - v[0].x) as i64, (v[1].y - v[0].y) as i64);
-        let (dx2, dy2) = ((v[2].x - v[0].x) as i64, (v[2].y - v[0].y) as i64);
-        let grad = |f: fn(&Vertex) -> i32| {
-            let (a0, a1, a2) = (f(&v[0]) as i64, f(&v[1]) as i64, f(&v[2]) as i64);
-            let ddx = (((a1 - a0) * dy2 - (a2 - a0) * dy1) << 12) / area;
-            let ddy = (((a2 - a0) * dx1 - (a1 - a0) * dx2) << 12) / area;
-            (a0, ddx, ddy)
-        };
-        let gr = grad(|p| p.r);
-        let gg = grad(|p| p.g);
-        let gb = grad(|p| p.b);
-        let gu = grad(|p| p.u);
-        let gv = grad(|p| p.v);
-        let at = |g: (i64, i64, i64), x: i32, y: i32| {
-            ((g.0 << 12) + g.1 * (x - v[0].x) as i64 + g.2 * (y - v[0].y) as i64 + 0x800) >> 12
-        };
-        // Edges: a pixel on an edge is drawn only if it is a top or left edge.
-        let edge = |a: &Vertex, b: &Vertex| {
-            let (dx, dy) = (b.x - a.x, b.y - a.y);
-            let top_left = (dy == 0 && dx > 0) || dy < 0;
-            (*a, *b, if top_left { 0 } else { 1 })
-        };
-        let edges = [edge(&v[1], &v[2]), edge(&v[2], &v[0]), edge(&v[0], &v[1])];
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                let p = Vertex {
-                    x,
-                    y,
-                    ..Default::default()
-                };
-                if edges.iter().any(|(a, b, bias)| cross(a, b, &p) < *bias) {
-                    continue;
-                }
-                let rgb = (
-                    at(gr, x, y) as i32,
-                    at(gg, x, y) as i32,
-                    at(gb, x, y) as i32,
-                );
-                let uv = (at(gu, x, y) as i32, at(gv, x, y) as i32);
-                self.pixel(x, y, rgb, uv, shade);
-            }
-        }
-    }
-
-    fn texel(&self, u: i32, v: i32, page: u32, clut: u32) -> u16 {
-        let w = self.window;
-        let (mx, my, ox, oy) = (
-            w & 0x1F,
-            (w >> 5) & 0x1F,
-            (w >> 10) & 0x1F,
-            (w >> 15) & 0x1F,
-        );
-        let u = ((u as u32 & 0xFF) & !(mx * 8)) | ((ox & mx) * 8);
-        let v = ((v as u32 & 0xFF) & !(my * 8)) | ((oy & my) * 8);
-        let bx = (page & 0xF) as usize * 64;
-        let by = ((page >> 4) & 1) as usize * 256;
-        let row = ((by + v as usize) % VRAM_H) * VRAM_W;
-        let cx = (clut & 0x3F) as usize * 16;
-        let cy = ((clut >> 6) & 0x1FF) as usize;
-        let lookup = |i: usize| self.vram[cy * VRAM_W + (cx + i) % VRAM_W];
-        match (page >> 7) & 3 {
-            0 => {
-                let hw = self.vram[row + (bx + u as usize / 4) % VRAM_W];
-                lookup(((hw >> ((u & 3) * 4)) & 0xF) as usize)
-            }
-            1 => {
-                let hw = self.vram[row + (bx + u as usize / 2) % VRAM_W];
-                lookup(((hw >> ((u & 1) * 8)) & 0xFF) as usize)
-            }
-            _ => self.vram[row + (bx + u as usize) % VRAM_W],
-        }
-    }
-
-    fn pixel(&mut self, x: i32, y: i32, rgb: (i32, i32, i32), uv: (i32, i32), s: Shade) {
-        let (xu, yu) = (x as usize % VRAM_W, y as usize % VRAM_H);
-        let i = yu * VRAM_W + xu;
-        let back = self.vram[i];
-        if self.mask_check && back & 0x8000 != 0 {
-            return;
-        }
-        let d = if s.dither { DITHER[yu & 3][xu & 3] } else { 0 };
-        let five = |c: i32| ((c + d).clamp(0, 255) >> 3) as u16;
-        let (mut c, semi, mask) = if s.textured {
-            let t = self.texel(uv.0, uv.1, s.page, s.clut);
-            if t == 0 {
-                return;
-            }
-            let c = if s.raw {
-                t & 0x7FFF
-            } else {
-                let m = |shift: u32, k: i32| {
-                    let tc = ((t >> shift) & 31) as i32;
-                    five(((tc << 3) * k) >> 7)
-                };
-                m(0, rgb.0) | m(5, rgb.1) << 5 | m(10, rgb.2) << 10
-            };
-            (c, s.semi && t & 0x8000 != 0, t & 0x8000)
-        } else {
-            (
-                five(rgb.0) | five(rgb.1) << 5 | five(rgb.2) << 10,
-                s.semi,
-                0,
-            )
-        };
-        if semi {
-            let mode = if s.textured { s.page } else { self.texpage } >> 5 & 3;
-            let ch = |v: u16, sh: u32| ((v >> sh) & 31) as i32;
-            let mut out = 0;
-            for sh in [0, 5, 10] {
-                let (b, f) = (ch(back, sh), ch(c, sh));
-                let v = match mode {
-                    0 => (b + f) >> 1,
-                    1 => b + f,
-                    2 => b - f,
-                    _ => b + (f >> 2),
-                };
-                out |= (v.clamp(0, 31) as u16) << sh;
-            }
-            c = out;
-        }
-        self.vram[i] = c | mask | if self.mask_set { 0x8000 } else { 0 };
+    /// How a primitive is coloured: `mode`, with the drawing state's part.
+    fn paint(&self, mode: Mode) -> Paint {
+        Paint::new(Mode {
+            textured: mode.textured && self.texpage & (1 << 11) == 0,
+            page: self.texpage,
+            window: self.window,
+            mask_set: self.mask_set,
+            mask_check: self.mask_check,
+            ..mode
+        })
     }
 }
 
@@ -943,6 +773,28 @@ mod tests {
         assert_eq!(g.vram[101 * VRAM_W + 101], 31 << 5);
         // Bottom-right edges are not drawn.
         assert_eq!(g.vram[100 * VRAM_W + 110], 0);
+    }
+
+    #[test]
+    fn a_fill_goes_round_the_sides_of_vram() {
+        for (x, y, w, h) in [(16, 500, 32, 20), (1008, 1, 48, 2), (512, 0, 0, 9)] {
+            let mut g = Gpu::new(video::NTSC);
+            g.gp0(0x02F8_F8F8);
+            g.gp0(x | y << 16);
+            g.gp0(w | h << 16);
+            for (i, &v) in g.vram.iter().enumerate() {
+                let (i, j) = (i as u32 % 1024, i as u32 / 1024);
+                let inside = (i + 1024 - x) % 1024 < w && (j + 512 - y) % 512 < h;
+                assert_eq!(v == 0x7FFF, inside, "{i},{j} of {w} by {h} from {x},{y}");
+            }
+        }
+        let mut g = Gpu::new(video::NTSC);
+        g.gp0(0x0200_00FF);
+        g.gp0(0x20);
+        // Rounded up to 1024 across, so past the right from anywhere but 0.
+        g.gp0(0x3F1 | 1 << 16);
+        assert!(g.vram[..VRAM_W].iter().all(|&v| v == 31));
+        assert_eq!(g.vram[VRAM_W], 0);
     }
 
     #[test]
