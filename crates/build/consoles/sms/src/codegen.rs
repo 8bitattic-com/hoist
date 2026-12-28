@@ -37,7 +37,7 @@ use std::path::Path;
 const LOW: u16 = 0x8000;
 /// The space of `seam.rs`.
 const SEAM: u16 = 0x8001;
-/// The part of memory whose reads code in RAM and in those two folds: none.
+/// The part of memory whose reads the code in those two folds: none.
 const NO_PART: usize = 8;
 
 /// When each port instruction reaches its port, in T-states from its start,
@@ -65,16 +65,17 @@ impl PortTimes {
     }
 }
 
-/// Code compiled for one ROM bank (or RAM).
+/// Code compiled for one ROM bank, or another space.
 struct Bank<'a> {
-    bank: usize,
-    /// Code whose reads are all left to the runtime.
-    unfolded: bool,
+    space: u16,
     ports: &'a PortTimes,
     view: &'a RomView,
 }
 
 struct SmsTarget {
+    /// RAM's code runs on while the cartridge is switched off, so nothing it
+    /// reads there is certain.
+    in_ram: bool,
     bank: usize,
     /// Which 8 KiB of the CPU's addresses the code is in, or [`NO_PART`].
     part: usize,
@@ -83,6 +84,9 @@ struct SmsTarget {
 
 impl Target for SmsTarget {
     fn load(&self, addr: &Val, _size: Size) -> String {
+        if self.in_ram {
+            return format!("u32::from(cx.read({addr}))");
+        }
         format!("rd::<{}, {}>(cx, {addr})", self.bank, self.part)
     }
     fn store(&self, addr: &Val, value: &Val, _size: Size) -> String {
@@ -115,9 +119,11 @@ impl Space for Bank<'_> {
     type Target = SmsTarget;
 
     fn target(&self, inst: &Inst) -> SmsTarget {
+        let folds = self.space < LOW;
         SmsTarget {
-            bank: self.bank,
-            part: if self.unfolded {
+            in_ram: self.space == RAM_SPACE,
+            bank: if folds { self.space as usize } else { 0 },
+            part: if !folds {
                 NO_PART
             } else {
                 inst.addr as usize >> 13
@@ -271,9 +277,8 @@ pub fn generate(
         (r.clone(), r.lift(0, lift))
     };
     let ram: Vec<(RamRoutine, Vec<Inst>)> = ram.iter().map(in_ram).collect();
-    let space = |bank: u16, unfolded| Bank {
-        bank: if unfolded { 0 } else { bank as usize },
-        unfolded,
+    let space = |space| Bank {
+        space,
         ports: &ports,
         view,
     };
@@ -282,10 +287,10 @@ pub fn generate(
         &dir,
         by_bank,
         |b| format!("{}.rs", module(b)),
-        |b| space(b, b >= LOW),
+        space,
         &mut g,
     )?;
-    regions::write_ram(&dir, &space(0, true), &ram, &mut g)?;
+    regions::write_ram(&dir, &space(RAM_SPACE), &ram, &mut g)?;
     std::fs::write(
         dir.join("root.rs"),
         root_rs(view, rom_len, &written, &dir, &mut g),
