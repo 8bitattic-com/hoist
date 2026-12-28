@@ -4,6 +4,7 @@
 //! unit ([`crate::vu`]) behind the lifted code's calls.
 
 use crate::code::note_imem;
+use crate::machine::zeros;
 use crate::rdp::Dp;
 use crate::rsp_rec::{HALTED, RspCtx, RspProgram};
 use crate::vu::Vu;
@@ -22,8 +23,8 @@ pub enum Irq {
 }
 
 pub struct Sp {
-    pub dmem: Vec<u8>,
-    pub imem: Vec<u8>,
+    pub dmem: Box<[u8; 0x1000]>,
+    pub imem: Box<[u8; 0x1000]>,
     /// Where the next DMA starts, as written.
     mem_addr: u32,
     dram_addr: u32,
@@ -53,8 +54,8 @@ pub mod status {
 impl Sp {
     pub fn new() -> Sp {
         Sp {
-            dmem: vec![0; 0x1000],
-            imem: vec![0; 0x1000],
+            dmem: zeros(),
+            imem: zeros(),
             mem_addr: 0,
             dram_addr: 0,
             reached: (0, 0),
@@ -76,9 +77,9 @@ impl Sp {
     pub fn mem(&mut self, addr: u32) -> (&mut [u8], usize) {
         let a = (addr & 0xFFF) as usize;
         if addr & 0x1000 == 0 {
-            (&mut self.dmem, a)
+            (&mut self.dmem[..], a)
         } else {
-            (&mut self.imem, a)
+            (&mut self.imem[..], a)
         }
     }
 
@@ -250,7 +251,7 @@ impl Bus for RspBus<'_> {
                     n => {
                         if self
                             .dp
-                            .write((n - 8) * 4, arg(1), self.rdram, &self.sp.dmem)
+                            .write((n - 8) * 4, arg(1), self.rdram, &self.sp.dmem[..])
                         {
                             self.events.dp_irq = true;
                         }
@@ -264,11 +265,11 @@ impl Bus for RspBus<'_> {
                 0
             }
             isa::VU_LOAD => {
-                self.vu.load(arg(0), arg(1), &self.sp.dmem);
+                self.vu.load(arg(0), arg(1), &self.sp.dmem[..]);
                 0
             }
             isa::VU_STORE => {
-                self.vu.store(arg(0), arg(1), &mut self.sp.dmem);
+                self.vu.store(arg(0), arg(1), &mut self.sp.dmem[..]);
                 0
             }
             isa::VU_OP => {
@@ -398,9 +399,9 @@ impl RspCore {
         log: Option<&mut PageLog>,
     ) -> u64 {
         let pc = sp.pc;
-        let inst = self.lifted(&sp.imem, pc);
+        let inst = self.lifted(&sp.imem[..], pc);
         if let Some(log) = log {
-            note_imem(log, &sp.imem, pc, inst.len);
+            note_imem(log, &sp.imem[..], pc, inst.len);
         }
         let mut bus = RspBus {
             sp: &mut *sp,

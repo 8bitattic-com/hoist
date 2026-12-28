@@ -126,7 +126,7 @@ impl N64 {
             let phys = self.machine.phys(pc);
             let m = &mut self.machine;
             if let Some(log) = &mut m.page_log {
-                note(log, &m.rdram, phys, pc, inst.len);
+                note(log, &m.rdram[..], phys, pc, inst.len);
             }
         }
         if is_idle_loop(pc, words) {

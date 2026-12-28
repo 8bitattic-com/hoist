@@ -59,11 +59,20 @@ pub struct Ctx<'a> {
 /// The RDRAM offset of `addr` when it is unmapped RDRAM (KSEG0 or KSEG1).
 #[inline(always)]
 fn direct(addr: u32) -> Option<usize> {
-    let p = (addr & 0x1FFF_FFFF) as usize;
-    (addr >> 30 == 2 && p < RDRAM_SIZE).then_some(p)
+    // The segment's top two bits, and those of a physical address past RDRAM.
+    const OUTSIDE: u32 = 3 << 30 | 0x1FFF_FFFF & !(RDRAM_SIZE as u32 - 1);
+    (addr & OUTSIDE == 2 << 30).then_some(addr as usize % RDRAM_SIZE)
+}
+
+/// RDRAM's `N` bytes that have offset `p` among them.
+#[inline(always)]
+fn chunk<const N: usize>(rdram: &mut [u8; RDRAM_SIZE], p: usize) -> &mut [u8; N] {
+    &mut rdram.as_chunks_mut().0[p / N % (RDRAM_SIZE / N)]
 }
 
 impl Ctx<'_> {
+    /// Go back to the dispatcher at the end of the block if the hardware may
+    /// need a look, or compiled code was written.
     #[inline(always)]
     pub fn after_io(&mut self) {
         if self.m.replan || self.m.code.hit {
@@ -95,41 +104,34 @@ impl Ctx<'_> {
     #[inline]
     pub fn load16(&mut self, addr: u32) -> u32 {
         match direct(addr) {
-            Some(p) if p + 1 < RDRAM_SIZE => {
-                let p = p & !1;
-                u16::from_be_bytes([self.m.rdram[p], self.m.rdram[p + 1]]) as u32
-            }
-            _ => self.slow_load(addr, Size::Half),
+            Some(p) => u16::from_be_bytes(*chunk(&mut self.m.rdram, p)) as u32,
+            None => self.slow_load(addr, Size::Half),
         }
     }
 
     #[inline]
     pub fn load32(&mut self, addr: u32) -> u32 {
         match direct(addr) {
-            Some(p) => {
-                let p = p & !3;
-                let r = &self.m.rdram;
-                u32::from_be_bytes([r[p], r[p + 1], r[p + 2], r[p + 3]])
-            }
+            Some(p) => u32::from_be_bytes(*chunk(&mut self.m.rdram, p)),
             None => self.slow_load(addr, Size::Word),
         }
     }
 
     #[inline]
     pub fn load64(&mut self, addr: u32) -> u64 {
+        if let Some(p) = direct(addr) {
+            return u64::from_be_bytes(*chunk(&mut self.m.rdram, p));
+        }
         let a = addr & !7;
         (self.load32(a) as u64) << 32 | self.load32(a.wrapping_add(4)) as u64
     }
 
+    /// Store `v`, whose low bytes are `bytes`.
     #[inline]
-    fn store(&mut self, addr: u32, size: Size, v: u32) {
+    fn store<const N: usize>(&mut self, addr: u32, size: Size, v: u32, bytes: [u8; N]) {
         match direct(addr) {
             Some(p) => {
-                let n = size.bytes() as usize;
-                let p = p & !(n - 1);
-                for i in 0..n {
-                    self.m.rdram[p + i] = (v >> (8 * (n - 1 - i))) as u8;
-                }
+                *chunk(&mut self.m.rdram, p) = bytes;
                 self.m.code.written(p as u32);
                 if self.m.code.hit {
                     self.budget = 0;
@@ -140,18 +142,18 @@ impl Ctx<'_> {
     }
 
     pub fn store8(&mut self, addr: u32, v: u32) {
-        self.store(addr, Size::Byte, v)
+        self.store(addr, Size::Byte, v, [v as u8])
     }
     pub fn store16(&mut self, addr: u32, v: u32) {
-        self.store(addr, Size::Half, v)
+        self.store(addr, Size::Half, v, (v as u16).to_be_bytes())
     }
     pub fn store32(&mut self, addr: u32, v: u32) {
-        self.store(addr, Size::Word, v)
+        self.store(addr, Size::Word, v, v.to_be_bytes())
     }
     pub fn store64(&mut self, addr: u32, v: u64) {
         let a = addr & !7;
-        self.store(a, Size::Word, (v >> 32) as u32);
-        self.store(a.wrapping_add(4), Size::Word, v as u32);
+        self.store32(a, (v >> 32) as u32);
+        self.store32(a.wrapping_add(4), v as u32);
     }
 
     /// A coprocessor's function ([`hoist_ir::Op::Call`]).
@@ -284,7 +286,7 @@ impl Compiled {
                 // No page compiled here: perhaps moved code.
                 let m = &mut n64.machine;
                 let moved = &self.program.moved;
-                let Some((block, delta)) = self.found.at(moved, &m.rdram, &mut m.code, entry)
+                let Some((block, delta)) = self.found.at(moved, &m.rdram[..], &mut m.code, entry)
                 else {
                     self.interpret_one(n64, budget)?;
                     continue;
@@ -320,6 +322,61 @@ impl Compiled {
 mod tests {
     use super::*;
 
+    fn machine() -> Machine {
+        let mut rom = vec![0; 0x1000];
+        rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        rom[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        Machine::new(rom.leak()).unwrap()
+    }
+
+    /// Compiled code's loads and stores reach the bytes the interpreter's do,
+    /// at RDRAM's ends and past them, aligned or not.
+    #[test]
+    fn loads_and_stores_are_the_interpreters() {
+        let (mut m, mut other) = (machine(), machine());
+        for (i, b) in m.rdram.iter_mut().enumerate() {
+            *b = (i * 7 + i / 256) as u8;
+        }
+        other.rdram.copy_from_slice(&m.rdram[..]);
+        let last = RDRAM_SIZE as u32 - 8;
+        for base in [0, last, last + 8, 2 * last + 16, 0x0400_0000] {
+            for addr in (0..8).flat_map(|i| [0x8000_0000, 0xA000_0000].map(|k| k + base + i)) {
+                let mut cx = Ctx {
+                    m: &mut m,
+                    budget: 0,
+                    variants: &mut Variants::new(&[]),
+                };
+                let (a, v) = (addr & !7, addr.wrapping_mul(0x9E37_79B1));
+                let long = (v as u64) << 32 | !v as u64;
+                cx.store8(addr, v);
+                cx.store16(addr ^ 2, v);
+                cx.store32(addr ^ 4, v);
+                other.write(addr, Size::Byte, v);
+                other.write(addr ^ 2, Size::Half, v);
+                other.write(addr ^ 4, Size::Word, v);
+                let word = |m: &mut Machine, a| m.read(a, Size::Word) as u64;
+                assert_eq!(cx.load8(addr), other.read(addr, Size::Byte), "{addr:x}");
+                assert_eq!(cx.load16(addr), other.read(addr, Size::Half), "{addr:x}");
+                assert_eq!(cx.load32(addr) as u64, word(&mut other, addr), "{addr:x}");
+                let both = word(&mut other, a) << 32 | word(&mut other, a + 4);
+                assert_eq!(cx.load64(addr), both, "{addr:x}");
+                cx.store64(addr, long);
+                other.write(a, Size::Word, v);
+                other.write(a + 4, Size::Word, !v);
+                assert_eq!(
+                    cx.load64(addr),
+                    word(&mut other, a) << 32 | word(&mut other, a + 4)
+                );
+            }
+        }
+        assert!(m.rdram == other.rdram && m.sp.dmem == other.sp.dmem);
+        // The other segments go through the TLB.
+        for segment in 0..8 {
+            let at = direct(segment << 29 | 0x1234);
+            assert_eq!(at, matches!(segment, 4 | 5).then_some(0x1234));
+        }
+    }
+
     /// Point the page at `virt` (even) at the RDRAM page at `phys`.
     fn map(m: &mut Machine, virt: u32, phys: u32) {
         use isa::cop0 as reg;
@@ -344,10 +401,7 @@ mod tests {
             page: 0x7F00_2000,
             words: &[(1, CODE)],
         }];
-        let mut rom = vec![0; 0x1000];
-        rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
-        rom[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
-        let mut m = Machine::new(rom.leak()).unwrap();
+        let mut m = machine();
         let mut cx = Ctx {
             m: &mut m,
             budget: 0,

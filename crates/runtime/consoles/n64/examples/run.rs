@@ -80,7 +80,7 @@ fn main() -> Result<(), String> {
         }
     }
     if hashing {
-        let rdram = mix(0xcbf2_9ce4_8422_2325, &n64.machine.rdram);
+        let rdram = mix(0xcbf2_9ce4_8422_2325, &n64.machine.rdram[..]);
         eprintln!("hash: frames {frames_hash:016x} rdram {rdram:016x}");
     }
     let m = &n64.machine;

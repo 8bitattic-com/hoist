@@ -43,10 +43,17 @@ pub mod mi {
 const ISV_BASE: u32 = 0x13FF_0000;
 const ISV_SIZE: usize = 0x1_0000;
 
+/// `N` zeros, made on the heap: RDRAM doesn't fit on the stack. A memory is
+/// an array so that an address known to be in it needs no other check.
+pub fn zeros<const N: usize>() -> Box<[u8; N]> {
+    let bytes = vec![0; N].into_boxed_slice();
+    bytes.try_into().expect("N bytes")
+}
+
 pub struct Machine {
     /// CPU cycles since power-on.
     pub clock: u64,
-    pub rdram: Vec<u8>,
+    pub rdram: Box<[u8; RDRAM_SIZE]>,
     pub rom: &'static [u8],
     pub region: Region,
     pub cic: Cic,
@@ -100,7 +107,7 @@ impl Machine {
         let region = header.region();
         let mut m = Machine {
             clock: 0,
-            rdram: vec![0; RDRAM_SIZE],
+            rdram: zeros(),
             rom,
             region,
             cic,
@@ -294,7 +301,7 @@ impl Machine {
         let ran = self.rsp.run(
             &mut self.sp,
             &mut self.dp,
-            &mut self.rdram,
+            &mut self.rdram[..],
             target - self.rsp_cycles,
             &mut events,
             self.page_log.as_mut(),
@@ -333,7 +340,7 @@ impl Machine {
             let n = vi_now - self.ai_vi_clocks;
             self.ai_vi_clocks = vi_now;
             let hz = self.vi_hz();
-            self.ai.run(n, hz, &self.rdram);
+            self.ai.run(n, hz, &self.rdram[..]);
         }
         if std::mem::take(&mut self.ai.irq) {
             self.raise(mi::AI);
@@ -346,8 +353,8 @@ impl Machine {
         if self.vi.field_due(CPU_HZ) <= clock {
             let at = self.vi.field_due(CPU_HZ);
             // What the RDP has queued is drawn by the time a field is shown.
-            self.dp.flush(&mut self.rdram);
-            self.vi.show(&self.rdram);
+            self.dp.flush(&mut self.rdram[..]);
+            self.vi.show(&self.rdram[..]);
             self.vi.next_field(at);
             self.frame_done = true;
         }
@@ -415,7 +422,7 @@ impl Machine {
         self.replan = true;
         match p {
             0x0404_0000..=0x0404_001F => {
-                match self.sp.write(p & 0x1F, v, &mut self.rdram) {
+                match self.sp.write(p & 0x1F, v, &mut self.rdram[..]) {
                     Irq::Set => self.raise(mi::SP),
                     Irq::Clear => self.lower(mi::SP),
                     Irq::None => {}
@@ -424,7 +431,10 @@ impl Machine {
             }
             0x0408_0000 => self.sp.pc = v & 0xFFC,
             0x0410_0000..=0x0410_001F => {
-                if self.dp.write(p & 0x1F, v, &mut self.rdram, &self.sp.dmem) {
+                if self
+                    .dp
+                    .write(p & 0x1F, v, &mut self.rdram[..], &self.sp.dmem[..])
+                {
                     self.raise(mi::DP);
                 }
             }
@@ -599,7 +609,7 @@ impl Machine {
             s[a..a + n].iter().fold(0u32, |v, &b| v << 8 | b as u32)
         };
         match p {
-            _ if pu < RDRAM_SIZE => be(&self.rdram, pu),
+            _ if pu < RDRAM_SIZE => be(&self.rdram[..], pu),
             0x0400_0000..=0x0403_FFFF => {
                 let (mem, a) = self.sp.mem(p);
                 be(mem, a)
@@ -654,7 +664,7 @@ impl Machine {
         };
         match p {
             _ if pu < RDRAM_SIZE => {
-                put(&mut self.rdram, pu);
+                put(&mut self.rdram[..], pu);
                 self.code.written(p);
             }
             0x0400_0000..=0x0403_FFFF => {
