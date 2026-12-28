@@ -8,11 +8,13 @@
 
 #[cfg(feature = "genesis")]
 mod genesis;
+#[cfg(feature = "n64")]
+mod n64;
 #[cfg(feature = "ps1")]
 mod ps1;
 #[cfg(any(feature = "gb", feature = "nes", feature = "snes", feature = "sms"))]
 mod ram;
-#[cfg(any(feature = "genesis", feature = "ps1"))]
+#[cfg(any(feature = "genesis", feature = "n64", feature = "ps1"))]
 mod random;
 mod roms;
 
@@ -218,6 +220,8 @@ fn main() {
         ("genesis", "random instructions", genesis::rom),
         #[cfg(feature = "ps1")]
         ("ps1", "random instructions", ps1::random),
+        #[cfg(feature = "n64")]
+        ("n64", "random instructions", n64::rom),
     ];
     for &(console, what, rom) in made {
         let path = out.join(format!("{console} {what}"));

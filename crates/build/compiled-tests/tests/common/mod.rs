@@ -2,7 +2,7 @@
 //! and compares them after every frame. The interpreter's own tests say
 //! whether it is right; these say that compiling changes nothing. Fetch the
 //! ROMs with `scripts/fetch-test-roms.sh` (they are not committed). The Mega
-//! Drive's game, and one of the PlayStation's, are made up.
+//! Drive's game, and one of the PlayStation's and Nintendo 64's, are made up.
 
 use hoist_core::{GameCore, Runtime, differences};
 use std::sync::Mutex;
