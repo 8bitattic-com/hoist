@@ -27,6 +27,8 @@ use crate::machine::{Console, Machine};
 use hoist_ir::Reg;
 use hoist_isa_z80 as z80;
 
+pub use hoist_core::routine::Routine;
+
 /// Registers compiled code is passed.
 pub const REGS: usize = z80::REGISTERS.len();
 
@@ -99,10 +101,31 @@ impl Ctx<'_> {
         0
     }
 
-    /// Read memory for the checks compiled RAM routines start with.
+    /// [`Ctx::write`] for the RAM routine `code`: if the store may change it,
+    /// the dispatcher checks it again after this instruction.
+    #[inline(never)]
+    pub fn write_in(&mut self, code: &Routine, addr: u32, v: u32) {
+        self.write(addr, v);
+        let hits = |a: u32| code.has((a & 0xFFFF).wrapping_sub(code.addr));
+        let hit = if addr & 0xFFFF >= 0xC000 {
+            // The console's RAM is there twice.
+            hits(addr) || hits(addr ^ 0x2000)
+        } else {
+            // The cartridge's.
+            code.touches(0, 0xC000)
+        };
+        if hit {
+            self.budget = 0;
+        }
+    }
+
+    /// Whether memory holds the RAM routine `code`, so that it can run.
     #[inline]
-    pub fn peek(&self, addr: u16) -> u8 {
-        self.m.peek(addr)
+    pub fn holds(&self, code: &Routine) -> bool {
+        match self.m.ram_at(code.addr as u16, code.bytes.len()) {
+            Some(ram) => code.is_in(ram),
+            None => code.is_at(|a| self.m.peek(a as u16)),
+        }
     }
 
     /// The ROM bank mapped at `addr`, or `None` in RAM.

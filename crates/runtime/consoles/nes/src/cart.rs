@@ -305,6 +305,16 @@ impl Cartridge {
         }
     }
 
+    /// The cartridge's RAM from `addr` to its end, if that is mapped there.
+    pub(crate) fn ram_at(&self, addr: u16) -> Option<&[u8]> {
+        match addr {
+            0x6000..=0x7FFF if self.prg_ram_enabled() => {
+                self.prg_ram.get(addr as usize & 0x1FFF..0x2000)
+            }
+            _ => None,
+        }
+    }
+
     /// CPU write at $4020-$FFFF, on CPU cycle `cycle`.
     pub fn cpu_write(&mut self, addr: u16, v: u8, cycle: u64) {
         match addr {

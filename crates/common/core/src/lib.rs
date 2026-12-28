@@ -3,8 +3,9 @@
 //! a module describes itself with; code locations ([`Loc`]); the
 //! [`files`] the test host, modules and builds pass between them; drawing
 //! on the host's GPU ([`gpu`]); the
-//! pages of RAM code a module keeps for builds ([`pages`]), and how the
-//! consoles with more RAM check it ([`ram_code`]); and the pool runtimes run
+//! pages of RAM code a module keeps for builds ([`pages`]), and how it is
+//! checked before compiled code runs, on consoles with little RAM
+//! ([`routine`]) and with more ([`ram_code`]); and the pool runtimes run
 //! parallel work on ([`jobs`]).
 //!
 //! Nothing in this crate knows about a specific console.
@@ -16,6 +17,7 @@ pub mod jobs;
 pub mod loc;
 pub mod pages;
 pub mod ram_code;
+pub mod routine;
 
 pub use game::{
     ABI_VERSION, CpuState, GameCore, GameInfo, MediaInfo, Memory, Runtime, VERSION, differences,

@@ -199,6 +199,23 @@ impl Machine {
         }
     }
 
+    /// The `len` bytes of work RAM or high RAM from `addr`, if they are all
+    /// in one or the other, in one piece.
+    pub(crate) fn ram_at(&self, addr: u16, len: usize) -> Option<&[u8]> {
+        let last = addr as usize + len.checked_sub(1)?;
+        match (addr, last) {
+            (0xC000.., ..=0xDFFF) => {
+                let (start, end) = (self.wram_index(addr), self.wram_index(last as u16));
+                (end == start + len - 1).then(|| &self.wram[start..=end])
+            }
+            (0xFF80.., ..=0xFFFE) => {
+                let start = addr as usize - 0xFF80;
+                Some(&self.hram[start..start + len])
+            }
+            _ => None,
+        }
+    }
+
     #[inline(always)]
     /// Its RAM, and high RAM.
     pub fn memory(&self) -> (&[u8], &[u8]) {

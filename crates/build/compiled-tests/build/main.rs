@@ -10,6 +10,8 @@
 mod genesis;
 #[cfg(feature = "ps1")]
 mod ps1;
+#[cfg(any(feature = "gb", feature = "nes", feature = "snes", feature = "sms"))]
+mod ram;
 #[cfg(any(feature = "genesis", feature = "ps1"))]
 mod random;
 mod roms;
@@ -201,18 +203,28 @@ fn main() {
 
     // These need none.
     type Make = fn() -> Vec<u8>;
-    let made: &[(&str, Make)] = &[
+    let made: &[(&str, &str, Make)] = &[
+        #[cfg(feature = "gb")]
+        ("gb", "changing code", ram::gb),
+        #[cfg(feature = "gb")]
+        ("gb", "changing code, small RAM", ram::gb_small),
+        #[cfg(feature = "nes")]
+        ("nes", "changing code", ram::nes),
+        #[cfg(feature = "snes")]
+        ("snes", "changing code", ram::snes),
+        #[cfg(feature = "sms")]
+        ("sms", "changing code", ram::sms),
         #[cfg(feature = "genesis")]
-        ("genesis", genesis::rom),
+        ("genesis", "random instructions", genesis::rom),
         #[cfg(feature = "ps1")]
-        ("ps1", ps1::random),
+        ("ps1", "random instructions", ps1::random),
     ];
-    for &(console, rom) in made {
-        let path = out.join(format!("{console}.random"));
+    for &(console, what, rom) in made {
+        let path = out.join(format!("{console} {what}"));
         fs::write(&path, rom()).unwrap();
         roms.push(Rom {
             console,
-            name: format!("{console}/random instructions"),
+            name: format!("{console}/{what}"),
             path,
             frames: 60,
         });

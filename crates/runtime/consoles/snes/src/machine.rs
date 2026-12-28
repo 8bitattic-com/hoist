@@ -20,6 +20,7 @@ use crate::cpu;
 use crate::ppu::{self, Ppu};
 use hoist_core::loc::{LocHash, Trace};
 use hoist_core::pages::PageLog;
+use hoist_core::routine::Routine;
 use hoist_core::{Loc, RAM_SPACE};
 use hoist_interp::{Bus, Decoded, Event, Registers, Scratch, execute};
 use hoist_ir::{Exit, Inst};
@@ -307,6 +308,38 @@ impl Machine {
             Kind::Sram => self.cart.sram[at & (self.cart.sram.len() - 1)],
             Kind::Io | Kind::Open => 0,
         }
+    }
+
+    /// Whether a store to `addr` may change the RAM routine `code`: work RAM
+    /// is at several addresses, save RAM can repeat, and a register can start
+    /// a DMA to either.
+    #[inline]
+    pub(crate) fn may_change(&self, code: &Routine, addr: u32) -> bool {
+        let at = |a: u32| {
+            let page = self.pages[(a >> 12) as usize & 0xFFF];
+            (page.kind, page.base + (a & 0xFFF))
+        };
+        let (stored, start) = (at(addr), at(code.addr));
+        match stored.0 {
+            Kind::Io => true,
+            Kind::Wram | Kind::Sram if stored.0 != start.0 => false,
+            Kind::Wram => code.has(stored.1.wrapping_sub(start.1)),
+            Kind::Sram => true,
+            Kind::Rom | Kind::Open => false,
+        }
+    }
+
+    /// The `len` bytes of work RAM from `addr`, if they are in one piece.
+    pub(crate) fn ram_at(&self, addr: u32, len: usize) -> Option<&[u8]> {
+        let page = self.pages[(addr >> 12) as usize & 0xFFF];
+        let start = (page.base + (addr & 0xFFF)) as usize;
+        // The system banks have only the first 8 KiB.
+        let end = if addr >> 16 & 0x7E == 0x7E {
+            0x2_0000
+        } else {
+            0x2000
+        };
+        (page.kind == Kind::Wram && start + len <= end).then(|| &self.wram[start..start + len])
     }
 
     /// A bus read, without its time.

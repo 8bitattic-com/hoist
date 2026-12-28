@@ -22,6 +22,8 @@ use hoist_interp::Bus;
 use hoist_ir::Reg;
 use hoist_isa_65816 as isa;
 
+pub use hoist_core::routine::Routine;
+
 /// Output flags, above the 24 bits of `pc`.
 /// The instruction was `WAI`: the CPU waits for an interrupt.
 pub const WAIT: u32 = 1 << 24;
@@ -47,11 +49,24 @@ impl Ctx<'_> {
         self.m.read8(addr) as u32
     }
 
-    /// Read without side effects, for compiled RAM code to check that RAM
-    /// holds its bytes before it runs.
+    /// [`Ctx::write`] for the RAM routine `code`: if the store may change it,
+    /// the dispatcher checks it again after this instruction. The budget ends
+    /// where an HDMA is due.
+    #[inline(never)]
+    pub fn write_in(&mut self, code: &Routine, addr: u32, v: u32) {
+        self.write(addr, v);
+        if self.m.may_change(code, addr) {
+            self.budget = 0;
+        }
+    }
+
+    /// Whether memory holds the RAM routine `code`, so that it can run.
     #[inline]
-    pub fn peek(&self, addr: u32) -> u8 {
-        self.m.peek(addr)
+    pub fn holds(&self, code: &Routine) -> bool {
+        match self.m.ram_at(code.addr, code.bytes.len()) {
+            Some(ram) => code.is_in(ram),
+            None => code.is_at(|a| self.m.peek(a)),
+        }
     }
 
     /// Write the low byte of `v` for compiled code. A register write that

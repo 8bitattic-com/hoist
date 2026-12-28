@@ -20,6 +20,8 @@ use hoist_interp::Bus;
 use hoist_ir::Reg;
 use hoist_isa_6502 as cpu;
 
+pub use hoist_core::routine::Routine;
+
 /// Output flags.
 /// The instruction changed the I flag after the interrupt poll (`CLI`,
 /// `SEI`, `PLP`): the next poll still sees the old flag, kept in [`Ctx::irq_mask`].
@@ -72,10 +74,33 @@ impl Ctx<'_> {
         }
     }
 
-    /// Read without side effects (to check RAM code).
+    /// [`Ctx::write`] for the RAM routine `code`: if the store hits it, the
+    /// dispatcher checks it again after this instruction. A mapper write,
+    /// which can swap the cartridge's RAM, returns there too.
+    #[inline(never)]
+    pub fn write_in(&mut self, code: &Routine, addr: u32, v: u32) {
+        self.write(addr, v);
+        let a = addr & 0xFFFF;
+        let hit = if a < 0x2000 {
+            // The console's RAM is there four times.
+            (a & 0x7FF..0x2000)
+                .step_by(0x800)
+                .any(|a| code.has(a.wrapping_sub(code.addr)))
+        } else {
+            code.has(a.wrapping_sub(code.addr))
+        };
+        if hit {
+            self.budget = 0;
+        }
+    }
+
+    /// Whether memory holds the RAM routine `code`, so that it can run.
     #[inline]
-    pub fn peek(&self, addr: u16) -> u8 {
-        self.m.peek(addr)
+    pub fn holds(&self, code: &Routine) -> bool {
+        match self.m.ram_at(code.addr as u16, code.bytes.len()) {
+            Some(ram) => code.is_in(ram),
+            None => code.is_at(|a| self.m.peek(a as u16)),
+        }
     }
 
     /// The PRG bank mapped at `addr`, which picks the compiled code to run.

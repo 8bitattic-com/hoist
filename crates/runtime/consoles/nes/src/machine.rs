@@ -73,6 +73,15 @@ impl Machine {
         }
     }
 
+    /// The `len` bytes of RAM from `addr`, if they are in one piece.
+    pub(crate) fn ram_at(&self, addr: u16, len: usize) -> Option<&[u8]> {
+        if addr < 0x2000 {
+            self.ram.get(addr as usize & 0x7FF..)?.get(..len)
+        } else {
+            self.cart.ram_at(addr)?.get(..len)
+        }
+    }
+
     /// The buttons held on each controller, and whether it is plugged in:
     /// what outlives the console being switched off.
     pub fn controllers(&self) -> ([u8; 2], [bool; 2]) {

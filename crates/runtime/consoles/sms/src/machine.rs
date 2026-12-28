@@ -112,6 +112,13 @@ impl Machine {
         }
     }
 
+    /// The `len` bytes of the console's RAM from `addr`, if they are in one
+    /// piece.
+    pub(crate) fn ram_at(&self, addr: u16, len: usize) -> Option<&[u8]> {
+        let on = addr >= 0xC000 && self.off & RAM_OFF == 0;
+        on.then(|| self.ram[addr as usize & 0x1FFF..].get(..len))?
+    }
+
     /// Write a byte. Returns whether that was to the mapper, so what is
     /// mapped may have changed.
     #[inline]

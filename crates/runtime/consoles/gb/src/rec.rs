@@ -28,6 +28,8 @@ use hoist_interp::Bus;
 use hoist_ir::Reg;
 use hoist_isa_sm83 as sm83;
 
+pub use hoist_core::routine::Routine;
+
 /// Input flag: run the instruction at `pc` as the one right after `EI`.
 pub const SHADOW: u32 = 1 << 16;
 /// Output flags.
@@ -136,11 +138,36 @@ impl<'a> Ctx<'a> {
         self.budget = 0;
     }
 
-    /// Read without side effects or syncing. Compiled RAM routines check
-    /// their bytes with it before running.
+    /// [`Ctx::write`] for the RAM routine `code`: if the store hits it, the
+    /// dispatcher checks it again after this instruction. Bank switches and
+    /// DMA start with I/O or mapper writes, which return there too, and the
+    /// budget ends where a later block of an H-blank DMA is due.
+    #[inline(never)]
+    pub fn write_in(&mut self, code: &Routine, addr: u32, v: u32, at: u32) {
+        self.write(addr, v, at);
+        let hits = |a: u16| code.has((a as u32).wrapping_sub(code.addr));
+        let a = addr as u16;
+        let hit = hits(a)
+            || match a {
+                // Work RAM and its echo.
+                0xC000..=0xDDFF => hits(a + 0x2000),
+                0xE000..=0xFDFF => hits(a - 0x2000),
+                // Small cartridge RAMs repeat.
+                0xA000..=0xBFFF => code.touches(0xA000, 0xC000),
+                _ => false,
+            };
+        if hit {
+            self.budget = 0;
+        }
+    }
+
+    /// Whether memory holds the RAM routine `code`, so that it can run.
     #[inline]
-    pub fn peek(&self, addr: u16) -> u8 {
-        self.m.peek(addr)
+    pub fn holds(&self, code: &Routine) -> bool {
+        match self.m.ram_at(code.addr as u16, code.bytes.len()) {
+            Some(ram) => code.is_in(ram),
+            None => code.is_at(|a| self.m.peek(a as u16)),
+        }
     }
 
     /// The ROM bank mapped at 0x4000..=0x7FFF.

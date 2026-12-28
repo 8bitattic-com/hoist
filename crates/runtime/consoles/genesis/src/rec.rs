@@ -14,6 +14,8 @@ use crate::cpu::RAM;
 use crate::machine::{CpuError, Genesis, Machine, Next};
 use hoist_isa_68000::{self as isa, sys};
 
+pub use hoist_core::routine::Routine;
+
 /// Output flags, above the 24 bits of `pc`.
 /// The instruction was `STOP`: the CPU waits for an interrupt.
 pub const WAIT: u32 = 1 << 24;
@@ -84,11 +86,14 @@ impl Ctx<'_> {
         }
     }
 
-    /// Read without side effects, for compiled RAM code to check that RAM
-    /// holds its bytes before it runs.
+    /// Whether RAM holds the routine `code`, so that it can run.
     #[inline]
-    pub fn peek(&self, addr: u32) -> u8 {
-        self.m.ram[addr as usize & 0xFFFF]
+    pub fn holds(&self, code: &Routine) -> bool {
+        let ram = &self.m.ram[code.addr as usize & 0xFFFF..];
+        match ram.get(..code.bytes.len()) {
+            Some(ram) => code.is_in(ram),
+            None => code.is_at(|a| self.m.ram[a as usize & 0xFFFF]),
+        }
     }
 
     /// The bank of ROM that code at `pc` is in, or `None` for anything else.

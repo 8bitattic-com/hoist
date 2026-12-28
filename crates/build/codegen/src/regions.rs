@@ -14,8 +14,8 @@
 //!   instead of going back to the `match`. Each instruction keeps its own
 //!   entry point, because the cycle budget can run out anywhere.
 //! - Code in RAM is compiled from the bytes a module saw there, and runs
-//!   only where RAM holds them, checked on entry. Different code at the same
-//!   place is compiled as a routine each.
+//!   only where RAM holds them, checked on entry and once a store hits them.
+//!   Different code at the same place is compiled as a routine each.
 //!
 //! What differs between CPUs (how cycles are counted, which instructions
 //! must return to the dispatcher for interrupts) comes from a [`Space`].
@@ -97,6 +97,14 @@ pub trait Space {
 
     /// How the instruction's ops reach registers and memory.
     fn target(&self, inst: &Inst) -> Self::Target;
+    /// [`Space::target`], for an instruction of a routine in RAM: `routine` is
+    /// the name of its `hoist_core::routine::Routine` in the generated code.
+    /// The region must return to the dispatcher after a store that hits the
+    /// routine, or anything else that may change it. By default it does after
+    /// every store.
+    fn ram_target(&self, _inst: &Inst, _routine: &str) -> Option<Self::Target> {
+        None
+    }
     /// The CPU's register file. Regions keep register `n` in the local `rn`.
     fn registers(&self) -> &'static [RegInfo];
     /// Length of the register array regions are passed: 16, unless the
@@ -197,16 +205,28 @@ fn stores(ops: &[Op]) -> bool {
 
 struct Emitter<'a, S: Space> {
     space: &'a S,
-    /// The routine when compiling code copied to RAM.
-    ram: Option<&'a RamRoutine>,
+    /// The routine's name ([`Space::ram_target`]) when compiling code copied
+    /// to RAM.
+    ram: Option<&'a str>,
     out: &'a mut String,
 }
 
 impl<S: Space> Emitter<'_, S> {
     fn can_fall(&self, inst: &Inst) -> bool {
-        matches!(inst.exit, Exit::Next)
-            && self.space.may_fall(inst)
-            && !(self.ram.is_some() && stores(&inst.ops))
+        matches!(inst.exit, Exit::Next) && self.space.may_fall(inst) && !self.checks_again(inst)
+    }
+
+    /// The target of an instruction of a routine in RAM, where its stores
+    /// look whether they hit the routine.
+    fn ram_target(&self, inst: &Inst) -> Option<S::Target> {
+        self.ram
+            .and_then(|routine| self.space.ram_target(inst, routine))
+    }
+
+    /// Whether the routine must be checked against RAM again after the
+    /// instruction, as it may have changed it.
+    fn checks_again(&self, inst: &Inst) -> bool {
+        self.ram.is_some() && stores(&inst.ops) && self.ram_target(inst).is_none()
     }
 
     /// The `match` arm for one instruction.
@@ -221,18 +241,15 @@ impl<S: Space> Emitter<'_, S> {
     fn body(&mut self, inst: &Inst, shadow: bool, shadows: &BTreeSet<u32>, tail: Tail) {
         let space = self.space;
         let cyc = space.cycles();
+        let checks_again = self.checks_again(inst);
+        let target = self.ram_target(inst).unwrap_or_else(|| space.target(inst));
         let out = &mut *self.out;
         let _ = writeln!(out, "                // {:04x}: {}", inst.addr, inst.asm);
         if space.cycles_first() {
             let _ = writeln!(out, "                {cyc} += {};", inst.cycles);
         }
         space.before(inst, out);
-        let e = emit_ops(
-            inst,
-            &space.target(inst),
-            space.registers(),
-            "                ",
-        );
+        let e = emit_ops(inst, &target, space.registers(), "                ");
         out.push_str(&e.code);
         space.after(inst, out);
         if !space.cycles_first() {
@@ -289,9 +306,8 @@ impl<S: Space> Emitter<'_, S> {
             out.push_str(&code);
             return;
         }
-        if self.ram.is_some() && stores(&inst.ops) {
-            // Code in RAM is checked against its bytes on entry only. A store may
-            // have changed them, so go back through the dispatcher to check again.
+        if checks_again {
+            // The dispatcher checks the routine against its bytes again.
             out.push_str("                break 'run pc;\n");
             return;
         }
@@ -456,7 +472,8 @@ fn entered_elsewhere(
 /// The file of RAM routines: one region each, run only where RAM holds the
 /// routine's bytes. Routines at the same place (code loaded there at
 /// different times) are tried in turn, but for those with no instruction at
-/// the address, which would only hand it back.
+/// the address, which would only hand it back. The console's `root.rs` brings
+/// in `Routine`, and its `Ctx` has `holds`, which checks one.
 fn emit_ram<S: Space>(space: &S, routines: &[(RamRoutine, Vec<Inst>)]) -> (String, usize) {
     let mut text = String::from(
         "use super::*;
@@ -466,31 +483,19 @@ fn emit_ram<S: Space>(space: &S, routines: &[(RamRoutine, Vec<Inst>)]) -> (Strin
     let mut arms = String::new();
     let none = BTreeSet::new();
     for (i, (r, items)) in routines.iter().enumerate() {
-        let name = format!("ram{i}");
-        let checks: Vec<String> = space
-            .guarded(r, items)
-            .into_iter()
-            .map(|k| format!("cx.peek({:#x}) == {:#x}", r.addr as usize + k, r.bytes[k]))
-            .collect();
+        let (name, routine) = (format!("ram{i}"), format!("RAM{i}"));
+        let mut checked = vec![0; r.bytes.len()];
+        for k in space.guarded(r, items) {
+            checked[k] = 0xFF;
+        }
         let _ = writeln!(
             text,
-            "/// Whether RAM holds `{name}`'s code.
-fn {name}_here(cx: &Ctx) -> bool {{
-    {}
-}}
-",
-            if checks.is_empty() {
-                "true".to_string()
-            } else {
-                checks.join(
-                    "
-        && ",
-                )
-            }
+            "static {routine}: Routine = Routine {{\n    addr: {:#x},\n    bytes: &{:?},\n    checked: &{checked:?},\n}};\n",
+            r.addr, r.bytes
         );
         Emitter {
             space,
-            ram: Some(r),
+            ram: Some(&routine),
             out: &mut text,
         }
         .region(&name, items, &none);
@@ -509,7 +514,7 @@ fn {name}_here(cx: &Ctx) -> bool {{
         }
         let _ = writeln!(
             arms,
-            "        {:#x}..={:#x} if {entry}{name}_here(cx) => {name}(cx, r, pc),",
+            "        {:#x}..={:#x} if {entry}cx.holds(&{routine}) => {name}(cx, r, pc),",
             r.addr,
             r.addr as usize + r.bytes.len() - 1
         );
