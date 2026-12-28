@@ -77,13 +77,19 @@ impl<const RAM: usize> CodeWatch<RAM> {
         self.bits[w >> 6] |= 1 << (w & 63);
     }
 
-    /// The byte at `phys` was written.
+    /// The byte at `phys` was written. Returns whether that hit compiled
+    /// code.
     #[inline]
-    pub fn written(&mut self, phys: u32) {
+    pub fn written(&mut self, phys: u32) -> bool {
         let w = (phys as usize % RAM) >> 2;
-        if self.bits[w >> 6] >> (w & 63) & 1 != 0 {
+        // Every word has its bit. This only keeps what would panic out of
+        // the game's code, which has a copy of it for every store.
+        let bits = self.bits.get(w >> 6).copied().unwrap_or(0);
+        let hit = bits >> (w & 63) & 1 != 0;
+        if hit {
             self.changed(w);
         }
+        hit
     }
 
     /// Watched word `w` was written: checks of its page are no longer good.

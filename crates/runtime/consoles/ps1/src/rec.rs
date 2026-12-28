@@ -50,7 +50,7 @@ pub struct Ctx<'a> {
 
 impl Ctx<'_> {
     #[inline(never)]
-    pub fn load(&mut self, addr: u32, size: Size) -> u32 {
+    fn slow_load(&mut self, addr: u32, size: Size) -> u32 {
         let v = self.m.read(addr, size);
         // Catching the hardware up can have the MDEC's DMA write to RAM.
         if self.m.replan || self.m.code.hit {
@@ -60,28 +60,53 @@ impl Ctx<'_> {
     }
 
     #[inline(never)]
-    pub fn store(&mut self, addr: u32, size: Size, v: u32) {
+    fn slow_store(&mut self, addr: u32, size: Size, v: u32) {
         self.m.write(addr, size, v);
         if self.m.replan || self.m.code.hit {
             self.budget = 0;
         }
     }
 
+    // RAM and the scratchpad, which most loads and stores are for, are
+    // reached from the game's code itself.
+    #[inline(always)]
+    fn load(&mut self, addr: u32, size: Size) -> u32 {
+        match self.m.near_load(addr, size) {
+            Some(v) => v,
+            None => self.slow_load(addr, size),
+        }
+    }
+
+    #[inline(always)]
+    fn store(&mut self, addr: u32, size: Size, v: u32) {
+        match self.m.near_store(addr, size, v) {
+            Some(false) => {}
+            Some(true) => self.budget = 0,
+            None => self.slow_store(addr, size, v),
+        }
+    }
+
+    #[inline]
     pub fn load8(&mut self, addr: u32) -> u32 {
         self.load(addr, Size::Byte)
     }
+    #[inline]
     pub fn load16(&mut self, addr: u32) -> u32 {
         self.load(addr, Size::Half)
     }
+    #[inline]
     pub fn load32(&mut self, addr: u32) -> u32 {
         self.load(addr, Size::Word)
     }
+    #[inline]
     pub fn store8(&mut self, addr: u32, v: u32) {
         self.store(addr, Size::Byte, v)
     }
+    #[inline]
     pub fn store16(&mut self, addr: u32, v: u32) {
         self.store(addr, Size::Half, v)
     }
+    #[inline]
     pub fn store32(&mut self, addr: u32, v: u32) {
         self.store(addr, Size::Word, v)
     }
@@ -251,6 +276,12 @@ mod tests {
         assert_eq!(which(&mut cx), Some(1));
         cx.store16(0xA061_0010, 1);
         assert_eq!(cx.budget, 0);
+        assert_eq!(which(&mut cx), Some(0));
+        // A store the cache takes.
+        cx.m.isolated = true;
+        cx.store32(0x8001_0010, 2);
+        cx.m.isolated = false;
+        assert_eq!(cx.budget, u64::MAX);
         assert_eq!(which(&mut cx), Some(0));
         // The other version's code no longer matters.
         cx.store32(0x8001_0020, 3);

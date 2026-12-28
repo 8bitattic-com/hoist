@@ -22,6 +22,7 @@ use hoist_isa_r3000 as isa;
 /// The CPU's clock.
 pub const CLOCK_HZ: u64 = 33_868_800;
 pub const RAM_SIZE: usize = 2 * 1024 * 1024;
+const SCRATCH_SIZE: usize = 1024;
 pub const BIOS_SIZE: usize = 512 * 1024;
 /// Which RAM words hold compiled code.
 pub type CodeWatch = hoist_core::ram_code::CodeWatch<RAM_SIZE>;
@@ -61,6 +62,42 @@ fn whole(n: u32) -> u32 {
     }
 }
 
+/// Whether the CPU's address `addr` is RAM, which shows four times over at
+/// the bottom of each segment.
+#[inline(always)]
+fn is_ram(addr: u32) -> bool {
+    addr & 0x1F80_0000 == 0
+}
+
+/// Whether it is the scratchpad.
+#[inline(always)]
+fn is_scratch(addr: u32) -> bool {
+    addr & 0x1FFF_FC00 == 0x1F80_0000
+}
+
+/// Read `mem`, a power of two bytes that repeat. An address is rounded down
+/// to a whole halfword or word.
+#[inline(always)]
+fn load<const LEN: usize>(mem: &[u8; LEN], addr: u32, size: Size) -> u32 {
+    const { assert!(LEN.is_power_of_two()) };
+    let a = addr as usize & (LEN - size.bytes() as usize);
+    match size {
+        Size::Byte => mem[a] as u32,
+        Size::Half => u16::from_le_bytes([mem[a], mem[a + 1]]) as u32,
+        Size::Word => u32::from_le_bytes([mem[a], mem[a + 1], mem[a + 2], mem[a + 3]]),
+        Size::Dword => unreachable!("the R3000 has no 64-bit accesses"),
+    }
+}
+
+/// Write `mem`, as [`load`] reads it.
+#[inline(always)]
+fn store<const LEN: usize>(mem: &mut [u8; LEN], addr: u32, size: Size, v: u32) {
+    const { assert!(LEN.is_power_of_two()) };
+    let n = size.bytes() as usize;
+    let a = addr as usize & (LEN - n);
+    mem[a..a + n].copy_from_slice(&v.to_le_bytes()[..n]);
+}
+
 /// How a DMA channel's address moves after each word: back with CHCR bit 1.
 fn dma_step(chcr: u32) -> u32 {
     if chcr & 2 != 0 {
@@ -73,9 +110,9 @@ fn dma_step(chcr: u32) -> u32 {
 pub struct Machine {
     /// CPU cycles since power-on.
     pub clock: u64,
-    pub ram: Vec<u8>,
-    scratch: Vec<u8>,
-    pub bios: Vec<u8>,
+    pub ram: Box<[u8; RAM_SIZE]>,
+    scratch: Box<[u8; SCRATCH_SIZE]>,
+    pub bios: Box<[u8; BIOS_SIZE]>,
     /// The status register's cache isolation: stores go to the cache only.
     pub isolated: bool,
     pub i_stat: u32,
@@ -107,7 +144,7 @@ pub struct Machine {
 
 impl Machine {
     pub fn scratchpad(&self) -> &[u8] {
-        &self.scratch
+        &self.scratch[..]
     }
 
     /// A console of the game's region (PAL for a European disc, NTSC
@@ -121,9 +158,9 @@ impl Machine {
         };
         Machine {
             clock: 0,
-            ram: vec![0; RAM_SIZE],
-            scratch: vec![0; 1024],
-            bios: b,
+            ram: vec![0; RAM_SIZE].try_into().expect("RAM's size"),
+            scratch: vec![0; SCRATCH_SIZE].try_into().expect("its size"),
+            bios: b.try_into().expect("the BIOS's size"),
             isolated: false,
             i_stat: 0,
             i_mask: 0,
@@ -236,25 +273,44 @@ impl Machine {
     // ---- Memory ----
 
     pub fn ram_word(&self, phys: u32) -> u32 {
-        let a = phys as usize & (RAM_SIZE - 4);
-        u32::from_le_bytes(self.ram[a..a + 4].try_into().unwrap_or_default())
+        load(&self.ram, phys, Size::Word)
     }
 
-    fn ram_store(&mut self, phys: u32, size: Size, v: u32) {
-        let a = phys as usize & (RAM_SIZE - 1);
-        match size {
-            Size::Byte => self.ram[a] = v as u8,
-            Size::Half => self.ram[a & !1..(a & !1) + 2].copy_from_slice(&(v as u16).to_le_bytes()),
-            Size::Word => self.ram[a & !3..(a & !3) + 4].copy_from_slice(&v.to_le_bytes()),
-            Size::Dword => unreachable!("the R3000 has no 64-bit accesses"),
+    /// A load from RAM or the scratchpad, at its cost; `None` anywhere else.
+    #[inline(always)]
+    pub fn near_load(&mut self, addr: u32, size: Size) -> Option<u32> {
+        if is_ram(addr) {
+            self.clock += RAM_LOAD;
+            Some(load(&self.ram, addr, size))
+        } else if is_scratch(addr) {
+            Some(load(&self.scratch, addr, size))
+        } else {
+            None
         }
-        self.code.written(phys);
+    }
+
+    /// A store to RAM or the scratchpad. Returns whether it hit compiled
+    /// code; `None`, with nothing stored, anywhere else, and where the cache
+    /// takes it.
+    #[inline(always)]
+    pub fn near_store(&mut self, addr: u32, size: Size, v: u32) -> Option<bool> {
+        if self.isolated {
+            None
+        } else if is_ram(addr) {
+            store(&mut self.ram, addr, size, v);
+            Some(self.code.written(addr))
+        } else if is_scratch(addr) {
+            store(&mut self.scratch, addr, size, v);
+            Some(false)
+        } else {
+            None
+        }
     }
 
     /// Read without side effects or cost (for lifting code).
     pub fn peek(&self, addr: u32) -> u8 {
         let p = addr & 0x1FFF_FFFF;
-        if (p as usize) < RAM_SIZE * 4 {
+        if is_ram(addr) {
             self.ram[p as usize & (RAM_SIZE - 1)]
         } else if (0x1FC0_0000..0x1FC8_0000).contains(&p) {
             self.bios[(p - 0x1FC0_0000) as usize]
@@ -263,32 +319,17 @@ impl Machine {
         }
     }
 
-    fn load(slice: &[u8], a: usize, size: Size) -> u32 {
-        match size {
-            Size::Byte => slice[a] as u32,
-            Size::Half => u16::from_le_bytes([slice[a & !1], slice[(a & !1) + 1]]) as u32,
-            Size::Word => {
-                u32::from_le_bytes(slice[a & !3..(a & !3) + 4].try_into().unwrap_or_default())
-            }
-            Size::Dword => unreachable!("the R3000 has no 64-bit accesses"),
-        }
-    }
-
     pub fn read(&mut self, addr: u32, size: Size) -> u32 {
+        if let Some(v) = self.near_load(addr, size) {
+            return v;
+        }
         if addr >= 0xFFFE_0000 {
             return self.cache_control;
         }
         let p = addr & 0x1FFF_FFFF;
-        if (p as usize) < RAM_SIZE * 4 {
-            self.clock += RAM_LOAD;
-            return Self::load(&self.ram, p as usize & (RAM_SIZE - 1), size);
-        }
-        if (0x1F80_0000..0x1F80_0400).contains(&p) {
-            return Self::load(&self.scratch, (p & 0x3FF) as usize, size);
-        }
         if (0x1FC0_0000..0x1FC8_0000).contains(&p) {
             self.clock += BIOS_LOAD;
-            return Self::load(&self.bios, (p - 0x1FC0_0000) as usize, size);
+            return load(&self.bios, p, size);
         }
         if (0x1F80_1000..0x1F80_3000).contains(&p) {
             self.clock += IO_LOAD;
@@ -328,7 +369,7 @@ impl Machine {
     }
 
     pub fn write(&mut self, addr: u32, size: Size, v: u32) {
-        if self.isolated {
+        if self.isolated || self.near_store(addr, size, v).is_some() {
             return;
         }
         if addr >= 0xFFFE_0000 {
@@ -336,22 +377,6 @@ impl Machine {
             return;
         }
         let p = addr & 0x1FFF_FFFF;
-        if (p as usize) < RAM_SIZE * 4 {
-            self.ram_store(p, size, v);
-            return;
-        }
-        if (0x1F80_0000..0x1F80_0400).contains(&p) {
-            let a = (p & 0x3FF) as usize;
-            match size {
-                Size::Byte => self.scratch[a] = v as u8,
-                Size::Half => {
-                    self.scratch[a & !1..(a & !1) + 2].copy_from_slice(&(v as u16).to_le_bytes())
-                }
-                Size::Word => self.scratch[a & !3..(a & !3) + 4].copy_from_slice(&v.to_le_bytes()),
-                Size::Dword => unreachable!("the R3000 has no 64-bit accesses"),
-            }
-            return;
-        }
         if (0x1F80_1000..0x1F80_3000).contains(&p) {
             self.sync();
             self.replan = true;
@@ -511,7 +536,9 @@ impl Machine {
     }
 
     fn dma_ram_write(&mut self, addr: u32, v: u32) {
-        self.ram_store(addr & 0x1F_FFFC, Size::Word, v);
+        // Whatever the CPU has its stores do.
+        store(&mut self.ram, addr, Size::Word, v);
+        self.code.written(addr);
     }
 
     fn dma_log(&self, ch: usize) {
@@ -757,6 +784,73 @@ mod tests {
         m.write(0x1F80_10C0, Size::Word, 0x1_0000);
         m.write(0x1F80_10C4, Size::Word, 1 << 16 | 4);
         m.write(0x1F80_10C8, Size::Word, 0x0100_0200 | write as u32);
+    }
+
+    /// RAM four times over in each segment, the scratchpad and the BIOS, at
+    /// what each costs, by accesses of every size; and nothing around them.
+    #[test]
+    fn memory_is_where_the_cpu_sees_it() {
+        let bios = (0..BIOS_SIZE).map(|i| (i * 7 / 8) as u8).collect();
+        let mut m = Machine::new(bios, Discs::new(Vec::new(), &[]), 0);
+        for (i, b) in m.ram.iter_mut().enumerate() {
+            *b = (i * 5 / 4) as u8;
+        }
+        let little = |bytes: &[u8]| bytes.iter().rev().fold(0, |v, &b| v << 8 | b as u32);
+        for size in [Size::Byte, Size::Half, Size::Word] {
+            let n = size.bytes() as usize;
+            let ones = u32::MAX >> (32 - 8 * n);
+            for segment in [0, 0x8000_0000, 0xA000_0000] {
+                for off in [0usize, 0x1235, 0x1F_FFFF, 0x20_0002, 0x5F_FFFE, 0x7F_FFFF] {
+                    let at = off % RAM_SIZE / n * n;
+                    let before = m.clock;
+                    let v = m.read(segment + off as u32, size);
+                    assert_eq!(v, little(&m.ram[at..at + n]), "{segment:x} {off:x}");
+                    assert_eq!(m.clock - before, RAM_LOAD);
+                    // Stores cost nothing more, and one the cache takes
+                    // changes nothing.
+                    let mut want = m.ram.clone();
+                    m.isolated = true;
+                    m.write(segment + off as u32, size, 0x5A69_78C3);
+                    assert!(m.ram == want);
+                    m.isolated = false;
+                    m.write(segment + off as u32, size, 0x5A69_78C3);
+                    want[at..at + n].copy_from_slice(&[0xC3, 0x78, 0x69, 0x5A][..n]);
+                    assert!(m.ram == want, "{segment:x} {off:x}");
+                    assert_eq!(m.clock - before, RAM_LOAD);
+                }
+                let before = m.clock;
+                for off in [0x80_0000, 0x1000_0000, 0x1F00_0000] {
+                    assert_eq!(m.read(segment + off, size), ones);
+                }
+                m.write(segment + 0x1F80_03FE, size, 0x1234_5678);
+                let want = [0x78, 0x5678, 0x1234_5678][n / 2];
+                assert_eq!(m.read(segment + 0x1F80_03FE, size), want);
+                assert_eq!(m.read(segment + 0x1F80_0400, size), ones);
+                assert_eq!(m.clock, before);
+                let at = 0x1235 / n * n;
+                let v = m.read(segment + 0x1FC0_1235, size);
+                assert_eq!(v, little(&m.bios[at..at + n]));
+                assert_eq!(m.clock - before, BIOS_LOAD);
+            }
+        }
+        m.write(0xFFFE_0130, Size::Word, 0x1_E988);
+        assert_eq!(m.read(0xFFFE_0130, Size::Word), 0x1_E988);
+    }
+
+    #[test]
+    fn dma_writes_ram_while_the_cache_takes_the_cpus_stores() {
+        let mut m = Machine::new(Vec::new(), Discs::new(Vec::new(), &[]), 0);
+        m.write(0x1F80_1824, Size::Word, 1 << 29);
+        m.write(0x1F80_1820, Size::Word, 1 << 29 | 1);
+        m.write(0x1F80_1820, Size::Word, 0xFE00_0400);
+        m.write(0x1F80_10F0, Size::Word, 8 << 4);
+        m.write(0x1F80_1090, Size::Word, 0x1000);
+        m.write(0x1F80_1094, Size::Word, 1 << 16 | 8);
+        m.write(0x1F80_1098, Size::Word, 0x0100_0200);
+        m.isolated = true;
+        m.clock += 10_000;
+        m.sync();
+        assert!(m.ram[0x1000..0x1020].iter().all(|&b| b != 0));
     }
 
     #[test]
