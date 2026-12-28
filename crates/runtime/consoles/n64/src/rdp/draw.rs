@@ -532,34 +532,52 @@ impl State {
         };
         let (x0, y0) = ((xh >> 2).max(cx0), (yh >> 2).max(cy0));
         let (x1, y1) = (x1.min(cx1), y1.min(cy1));
-        let mut su = self.setup();
-        for y in y0..y1 {
-            if !self.owns(y) {
-                continue;
+        self.noise = self.noise.wrapping_add(1);
+        if cycle == FILL {
+            for y in self.lines(y0, y1) {
+                self.fill_row(rdram, y, x0, x1);
             }
-            if cycle != FILL
-                && let Some(row) = self.row(&su, rdram, y, x0, x1 - 1)
-            {
+            return;
+        }
+        let mut su = self.setup();
+        for y in self.lines(y0, y1) {
+            if let Some(row) = self.row(&su, rdram, y, x0, x1 - 1) {
                 self.rectangle_span(&mut su, rdram, row, None);
                 continue;
             }
             for x in x0..x1 {
-                if cycle == FILL {
-                    self.fill_pixel(rdram, x, y);
-                } else {
-                    let frag = Fragment {
-                        z: (self.prim_z as u32) << 3,
-                        cvg: 8,
-                        lod_frac: if su.lod { 0 } else { 255 },
-                        ..Fragment::default()
-                    };
-                    self.pixel(&mut su, rdram, x, y, &frag);
-                }
+                let frag = Fragment {
+                    z: (self.prim_z as u32) << 3,
+                    cvg: 8,
+                    lod_frac: if su.lod { 0 } else { 255 },
+                    ..Fragment::default()
+                };
+                self.pixel(&mut su, rdram, x, y, &frag);
+            }
+        }
+        self.ready = Some(su);
+    }
+
+    /// Fill the pixels from `x0` up to `x1` of line `y`.
+    pub(super) fn fill_row(&self, rdram: Ram<'_>, y: i32, x0: i32, x1: i32) {
+        if x1 <= x0 {
+            return;
+        }
+        let bytes = self.color.pixel_bytes();
+        let first = y as u32 * self.color.width + x0 as u32;
+        let at = ((self.color.addr + first * bytes) & 0x7F_FFFF) as usize;
+        // The fill colour goes over memory again and again, from where the
+        // line's first pixel is in it.
+        let fill = self.fill.rotate_left((x0 as u32 & 3) * bytes * 8);
+        let len = (x1 - x0) as usize * bytes as usize;
+        if !rdram.fill(at, len, fill.to_be_bytes()) {
+            for x in x0..x1 {
+                self.fill_pixel(rdram, x, y);
             }
         }
     }
 
-    fn fill_pixel(&self, rdram: Ram<'_>, x: i32, y: i32) {
+    pub(super) fn fill_pixel(&self, rdram: Ram<'_>, x: i32, y: i32) {
         let f = self.fill;
         match self.color.pixel_bytes() {
             4 => self.put_raw(rdram, x, y, f.to_be_bytes()),
@@ -602,12 +620,10 @@ impl State {
         };
         // Copy mode moves four texels a pixel's time: its step is four times too big.
         let dsdx = if cycle == COPY { dsdx >> 2 } else { dsdx };
+        self.noise = self.noise.wrapping_add(1);
         let mut su = self.setup();
         let (x0, x1) = ((xh >> 2).max(cx0), x1.min(cx1));
-        for y in (yh >> 2).max(cy0)..y1.min(cy1) {
-            if !self.owns(y) {
-                continue;
-            }
+        for y in self.lines((yh >> 2).max(cy0), y1.min(cy1)) {
             // s5.10 steps on s10.5 coordinates, from the rectangle's corner.
             let dy = y - (yh >> 2);
             if cycle != COPY
@@ -651,6 +667,7 @@ impl State {
                 }
             }
         }
+        self.ready = Some(su);
     }
 
     /// Copy mode: the texel straight to the framebuffer.
@@ -682,9 +699,28 @@ impl State {
         }
     }
 
-    /// How the pipeline treats a primitive's pixels under the current
-    /// modes, decided once for it.
-    fn setup(&mut self) -> Setup {
+    /// How the pipeline treats the next primitive's pixels: as it did the
+    /// last's, unless a command has changed that since. It goes back in
+    /// `ready` afterwards.
+    fn setup(&mut self) -> Box<Setup> {
+        let mut su = match self.ready.take() {
+            Some(su) if !self.changed => su,
+            Some(mut su) => {
+                *su = self.decide();
+                su
+            }
+            None => Box::new(self.decide()),
+        };
+        self.changed = false;
+        su.noise = (self.modes >> 1 & 1 != 0).then_some(self.noise << 20);
+        // A rectangle's own depth doesn't change.
+        su.dz = if su.z_prim { self.prim_dz as u32 } else { 1 };
+        su
+    }
+
+    /// [`State::setup`] under the current modes, but for what each primitive
+    /// has of its own.
+    pub(super) fn decide(&mut self) -> Setup {
         let samplers: [Sampler; 8] = std::array::from_fn(|t| self.sampler(t));
         if samplers.iter().any(|s| s.uses_palette()) {
             self.decode_palette();
@@ -837,8 +873,6 @@ impl State {
             };
             two && rgb && alpha
         };
-        self.noise = self.noise.wrapping_add(1);
-        let z_prim = m >> 2 & 1 != 0;
         Setup {
             two,
             tex0,
@@ -854,16 +888,15 @@ impl State {
             reads,
             pass,
             alpha_compare: m & 1 != 0,
-            noise: (m >> 1 & 1 != 0).then_some(self.noise << 20),
+            noise: None,
             antialias: m >> 3 & 1 != 0,
             cvg_x_alpha: m >> 12 & 1 != 0,
             alpha_cvg: m >> 13 & 1 != 0,
-            z_prim,
+            z_prim: m >> 2 & 1 != 0,
             z_compare: m >> 4 & 1 != 0,
             z_update: m >> 5 & 1 != 0,
             z_mode: (m >> 10 & 3) as u32,
-            // A rectangle's own depth doesn't change.
-            dz: if z_prim { self.prim_dz as u32 } else { 1 },
+            dz: 1,
             image_read: m >> 6 & 1 != 0,
             blends,
             blend_cycles,
@@ -1077,13 +1110,20 @@ impl State {
         let (shaded, textured, zbuf) = (id & 4 != 0, id & 2 != 0, id & 1 != 0);
         let hi = |v: u64| (v >> 32) as u32 as i32;
         let lo = |v: u64| v as u32 as i32;
+        self.noise = self.noise.wrapping_add(1);
+        let (yl, yh) = (sign(hi(c), 14), sign(lo(c), 14));
+        let clip = self.scissor.map(|v| v as i32);
+        let drawn = raster::quarters(yh, yl, clip);
+        let lines = self.lines((drawn[0] >> 2).max(0), (drawn[1] >> 2).min(1023) + 1);
+        if lines.clone().next().is_none() {
+            return;
+        }
         let mut p = Prim {
             flip: c >> 55 & 1 != 0,
             levels: (c >> 51 & 7) as u32,
             tile: (c >> 48 & 7) as usize,
-            yl: sign(hi(c), 14),
             ym: sign(lo(c) >> 16, 14),
-            yh: sign(lo(c), 14),
+            yh,
             xl: sign(hi(w[1]), 28),
             dxldy: sign(lo(w[1]), 30),
             xh: sign(hi(w[2]), 28),
@@ -1126,19 +1166,56 @@ impl State {
             p.dde[Z] = hi(s[1]);
             p.ddy[Z] = lo(s[1]);
         }
-        self.primitive(&p, shaded, textured, rdram);
+        let cycle = self.cycle_type();
+        let edges = raster::Edges::new(&p, clip, drawn, cycle == COPY);
+        let mut su = self.setup();
+        if !su.z_prim {
+            // The whole parts of the depth's steps in x and y.
+            let slope = |v: i32| {
+                let v = (v >> 16) & 0xFFFF;
+                if v & 0x8000 != 0 { !v & 0x7FFF } else { v }
+            };
+            su.dz = whole_slope((slope(p.ddx[Z]) + slope(p.ddy[Z])) as u32);
+        }
+        let mut cvg = std::mem::take(&mut self.cvg);
+        let tri = Triangle::new(&p, self.modes, shaded, textured);
+        for y in lines {
+            let Some(sp) = edges.span(y) else {
+                continue;
+            };
+            let (x0, x1) = (sp.lx.min(sp.rx), sp.lx.max(sp.rx));
+            if cycle == FILL {
+                self.fill_row(rdram, y, x0, x1 + 1);
+                continue;
+            }
+            if cycle != COPY {
+                raster::coverage(&sp, p.flip, &mut cvg);
+                if let Some(row) = self.row(&su, rdram, y, x0, x1) {
+                    self.triangle_span(&mut su, rdram, &tri, &sp, &cvg, row);
+                    continue;
+                }
+            }
+            self.span_singly(&mut su, rdram, &p, (shaded, textured), &sp, y, &cvg);
+        }
+        self.cvg = cvg;
+        self.ready = Some(su);
     }
 
-    /// Draw `p`: walk its edges into spans, then each span's pixels from
-    /// the major edge to the minor, stepping the attributes.
-    fn primitive(&mut self, p: &Prim, shaded: bool, textured: bool, rdram: Ram<'_>) {
+    /// Draw line `y` of the triangle `p`, whose pixels are `sp`, one by one
+    /// from the major edge to the minor, stepping the attributes.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn span_singly(
+        &self,
+        su: &mut Setup,
+        rdram: Ram<'_>,
+        p: &Prim,
+        (shaded, textured): (bool, bool),
+        sp: &raster::Span,
+        y: i32,
+        cvg: &[u8],
+    ) {
         let cycle = self.cycle_type();
-        let mut su = self.setup();
-        let mut spans = std::mem::take(&mut self.spans);
-        let mut cvg = std::mem::take(&mut self.cvg);
-        let clip = self.scissor.map(|v| v as i32);
-        let lines = raster::walk(p, clip, cycle == COPY, &mut spans);
-
         let m = self.modes;
         let persp = m >> 51 & 1 != 0;
         let (sharpen, detail) = (m >> 49 & 1 != 0, m >> 50 & 1 != 0);
@@ -1152,14 +1229,6 @@ impl State {
             if flip { d } else { d.wrapping_neg() }
         });
         let down = [p.ddy[S] & !0x7FFF, p.ddy[T] & !0x7FFF, p.ddy[W] & !0x7FFF];
-        // The depth slope: the whole parts of its steps in x and y.
-        let slope = |v: i32| {
-            let v = (v >> 16) & 0xFFFF;
-            if v & 0x8000 != 0 { !v & 0x7FFF } else { v }
-        };
-        if !su.z_prim {
-            su.dz = whole_slope((slope(p.ddx[Z]) + slope(p.ddy[Z])) as u32);
-        }
         let min_level = self.prim_min_level as i32;
         // For partly covered pixels: shade and depth steps to a sample, in
         // quarters of a pixel and quarter lines.
@@ -1167,139 +1236,114 @@ impl State {
         let sample_dy: [i32; 4] = std::array::from_fn(|i| sign(p.ddy[i] >> 14, 13));
         let (zdx, zdy) = (sign(p.ddx[Z] >> 10, 22), sign(p.ddy[Z] >> 10, 22));
         let (tile, tile_next) = (p.tile, p.tile + 1);
-        let tri = Triangle::new(p, m, shaded, textured);
-
-        for y in lines.first.max(0)..=lines.last.min(1023) {
-            let sp = &spans[y as usize];
-            if !sp.valid || !self.owns(y) {
-                continue;
-            }
-            let (length, scdiff) = if flip {
-                (sp.lx - sp.rx, sp.rx - sp.unscrx)
-            } else {
-                (sp.rx - sp.lx, sp.unscrx - sp.rx)
-            };
-            if length < 0 {
-                continue;
-            }
-            if cycle < COPY {
-                raster::coverage(sp, flip, &mut cvg);
-                let (x0, x1) = (sp.lx.min(sp.rx), sp.lx.max(sp.rx));
-                if let Some(row) = self.row(&su, rdram, y, x0, x1) {
-                    self.triangle_span(&mut su, rdram, &tri, sp, &cvg, row);
-                    continue;
-                }
-            }
-            let mut a = sp.attr;
-            if scdiff != 0 {
-                let n = scdiff & 0xFFF;
-                for (v, d) in a.iter_mut().zip(step) {
-                    *v = v.wrapping_add(d.wrapping_mul(n));
-                }
-            }
-            let mut x = sp.rx;
-            for _ in 0..=length {
-                match cycle {
-                    FILL => self.fill_pixel(rdram, x, y),
-                    COPY => {
-                        let (s, t) = raster::divide(rcp, persp, a[S] >> 16, a[T] >> 16, a[W] >> 16);
-                        let (s, t) = (raster::clamp_coord(s), raster::clamp_coord(t));
-                        self.copy_pixel(&su, rdram, x, y, tile, s, t);
-                    }
-                    _ => 'pixel: {
-                        let c = cvg[x as usize & 1023];
-                        if if antialias { c == 0 } else { c & 0x80 == 0 } {
-                            break 'pixel;
-                        }
-                        let full = c == 0xFF;
-                        let (ox, oy) = raster::SAMPLE[c as usize];
-                        let (ox, oy) = (ox as i32, oy as i32);
-                        let z = (a[Z] >> 10) & 0x3F_FFFF;
-                        let z = if full {
-                            z >> 3
-                        } else {
-                            ((z << 2) + ox * zdx + oy * zdy) >> 5
-                        };
-                        let z = match (z >> 17) & 3 {
-                            2 => 0x3_FFFF,
-                            3 => 0,
-                            _ => z & 0x3_FFFF,
-                        } as u32;
-                        let Some(depth) = self.depth(&su, rdram, x, y, z, full) else {
-                            break 'pixel;
-                        };
-                        let mut frag = Fragment {
-                            z,
-                            cvg: c.count_ones() as i32,
-                            tile0: tile,
-                            tile1: tile_next,
-                            ..Fragment::default()
-                        };
-                        if shaded && su.shade {
-                            for i in 0..4 {
-                                // Bits 8 and 7 clamp: over 255, or under 0.
-                                let v = if full {
-                                    a[i] >> 16
-                                } else {
-                                    ((a[i] >> 14 << 2) + ox * sample_dx[i] + oy * sample_dy[i]) >> 4
-                                };
-                                let v = v & 0x1FF;
-                                frag.shade[i] = match v >> 7 {
-                                    2 => 0xFF,
-                                    3 => 0,
-                                    _ => v & 0xFF,
-                                };
-                            }
-                        }
-                        if textured {
-                            let div = |s: i32, t: i32, w: i32| {
-                                raster::divide(rcp, persp, s >> 16, t >> 16, w >> 16)
-                            };
-                            let (s, t) = div(a[S], a[T], a[W]);
-                            frag.st = Some((raster::clamp_coord(s), raster::clamp_coord(t)));
-                            if su.dolod {
-                                // The level of detail: how far the
-                                // coordinates move to the next pixel
-                                // and the next line.
-                                let (ns, nt) = div(
-                                    a[S].wrapping_add(step[S]),
-                                    a[T].wrapping_add(step[T]),
-                                    a[W].wrapping_add(step[W]),
-                                );
-                                let (ys, yt) = div(
-                                    a[S].wrapping_add(down[0]),
-                                    a[T].wrapping_add(down[1]),
-                                    a[W].wrapping_add(down[2]),
-                                );
-                                let clamped =
-                                    [s, t, ns, nt, ys, yt].iter().any(|v| v & 0x6_0000 != 0);
-                                let lod = if clamped {
-                                    0
-                                } else {
-                                    let lod = raster::lod_between(s, t, ns, nt, 0);
-                                    raster::lod_between(s, t, ys, yt, lod)
-                                };
-                                let l = raster::level(
-                                    lod, clamped, p.levels, min_level, sharpen, detail,
-                                );
-                                frag.lod_frac = l.frac;
-                                if su.lod {
-                                    [frag.tile0, frag.tile1] =
-                                        l.tiles(tile, p.levels, sharpen, detail);
-                                }
-                            }
-                        }
-                        self.color(&mut su, rdram, x, y, &frag, depth);
-                    }
-                }
-                for (v, d) in a.iter_mut().zip(step) {
-                    *v = v.wrapping_add(d);
-                }
-                x += xinc;
+        let (length, off) = if flip {
+            (sp.lx - sp.rx, sp.rx - sp.unscrx)
+        } else {
+            (sp.rx - sp.lx, sp.unscrx - sp.rx)
+        };
+        let mut a = sp.attr;
+        if off != 0 {
+            let n = off & 0xFFF;
+            for (v, d) in a.iter_mut().zip(step) {
+                *v = v.wrapping_add(d.wrapping_mul(n));
             }
         }
-        self.spans = spans;
-        self.cvg = cvg;
+        let mut x = sp.rx;
+        for _ in 0..=length {
+            match cycle {
+                COPY => {
+                    let (s, t) = raster::divide(rcp, persp, a[S] >> 16, a[T] >> 16, a[W] >> 16);
+                    let (s, t) = (raster::clamp_coord(s), raster::clamp_coord(t));
+                    self.copy_pixel(su, rdram, x, y, tile, s, t);
+                }
+                _ => 'pixel: {
+                    let c = cvg[x as usize & 1023];
+                    if if antialias { c == 0 } else { c & 0x80 == 0 } {
+                        break 'pixel;
+                    }
+                    let full = c == 0xFF;
+                    let (ox, oy) = raster::SAMPLE[c as usize];
+                    let (ox, oy) = (ox as i32, oy as i32);
+                    let z = (a[Z] >> 10) & 0x3F_FFFF;
+                    let z = if full {
+                        z >> 3
+                    } else {
+                        ((z << 2) + ox * zdx + oy * zdy) >> 5
+                    };
+                    let z = match (z >> 17) & 3 {
+                        2 => 0x3_FFFF,
+                        3 => 0,
+                        _ => z & 0x3_FFFF,
+                    } as u32;
+                    let Some(depth) = self.depth(su, rdram, x, y, z, full) else {
+                        break 'pixel;
+                    };
+                    let mut frag = Fragment {
+                        z,
+                        cvg: c.count_ones() as i32,
+                        tile0: tile,
+                        tile1: tile_next,
+                        ..Fragment::default()
+                    };
+                    if shaded && su.shade {
+                        for i in 0..4 {
+                            // Bits 8 and 7 clamp: over 255, or under 0.
+                            let v = if full {
+                                a[i] >> 16
+                            } else {
+                                ((a[i] >> 14 << 2) + ox * sample_dx[i] + oy * sample_dy[i]) >> 4
+                            };
+                            let v = v & 0x1FF;
+                            frag.shade[i] = match v >> 7 {
+                                2 => 0xFF,
+                                3 => 0,
+                                _ => v & 0xFF,
+                            };
+                        }
+                    }
+                    if textured {
+                        let div = |s: i32, t: i32, w: i32| {
+                            raster::divide(rcp, persp, s >> 16, t >> 16, w >> 16)
+                        };
+                        let (s, t) = div(a[S], a[T], a[W]);
+                        frag.st = Some((raster::clamp_coord(s), raster::clamp_coord(t)));
+                        if su.dolod {
+                            // The level of detail: how far the
+                            // coordinates move to the next pixel
+                            // and the next line.
+                            let (ns, nt) = div(
+                                a[S].wrapping_add(step[S]),
+                                a[T].wrapping_add(step[T]),
+                                a[W].wrapping_add(step[W]),
+                            );
+                            let (ys, yt) = div(
+                                a[S].wrapping_add(down[0]),
+                                a[T].wrapping_add(down[1]),
+                                a[W].wrapping_add(down[2]),
+                            );
+                            let clamped = [s, t, ns, nt, ys, yt].iter().any(|v| v & 0x6_0000 != 0);
+                            let lod = if clamped {
+                                0
+                            } else {
+                                let lod = raster::lod_between(s, t, ns, nt, 0);
+                                raster::lod_between(s, t, ys, yt, lod)
+                            };
+                            let l =
+                                raster::level(lod, clamped, p.levels, min_level, sharpen, detail);
+                            frag.lod_frac = l.frac;
+                            if su.lod {
+                                [frag.tile0, frag.tile1] = l.tiles(tile, p.levels, sharpen, detail);
+                            }
+                        }
+                    }
+                    self.color(su, rdram, x, y, &frag, depth);
+                }
+            }
+            for (v, d) in a.iter_mut().zip(step) {
+                *v = v.wrapping_add(d);
+            }
+            x += xinc;
+        }
     }
 }
 

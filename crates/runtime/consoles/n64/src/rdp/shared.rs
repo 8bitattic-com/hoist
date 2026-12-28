@@ -54,6 +54,24 @@ impl<'a> Ram<'a> {
         unsafe { p.write(bytes) };
         true
     }
+
+    /// Fill `len` bytes at `at` with `four`, over and over, if they are all
+    /// there. Returns whether they are.
+    pub fn fill(self, at: usize, len: usize, four: [u8; 4]) -> bool {
+        if at > self.len || self.len - at < len {
+            return false;
+        }
+        let sixteen: [u8; 16] = std::array::from_fn(|i| four[i & 3]);
+        let mut done = 0;
+        while len - done >= 16 {
+            self.put(at + done, sixteen);
+            done += 16;
+        }
+        for i in done..len {
+            self.put(at + i, [four[i & 3]]);
+        }
+        true
+    }
 }
 
 /// A [`Ram`] that jobs on several threads use at once.
@@ -91,6 +109,8 @@ mod tests {
         assert!(ram.put(0, [9, 8]));
         assert!(!ram.put(3, [7, 7]));
         assert_eq!(ram.get(0), Some([9, 8, 3, 4]));
-        assert_eq!(bytes, [9, 8, 3, 4]);
+        assert!(!ram.fill(2, 3, [5; 4]) && !ram.fill(5, 0, [5; 4]));
+        assert!(ram.fill(2, 2, [5, 6, 7, 8]));
+        assert_eq!(bytes, [9, 8, 5, 6]);
     }
 }

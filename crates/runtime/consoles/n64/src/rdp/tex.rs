@@ -99,6 +99,22 @@ impl State {
         rdram.get((a & 0x7F_FFFF) as usize).map_or(0, |[b]| b)
     }
 
+    /// Eight bytes at `a`.
+    #[inline(always)]
+    fn rd64(rdram: Ram<'_>, a: u32) -> [u8; 8] {
+        rdram
+            .get((a & 0x7F_FFFF) as usize)
+            .unwrap_or_else(|| std::array::from_fn(|i| Self::rd8(rdram, a + i as u32)))
+    }
+
+    /// Write a 64-bit word of TMEM at `at`, its halves swapped on an odd line.
+    #[inline(always)]
+    fn put_word(&mut self, at: usize, word: [u8; 8], odd: bool) {
+        let [a, b, c, d, e, f, g, h] = word;
+        let word = if odd { [e, f, g, h, a, b, c, d] } else { word };
+        self.tmem[at & 0xFF8..][..8].copy_from_slice(&word);
+    }
+
     /// `LOAD_TLUT`: palette entries from the texture image (bounds in quarter
     /// texels, of one line), into TMEM from the tile on, each four times.
     pub fn load_tlut(&mut self, tile: usize, bounds: [u32; 4], rdram: Ram<'_>) {
@@ -146,7 +162,7 @@ impl State {
         let mut acc = 0u32;
         for w in 0..words {
             let odd = (acc >> 11) & 1 != 0;
-            let data: [u8; 8] = std::array::from_fn(|i| Self::rd8(rdram, src + w * 8 + i as u32));
+            let data = Self::rd64(rdram, src + w * 8);
             if img.size == 3 {
                 // Two 32-bit texels: red and green low, blue and alpha high.
                 let at = (base + w * 4) as usize ^ if odd { 4 } else { 0 };
@@ -158,11 +174,7 @@ impl State {
                     self.tmem[(a + 1) | 0x800] = data[k * 4 + 3];
                 }
             } else {
-                let at = (base + w * 8) as usize;
-                for (i, b) in data.iter().enumerate() {
-                    let a = (at + (i ^ if odd { 4 } else { 0 })) & 0xFFF;
-                    self.tmem[a] = *b;
-                }
+                self.put_word((base + w * 8) as usize, data, odd);
             }
             acc = acc.wrapping_add(dxt);
         }
@@ -203,7 +215,12 @@ impl State {
                 }
             } else {
                 let at = (t.tmem * 8 + row as u32 * line) as usize;
-                for i in 0..row_bytes as usize {
+                let words = row_bytes / 8;
+                for w in 0..words {
+                    let data = Self::rd64(rdram, src + w * 8);
+                    self.put_word(at + w as usize * 8, data, odd);
+                }
+                for i in words as usize * 8..row_bytes as usize {
                     let a = (at + (i ^ if odd { 4 } else { 0 })) & 0xFFF;
                     self.tmem[a] = Self::rd8(rdram, src + i as u32);
                 }

@@ -85,12 +85,15 @@ pub struct State {
     pub convert: [i32; 6],
     /// Primitives drawn so far: what the noise of each comes from.
     noise: u32,
-    /// The edge walker's spans and a span's coverage, kept between primitives.
-    /// Made with the state, as a job must not allocate them ([`jobs`]).
+    /// A span's coverage, and how the last primitive's pixels were treated
+    /// ([`State::setup`]), kept between primitives. Made with the state, as a
+    /// job must not allocate them ([`jobs`]).
     ///
     /// [`jobs`]: hoist_core::jobs
-    spans: Vec<raster::Span>,
     cvg: Vec<u8>,
+    ready: Option<Box<draw::Setup>>,
+    /// Whether a command has changed how pixels are treated since.
+    changed: bool,
     /// The lines this state draws: those whose number modulo `band.1` is
     /// `band.0` ([`Dp::flush`]).
     band: (u32, u32),
@@ -104,7 +107,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State {
+        let mut state = State {
             tmem: Box::new([0; 0x1000]),
             palette: Box::new([[0; 4]; 256]),
             palette_ia: None,
@@ -126,14 +129,17 @@ impl Default for State {
             prim_dz: 0,
             convert: [0; 6],
             noise: 0,
-            spans: vec![raster::Span::default(); 1026],
             cvg: vec![0; 1024],
+            ready: None,
+            changed: true,
             band: (0, 1),
             #[cfg(test)]
             singly: false,
             #[cfg(test)]
             together: Default::default(),
-        }
+        };
+        state.ready = Some(Box::new(state.decide()));
+        state
     }
 }
 
@@ -380,18 +386,15 @@ impl Dp {
         false
     }
 
+    /// The command word at `at`, a multiple of 8.
     fn word(&self, at: u32, rdram: &[u8], dmem: &[u8]) -> u64 {
-        let b = |i: u32| {
-            if self.status & status::XBUS != 0 {
-                dmem[((at + i) & 0xFFF) as usize]
-            } else {
-                rdram
-                    .get(((at + i) & 0x7F_FFFF) as usize)
-                    .copied()
-                    .unwrap_or(0)
-            }
+        let (memory, at) = if self.status & status::XBUS != 0 {
+            (dmem, at & 0xFFF)
+        } else {
+            (rdram, at & 0x7F_FFFF)
         };
-        (0..8).fold(0u64, |v, i| v << 8 | b(i) as u64)
+        let word = memory.get(at as usize..).and_then(|m| m.first_chunk());
+        word.map_or(0, |&w| u64::from_be_bytes(w))
     }
 
     /// Take the lists written, unless frozen. Returns whether they held a
@@ -523,6 +526,9 @@ impl Dp {
     }
 }
 
+/// The lines of a primitive that one job draws ([`State::lines`]).
+type OwnLines = std::iter::StepBy<std::ops::Range<i32>>;
+
 /// The most jobs a flush is split into.
 const MAX_JOBS: usize = 16;
 
@@ -550,13 +556,16 @@ impl State {
         self.prim_dz = other.prim_dz;
         self.convert = other.convert;
         self.noise = other.noise;
+        self.changed = true;
     }
 
-    /// Whether this state draws line `y`.
+    /// The lines this state draws of those from `y0`, which isn't negative, up
+    /// to `y1`: the others aren't looked at.
     #[inline(always)]
-    fn owns(&self, y: i32) -> bool {
+    fn lines(&self, y0: i32, y1: i32) -> OwnLines {
         let (job, jobs) = self.band;
-        jobs == 1 || (y as u32) % jobs == job
+        let past = (job + jobs - y0 as u32 % jobs) % jobs;
+        (y0 + past as i32..y1).step_by(jobs as usize)
     }
 
     /// Carry out commands, their words end to end.
@@ -574,6 +583,15 @@ impl State {
         let s = self;
         let c = w[0];
         let f = |shift: u32, bits: u32| ((c >> shift) & ((1 << bits) - 1)) as u32;
+        // Drawing, syncs, the scissor, the fill colour and the images leave
+        // how pixels are treated as it was. Any other command may change it.
+        if !matches!(id, 0x08..=0x0F | 0x24..=0x29 | 0x2D | 0x36 | 0x37 | 0x3D..=0x3F) {
+            s.changed = true;
+        }
+        #[cfg(test)]
+        if s.singly {
+            s.changed = true;
+        }
         match id {
             0x08..=0x0F => s.triangle(w, rdram),
             0x24 | 0x25 => s.texture_rectangle(w, id == 0x25, rdram),
@@ -704,7 +722,7 @@ mod tests {
     fn drawing_allocates_no_buffers() {
         let mut rdram = vec![0; RAM];
         let mut state = State::default();
-        let buffers = |s: &State| (s.spans.as_ptr(), s.cvg.as_ptr());
+        let buffers = |s: &State| (s.cvg.as_ptr(), s.ready.as_deref().map(std::ptr::from_ref));
         let before = buffers(&state);
         state.execute(0x08, &[0x08 << 56, 0, 0, 0], Ram::new(&mut rdram));
         assert_eq!(buffers(&state), before);
@@ -898,22 +916,25 @@ mod tests {
                 let bounds = rng(256) << 44 | rng(256) << 32 | rng(1024) << 12 | rng(1024);
                 list.push(vec![0x32 << 56 | bounds | tile << 24]);
             }
-            for _ in 0..4 {
-                for id in [0x38, 0x39, 0x3B] {
-                    list.push(vec![id << 56 | rng(1 << 32)]);
-                }
-                list.push(vec![0x3A << 56 | rng(1 << 45)]);
-                list.push(vec![0x2E << 56 | rng(1 << 32)]);
-                list.push(vec![0x2C << 56 | rng(1 << 54)]);
-                list.push(vec![0x3C << 56 | rng(1 << 56)]);
+            for n in 0..6 {
                 // One or two cycles, and any other modes. Most have perspective,
                 // and no alpha compare.
                 let most = (rng(4) != 0) as u64;
                 let compare = if rng(4) == 3 { rng(4) } else { 0 };
                 let other = rng(1 << 52) & !(1 << 51 | 3);
-                list.push(vec![
+                let set = [
+                    0x38 << 56 | rng(1 << 32),
+                    0x39 << 56 | rng(1 << 32),
+                    0x3B << 56 | rng(1 << 32),
+                    0x3A << 56 | rng(1 << 45),
+                    0x2E << 56 | rng(1 << 32),
+                    0x2C << 56 | rng(1 << 54),
+                    0x3C << 56 | rng(1 << 56),
                     0x2F << 56 | rng(2) << 52 | most << 51 | other | compare,
-                ]);
+                ];
+                // The first primitive has them all set, and others a few.
+                let few = if n == 0 { !0 } else { rng(256) & rng(256) };
+                list.extend((0..8).filter(|i| few >> i & 1 != 0).map(|i| vec![set[i]]));
                 let (x, y) = (rng(40), rng(40));
                 let area = bounds(x, y, x + rng(40), y + rng(40)) + rng(16);
                 list.push(match rng(10) {
@@ -949,6 +970,88 @@ mod tests {
             "{spans} spans drawn eight pixels at a time"
         );
         assert!(singly == eight, "drawn outside the windows");
+    }
+
+    /// A row is filled as its pixels are one by one, wherever it starts and
+    /// ends in memory.
+    #[test]
+    fn a_row_fills_as_its_pixels_do() {
+        let mut rng = random(7);
+        let mut state = State {
+            fill: 0x1234_5678,
+            ..State::default()
+        };
+        let mut row = vec![0u8; RAM];
+        let mut pixels = vec![0u8; RAM];
+        for size in 1..4 {
+            for _ in 0..300 {
+                // Anywhere, or over RDRAM's end.
+                let near = [0x100, RAM as u32 - 0x100][rng(2) as usize];
+                state.color = Image {
+                    size,
+                    width: 32,
+                    addr: near + rng(256) as u32,
+                    ..Image::default()
+                };
+                let x0 = rng(40) as i32;
+                let x1 = x0 + rng(80) as i32 - 4;
+                state.fill_row(Ram::new(&mut row), 1, x0, x1);
+                for x in x0..x1 {
+                    state.fill_pixel(Ram::new(&mut pixels), x, 1);
+                }
+                for w in [0..0x1000, RAM - 0x1000..RAM] {
+                    assert!(row[w.clone()] == pixels[w.clone()], "{size}: {x0} to {x1}");
+                    row[w.clone()].fill(0);
+                    pixels[w].fill(0);
+                }
+            }
+        }
+    }
+
+    /// Loads put each byte where the RDP does: line by line from the tile on,
+    /// the 32-bit halves of odd lines' words swapped.
+    #[test]
+    fn loads_swap_the_words_of_odd_lines() {
+        let mut rng = random(9);
+        let mut rdram = vec![0u8; RAM];
+        for b in &mut rdram[..0x4000] {
+            *b = rng(256) as u8;
+        }
+        for round in 0..500 {
+            let mut state = State {
+                texture: Image {
+                    size: 1,
+                    width: 1 + rng(64) as u32,
+                    addr: rng(0x1000) as u32,
+                    ..Image::default()
+                },
+                ..State::default()
+            };
+            let mut tmem = [0; 0x1000];
+            let (tile, line) = (rng(512) as usize, rng(9) as usize);
+            state.tiles[0].tmem = tile as u32;
+            state.tiles[0].line = line as u32;
+            let (x, y) = (rng(16) as u32, rng(16) as u32);
+            let (w, h) = (1 + rng(64) as u32, 1 + rng(20) as u32);
+            let src = (state.texture.addr + y * state.texture.width + x) as usize;
+            if round & 1 == 0 {
+                let far = [x + w - 1, y + h - 1].map(|v| v * 4);
+                state.load_tile(0, [x * 4, y * 4, far[0], far[1]], Ram::new(&mut rdram));
+                for n in 0..(w * h) as usize {
+                    let (row, i) = (n / w as usize, n % w as usize);
+                    let at = (tile + row * line) * 8 + (i ^ if row % 2 == 1 { 4 } else { 0 });
+                    tmem[at & 0xFFF] = rdram[src + row * state.texture.width as usize + i];
+                }
+            } else {
+                // Whole words, every other of them on an odd line.
+                state.load_block(0, x, y, x + w - 1, 0x800, Ram::new(&mut rdram));
+                for i in 0..w.next_multiple_of(8) as usize {
+                    let at = tile * 8 + (i ^ if i / 8 % 2 == 1 { 4 } else { 0 });
+                    tmem[at & 0xFFF] = rdram[src + i];
+                }
+            }
+            assert!(state.tmem[..] == tmem, "round {round}");
+        }
     }
 
     /// Banjo-Kazooie freezes the RDP until the picture it drew last is

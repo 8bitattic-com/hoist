@@ -29,8 +29,7 @@ pub(super) struct Prim {
     pub tile: usize,
     /// The highest mipmap level.
     pub levels: u32,
-    /// Lines, s11.2: bottom, middle (where the minor edges meet) and top.
-    pub yl: i32,
+    /// Lines, s11.2: middle (where the minor edges meet) and top.
     pub ym: i32,
     pub yh: i32,
     /// Edges, s15.16 at their top, and their slopes: the lower minor,
@@ -53,9 +52,9 @@ pub(super) struct Prim {
 }
 
 /// A line of a primitive as the edge walker leaves it.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, Default, PartialEq))]
 pub(super) struct Span {
-    pub valid: bool,
     /// The pixels it touches, from the minor side to the major.
     pub lx: i32,
     pub rx: i32,
@@ -73,156 +72,150 @@ pub(super) struct Span {
 /// The scissor's edges, quarter pixels: left, top, right, bottom.
 pub(super) type Clip = [i32; 4];
 
-/// The lines the walker filled, from the first to the last.
-pub(super) struct Lines {
-    pub first: i32,
-    pub last: i32,
-}
-
-/// Walk `p`'s edges into `spans`, indexed by line (with one to spare
-/// past the last, for the look ahead of the level of detail).
-pub(super) fn walk(p: &Prim, clip: Clip, copy: bool, spans: &mut [Span]) -> Lines {
-    let flip = p.flip;
-    let sign_dxhdy = p.dxhdy_neg;
-    let ldflag = if sign_dxhdy ^ flip { 0 } else { 3 };
-    // Where the attributes are taken on a line: the coefficients hold at
-    // the major edge on its first quarter line; on its last, they move on
-    // three quarters of a line.
-    let diff: [i32; 8] = std::array::from_fn(|i| {
-        if sign_dxhdy ^ flip {
-            0
-        } else {
-            let (de, dy) = (p.dde[i] & !0x1FF, p.ddy[i] & !0x1FF);
-            de - (de >> 2) - dy + (dy >> 2)
-        }
-    });
-    let dxh: [i32; 8] = std::array::from_fn(|i| if copy { 0 } else { (p.ddx[i] >> 8) & !1 });
-    let mut attr = p.attr;
-
-    let [cxh, cyh, cxl, cyl] = clip;
-    let (yl, yh) = (p.yl, p.yh);
-    let yllimit = if yl & 0x2000 != 0 {
+/// The quarter lines a primitive from `yh` to `yl` is drawn on: the first,
+/// and the one past the last. The edge walker compares them with the scissor
+/// by their bits: 13 is a line's sign and 12 its overflow.
+pub(super) fn quarters(yh: i32, yl: i32, clip: Clip) -> [i32; 2] {
+    let [_, top, _, bottom] = clip;
+    let past = if yl & 0x2000 != 0 {
         yl
     } else if yl & 0x1000 != 0 {
-        cyl
-    } else if (yl & 0xFFF) < cyl {
+        bottom
+    } else if (yl & 0xFFF) < bottom {
         yl
     } else {
-        cyl
+        bottom
     };
-    let mut ylfar = yllimit | 3;
-    if (yl >> 2) > (ylfar >> 2) {
-        ylfar += 4;
-    }
-    let yhlimit = if yh & 0x2000 != 0 {
-        cyh
-    } else if yh & 0x1000 != 0 || yh >= cyh {
+    let first = if yh & 0x2000 != 0 {
+        top
+    } else if yh & 0x1000 != 0 || yh >= top {
         yh
     } else {
-        cyh
+        top
     };
-    let yhclose = yhlimit & !3;
-    let lines = Lines {
-        first: yhlimit >> 2,
-        last: yllimit >> 2,
-    };
-    let top = (yhclose >> 2).max(0) as usize;
-    let bottom = (((ylfar >> 2) + 1).max(0) as usize).min(spans.len() - 1);
-    for s in &mut spans[top.min(bottom)..=bottom] {
-        s.valid = false;
-    }
+    [first, past]
+}
 
-    let (clipxh, clipxl) = (cxh << 1, cxl << 1);
-    // An edge in eighths of a pixel, held to the scissor, and whether it
-    // was under its left or over its right.
-    let scissor = |x: i32| {
-        let sticky = ((x >> 1) & 0x1FFF > 0) as i32;
-        let xsc = ((x >> 13) & 0x1FFE) | sticky;
-        let under = x & 0x800_0000 != 0 || (xsc < clipxh && x & 0x400_0000 == 0);
-        let xsc = if under {
-            clipxh
-        } else {
-            ((x >> 13) & 0x3FFE) | sticky
+/// A primitive's edges, to have any line's [`Span`] from. The RDP steps them
+/// down a quarter line at a time; a product is where that many steps lead.
+pub(super) struct Edges<'a> {
+    p: &'a Prim,
+    /// The quarter lines drawn ([`quarters`]).
+    drawn: [i32; 2],
+    /// The scissor's left and right, in eighths of a pixel.
+    left: i32,
+    right: i32,
+    /// The quarter line of its line that the attributes are taken on.
+    on: usize,
+    /// The attributes on the first line, what is added to them on `on`, and
+    /// their steps to the next line, and in x for each 256th of a pixel.
+    attr: Eight,
+    diff: Eight,
+    down: Eight,
+    across: Eight,
+}
+
+impl<'a> Edges<'a> {
+    pub fn new(p: &'a Prim, clip: Clip, drawn: [i32; 2], copy: bool) -> Edges<'a> {
+        // The coefficients hold at the major edge on its first quarter line;
+        // on its last, they move on three quarters of a line.
+        let first = p.dxhdy_neg ^ p.flip;
+        let diff = |i: usize| {
+            let (de, dy) = (p.dde[i] & !0x1FF, p.ddy[i] & !0x1FF);
+            de - (de >> 2) - dy + (dy >> 2)
         };
-        let over = xsc & 0x2000 != 0 || (xsc & 0x1FFF) >= clipxl;
-        let xsc = if over { clipxl } else { xsc };
-        (xsc & 0x1FFF, under, over)
-    };
-
-    let mut xleft = p.xm & !1;
-    let mut xleft_inc = (p.dxmdy >> 2) & !1;
-    let mut xright = p.xh & !1;
-    let xright_inc = (p.dxhdy >> 2) & !1;
-    let (mut lo, mut hi) = (0, 0);
-    let (mut allover, mut allunder, mut allinval) = (true, true, true);
-    let mut k = yh & !3;
-    while k <= ylfar {
-        if k == p.ym {
-            xleft = p.xl & !1;
-            xleft_inc = (p.dxldy >> 2) & !1;
-        }
-        let spix = (k & 3) as usize;
-        if k >= yhclose {
-            let j = (k >> 2) as usize;
-            if j >= spans.len() {
-                break;
-            }
-            let s = &mut spans[j];
-            if spix == 0 {
-                (lo, hi) = (0xFFF, 0);
-                (allover, allunder, allinval) = (true, true, true);
-            }
-            let (major, under_r, over_r) = scissor(xright);
-            let (minor, under_l, over_l) = scissor(xleft);
-            s.major[spix] = major;
-            s.minor[spix] = minor;
-            allover &= over_r && over_l;
-            allunder &= under_r && under_l;
-            let field = |x: i32| (x ^ (1 << 27)) & (0x3FFF << 14);
-            let cross = if flip {
-                field(xleft) < field(xright)
+        let none = Eight::splat(0);
+        Edges {
+            p,
+            drawn,
+            left: clip[0] << 1,
+            right: clip[2] << 1,
+            on: if first { 0 } else { 3 },
+            attr: Eight::new(p.attr),
+            diff: if first { none } else { Eight::from_fn(diff) },
+            down: Eight::new(p.dde),
+            across: if copy {
+                none
             } else {
-                field(xright) < field(xleft)
-            };
-            let invalid = k < yhlimit || k >= yllimit || cross;
-            s.invalid[spix] = invalid;
-            allinval &= invalid;
-            if !invalid {
-                // The span reaches from the minor edge's farthest pixel
-                // to the major's.
-                let (m, n) = ((minor >> 3) & 0xFFF, (major >> 3) & 0xFFF);
-                if flip {
-                    (lo, hi) = (lo.min(n), hi.max(m));
-                } else {
-                    (lo, hi) = (lo.min(m), hi.max(n));
-                }
-            }
-            if spix == ldflag {
-                s.unscrx = sign(xright >> 16, 12);
-                let xfrac = (xright >> 8) & 0xFF;
-                for i in 0..8 {
-                    s.attr[i] = ((attr[i] & !0x1FF)
-                        .wrapping_add(diff[i])
-                        .wrapping_sub(xfrac * dxh[i]))
-                        & !0x3FF;
-                }
-            }
-            if spix == 3 {
-                // `lx` is the minor side and `rx` the major.
-                (s.lx, s.rx) = if flip { (hi, lo) } else { (lo, hi) };
-                s.valid = !allinval && !allover && !allunder;
-            }
+                (Eight::new(p.ddx) >> 8) & !1
+            },
         }
-        if spix == 3 {
-            for i in 0..8 {
-                attr[i] = attr[i].wrapping_add(p.dde[i]);
-            }
-        }
-        xleft = xleft.wrapping_add(xleft_inc);
-        xright = xright.wrapping_add(xright_inc);
-        k += 1;
     }
-    lines
+
+    /// Edges, in s15.16, in eighths of a pixel and held to the scissor, and
+    /// whether each was under its left or over its right.
+    #[inline(always)]
+    fn scissor(&self, x: Eight) -> (Eight, Eight, Eight) {
+        let (left, right) = (Eight::splat(self.left), Eight::splat(self.right));
+        let sticky = x.has(0x3FFE) & 1;
+        let at = x >> 13;
+        let under = x.has(0x800_0000) | ((at & 0x1FFE) | sticky).less(left) & !x.has(0x400_0000);
+        let v = under.pick(left, (at & 0x3FFE) | sticky);
+        let over = v.has(0x2000) | !(v & 0x1FFF).less(right);
+        (over.pick(right, v) & 0x1FFF, under, over)
+    }
+
+    /// Line `y`, which is one of those drawn, or `None` if nothing is there.
+    #[inline(always)]
+    pub fn span(&self, y: i32) -> Option<Span> {
+        let p = self.p;
+        // The edges start on the line of the top, and the minor one changes
+        // at the middle.
+        let top = p.yh & !3;
+        let from = |x: i32, dx: i32, quarters: i32| {
+            (x & !1).wrapping_add(((dx >> 2) & !1).wrapping_mul(quarters))
+        };
+        let k = y * 4;
+        // The major edge on the four quarter lines, and the minor.
+        let x = Eight::from_fn(|i| {
+            let k = k + (i & 3) as i32;
+            if i < 4 {
+                from(p.xh, p.dxhdy, k - top)
+            } else if p.ym >= top && k >= p.ym {
+                from(p.xl, p.dxldy, k - p.ym)
+            } else {
+                from(p.xm, p.dxmdy, k - top)
+            }
+        });
+        let (edges, under, over) = self.scissor(x);
+        if under.all() || over.all() {
+            return None;
+        }
+        let x = x.array();
+        let edges = edges.array();
+        let field = |x: i32| (x ^ (1 << 27)) & (0x3FFF << 14);
+        let (mut major, mut minor, mut invalid) = ([0; 4], [0; 4], [false; 4]);
+        // The span reaches from the minor edge's farthest pixel to the major's.
+        let (mut lo, mut hi) = (0xFFF, 0);
+        for i in 0..4 {
+            (major[i], minor[i]) = (edges[i], edges[i + 4]);
+            let (l, r, cross) = if p.flip {
+                (major[i], minor[i], field(x[i + 4]) < field(x[i]))
+            } else {
+                (minor[i], major[i], field(x[i]) < field(x[i + 4]))
+            };
+            let k = k + i as i32;
+            invalid[i] = k < self.drawn[0] || k >= self.drawn[1] || cross;
+            if !invalid[i] {
+                (lo, hi) = (lo.min(l >> 3), hi.max(r >> 3));
+            }
+        }
+        if hi < lo {
+            return None;
+        }
+        let x = x[self.on];
+        let attr = self.attr + self.down * (y - (top >> 2));
+        let attr = (attr & !0x1FF) + self.diff - self.across * ((x >> 8) & 0xFF);
+        Some(Span {
+            lx: if p.flip { hi } else { lo },
+            rx: if p.flip { lo } else { hi },
+            unscrx: sign(x >> 16, 12),
+            major,
+            minor,
+            invalid,
+            attr: (attr & !0x3FF).array(),
+        })
+    }
 }
 
 /// The covered samples of a span's pixels, from `lx` to `rx`, into `cvg`:
@@ -596,6 +589,127 @@ pub(super) fn level_eight(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Line `y` of `p` as the RDP walks its edges there, a quarter line at a
+    /// time from the top.
+    fn walk(p: &Prim, clip: Clip, drawn: [i32; 2], copy: bool, y: i32) -> Option<Span> {
+        let [left, right] = [clip[0] << 1, clip[2] << 1];
+        let scissor = |x: i32| {
+            let sticky = (x >> 1 & 0x1FFF > 0) as i32;
+            let v = (x >> 13 & 0x1FFE) | sticky;
+            let under = x & 0x800_0000 != 0 || (v < left && x & 0x400_0000 == 0);
+            let v = if under {
+                left
+            } else {
+                (x >> 13 & 0x3FFE) | sticky
+            };
+            let over = v & 0x2000 != 0 || (v & 0x1FFF) >= right;
+            (if over { right } else { v } & 0x1FFF, under, over)
+        };
+        let late = !(p.dxhdy_neg ^ p.flip);
+        let mut s = Span::default();
+        let mut attr = p.attr;
+        let (mut major, mut minor, mut slope) = (p.xh & !1, p.xm & !1, p.dxmdy);
+        let (mut lo, mut hi) = (0xFFF, 0);
+        let (mut under, mut over) = (true, true);
+        for k in p.yh & !3..=y * 4 + 3 {
+            if k == p.ym {
+                (minor, slope) = (p.xl & !1, p.dxldy);
+            }
+            let i = (k & 3) as usize;
+            if k >> 2 == y {
+                let ((r, under_r, over_r), (l, under_l, over_l)) = (scissor(major), scissor(minor));
+                (s.major[i], s.minor[i]) = (r, l);
+                under &= under_r && under_l;
+                over &= over_r && over_l;
+                let field = |x: i32| (x ^ 1 << 27) & 0x3FFF << 14;
+                let (a, b, l, r) = if p.flip {
+                    (minor, major, r, l)
+                } else {
+                    (major, minor, l, r)
+                };
+                s.invalid[i] = k < drawn[0] || k >= drawn[1] || field(a) < field(b);
+                if !s.invalid[i] {
+                    (lo, hi) = (lo.min(l >> 3), hi.max(r >> 3));
+                }
+                if i == if late { 3 } else { 0 } {
+                    s.unscrx = sign(major >> 16, 12);
+                    s.attr = std::array::from_fn(|n| {
+                        let (de, dy) = (p.dde[n] & !0x1FF, p.ddy[n] & !0x1FF);
+                        let on = if late {
+                            de - (de >> 2) - dy + (dy >> 2)
+                        } else {
+                            0
+                        };
+                        let dx = if copy { 0 } else { p.ddx[n] >> 8 & !1 };
+                        let v = (attr[n] & !0x1FF).wrapping_add(on);
+                        v.wrapping_sub((major >> 8 & 0xFF) * dx) & !0x3FF
+                    });
+                }
+            }
+            if i == 3 {
+                for (v, d) in attr.iter_mut().zip(p.dde) {
+                    *v = v.wrapping_add(d);
+                }
+            }
+            major = major.wrapping_add(p.dxhdy >> 2 & !1);
+            minor = minor.wrapping_add(slope >> 2 & !1);
+        }
+        (s.lx, s.rx) = if p.flip { (hi, lo) } else { (lo, hi) };
+        (!under && !over && lo <= hi).then_some(s)
+    }
+
+    #[test]
+    fn a_lines_span_is_where_the_edges_step_to() {
+        let mut seed = 5u64;
+        let mut rng = move |bits: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed as i64 >> (64 - bits)) as i32
+        };
+        let (mut some, mut none) = (0, 0);
+        for round in 0..20_000 {
+            // Edges and slopes of every size, from on the screen to far off it.
+            let mut size = |most: u32| {
+                let v = rng(most);
+                v >> (rng(5) & 15)
+            };
+            let mut yl = size(13);
+            let mut p = Prim {
+                flip: round & 1 != 0,
+                yh: size(13),
+                ym: size(13),
+                xl: size(28),
+                dxldy: size(30),
+                xh: size(28),
+                dxhdy: size(30),
+                xm: size(28),
+                dxmdy: size(30),
+                attr: std::array::from_fn(|_| size(32)),
+                ddx: std::array::from_fn(|_| size(32)),
+                dde: std::array::from_fn(|_| size(32)),
+                ddy: std::array::from_fn(|_| size(32)),
+                ..Prim::default()
+            };
+            p.dxhdy_neg = p.dxhdy < 0;
+            if round & 2 != 0 {
+                (p.yh, yl) = (p.yh.min(yl), p.yh.max(yl));
+                p.ym = p.yh + (p.ym & 0xFF);
+            }
+            let clip = [size(9) & 0x1FF, size(9) & 0x1FF, 1280, 960];
+            let copy = round & 4 != 0;
+            let drawn = quarters(p.yh, yl, clip);
+            let edges = Edges::new(&p, clip, drawn, copy);
+            let last = (drawn[1] >> 2).min(1023);
+            for y in ((drawn[0] >> 2).max(0)..=last).step_by(1 + round / 4 % 13) {
+                let span = edges.span(y);
+                assert_eq!(span, walk(&p, clip, drawn, copy, y), "line {y}, {clip:?}");
+                *if span.is_some() { &mut some } else { &mut none } += 1;
+            }
+        }
+        assert!(some > 20_000 && none > 20_000, "{some} spans, {none} empty");
+    }
 
     #[test]
     fn reciprocals_divide() {
