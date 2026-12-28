@@ -142,6 +142,23 @@ fn store_lanes<const N: usize, const L: usize>(
 }
 
 impl Vu {
+    /// Everything it holds.
+    pub fn state(&self) -> impl Iterator<Item = u16> {
+        let rest = [
+            self.acc_h,
+            self.acc_m,
+            self.acc_l,
+            self.vco_c,
+            self.vco_ne,
+            self.vcc_lo,
+            self.vcc_hi,
+            self.vce,
+        ];
+        let divider = [self.div_in, self.div_out, self.div_dp.into()];
+        let vectors = self.v.into_iter().chain(rest).flatten();
+        vectors.chain(divider)
+    }
+
     /// Lane `i` of the accumulator, sign-extended.
     fn acc(&self, i: usize) -> i64 {
         (self.acc_h[i] as i16 as i64) << 32 | (self.acc_m[i] as i64) << 16 | self.acc_l[i] as i64

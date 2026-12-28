@@ -179,6 +179,10 @@ pub struct Machine {
 }
 
 impl Machine {
+    pub fn wram(&self) -> &[u8] {
+        &self.wram
+    }
+
     pub fn new(cart: Cartridge) -> Self {
         let pal = cart.header.region == Region::Pal;
         let mut ppu = Ppu::new();

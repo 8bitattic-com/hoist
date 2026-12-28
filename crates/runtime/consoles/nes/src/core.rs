@@ -6,7 +6,7 @@ use crate::rec::{Compiled, RunFn};
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
 use hoist_core::pages::PageLog;
-use hoist_core::{CpuState, GameCore, Loc, Runtime};
+use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime};
 use std::collections::HashSet;
 
 /// NTSC frame rate: 1.789773 MHz / 29780.5 cycles.
@@ -156,8 +156,8 @@ impl GameCore for NesCore {
     fn cpu_state(&self) -> CpuState {
         let n = self.nes.regs.values().len();
         let (pc, regs) = match &self.compiled {
-            Some(c) => (c.pc, c.regs[..n].to_vec()),
-            None => (self.nes.pc, self.nes.regs.values().to_vec()),
+            Some(c) => (c.pc, CpuState::wide(&c.regs[..n])),
+            None => (self.nes.pc, CpuState::wide(self.nes.regs.values())),
         };
         CpuState {
             pc: pc as u32,
@@ -165,6 +165,19 @@ impl GameCore for NesCore {
             cycles: self.nes.machine.cycles,
             regs,
         }
+    }
+
+    fn memories(&self) -> Vec<Memory<'_>> {
+        let m = &self.nes.machine;
+        let (vram, palette) = m.ppu.memory();
+        vec![
+            ("RAM", m.ram[..].into()),
+            ("PRG RAM", m.cart.prg_ram[..].into()),
+            ("CHR", m.cart.chr()[..].into()),
+            ("VRAM", vram.into()),
+            ("palette", palette.into()),
+            ("OAM", m.ppu.oam[..].into()),
+        ]
     }
 }
 

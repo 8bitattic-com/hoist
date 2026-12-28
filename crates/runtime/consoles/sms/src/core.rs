@@ -7,7 +7,7 @@ use crate::rec::{Compiled, RunFn};
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
 use hoist_core::pages::PageLog;
-use hoist_core::{CpuState, GameCore, Loc, Runtime};
+use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime};
 use std::collections::HashSet;
 
 pub struct SmsCore {
@@ -194,7 +194,7 @@ impl GameCore for SmsCore {
                 pc: c.pc as u32,
                 halted: c.halted,
                 cycles: c.cycles,
-                regs: c.regs.to_vec(),
+                regs: CpuState::wide(&c.regs),
             },
             None => {
                 let cpu = &self.console.cpu;
@@ -202,10 +202,20 @@ impl GameCore for SmsCore {
                     pc: cpu.pc as u32,
                     halted: cpu.halted,
                     cycles: cpu.cycles,
-                    regs: cpu.regs.values().to_vec(),
+                    regs: CpuState::wide(cpu.regs.values()),
                 }
             }
         }
+    }
+
+    fn memories(&self) -> Vec<Memory<'_>> {
+        let m = &self.console.machine;
+        vec![
+            ("RAM", m.ram().into()),
+            ("VRAM", m.vdp.vram[..].into()),
+            ("CRAM", m.vdp.cram().into()),
+            ("VDP registers", m.vdp.regs[..].into()),
+        ]
     }
 }
 

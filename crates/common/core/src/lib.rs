@@ -16,6 +16,7 @@ pub mod loc;
 pub mod pages;
 
 pub use game::{
-    ABI_VERSION, CpuState, GameCore, GameInfo, MediaInfo, Runtime, VERSION, differences,
+    ABI_VERSION, CpuState, GameCore, GameInfo, MediaInfo, Memory, Runtime, VERSION, differences,
+    to_bytes,
 };
 pub use loc::{Loc, RAM_SPACE};

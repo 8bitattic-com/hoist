@@ -9,7 +9,7 @@ use crate::sio::{AXES, BUTTONS, CARD_SIZE, PORTS};
 use crate::spu::SAMPLE_RATE;
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, MediaInfo, PortInfo, SaveInfo, VideoInfo};
-use hoist_core::{CpuState, GameCore, Loc, Runtime};
+use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime, to_bytes};
 use std::collections::HashSet;
 
 /// Start the console from a boot pack, with its first disc in: with the
@@ -215,8 +215,8 @@ impl GameCore for Ps1Core {
 
     fn cpu_state(&self) -> CpuState {
         let (pc, regs) = match &self.compiled {
-            Some(c) => (c.pc, c.regs[..hoist_isa_r3000::COUNT].to_vec()),
-            None => (self.ps1.pc, self.ps1.regs.values().to_vec()),
+            Some(c) => (c.pc, CpuState::wide(&c.regs[..hoist_isa_r3000::COUNT])),
+            None => (self.ps1.pc, CpuState::wide(self.ps1.regs.values())),
         };
         CpuState {
             pc,
@@ -224,6 +224,19 @@ impl GameCore for Ps1Core {
             cycles: self.ps1.machine.clock,
             regs,
         }
+    }
+
+    fn memories(&self) -> Vec<Memory<'_>> {
+        let m = &self.ps1.machine;
+        let gte = (0..32).map(|n| m.gte.read(n));
+        let gte = gte.chain((0..32).map(|n| m.gte.read_control(n)));
+        vec![
+            ("RAM", m.ram[..].into()),
+            ("scratchpad", m.scratchpad().into()),
+            ("GTE registers", to_bytes(gte.map(|v| v.to_le_bytes()))),
+            ("VRAM", to_bytes(m.gpu.vram.iter().map(|v| v.to_le_bytes()))),
+            ("sound RAM", m.spu.ram[..].into()),
+        ]
     }
 }
 

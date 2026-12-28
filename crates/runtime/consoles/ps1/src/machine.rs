@@ -151,6 +151,10 @@ pub struct Machine {
 }
 
 impl Machine {
+    pub fn scratchpad(&self) -> &[u8] {
+        &self.scratch
+    }
+
     /// A console of the game's region (PAL for a European disc, NTSC
     /// otherwise), with disc `first` in the drive.
     pub fn new(bios: Vec<u8>, discs: Discs, first: usize) -> Machine {

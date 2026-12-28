@@ -127,6 +127,15 @@ impl Cop0 {
         }
     }
 
+    /// The registers and the TLB. `Count` and `Random` are as last written.
+    pub fn state(&self) -> impl Iterator<Item = u64> {
+        let tlb = self.tlb.iter().flat_map(|e| {
+            let [lo0, lo1] = e.lo.map(u64::from);
+            [e.page_mask.into(), e.entry_hi, lo0, lo1]
+        });
+        self.r.into_iter().chain(tlb)
+    }
+
     pub fn status(&self) -> u64 {
         self.r[reg::STATUS as usize]
     }

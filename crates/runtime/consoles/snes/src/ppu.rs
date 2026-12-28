@@ -259,6 +259,11 @@ impl Default for Ppu {
 }
 
 impl Ppu {
+    /// Video memory, the palette and the sprites.
+    pub fn memory(&self) -> (&[u16], &[u16], &[u8]) {
+        (&self.vram, &self.cgram, &self.oam)
+    }
+
     pub fn new() -> Self {
         let mut frame = vec![0; W * HEIGHT as usize * 4];
         for px in frame.as_chunks_mut::<4>().0 {

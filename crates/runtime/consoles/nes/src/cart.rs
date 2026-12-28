@@ -133,6 +133,11 @@ pub struct Cartridge {
 }
 
 impl Cartridge {
+    /// The pictures' ROM or RAM.
+    pub fn chr(&self) -> &[u8] {
+        &self.chr
+    }
+
     pub fn new(rom: &[u8]) -> Result<Cartridge, CartError> {
         let header = Header::parse(rom)?;
         let start = header.prg_offset();

@@ -141,6 +141,10 @@ pub struct Vdp {
 }
 
 impl Vdp {
+    pub fn cram(&self) -> &[u8] {
+        &self.cram
+    }
+
     /// The chip as the BIOS leaves it: the screen off, video memory clear.
     pub fn new(model: Model, standard: Standard) -> Self {
         let mut regs = [0; 16];

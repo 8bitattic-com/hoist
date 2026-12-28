@@ -1,6 +1,7 @@
 //! Differential test: run the compiled game and the interpreter side by side
-//! and compare them after every frame (picture, sound, save memory, CPU
-//! registers and cycle count). Then time both. Works for every console.
+//! and compare them after every frame (picture, sound, saves, the console's
+//! memories, registers and cycle count). Then time both. Works for every
+//! console.
 //!
 //! Build natively with the game, the Rust a build generated from it (kept with
 //! `--work`) and its console's feature:
@@ -86,7 +87,7 @@ fn main() -> ExitCode {
     }
     if only.is_none() {
         println!(
-            "{frames} frames identical (picture, sound, save memory, registers, cycles); checksum {sum:016x}"
+            "{frames} frames identical (picture, sound, saves, memories, registers, cycles); checksum {sum:016x}"
         );
         let misses = comp.misses();
         if let Some(path) = std::env::var_os("HOIST_MISSES") {

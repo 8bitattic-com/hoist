@@ -11,7 +11,7 @@ use crate::rtc::STATE_SIZE;
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
 use hoist_core::pages::PageLog;
-use hoist_core::{CpuState, GameCore, Loc, Runtime};
+use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime};
 use std::collections::HashSet;
 
 /// Switch the console on with a pack's BIOS and ROM ([`pack`]).
@@ -220,8 +220,8 @@ impl GameCore for GbaCore {
     fn cpu_state(&self) -> CpuState {
         const COUNT: usize = hoist_isa_arm7tdmi::COUNT;
         let (pc, regs) = match &self.compiled {
-            Some(c) => (c.pc, c.regs[..COUNT].to_vec()),
-            None => (self.gba.pc, self.gba.regs.values().to_vec()),
+            Some(c) => (c.pc, CpuState::wide(&c.regs[..COUNT])),
+            None => (self.gba.pc, CpuState::wide(self.gba.regs.values())),
         };
         CpuState {
             pc,
@@ -229,6 +229,17 @@ impl GameCore for GbaCore {
             cycles: self.gba.machine.clock,
             regs,
         }
+    }
+
+    fn memories(&self) -> Vec<Memory<'_>> {
+        let m = &self.gba.machine;
+        vec![
+            ("EWRAM", m.ewram[..].into()),
+            ("IWRAM", m.iwram[..].into()),
+            ("VRAM", m.ppu.vram[..].into()),
+            ("palette", m.ppu.palette[..].into()),
+            ("OAM", m.ppu.oam[..].into()),
+        ]
     }
 }
 

@@ -66,6 +66,11 @@ pub struct Ppu {
 }
 
 impl Ppu {
+    /// Video memory and the palette.
+    pub fn memory(&self) -> (&[u8], &[u8]) {
+        (&self.vram[..], &self.palette)
+    }
+
     pub fn new() -> Self {
         Ppu {
             ctrl: 0,

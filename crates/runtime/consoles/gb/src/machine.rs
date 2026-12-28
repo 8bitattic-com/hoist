@@ -191,6 +191,11 @@ impl Machine {
     }
 
     #[inline(always)]
+    /// Its RAM, and high RAM.
+    pub fn memory(&self) -> (&[u8], &[u8]) {
+        (&self.wram[..], &self.hram)
+    }
+
     fn wram_index(&self, addr: u16) -> usize {
         let a = addr as usize & 0x1FFF;
         if a < 0x1000 {

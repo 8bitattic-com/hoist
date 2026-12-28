@@ -53,6 +53,10 @@ pub struct Machine {
 }
 
 impl Machine {
+    pub fn ram(&self) -> &[u8] {
+        &self.ram[..]
+    }
+
     pub fn new(cart: Cartridge, header: &Header) -> Self {
         let mut ram = Box::new([0; 0x2000]);
         // The BIOS leaves what it last wrote to port 3E here for games.

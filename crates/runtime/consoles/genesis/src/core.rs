@@ -9,7 +9,7 @@ use crate::vdp::WIDTH;
 use crate::ym2612::SAMPLE;
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
-use hoist_core::{CpuState, GameCore, Loc, Runtime};
+use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime, to_bytes};
 use std::collections::HashSet;
 
 pub struct GenesisCore {
@@ -184,19 +184,34 @@ impl GameCore for GenesisCore {
     fn cpu_state(&self) -> CpuState {
         let g = &self.genesis;
         let (pc, halted, mut regs) = match &self.compiled {
-            Some(c) => (c.pc, c.stopped, c.regs.to_vec()),
-            None => (g.pc, g.stopped, g.regs.values().to_vec()),
+            Some(c) => (c.pc, c.stopped, CpuState::wide(&c.regs)),
+            None => (g.pc, g.stopped, CpuState::wide(g.regs.values())),
         };
         // The Z80's too, whose code is the interpreter's in both.
         let (z80, z80_pc) = g.machine.z80.state();
-        regs.extend_from_slice(z80);
-        regs.push(z80_pc);
+        regs.extend(CpuState::wide(z80));
+        regs.push(z80_pc.into());
         CpuState {
             pc,
             halted,
             cycles: g.machine.clock,
             regs,
         }
+    }
+
+    fn memories(&self) -> Vec<Memory<'_>> {
+        let m = &self.genesis.machine;
+        vec![
+            ("RAM", m.ram[..].into()),
+            ("sound RAM", m.z80.ram[..].into()),
+            ("VRAM", m.vdp.vram[..].into()),
+            ("CRAM", to_bytes(m.vdp.cram.iter().map(|v| v.to_le_bytes()))),
+            (
+                "VSRAM",
+                to_bytes(m.vdp.vsram.iter().map(|v| v.to_le_bytes())),
+            ),
+            ("VDP registers", m.vdp.regs[..].into()),
+        ]
     }
 }
 

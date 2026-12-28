@@ -7,7 +7,7 @@ use crate::rec::{Compiled, RunFn};
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
 use hoist_core::pages::PageLog;
-use hoist_core::{CpuState, GameCore, Loc, Runtime};
+use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime};
 use std::collections::HashSet;
 
 pub struct GbCore {
@@ -243,7 +243,7 @@ impl GameCore for GbCore {
                 pc: c.pc as u32,
                 halted: c.halted,
                 cycles: c.cycles,
-                regs: c.regs[..14].to_vec(),
+                regs: CpuState::wide(&c.regs[..14]),
             },
             None => {
                 let cpu = &self.gb.cpu;
@@ -251,10 +251,21 @@ impl GameCore for GbCore {
                     pc: cpu.pc as u32,
                     halted: cpu.halted,
                     cycles: cpu.cycles,
-                    regs: cpu.regs.values()[..14].to_vec(),
+                    regs: CpuState::wide(&cpu.regs.values()[..14]),
                 }
             }
         }
+    }
+
+    fn memories(&self) -> Vec<Memory<'_>> {
+        let m = &self.gb.machine;
+        let (wram, hram) = m.memory();
+        vec![
+            ("WRAM", wram.into()),
+            ("HRAM", hram.into()),
+            ("VRAM", m.ppu.vram[..].into()),
+            ("OAM", m.ppu.oam[..].into()),
+        ]
     }
 }
 

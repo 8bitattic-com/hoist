@@ -170,6 +170,10 @@ pub struct Apu {
 }
 
 impl Apu {
+    pub fn ram(&self) -> &[u8] {
+        &self.mem.ram[..]
+    }
+
     /// The unit at power-on, about to run the boot loader.
     pub fn new() -> Self {
         let ram: Box<[u8]> = vec![0; 0x10000].into();

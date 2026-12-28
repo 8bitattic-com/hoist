@@ -7,7 +7,7 @@ use crate::rec::{Compiled, RunFn};
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
 use hoist_core::pages::PageLog;
-use hoist_core::{CpuState, GameCore, Loc, Runtime};
+use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime, to_bytes};
 use std::collections::HashSet;
 
 pub struct SnesCore {
@@ -155,11 +155,11 @@ impl GameCore for SnesCore {
 
     fn cpu_state(&self) -> CpuState {
         let (pc, waiting, regs) = match &self.compiled {
-            Some(c) => (c.pc, c.waiting, c.regs.to_vec()),
+            Some(c) => (c.pc, c.waiting, CpuState::wide(&c.regs)),
             None => (
                 self.snes.pc,
                 self.snes.waiting,
-                self.snes.regs.values().to_vec(),
+                CpuState::wide(self.snes.regs.values()),
             ),
         };
         CpuState {
@@ -168,6 +168,18 @@ impl GameCore for SnesCore {
             cycles: self.snes.machine.clock,
             regs,
         }
+    }
+
+    fn memories(&self) -> Vec<Memory<'_>> {
+        let m = &self.snes.machine;
+        let (vram, cgram, oam) = m.ppu.memory();
+        vec![
+            ("WRAM", m.wram().into()),
+            ("VRAM", to_bytes(vram.iter().map(|v| v.to_le_bytes()))),
+            ("CGRAM", to_bytes(cgram.iter().map(|v| v.to_le_bytes()))),
+            ("OAM", oam.into()),
+            ("sound RAM", m.apu.ram().into()),
+        ]
     }
 }
 

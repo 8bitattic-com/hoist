@@ -6,6 +6,7 @@
 
 use crate::Loc;
 use hoist_util::json::Value;
+use std::borrow::Cow;
 
 /// Version of the `hoist_*` export interface. Bumped on incompatible changes.
 pub const ABI_VERSION: u32 = 2;
@@ -237,6 +238,10 @@ pub trait GameCore {
     /// The CPU's state after the last frame, for development tools that
     /// compare compiled code with the interpreter.
     fn cpu_state(&self) -> CpuState;
+    /// The console's memories, and its other processors' registers, for the
+    /// same: what the CPU can change that [`GameCore::cpu_state`] doesn't
+    /// have. Saves aren't among them.
+    fn memories(&self) -> Vec<Memory<'_>>;
     /// Draw through the host's GPU, at up to the level `offered`
     /// ([`crate::gpu`], with [`crate::gpu::PIXELS_TOO`] to keep handing
     /// over pixels): returns the level used from then on. Called before the
@@ -262,7 +267,23 @@ pub struct CpuState {
     pub halted: bool,
     /// Cycles run since power-on.
     pub cycles: u64,
-    pub regs: Vec<u32>,
+    pub regs: Vec<u64>,
+}
+
+impl CpuState {
+    /// `regs` from registers of 32 bits.
+    pub fn wide(regs: &[u32]) -> Vec<u64> {
+        regs.iter().map(|&r| r.into()).collect()
+    }
+}
+
+/// A named part of what a console holds, as bytes ([`GameCore::memories`]).
+pub type Memory<'a> = (&'static str, Cow<'a, [u8]>);
+
+/// The bytes of `values`, for a [`Memory`] that isn't kept as bytes:
+/// `to_bytes(ram.iter().map(|v| v.to_le_bytes()))`.
+pub fn to_bytes<const N: usize>(values: impl IntoIterator<Item = [u8; N]>) -> Cow<'static, [u8]> {
+    values.into_iter().flatten().collect()
 }
 
 /// How two runs of a game differ after a frame, compiled and interpreted.
@@ -282,8 +303,16 @@ pub fn differences(a: &mut dyn GameCore, b: &mut dyn GameCore) -> Vec<String> {
             halted(y.halted)
         ));
     }
-    if x.regs != y.regs {
-        diffs.push(format!("registers {:?} vs {:?}", x.regs, y.regs));
+    for (i, (p, q)) in x.regs.iter().zip(&y.regs).enumerate() {
+        if p != q {
+            diffs.push(format!("register {i}: {p:x} vs {q:x}"));
+        }
+    }
+    let (x, y) = (a.memories(), b.memories());
+    for ((name, x), (_, y)) in x.iter().zip(&y) {
+        if x != y {
+            diffs.push(format!("{name} {}", bytes_differ(x, y)));
+        }
     }
     if a.video().0 != b.video().0 {
         diffs.push("picture".into());
@@ -295,10 +324,29 @@ pub fn differences(a: &mut dyn GameCore, b: &mut dyn GameCore) -> Vec<String> {
             b.audio().len()
         ));
     }
-    if a.save_mut(0).map(|s| s.to_vec()) != b.save_mut(0).map(|s| s.to_vec()) {
-        diffs.push("save memory".into());
+    for slot in a.info().saves.iter().map(|s| s.slot) {
+        if a.save_mut(slot) != b.save_mut(slot) {
+            diffs.push(format!("save memory {slot}"));
+        }
     }
     diffs
+}
+
+/// Where `x` and `y` first differ, and in how many bytes.
+fn bytes_differ(x: &[u8], y: &[u8]) -> String {
+    if x.len() != y.len() {
+        return format!("({} vs {} bytes)", x.len(), y.len());
+    }
+    let mut at = (0..x.len()).filter(|&i| x[i] != y[i]);
+    let Some(first) = at.next() else {
+        return String::new();
+    };
+    let (p, q, more) = (x[first], y[first], at.count());
+    let more = match more {
+        0 => String::new(),
+        n => format!(", and {n} more"),
+    };
+    format!("at {first:x}: {p:02x} vs {q:02x}{more}")
 }
 
 /// A console's runtime, as a game module starts it. The generated program
@@ -314,4 +362,109 @@ pub trait Runtime {
         title: Option<String>,
         program: Option<Self::Program>,
     ) -> Result<Box<dyn GameCore>, String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A console with one register, 4 bytes of RAM and two saves.
+    #[derive(Default)]
+    struct Fake {
+        reg: u64,
+        ram: [u8; 4],
+        saves: [[u8; 2]; 2],
+    }
+
+    impl GameCore for Fake {
+        fn info(&self) -> GameInfo {
+            GameInfo {
+                console: "fake",
+                model: "fake",
+                title: String::new(),
+                video: VideoInfo {
+                    width: 0,
+                    height: 0,
+                    fps: 60.0,
+                },
+                audio: AudioInfo {
+                    sample_rate: 48000,
+                    channels: 2,
+                },
+                ports: Vec::new(),
+                saves: [0, 1]
+                    .map(|slot| SaveInfo {
+                        slot,
+                        kind: "memory_card",
+                        size: 2,
+                        battery: true,
+                    })
+                    .into(),
+                media: None,
+            }
+        }
+        fn reset(&mut self) {}
+        fn run_frame(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn video(&self) -> (&[u8], u32, u32) {
+            (&[], 0, 0)
+        }
+        fn audio(&self) -> &[f32] {
+            &[]
+        }
+        fn set_buttons(&mut self, _port: u32, _mask: u32) {}
+        fn set_axis(&mut self, _port: u32, _axis: u32, _value: i32) {}
+        fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
+            self.saves.get_mut(slot as usize).map(|s| &mut s[..])
+        }
+        fn take_save_dirty(&mut self, _slot: u32) -> bool {
+            false
+        }
+        fn set_time(&mut self, _unix_seconds: f64) {}
+        fn misses(&self) -> Vec<Loc> {
+            Vec::new()
+        }
+        fn cpu_state(&self) -> CpuState {
+            CpuState {
+                pc: 0,
+                halted: false,
+                cycles: 0,
+                regs: vec![self.reg],
+            }
+        }
+        fn memories(&self) -> Vec<Memory<'_>> {
+            vec![("RAM", Cow::Borrowed(&self.ram))]
+        }
+    }
+
+    fn against_new(mut game: Fake) -> Vec<String> {
+        differences(&mut game, &mut Fake::default())
+    }
+
+    #[test]
+    fn two_runs_are_compared_in_full() {
+        assert!(against_new(Fake::default()).is_empty());
+        let reg = 0xFFFF_FFFF_0000_0000;
+        let high = Fake {
+            reg,
+            ..Fake::default()
+        };
+        assert_eq!(against_new(high), ["register 0: ffffffff00000000 vs 0"]);
+        let ram = |ram| Fake {
+            ram,
+            ..Fake::default()
+        };
+        assert_eq!(against_new(ram([0, 9, 0, 0])), ["RAM at 1: 09 vs 00"]);
+        assert_eq!(
+            against_new(ram([0, 0, 9, 9])),
+            ["RAM at 2: 09 vs 00, and 1 more"]
+        );
+        let saves = [[0, 0], [0, 1]];
+        let second = Fake {
+            saves,
+            ..Fake::default()
+        };
+        assert_eq!(against_new(second), ["save memory 1"]);
+    }
 }

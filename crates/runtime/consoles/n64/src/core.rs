@@ -10,7 +10,8 @@ use crate::si::{AXES, BUTTONS, PORTS};
 use crate::vi;
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, VideoInfo};
-use hoist_core::{CpuState, GameCore, Loc, Runtime, gpu};
+use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime, gpu, to_bytes};
+use hoist_ir::Reg;
 use std::collections::HashSet;
 
 pub struct N64Core {
@@ -188,14 +189,12 @@ impl GameCore for N64Core {
 
     fn cpu_state(&self) -> CpuState {
         let (pc, regs) = match &self.compiled {
-            Some(c) => (
-                c.pc,
-                c.regs[..hoist_isa_vr4300::COUNT]
-                    .iter()
-                    .map(|&v| v as u32)
-                    .collect(),
-            ),
-            None => (self.n64.pc, self.n64.regs.values().to_vec()),
+            Some(c) => (c.pc, c.regs[..hoist_isa_vr4300::COUNT].to_vec()),
+            None => {
+                let regs = &self.n64.regs;
+                let all = (0..hoist_isa_vr4300::COUNT).map(|i| regs.get64(Reg(i as u16)));
+                (self.n64.pc, all.collect())
+            }
         };
         CpuState {
             pc,
@@ -203,6 +202,24 @@ impl GameCore for N64Core {
             cycles: self.n64.machine.clock,
             regs,
         }
+    }
+
+    fn memories(&self) -> Vec<Memory<'_>> {
+        let m = &self.n64.machine;
+        let fpu = m.fpu.r.iter().copied().chain([m.fpu.fcr31.into()]);
+        let rsp = m.rsp.regs.values().iter().copied().chain([m.sp.pc]);
+        vec![
+            ("RDRAM", m.rdram[..].into()),
+            ("FPU registers", to_bytes(fpu.map(|v| v.to_le_bytes()))),
+            ("COP0", to_bytes(m.cop0.state().map(|v| v.to_le_bytes()))),
+            ("DMEM", m.sp.dmem[..].into()),
+            ("IMEM", m.sp.imem[..].into()),
+            ("RSP registers", to_bytes(rsp.map(|v| v.to_le_bytes()))),
+            (
+                "RSP vectors",
+                to_bytes(m.rsp.vu.state().map(|v| v.to_le_bytes())),
+            ),
+        ]
     }
 }
 
