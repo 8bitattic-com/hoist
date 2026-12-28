@@ -52,7 +52,8 @@ impl Ctx<'_> {
     #[inline(never)]
     pub fn load(&mut self, addr: u32, size: Size) -> u32 {
         let v = self.m.read(addr, size);
-        if self.m.replan {
+        // Catching the hardware up can have the MDEC's DMA write to RAM.
+        if self.m.replan || self.m.code.hit {
             self.budget = 0;
         }
         v
@@ -272,6 +273,23 @@ mod tests {
         assert_eq!(which(&mut cx), Some(0));
         cx.store32(0x1F80_10E8, 0x1100_0002);
         assert!(cx.m.code.hit);
+        assert_eq!(cx.budget, 0);
+        assert_eq!(which(&mut cx), None);
+        // And by one that a read lets go on: a macroblock from the MDEC, once
+        // it is decoded.
+        cx.store32(0x8001_0010, 1);
+        cx.store32(0x8001_0000, 7);
+        cx.store32(0x1F80_1824, 1 << 29);
+        cx.store32(0x1F80_1820, 1 << 29 | 1);
+        cx.store32(0x1F80_1820, 0xFE00_0400);
+        cx.store32(0x1F80_10F0, 8 << 4);
+        cx.store32(0x1F80_1090, 0x1_0000);
+        cx.store32(0x1F80_1094, 1 << 16 | 8);
+        cx.store32(0x1F80_1098, 0x0100_0200);
+        assert_eq!(which(&mut cx), Some(0));
+        cx.m.clock += 10_000;
+        cx.load32(0x1F80_1070);
+        assert!(!cx.m.replan);
         assert_eq!(cx.budget, 0);
         assert_eq!(which(&mut cx), None);
     }
