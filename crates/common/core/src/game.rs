@@ -265,6 +265,42 @@ pub struct CpuState {
     pub regs: Vec<u32>,
 }
 
+/// How two runs of a game differ after a frame, compiled and interpreted.
+pub fn differences(a: &mut dyn GameCore, b: &mut dyn GameCore) -> Vec<String> {
+    let mut diffs = Vec::new();
+    let (x, y) = (a.cpu_state(), b.cpu_state());
+    if x.cycles != y.cycles {
+        diffs.push(format!("cycles {} vs {}", x.cycles, y.cycles));
+    }
+    if x.pc != y.pc || x.halted != y.halted {
+        let halted = |h| if h { " (halted)" } else { "" };
+        diffs.push(format!(
+            "pc {:04x}{} vs {:04x}{}",
+            x.pc,
+            halted(x.halted),
+            y.pc,
+            halted(y.halted)
+        ));
+    }
+    if x.regs != y.regs {
+        diffs.push(format!("registers {:?} vs {:?}", x.regs, y.regs));
+    }
+    if a.video().0 != b.video().0 {
+        diffs.push("picture".into());
+    }
+    if a.audio() != b.audio() {
+        diffs.push(format!(
+            "sound ({} vs {} samples)",
+            a.audio().len(),
+            b.audio().len()
+        ));
+    }
+    if a.save_mut(0).map(|s| s.to_vec()) != b.save_mut(0).map(|s| s.to_vec()) {
+        diffs.push("save memory".into());
+    }
+    diffs
+}
+
 /// A console's runtime, as a game module starts it. The generated program
 /// names its console's runtime; the module calls it to make the game.
 pub trait Runtime {

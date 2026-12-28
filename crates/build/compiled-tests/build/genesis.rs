@@ -1,0 +1,231 @@
+//! A made up Mega Drive game, as there are no free test ROMs to build: blocks
+//! of random instructions, each with its own registers, that run one after
+//! another for ever. Interrupts come as they will. An instruction that fails,
+//! as one that reads a word from an odd address does, goes on to the next
+//! block.
+
+use crate::random::Random;
+use hoist_genesis::cpu::lift;
+use hoist_ir::{Exit, Inst, Op};
+use hoist_isa_68000::{A7, OSP, SYS, d};
+
+const BLOCKS: u32 = 800;
+/// Where code starts, past the vectors and the header.
+const START: u32 = 0x400;
+const STACK: u32 = 0xFF_FF00;
+/// Some blocks run from RAM, two at each place from here.
+const IN_RAM: u32 = 0xFF_C000;
+
+struct Writer {
+    rom: Vec<u16>,
+    random: Random,
+}
+
+fn any(ops: &[Op], is: &impl Fn(&Op) -> bool) -> bool {
+    ops.iter().any(|op| match op {
+        Op::If { ops, .. } => any(ops, is),
+        _ => is(op),
+    })
+}
+
+fn sets(inst: &Inst, reg: hoist_ir::Reg) -> bool {
+    any(
+        &inst.ops,
+        &|op| matches!(op, Op::Set { reg: r, .. } if *r == reg),
+    )
+}
+
+impl Writer {
+    fn here(&self) -> u32 {
+        self.rom.len() as u32 * 2
+    }
+
+    fn put(&mut self, words: &[u16]) {
+        self.rom.extend(words);
+    }
+
+    /// An instruction with a 32-bit operand.
+    fn long(&mut self, op: u16, v: u32) {
+        self.put(&[op, (v >> 16) as u16, v as u16]);
+    }
+
+    /// A random instruction that goes on to the next one or fails, leaves
+    /// the CPU's mode alone, and is one `ok` allows.
+    fn instruction(&mut self, ok: impl Fn(&Inst) -> bool) -> Vec<u16> {
+        loop {
+            let mut words: Vec<u16> = (0..5).map(|_| self.random.next() as u16).collect();
+            // More of the kinds that have few encodings.
+            words[0] = match self.random.next() % 32 {
+                0..5 => 0x4000 | words[0] & 0xFFF,
+                5 => 0x80C0 | words[0] & 0xF3F, // divu
+                6 => 0x81C0 | words[0] & 0xE3F, // divs
+                7 => 0x4180 | words[0] & 0xE3F, // chk
+                8 => 0x4E40 | words[0] & 0x3F,  // trap and others
+                _ => words[0],
+            };
+            let inst = lift(0, &mut |a| {
+                words
+                    .get(a as usize / 2)
+                    .map_or(0, |w| w.to_be_bytes()[a as usize & 1])
+            });
+            let name = inst.asm.split(['.', ' ']).next().unwrap_or("");
+            let fails = matches!(name, "divs" | "divu" | "chk" | "trapv" | "trap");
+            // Pushes and pops are all that move the stack, which has to stay
+            // where a failure can use it.
+            let stack = fails
+                || !sets(&inst, A7)
+                || name == "pea"
+                || (inst.asm.contains("(a7)+") || inst.asm.contains("-(a7)"))
+                    && !inst.asm.ends_with(",a7")
+                    && name != "movem";
+            let mode = sets(&inst, SYS) || sets(&inst, OSP);
+            if (inst.exit == Exit::Next && !mode || fails) && stack && ok(&inst) {
+                return words[..inst.len as usize / 2].to_vec();
+            }
+        }
+    }
+
+    /// A block's instructions, with a loop, branches and a call.
+    fn body(&mut self, count: u32, subroutine: Option<u32>) {
+        let mut top = None;
+        for i in 0..count {
+            if i == 2 && self.random.one_in(3) {
+                self.put(&[0x7E03]); // moveq #3,d7
+                top = Some(self.here());
+            }
+            let looping = top.is_some();
+            let words = self.instruction(|i| !looping || !sets(i, d(7)));
+            if self.random.one_in(4) {
+                // Bcc past it.
+                let condition = 2 + self.random.next() as u16 % 14;
+                self.put(&[0x6000 | condition << 8 | (words.len() as u16 * 2)]);
+            }
+            self.put(&words);
+            if self.random.one_in(16) {
+                self.put(&[0x4E56, 0xFFF8, 0x4E5E]); // link a6,#-8; unlk a6
+            }
+            if let Some(at) = top.filter(|_| i == 5) {
+                let back = at.wrapping_sub(self.here() + 2);
+                self.put(&[0x51CF, back as u16]); // dbra d7
+                top = None;
+            }
+        }
+        if let Some(at) = subroutine {
+            self.long(0x4EB9, at); // jsr
+            let words = self.instruction(|_| true);
+            self.put(&words);
+        }
+    }
+
+    /// The registers a block starts with: D0-D7 and A0-A6.
+    fn registers(&mut self) {
+        for i in 0..15 {
+            let v = self.random.next();
+            let v = match (i < 8, self.random.next() % 8) {
+                (true, 0) => 0,
+                (true, 1) => 0x8000_0000,
+                (true, 2) => v & 0xFF,
+                (true, 3) => (v & 0x7F).wrapping_neg(),
+                (true, _) => v,
+                // Mostly somewhere words can be.
+                (false, 0) => v,
+                (false, _) => 0xFF_0000 | v & 0xFFFE,
+            };
+            self.put(&[(v >> 16) as u16, v as u16]);
+        }
+    }
+
+    /// Write `v` over the operand at `at`.
+    fn patch(&mut self, at: u32, v: u32) {
+        self.rom[at as usize / 2] = (v >> 16) as u16;
+        self.rom[at as usize / 2 + 1] = v as u16;
+    }
+}
+
+pub fn rom() -> Vec<u8> {
+    let mut w = Writer {
+        rom: vec![0; START as usize / 2],
+        random: Random(0x2545_F491),
+    };
+    // What fails: on to the next block, which the user's stack pointer has.
+    let failed = w.here();
+    w.long(0x4FF9, STACK); // lea STACK,sp
+    w.put(&[0x4E68, 0x4ED0]); // move usp,a0; jmp (a0)
+    let interrupt = w.here();
+    w.long(0x52B9, STACK + 4); // addq.l #1,STACK+4
+    w.put(&[0x4E73]); // rte
+    let mut subroutines = Vec::new();
+    for _ in 0..32 {
+        subroutines.push(w.here());
+        for _ in 0..4 {
+            let stores = |op: &Op| matches!(op, Op::Store { .. });
+            let words = w.instruction(|i| !sets(i, A7) && !any(&i.ops, &stores));
+            w.put(&words);
+        }
+        w.put(&[0x4E75]); // rts
+    }
+
+    let first = w.here();
+    for n in 0..BLOCKS {
+        if n % 64 == 0 {
+            // Both of the VDP's interrupts, and the display, on again.
+            for register in [0x8014u16, 0x8164, 0x8A20, 0x8F02] {
+                w.put(&[0x33FC, register, 0x00C0, 0x0004]);
+            }
+        }
+        let ram = IN_RAM + n / 8 % 50 * 0x80;
+        let in_ram = n % 8 == 7;
+        let mut source = 0;
+        if in_ram {
+            source = w.here() + 2;
+            w.long(0x41F9, 0); // lea source,a0
+            w.long(0x43F9, ram); // lea ram,a1
+            w.put(&[0x303C, 0x3F, 0x32D8, 0x51C8, 0xFFFC]); // 64 words
+        }
+        let next = w.here() + 2;
+        w.long(0x41F9, 0); // lea next,a0
+        w.put(&[0x4E60]); // move a0,usp
+        w.long(0x4FF9, STACK); // lea STACK,sp
+        w.put(&[0x4CF9, 0x7FFF, 0, 0]); // movem.l registers,d0-a6
+        let registers = w.here() - 4;
+        // move #flags,sr
+        let flags = w.random.next() as u16 & 0x1F;
+        w.put(&[0x46FC, 0x2300 | flags]);
+        if in_ram {
+            w.long(0x4EF9, ram); // jmp ram
+            let at = w.here();
+            w.patch(source, at);
+        }
+        let start = w.here();
+        let call = w.random.one_in(4);
+        let call = call.then(|| subroutines[w.random.next() as usize % 32]);
+        // RAM's have less room.
+        let count = 6 + w.random.next() % if in_ram { 2 } else { 8 };
+        w.body(count, call);
+        let jump = w.here() + 2;
+        w.long(0x4EF9, 0); // jmp next
+        assert!(!in_ram || w.here() - start <= 0x80, "a block too long");
+        let at = w.here();
+        w.patch(registers, at);
+        w.registers();
+        let after = if n == BLOCKS - 1 { first } else { w.here() };
+        w.patch(next, after);
+        w.patch(jump, after);
+    }
+
+    w.patch(0, STACK);
+    w.patch(4, first);
+    for vector in 2..64 {
+        let by = if matches!(vector, 28 | 30) {
+            interrupt
+        } else {
+            failed
+        };
+        w.patch(vector * 4, by);
+    }
+    let mut rom: Vec<u8> = w.rom.iter().flat_map(|w| w.to_be_bytes()).collect();
+    rom[0x100..0x110].copy_from_slice(b"SEGA MEGA DRIVE ");
+    rom[0x150..0x15C].copy_from_slice(b"INSTRUCTIONS");
+    rom[0x1F0..0x1F3].copy_from_slice(b"JUE");
+    rom
+}

@@ -1,0 +1,273 @@
+//! Generates the test ROMs' code, as `hoist build` does a game's that was
+//! played and learned from: runs each with nothing compiled, and takes its
+//! misses, and the pages of RAM they ran from, as what play showed.
+//!
+//! Writes a file per console, which its test includes: `ROMS`, and a module of
+//! compiled code for each. Without test ROMs there are none.
+
+mod bios;
+#[cfg(feature = "genesis")]
+mod genesis;
+#[cfg(feature = "ps1")]
+mod ps1;
+#[cfg(any(feature = "genesis", feature = "ps1"))]
+mod random;
+mod roms;
+
+use hoist_core::{GameCore, Runtime};
+use hoist_toolchain::{Console, SavedPlay};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{env, fs};
+
+/// The consoles with a test here, by id.
+const CONSOLES: [&str; 8] = ["gb", "nes", "snes", "sms", "genesis", "ps1", "n64", "gba"];
+
+type Started = Result<Box<dyn GameCore>, String>;
+
+/// How to build a console's ROMs.
+struct Build {
+    console: &'static dyn Console,
+    /// Start one with a program that has no code.
+    start: fn(&'static [u8]) -> Started,
+}
+
+#[allow(dead_code)]
+fn empty<R: Runtime>(rom: &'static [u8], none: R::Program) -> Result<Box<dyn GameCore>, String> {
+    R::create(rom, None, Some(none))
+}
+
+/// How to build the ROMs of the console `id`, if its feature is on. A
+/// program returns the address it is called at when it has no code there.
+fn build_of(id: &str) -> Option<Build> {
+    match id {
+        #[cfg(feature = "gb")]
+        "gb" => Some(Build {
+            console: &hoist_gb_build::GbConsole,
+            start: |rom| empty::<hoist_gb::GbRuntime>(rom, |_, _, pc| pc),
+        }),
+        #[cfg(feature = "nes")]
+        "nes" => Some(Build {
+            console: &hoist_nes_build::NesConsole,
+            start: |rom| empty::<hoist_nes::NesRuntime>(rom, |_, _, pc| pc),
+        }),
+        #[cfg(feature = "snes")]
+        "snes" => Some(Build {
+            console: &hoist_snes_build::SnesConsole,
+            start: |rom| empty::<hoist_snes::SnesRuntime>(rom, |_, _, pc| pc),
+        }),
+        #[cfg(feature = "sms")]
+        "sms" => Some(Build {
+            console: &hoist_sms_build::SmsConsole,
+            start: |rom| empty::<hoist_sms::SmsRuntime>(rom, |_, _, pc| pc),
+        }),
+        #[cfg(feature = "genesis")]
+        "genesis" => Some(Build {
+            console: &hoist_genesis_build::GenesisConsole,
+            start: |rom| empty::<hoist_genesis::GenesisRuntime>(rom, |_, _, pc| pc),
+        }),
+        #[cfg(feature = "ps1")]
+        "ps1" => Some(Build {
+            console: &hoist_ps1_build::Ps1Console,
+            start: |rom| {
+                let none = hoist_ps1::rec::Program {
+                    run: |_, _, pc| pc,
+                    variants: &[],
+                };
+                empty::<hoist_ps1::Ps1Runtime>(rom, none)
+            },
+        }),
+        #[cfg(feature = "n64")]
+        "n64" => Some(Build {
+            console: &hoist_n64_build::N64Console,
+            start: |rom| {
+                let none = hoist_n64::rec::Program {
+                    run: |_, _, pc| pc,
+                    variants: &[],
+                    rsp: hoist_n64::rsp_rec::RspProgram {
+                        run: |_, _, pc| pc,
+                        variants: &[],
+                    },
+                    moved: hoist_n64::moved::MovedCode::NONE,
+                };
+                empty::<hoist_n64::N64Runtime>(rom, none)
+            },
+        }),
+        #[cfg(feature = "gba")]
+        "gba" => Some(Build {
+            console: &hoist_gba_build::GbaConsole,
+            start: |rom| {
+                let none = hoist_gba::rec::Program {
+                    run: |_, _, pc| pc,
+                    known: &[],
+                    variants: &[],
+                };
+                empty::<hoist_gba::GbaRuntime>(rom, none)
+            },
+        }),
+        _ => None,
+    }
+}
+
+/// A ROM to compile.
+struct Rom {
+    console: &'static str,
+    path: PathBuf,
+    /// What the test calls it.
+    name: String,
+    frames: u32,
+}
+
+/// The ROMs to compile at `path`, a file or a folder.
+fn find(path: &Path, found: &mut Vec<PathBuf>) {
+    if let Ok(items) = fs::read_dir(path) {
+        for item in items.flatten() {
+            find(&item.path(), found);
+        }
+        return;
+    }
+    let kind = path.extension().unwrap_or_default().to_ascii_lowercase();
+    let kinds = ["gb", "gbc", "nes", "sfc", "sms", "n64", "gba"];
+    let long = roms::TOO_LONG.iter().any(|name| path.ends_with(name));
+    if path.is_file() && !long && kinds.iter().any(|r| kind == *r) {
+        found.push(path.to_path_buf());
+    }
+}
+
+/// Write the ROM at `path` and its program into `dir`.
+fn generate(build: &Build, path: &Path, frames: u32, dir: &Path) -> Result<(), String> {
+    let image = match build.console.load(path, Some(&bios::gba())) {
+        Some(loaded) => loaded?.0,
+        None => fs::read(path).map_err(|e| e.to_string())?,
+    };
+    let image: &'static [u8] = image.leak();
+    let mut core = (build.start)(image)?;
+    for _ in 0..frames {
+        // Some test what stops the console. The tests check that it does.
+        if core.run_frame().is_err() {
+            break;
+        }
+    }
+    let pages = core.miss_pages().unwrap_or_default();
+    let mut ran = core.misses();
+    ran.extend(pages.iter().flat_map(|p| p.places().skip(1)));
+    let play = SavedPlay { ran: &ran, pages };
+    let plan = hoist_toolchain::plan(build.console, image, vec![], vec![], &play)?;
+
+    let io = |e: std::io::Error| e.to_string();
+    if dir.exists() {
+        fs::remove_dir_all(dir).map_err(io)?;
+    }
+    build.console.generate(image, &plan, dir)?;
+    hoist_toolchain::write_runtime(build.console, dir)?;
+    fs::write(dir.join("rom.bin"), image).map_err(io)?;
+    // A module has one game, with its ROM at the crate's root. Here it's
+    // beside the game.
+    let root = dir.join("root.rs");
+    let text = fs::read_to_string(&root).map_err(io)?;
+    fs::write(root, text.replace("use crate::ROM;", "use super::ROM;")).map_err(io)
+}
+
+fn main() {
+    println!("cargo:rerun-if-env-changed=HOIST_TEST_ROMS");
+    println!("cargo:rerun-if-changed=build");
+    let root = env::var_os("HOIST_TEST_ROMS").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../test-roms"),
+        PathBuf::from,
+    );
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+
+    let mut roms = Vec::new();
+    for suite in roms::SUITES {
+        let folder = root.join(suite.console);
+        if build_of(suite.console).is_some() {
+            println!("cargo:rerun-if-changed={}", folder.display());
+            let mut found = Vec::new();
+            find(&folder.join(suite.path), &mut found);
+            found.sort();
+            assert!(
+                !found.is_empty() || !folder.exists(),
+                "{}: no ROMs in {}",
+                suite.path,
+                folder.display()
+            );
+            roms.extend(found.into_iter().map(|path| Rom {
+                console: suite.console,
+                name: path.strip_prefix(&root).unwrap().display().to_string(),
+                path,
+                frames: suite.frames,
+            }));
+        }
+    }
+
+    // These need none.
+    type Make = fn() -> Vec<u8>;
+    let made: &[(&str, Make)] = &[
+        #[cfg(feature = "genesis")]
+        ("genesis", genesis::rom),
+        #[cfg(feature = "ps1")]
+        ("ps1", ps1::rom),
+    ];
+    for &(console, rom) in made {
+        let path = out.join(format!("{console}.random"));
+        fs::write(&path, rom()).unwrap();
+        roms.push(Rom {
+            console,
+            name: format!("{console}/random instructions"),
+            path,
+            frames: 60,
+        });
+    }
+
+    // One on each CPU: they don't depend on each other.
+    let next = AtomicUsize::new(0);
+    let failed = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
+            s.spawn(|| {
+                loop {
+                    let n = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(rom) = roms.get(n) else {
+                        break;
+                    };
+                    let build = build_of(rom.console).unwrap();
+                    let dir = out.join(format!("rom{n}"));
+                    if let Err(e) = generate(&build, &rom.path, rom.frames, &dir) {
+                        let failed = &mut failed.lock().unwrap();
+                        failed.push(format!("{}: {e}", rom.name));
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner().unwrap();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+
+    for id in CONSOLES {
+        let mut modules = String::new();
+        let mut table = String::from("\nstatic ROMS: &[Rom] = &[\n");
+        for (n, rom) in roms.iter().enumerate().filter(|(_, r)| r.console == id) {
+            let dir = out.join(format!("rom{n}"));
+            let _ = write!(
+                modules,
+                "mod rom{n} {{\n    pub static ROM: &[u8] = include_bytes!({:?});\n    \
+                 #[allow(warnings, clippy::all)]\n    pub mod game {{\n        include!({:?});\n    }}\n}}\n",
+                dir.join("rom.bin"),
+                dir.join("root.rs"),
+            );
+            let _ = writeln!(
+                table,
+                "    Rom {{\n        name: {:?},\n        frames: {},\n        \
+                 start: |compiled| start::<rom{n}::game::Runtime>(rom{n}::ROM, rom{n}::game::PROGRAM, compiled),\n    }},",
+                rom.name, rom.frames,
+            );
+        }
+        fs::write(
+            out.join(format!("{id}.rs")),
+            format!("{modules}{table}];\n"),
+        )
+        .unwrap();
+    }
+}

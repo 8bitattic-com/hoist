@@ -15,5 +15,7 @@ pub mod jobs;
 pub mod loc;
 pub mod pages;
 
-pub use game::{ABI_VERSION, CpuState, GameCore, GameInfo, MediaInfo, Runtime, VERSION};
+pub use game::{
+    ABI_VERSION, CpuState, GameCore, GameInfo, MediaInfo, Runtime, VERSION, differences,
+};
 pub use loc::{Loc, RAM_SPACE};

@@ -34,11 +34,14 @@ jobs:
               --exclude hoist-sms* --exclude hoist-isa-z80
               --exclude hoist-genesis* --exclude hoist-isa-68000
               --exclude hoist-gba* --exclude hoist-isa-arm7tdmi
+              --exclude hoist-compiled-tests
     env:
       # The tests run nearly as fast without it, and compile much sooner.
       CARGO_PROFILE_RELEASE_LTO: 'off'
       ROMS: ${{ matrix.roms }}
       CRATES: ${{ matrix.crates }}
+      # The PlayStation's is with the rest.
+      CONSOLE: ${{ matrix.roms || 'ps1' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,3 +70,6 @@ jobs:
       - run: |
           set -f
           cargo test --release --locked $CRATES
+      # Compiled code against the interpreter.
+      - if: ${{ !cancelled() }}
+        run: cargo test --release --locked -p hoist-compiled-tests --no-default-features --features "$CONSOLE"

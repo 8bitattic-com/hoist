@@ -36,6 +36,7 @@ members = [
     "crates/build/consoles/genesis",
     "crates/build/consoles/gba",
     "crates/build/cli",
+    "crates/build/compiled-tests",
 ]
 
 [workspace.package]
@@ -83,3 +84,12 @@ hoist-gba-build = { path = "crates/build/consoles/gba" }
 [profile.release]
 opt-level = 3
 lto = true
+
+# These run the test ROMs to find their code.
+[profile.release.build-override]
+opt-level = 2
+
+# A million lines of generated code: compiled in half the time, and still
+# fast enough.
+[profile.release.package.hoist-compiled-tests]
+opt-level = 1

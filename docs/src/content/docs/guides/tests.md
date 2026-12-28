@@ -29,9 +29,20 @@ another one does, or if a known failure passes.
 
 ## Comparing compiled code with the interpreter
 
-`diff` runs one game both ways at once, compares the picture, sound, saves and
-CPU after every frame, then times each. It takes the Rust a build generated,
-which `--work` keeps:
+`hoist-compiled-tests` builds some of the test ROMs as `hoist build` does a
+game, runs each both ways at once, and compares the picture, sound, saves and
+CPU after every frame. The Mega Drive and the PlayStation have no free ones
+that suit, so theirs is a made up game of random instructions. It is part of
+`cargo test --release`; for one console:
+
+```sh
+cargo test --release -p hoist-compiled-tests --no-default-features --features sms
+```
+
+The ROMs are listed in `crates/build/compiled-tests/build/roms.rs`.
+
+`diff` does the same with one game, then times each way. It takes the Rust a
+build generated, which `--work` keeps:
 
 ```sh
 cargo run --release -p hoist-cli -- build --work work game.gbc
@@ -39,7 +50,7 @@ HOIST_ROM=game.gbc HOIST_GEN=work/hoist-gen \
     cargo run --release -p hoist-module --features gb --example diff -- 5000
 ```
 
-The feature is the console's id: `gb`, `nes`, `snes`, `ps1`,
+The feature, here and above, is the console's id: `gb`, `nes`, `snes`, `ps1`,
 `n64`, `sms`, `genesis` or `gba`. A PlayStation or Game Boy Advance game's
 `HOIST_ROM` is `work/hoist-game/rom.bin`, which has the BIOS in it. The top
 of `crates/runtime/module/examples/diff.rs` lists its options, such as buttons

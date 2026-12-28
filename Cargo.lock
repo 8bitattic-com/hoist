@@ -177,6 +177,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "hoist-compiled-tests"
+version = "0.1.0"
+dependencies = [
+ "hoist-core",
+ "hoist-gb",
+ "hoist-gb-build",
+ "hoist-gba",
+ "hoist-gba-build",
+ "hoist-genesis",
+ "hoist-genesis-build",
+ "hoist-ir",
+ "hoist-isa-68000",
+ "hoist-n64",
+ "hoist-n64-build",
+ "hoist-nes",
+ "hoist-nes-build",
+ "hoist-ps1",
+ "hoist-ps1-build",
+ "hoist-sms",
+ "hoist-sms-build",
+ "hoist-snes",
+ "hoist-snes-build",
+ "hoist-toolchain",
+]
+
+[[package]]
 name = "hoist-core"
 version = "0.1.0"
 dependencies = [
