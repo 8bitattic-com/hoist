@@ -1,6 +1,7 @@
 //! The VR4300 (lifted by `hoist-isa-vr4300`) on the Nintendo 64: the
 //! interpreter, and interrupts.
 
+use crate::code::note;
 use crate::machine::Machine;
 use hoist_core::{Loc, RAM_SPACE};
 use hoist_interp::{Event, Registers, Scratch, execute};
@@ -125,7 +126,7 @@ impl N64 {
             let phys = self.machine.phys(pc);
             let m = &mut self.machine;
             if let Some(log) = &mut m.page_log {
-                log.note(&m.rdram, phys, pc, inst.len);
+                note(log, &m.rdram, phys, pc, inst.len);
             }
         }
         if is_idle_loop(pc, words) {

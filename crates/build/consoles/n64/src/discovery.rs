@@ -9,12 +9,13 @@
 //! Copies of IMEM (at [`IMEM_BASE`]) hold the RSP's microcode, found the
 //! same way with the RSP's instructions, at its addresses (IMEM offsets).
 
+use hoist_core::ram_code::PAGE;
 use hoist_discovery::eval::{self, Consts};
 use hoist_discovery::play::RamImage;
 use hoist_discovery::{CodeMap, Discovery, Loc, Origin, Platform, RAM_SPACE, State};
 use hoist_ir::Inst;
 use hoist_isa_vr4300::{self as isa, Vr4300};
-use hoist_n64::code::{IMEM_BASE, PAGE, mapped};
+use hoist_n64::code::{IMEM_BASE, mapped};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Regs(Consts);

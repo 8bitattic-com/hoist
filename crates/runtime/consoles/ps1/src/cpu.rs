@@ -2,9 +2,8 @@
 //! fetching costs, interrupts, the interpreter, and loading a program
 //! (`PS-X EXE`) straight into RAM for tests.
 
-use crate::machine::{Machine, PAGE, RAM_SIZE};
-use hoist_core::files::CodePage;
-use hoist_core::pages::Copies;
+use crate::machine::{Machine, RAM_SIZE};
+use hoist_core::ram_code::{PAGE, PageLog};
 use hoist_core::{Loc, RAM_SPACE};
 use hoist_interp::{Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa, Reg};
@@ -161,82 +160,28 @@ impl Exe {
     }
 }
 
-/// Pages of RAM that code ran from, as they were then: a module keeps them
-/// for the code its interpreter runs, so a build can compile that code.
-pub struct PageLog {
-    copies: Copies,
-    /// Which words of each kept page ran, a bit each, so `ran` lists each once.
-    seen: Vec<[u64; 16]>,
-    /// Pages kept and instructions noted so far: a cheap sign of change.
-    pub changes: u64,
+/// Note in `log` that the code of `len` bytes at `pc`, in RAM, ran.
+fn note(log: &mut PageLog, m: &Machine, pc: u32, len: u32) {
+    let here = len.min(PAGE - pc % PAGE);
+    let Some(i) = keep(log, m, pc, here) else {
+        return;
+    };
+    // A delay slot on the next page: keep that page too.
+    let last = pc.wrapping_add(len - 4);
+    if last / PAGE != pc / PAGE && keep(log, m, last, 4).is_none() {
+        return;
+    }
+    log.ran(i, pc);
 }
 
-impl Default for PageLog {
-    fn default() -> Self {
-        PageLog {
-            copies: Copies::new(Self::LIMIT, Self::COPIES),
-            seen: Vec::new(),
-            changes: 0,
-        }
-    }
-}
-
-impl PageLog {
-    /// Most pages kept: 4 MiB, twice RAM.
-    const LIMIT: usize = 1024;
-    /// Most copies kept of one page.
-    const COPIES: usize = 32;
-
-    pub fn pages(&self) -> &[CodePage] {
-        &self.copies.pages
-    }
-
-    fn note(&mut self, m: &Machine, pc: u32, len: u32) {
-        let here = len.min(PAGE - (pc & (PAGE - 1)));
-        let Some(i) = self.keep(m, pc, here) else {
-            return;
-        };
-        // A delay slot on the next page: keep that page too.
-        let last = pc.wrapping_add(len - 4);
-        if (last ^ pc) & !(PAGE - 1) != 0 && self.keep(m, last, 4).is_none() {
-            return;
-        }
-        let w = ((pc & (PAGE - 1)) >> 2) as usize;
-        let bits = &mut self.seen[i][w >> 6];
-        if *bits >> (w & 63) & 1 == 0 {
-            *bits |= 1 << (w & 63);
-            self.copies.pages[i].ran.push(pc);
-            self.changes += 1;
-        }
-    }
-
-    /// The copy of the page holding the `len` bytes of code at `addr`, by
-    /// where it is in RAM. `None` once there are too many.
-    fn keep(&mut self, m: &Machine, addr: u32, len: u32) -> Option<usize> {
-        let phys = (addr as usize & (RAM_SIZE - 1)) & !3;
-        let base = phys & !(PAGE as usize - 1);
-        let bytes = &m.ram[base..base + PAGE as usize];
-        let page = || CodePage {
-            addr: addr & !(PAGE - 1),
-            bytes: bytes.to_vec(),
-            ran: Vec::new(),
-        };
-        let off = phys - base;
-        if let Some(code) = bytes.get(off..off + len as usize)
-            && let Some(i) = self.copies.last(base as u32, off, code)
-        {
-            return Some(i);
-        }
-        let now = |b: usize| bytes.get(b).copied();
-        let i = self
-            .copies
-            .copy(base as u32, off, len as usize, now, page)?;
-        if i == self.seen.len() {
-            self.seen.push([0; 16]);
-            self.changes += 1;
-        }
-        Some(i)
-    }
+/// The copy of the page holding the `len` bytes of code at `addr`, by where
+/// it is in RAM.
+fn keep(log: &mut PageLog, m: &Machine, addr: u32, len: u32) -> Option<usize> {
+    let phys = (addr as usize & (RAM_SIZE - 1)) & !3;
+    let off = phys % PAGE as usize;
+    let base = phys - off;
+    let bytes = &m.ram[base..base + PAGE as usize];
+    log.keep(base as u32, bytes, off, addr, len)
 }
 
 /// The console with an interpreting CPU.
@@ -338,7 +283,7 @@ impl Ps1 {
         if let Some(log) = &mut self.page_log
             && is_ram(pc)
         {
-            log.note(&self.machine, pc, inst.len);
+            note(log, &self.machine, pc, inst.len);
         }
         self.machine.clock += inst.cycles as u64;
         let modes = (self.regs.get(isa::SR), self.regs.get(isa::CAUSE));

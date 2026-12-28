@@ -1,14 +1,15 @@
 //! [`GameCore`] for the PlayStation.
 
-use crate::cpu::{PageLog, Progress, Ps1};
+use crate::cpu::{Progress, Ps1};
 use crate::disc::{BootPack, Discs, SECTOR};
 use crate::gpu::video;
-use crate::machine::Machine;
+use crate::machine::{Machine, RAM_SIZE};
 use crate::rec::{Compiled, Program};
 use crate::sio::{AXES, BUTTONS, CARD_SIZE, PORTS};
 use crate::spu::SAMPLE_RATE;
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, MediaInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::ram_code::PageLog;
 use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime, to_bytes};
 use std::collections::HashSet;
 
@@ -50,7 +51,7 @@ impl Ps1Core {
     pub fn with_program(mut self, program: Program) -> Self {
         self.compiled = Some(Compiled::new(program, &mut self.ps1));
         self.ps1.trace = Some(HashSet::new());
-        self.ps1.page_log = Some(PageLog::default());
+        self.ps1.page_log = Some(PageLog::new(RAM_SIZE));
         self
     }
 }

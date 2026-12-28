@@ -3,11 +3,11 @@
 //! build compiled it, and on the interpreter otherwise, with the vector
 //! unit ([`crate::vu`]) behind the lifted code's calls.
 
-use crate::code::PageLog;
+use crate::code::note_imem;
 use crate::rdp::Dp;
-use crate::rec::{Words, word_sets};
 use crate::rsp_rec::{HALTED, RspCtx, RspProgram};
 use crate::vu::Vu;
+use hoist_core::ram_code::{PageLog, Variants};
 use hoist_interp::{Bus, Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa, Size};
 use hoist_isa_rsp::{self as isa, Rsp};
@@ -292,10 +292,7 @@ pub struct RspCore {
     scratch: Scratch,
     /// The compiled microcode, when a build made some.
     pub program: Option<RspProgram>,
-    /// Each compiled variant's words.
-    words: Vec<Words>,
-    /// The IMEM generation each compiled variant was last found good at (0: never).
-    checked: Vec<u32>,
+    variants: Variants,
     /// The IMEM generation none was found good at, for each word of IMEM.
     unfound: Vec<u32>,
 }
@@ -314,17 +311,15 @@ impl RspCore {
             cache: vec![None; 0x400],
             scratch: Scratch::default(),
             program: None,
-            words: Vec::new(),
-            checked: Vec::new(),
+            variants: Variants::new(&[]),
             unfound: vec![0; 0x400],
         }
     }
 
     /// Run `program` where it has code for what IMEM holds.
     pub fn set_program(&mut self, program: RspProgram) {
-        self.checked = vec![0; program.variants.len()];
         self.unfound = vec![0; 0x400];
-        self.words = word_sets(program.variants);
+        self.variants = Variants::new(program.variants);
         self.program = Some(program);
     }
 
@@ -368,9 +363,7 @@ impl RspCore {
                     events: &mut *events,
                     cycles: ran,
                     budget: cycles,
-                    variants: program.variants,
-                    words: &self.words,
-                    checked: &mut self.checked,
+                    variants: &mut self.variants,
                     unfound: &mut self.unfound,
                 };
                 let regs: &mut [u32; isa::COUNT] = self
@@ -407,7 +400,7 @@ impl RspCore {
         let pc = sp.pc;
         let inst = self.lifted(&sp.imem, pc);
         if let Some(log) = log {
-            log.note_imem(&sp.imem, pc, inst.len);
+            note_imem(log, &sp.imem, pc, inst.len);
         }
         let mut bus = RspBus {
             sp: &mut *sp,

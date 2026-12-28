@@ -8,5 +8,6 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+hoist-core.workspace = true
 hoist-discovery.workspace = true
 hoist-ir.workspace = true

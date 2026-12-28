@@ -13,9 +13,9 @@
 //! which can halt the RSP or load IMEM.
 
 use crate::rdp::Dp;
-use crate::rec::{Variant, Words, has_word};
 use crate::rsp::{Events, RspBus, Sp};
 use crate::vu::Vu;
+use hoist_core::ram_code::{Variant, Variants};
 use hoist_interp::Bus;
 use hoist_isa_rsp as isa;
 
@@ -42,9 +42,7 @@ pub struct RspCtx<'a> {
     pub cycles: u64,
     /// Compiled code returns to the dispatcher once `cycles >= budget`.
     pub budget: u64,
-    pub(crate) variants: &'static [Variant],
-    pub(crate) words: &'a [Words],
-    pub(crate) checked: &'a mut [u32],
+    pub(crate) variants: &'a mut Variants,
     pub(crate) unfound: &'a mut [u32],
 }
 
@@ -138,30 +136,15 @@ impl RspCtx<'_> {
         if self.unfound[index as usize] == generation {
             return None;
         }
-        let variants = self.variants;
-        let words = self.words;
-        let has = |id: u16| has_word(&words[id as usize], index);
-        if let Some(&id) = ids
-            .iter()
-            .find(|&&id| self.checked[id as usize] == generation && has(id))
-        {
-            return Some(id);
-        }
         let imem = &self.sp.imem;
         let word = |i: u16| {
             let a = (i as usize * 4) & 0xFFC;
             u32::from_be_bytes([imem[a], imem[a + 1], imem[a + 2], imem[a + 3]])
         };
-        let found = ids.iter().copied().filter(|&id| has(id)).find(|&id| {
-            variants[id as usize]
-                .words
-                .iter()
-                .all(|&(i, w)| word(i) == w)
-        });
-        match found {
-            Some(id) => self.checked[id as usize] = generation,
-            None => self.unfound[index as usize] = generation,
+        let found = self.variants.find(pc, ids, (0, generation), word);
+        if found.is_none() {
+            self.unfound[index as usize] = generation;
         }
-        found
+        Some(found?.0)
     }
 }

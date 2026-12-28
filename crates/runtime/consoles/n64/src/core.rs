@@ -2,14 +2,14 @@
 
 use crate::ai::SAMPLE_RATE;
 use crate::cart::{Header, Region};
-use crate::code::PageLog;
 use crate::cpu::N64;
-use crate::machine::Machine;
+use crate::machine::{Machine, RDRAM_SIZE};
 use crate::rec::{Compiled, Program};
 use crate::si::{AXES, BUTTONS, PORTS};
 use crate::vi;
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, VideoInfo};
+use hoist_core::ram_code::PageLog;
 use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime, gpu, to_bytes};
 use hoist_ir::Reg;
 use std::collections::HashSet;
@@ -28,7 +28,7 @@ impl N64Core {
         let header = Header::parse(rom).ok_or("not an N64 ROM image")?;
         let mut n64 = N64::new(Machine::new(rom)?);
         n64.trace = Some(HashSet::new());
-        n64.machine.page_log = Some(PageLog::default());
+        n64.machine.page_log = Some(PageLog::new(RDRAM_SIZE));
         Ok(N64Core {
             rom,
             title: title.unwrap_or(header.title),

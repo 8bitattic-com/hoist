@@ -23,11 +23,8 @@ use hoist_isa_r3000 as isa;
 pub const CLOCK_HZ: u64 = 33_868_800;
 pub const RAM_SIZE: usize = 2 * 1024 * 1024;
 pub const BIOS_SIZE: usize = 512 * 1024;
-/// Code is watched for changes in pages of this many bytes.
-pub const PAGE_BITS: u32 = 12;
-/// Bytes in a page.
-pub const PAGE: u32 = 1 << PAGE_BITS;
-pub const PAGES: usize = RAM_SIZE >> PAGE_BITS;
+/// Which RAM words hold compiled code.
+pub type CodeWatch = hoist_core::ram_code::CodeWatch<RAM_SIZE>;
 
 /// Extra cycles a load costs, by where it reads.
 const RAM_LOAD: u64 = 4;
@@ -42,48 +39,6 @@ pub mod irq {
     pub const DMA: u32 = 1 << 3;
     pub const SIO: u32 = 1 << 7;
     pub const SPU: u32 = 1 << 9;
-}
-
-/// Which RAM words hold compiled code, and how often each page of them
-/// has been written: compiled code for a page is good while the page's
-/// count is the one it was checked at.
-#[derive(Clone)]
-pub struct CodeWatch {
-    bits: Vec<u64>,
-    pub generation: Vec<u32>,
-    /// A store hit compiled code since the dispatcher last looked.
-    pub hit: bool,
-}
-
-impl CodeWatch {
-    fn new() -> CodeWatch {
-        CodeWatch {
-            bits: vec![0; RAM_SIZE / 4 / 64],
-            generation: vec![1; PAGES],
-            hit: false,
-        }
-    }
-
-    /// Mark the RAM word at `phys` as compiled code.
-    pub fn watch(&mut self, phys: u32) {
-        let w = (phys as usize & (RAM_SIZE - 1)) >> 2;
-        self.bits[w >> 6] |= 1 << (w & 63);
-    }
-
-    #[inline]
-    fn written(&mut self, phys: u32) {
-        let w = (phys as usize & (RAM_SIZE - 1)) >> 2;
-        if self.bits[w >> 6] >> (w & 63) & 1 != 0 {
-            let page = w >> (PAGE_BITS - 2);
-            self.generation[page] += 1;
-            // A page's first word can be the delay slot of a branch that
-            // ends the page before, whose code checked it too.
-            if w & ((1 << (PAGE_BITS - 2)) - 1) == 0 {
-                self.generation[page.wrapping_sub(1) & (PAGES - 1)] += 1;
-            }
-            self.hit = true;
-        }
-    }
 }
 
 #[derive(Default, Clone)]
@@ -187,7 +142,7 @@ impl Machine {
             cache_control: 0,
             frame_done: false,
             replan: false,
-            code: CodeWatch::new(),
+            code: CodeWatch::default(),
             tty: Vec::new(),
         }
     }

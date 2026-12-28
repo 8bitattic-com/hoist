@@ -7,11 +7,13 @@
 //!
 //! This crate knows the IR, and code discovery's description of code copied
 //! to RAM, but no console. [`emit_ops`] turns one instruction's ops
-//! into Rust; [`regions`] lays a whole program out as region functions.
+//! into Rust; [`regions`] lays a whole program out as region functions;
+//! [`ram_code`] does what code compiled by pages of RAM needs.
 //! Guest register `n` is the local `r{n}`. A console supplies a [`Target`]
 //! that says how memory is accessed, and a [`regions::Space`] for what its
 //! CPU needs at instruction boundaries.
 
+pub mod ram_code;
 pub mod regions;
 
 use hoist_ir::{BinOp, Inst, Op, Reg, RegInfo, Size, Temp};

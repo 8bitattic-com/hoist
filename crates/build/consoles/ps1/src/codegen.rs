@@ -14,16 +14,16 @@
 //! whether an interrupt is taken) returns to the dispatcher.
 
 use crate::discovery::{self, Ps1Platform};
+use hoist_codegen::ram_code::{self, Seen, Variant};
 use hoist_codegen::regions::{self, Generated, Space};
 use hoist_codegen::{Target, Val};
+use hoist_core::ram_code::PAGE;
 use hoist_discovery::play::{self, RamImage};
 use hoist_discovery::{CodeMap, Loc, Platform};
 use hoist_ir::{Inst, Op, Reg, RegInfo, Size};
 use hoist_isa_r3000 as isa;
-use hoist_ps1::machine::PAGE;
 use hoist_ps1::rec::SLOTS;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::path::Path;
 
 struct Bus;
@@ -99,25 +99,11 @@ impl Space for Code {
     }
 }
 
-/// One page's code as one or more snapshots had it.
-struct Variant {
-    /// The page's address, as the CPU runs it.
-    page: u32,
-    /// The snapshot first seen with it.
-    image: usize,
-    words: BTreeMap<u16, u32>,
-    insts: BTreeMap<u32, Inst>,
-}
-
 /// The word at `index` in `page` (1024 is the next page's first word).
 fn image_word(image: &RamImage, page: u32, index: u16) -> u32 {
     let a = (((page & 0x1F_FFFF) + index as u32 * 4) & 0x1F_FFFC) as usize;
     u32::from_le_bytes(image.bytes[a..a + 4].try_into().unwrap_or_default())
 }
-
-/// A snapshot's code on a page: which snapshot, its words by index in the
-/// page, and its instructions.
-type Seen = (usize, BTreeMap<u16, u32>, Vec<Inst>);
 
 /// Group the RAM code into variants.
 fn variants(bios: &[u8], images: &[RamImage], map: &CodeMap) -> Vec<Variant> {
@@ -136,58 +122,33 @@ fn variants(bios: &[u8], images: &[RamImage], map: &CodeMap) -> Vec<Variant> {
             space: k + 1,
             ran: &image.ran,
         };
-        let mut per: BTreeMap<u32, (BTreeMap<u16, u32>, Vec<Inst>)> = BTreeMap::new();
+        // A branch in a page's last word has its delay slot on the next
+        // page: that word is the page's word 1024. Such a branch is a
+        // variant of its own, as the snapshot may not have what followed the
+        // page, and the rest of it must run whatever does.
+        let mut per: BTreeMap<(u32, bool), Seen> = BTreeMap::new();
         for addr in addrs {
             let Some(inst) = p.lift(Loc { space: k + 1, addr }) else {
                 continue;
             };
             let page = addr & !(PAGE - 1);
-            let e = per.entry(page).or_default();
-            // A branch in the page's last word has its delay slot on the
-            // next page: that word is the page's word 1024, checked with
-            // the rest.
+            let crosses = addr - page + inst.len > PAGE;
+            let seen = per.entry((page, crosses)).or_insert_with(|| Seen {
+                image: k as usize,
+                words: BTreeMap::new(),
+                insts: Vec::new(),
+            });
             for o in (0..inst.len).step_by(4) {
                 let index = ((addr + o - page) / 4) as u16;
-                e.0.insert(index, image_word(image, page, index));
+                seen.words.insert(index, image_word(image, page, index));
             }
-            e.1.push(inst);
+            seen.insts.push(inst);
         }
-        for (page, (words, insts)) in per {
-            pages
-                .entry(page)
-                .or_default()
-                .push((k as usize, words, insts));
+        for ((page, _), seen) in per {
+            pages.entry(page).or_default().push(seen);
         }
     }
-    let mut out: Vec<Variant> = Vec::new();
-    for (page, cands) in pages {
-        let first = out.len();
-        for (k, words, insts) in cands {
-            let fits = |v: &Variant| {
-                v.words
-                    .iter()
-                    .all(|(&i, &w)| image_word(&images[k], page, i) == w)
-                    && words
-                        .iter()
-                        .all(|(&i, &w)| image_word(&images[v.image], page, i) == w)
-            };
-            match out[first..].iter_mut().find(|v| fits(v)) {
-                Some(v) => {
-                    v.words.extend(words);
-                    for i in insts {
-                        v.insts.entry(i.addr).or_insert(i);
-                    }
-                }
-                None => out.push(Variant {
-                    page,
-                    image: k,
-                    words,
-                    insts: insts.into_iter().map(|i| (i.addr, i)).collect(),
-                }),
-            }
-        }
-    }
-    out
+    ram_code::variants(pages, |k, page, i| Some(image_word(&images[k], page, i)))
 }
 
 fn root_rs(dir: &Path, has_bios: bool, variants: &[Variant], g: &mut Generated) -> String {
@@ -200,41 +161,13 @@ fn root_rs(dir: &Path, has_bios: bool, variants: &[Variant], g: &mut Generated) 
             .chain((0..variants.len()).map(|i| format!("v{i}"))),
     );
     s.push_str("/// RAM code: each variant's page, and the words it was compiled from.\n");
-    let _ = writeln!(s, "pub static VARIANTS: [Variant; {}] = [", variants.len());
-    for v in variants {
-        let words: Vec<String> = v
-            .words
-            .iter()
-            .map(|(i, w)| format!("({i}, {w:#x})"))
-            .collect();
-        let _ = writeln!(
-            s,
-            "    Variant {{ page: {:#x}, words: &[{}] }},",
-            v.page,
-            words.join(", ")
-        );
-    }
-    s.push_str("];\n\nfn dispatch(cx: &mut Ctx, r: &mut [u32; SLOTS], pc: u32) -> u32 {\n    match pc >> 12 {\n");
+    let variants: Vec<&Variant> = variants.iter().collect();
+    ram_code::list(&mut s, &variants);
+    s.push_str("\nfn dispatch(cx: &mut Ctx, r: &mut [u32; SLOTS], pc: u32) -> u32 {\n    match pc >> 12 {\n");
     if has_bios {
         s.push_str("        0x1FC00..=0x1FC7F | 0x9FC00..=0x9FC7F | 0xBFC00..=0xBFC7F => bios::run(cx, r, pc),\n");
     }
-    let mut by_page: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for (i, v) in variants.iter().enumerate() {
-        by_page.entry(v.page).or_default().push(i);
-    }
-    for (page, ids) in by_page {
-        let list: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
-        let _ = writeln!(
-            s,
-            "        {:#x} => match cx.variant(pc, &[{}]) {{",
-            page >> 12,
-            list.join(", ")
-        );
-        for i in &ids {
-            let _ = writeln!(s, "            Some({i}) => v{i}::run(cx, r, pc),");
-        }
-        s.push_str("            _ => pc,\n        },\n");
-    }
+    ram_code::pages(&mut s, &variants);
     s.push_str(
         "        _ => pc,\n    }\n}\n\n\
          /// The compiled program.\n\
@@ -337,5 +270,35 @@ mod tests {
         let insts: Vec<u32> = found[0].insts.keys().map(|a| (a - base) / 4).collect();
         assert!(insts.starts_with(&[0, 2, 3]), "{insts:?}");
         assert!(insts.contains(&16), "{insts:?}");
+    }
+
+    /// A page that ends in a branch, whose delay slot is on a page the build
+    /// never saw: only the branch depends on it.
+    #[test]
+    fn a_page_runs_whatever_follows_it() {
+        let base = 0x8001_0000u32;
+        let mut bytes = vec![0; 0x20_0000];
+        // `addiu`s, then `jr ra` in the page's last word.
+        let words = [0x2442_0001u32; 1023].into_iter().chain([0x03E0_0008]);
+        for (i, w) in words.enumerate() {
+            bytes[0x1_0000 + i * 4..][..4].copy_from_slice(&w.to_le_bytes());
+        }
+        let images = [RamImage {
+            base: 0,
+            bytes,
+            ran: vec![base],
+        }];
+        let map = discovery::discover(&[], &images, &[]);
+        let found = variants(&[], &images, &map);
+        let words: Vec<(u16, u16)> = found
+            .iter()
+            .map(|v| {
+                (
+                    *v.words.keys().min().unwrap(),
+                    *v.words.keys().max().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(words, [(0, 1022), (1023, 1024)]);
     }
 }

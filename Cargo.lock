@@ -172,6 +172,7 @@ dependencies = [
 name = "hoist-codegen"
 version = "0.1.0"
 dependencies = [
+ "hoist-core",
  "hoist-discovery",
  "hoist-ir",
 ]

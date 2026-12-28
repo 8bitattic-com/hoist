@@ -8,6 +8,7 @@
 
 use crate::discovery::{PagePlatform, is_imem};
 use crate::moved::{self, Block};
+use hoist_codegen::ram_code::{self, Seen, Variant};
 use hoist_codegen::regions::{self, Generated, Space};
 use hoist_codegen::{Target, Val};
 use hoist_discovery::play::{self, RamImage};
@@ -15,7 +16,7 @@ use hoist_discovery::{CodeMap, Loc, Platform};
 use hoist_ir::{Exit, Inst, Op, RegInfo, Size};
 use hoist_isa_rsp as rsp;
 use hoist_isa_vr4300::{self as isa, Moved};
-use hoist_n64::code::mapped;
+use hoist_n64::code::{IMEM_BASE, mapped};
 use hoist_n64::cpu::is_idle_loop;
 use hoist_n64::rec::{ILLEGAL, SLOTS};
 use hoist_n64::rsp_rec::HALTED;
@@ -198,27 +199,12 @@ impl Space for Microcode {
     }
 }
 
-/// One page's code as one or more copies had it.
-struct Variant {
-    page: u32,
-    /// The copy first seen with it.
-    image: usize,
-    words: BTreeMap<u16, u32>,
-    insts: BTreeMap<u32, Inst>,
-    /// Whether it is IMEM's, the RSP's.
-    rsp: bool,
-}
-
 /// The word at `index` in a page copy (1024 is the next page's first word).
 fn image_word(image: &RamImage, index: u16) -> Option<u32> {
     let a = index as usize * 4;
     let b = image.bytes.get(a..a + 4)?;
     Some(u32::from_be_bytes(b.try_into().ok()?))
 }
-
-/// A copy's code on a page: which copy, its words by index in the page,
-/// and its instructions.
-type Seen = (usize, BTreeMap<u16, u32>, Vec<Inst>);
 
 /// The code found, less what keeps changing in it.
 fn settled(images: &[RamImage], map: &CodeMap) -> CodeMap {
@@ -264,38 +250,13 @@ fn variants(images: &[RamImage], map: &CodeMap) -> Vec<Variant> {
             }
             insts.push(inst);
         }
-        pages.entry(image.base).or_default().push((k, words, insts));
+        pages.entry(image.base).or_default().push(Seen {
+            image: k,
+            words,
+            insts,
+        });
     }
-    let mut out: Vec<Variant> = Vec::new();
-    for (page, cands) in pages {
-        let first = out.len();
-        for (k, words, insts) in cands {
-            let fits = |v: &Variant| {
-                v.words
-                    .iter()
-                    .all(|(&i, &w)| image_word(&images[k], i) == Some(w))
-                    && words
-                        .iter()
-                        .all(|(&i, &w)| image_word(&images[v.image], i) == Some(w))
-            };
-            match out[first..].iter_mut().find(|v| fits(v)) {
-                Some(v) => {
-                    v.words.extend(words);
-                    for i in insts {
-                        v.insts.entry(i.addr).or_insert(i);
-                    }
-                }
-                None => out.push(Variant {
-                    page,
-                    image: k,
-                    words,
-                    insts: insts.into_iter().map(|i| (i.addr, i)).collect(),
-                    rsp: is_imem(&images[k]),
-                }),
-            }
-        }
-    }
-    out
+    ram_code::variants(pages, |k, _, i| image_word(&images[k], i))
 }
 
 /// The idle loops in a variant.
@@ -311,37 +272,6 @@ fn idle_loops(v: &Variant) -> BTreeSet<u32> {
         })
         .copied()
         .collect()
-}
-
-/// The `static` listing `variants`: each one's page and the words it was
-/// compiled from.
-fn variant_list(s: &mut String, variants: &[&Variant]) {
-    let _ = writeln!(s, "pub static VARIANTS: [Variant; {}] = [", variants.len());
-    for v in variants {
-        let words: Vec<String> = v
-            .words
-            .iter()
-            .map(|(i, w)| format!("({i}, {w:#x})"))
-            .collect();
-        let _ = writeln!(
-            s,
-            "    Variant {{ page: {:#x}, words: &[{}] }},",
-            v.page,
-            words.join(", ")
-        );
-    }
-    s.push_str("];\n");
-}
-
-/// The `match` arms running whichever of the variants `ids` is in memory,
-/// each `{prefix}{id}`.
-fn variant_arms(s: &mut String, prefix: &str, ids: &[usize], indent: &str) {
-    let list: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
-    let _ = writeln!(s, "match cx.variant(pc, &[{}]) {{", list.join(", "));
-    for i in ids {
-        let _ = writeln!(s, "{indent}    Some({i}) => {prefix}{i}::run(cx, r, pc),");
-    }
-    let _ = writeln!(s, "{indent}    _ => pc,\n{indent}}}");
 }
 
 /// The `moved` module: the blocks' code, their words and their index.
@@ -416,16 +346,9 @@ fn root_rs(
         (0..cpu.len()).map(|i| format!("v{i}")),
     );
     s.push_str("/// RDRAM code: each variant's page, and the words it was compiled from.\n");
-    variant_list(&mut s, cpu);
+    ram_code::list(&mut s, cpu);
     s.push_str("\nfn dispatch(cx: &mut Ctx, r: &mut [u64; SLOTS], pc: u32) -> u32 {\n    match pc >> 12 {\n");
-    let mut by_page: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for (i, v) in cpu.iter().enumerate() {
-        by_page.entry(v.page).or_default().push(i);
-    }
-    for (page, ids) in by_page {
-        let _ = write!(s, "        {:#x} => ", page >> 12);
-        variant_arms(&mut s, "v", &ids, "        ");
-    }
+    ram_code::pages(&mut s, cpu);
     s.push_str("        _ => pc,\n    }\n}\n\n");
     s.push_str(
         "/// The RSP's microcode: each variant of IMEM, and the words it was compiled from.\n\
@@ -437,14 +360,14 @@ fn root_rs(
          use hoist_n64::rsp_rec::RspCtx as Ctx;\n\n",
         (0..microcode.len()).map(|i| format!("m{i}")),
     ));
-    variant_list(&mut s, microcode);
+    ram_code::list(&mut s, microcode);
     let _ = write!(
         s,
         "\npub fn dispatch(cx: &mut Ctx, r: &mut [u32; {}], pc: u32) -> u32 {{\n    ",
         rsp::COUNT
     );
     let ids: Vec<usize> = (0..microcode.len()).collect();
-    variant_arms(&mut s, "m", &ids, "    ");
+    ram_code::pick(&mut s, "m", &ids, "    ");
     s.push_str("}\n}\n\n");
     moved_rs(&mut s, dir, blocks, g);
     s.push_str(
@@ -471,7 +394,8 @@ pub fn generate(images: &[RamImage], map: &CodeMap, dir: &Path) -> Result<Genera
             blocks.len()
         ));
     }
-    let (microcode, cpu): (Vec<&Variant>, Vec<&Variant>) = variants.iter().partition(|v| v.rsp);
+    let (microcode, cpu): (Vec<&Variant>, Vec<&Variant>) =
+        variants.iter().partition(|v| v.page == IMEM_BASE);
     if cpu.len() >= u16::MAX as usize - 1 {
         return Err(format!(
             "{} pages of RDRAM code: too many to compile",

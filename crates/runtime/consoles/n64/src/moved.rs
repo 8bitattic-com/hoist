@@ -17,9 +17,10 @@
 //! exactly its words, moved. A block found is an [`Instance`], kept while
 //! its words are unwritten ([`crate::code::CodeWatch`]).
 
-use crate::code::PAGE_BITS;
+use crate::code::CodeWatch;
 use crate::machine::RDRAM_SIZE;
 use crate::rec::{Ctx, SLOTS};
+use hoist_core::ram_code::PAGE_BITS;
 use hoist_isa_vr4300::{Moved, unmoved};
 use std::collections::HashMap;
 
@@ -169,7 +170,7 @@ impl Found {
         &mut self,
         code: &MovedCode,
         rdram: &[u8],
-        watch: &mut crate::code::CodeWatch,
+        watch: &mut CodeWatch,
         pc: u32,
     ) -> Option<(u16, u32)> {
         if code.blocks.is_empty() {
@@ -219,7 +220,7 @@ impl Found {
         &mut self,
         code: &MovedCode,
         rdram: &[u8],
-        watch: &mut crate::code::CodeWatch,
+        watch: &mut CodeWatch,
         pc: u32,
     ) -> Option<(u16, u32)> {
         loop {
@@ -254,7 +255,7 @@ impl Found {
         code: &MovedCode,
         block: u16,
         delta: u32,
-        watch: &mut crate::code::CodeWatch,
+        watch: &mut CodeWatch,
     ) -> (u16, u32) {
         let b = &code.blocks[block as usize];
         let start = b.base.wrapping_add(delta);
@@ -307,7 +308,6 @@ impl Found {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::code::CodeWatch;
 
     type Words = &'static [(u16, u32, u8, u32)];
 

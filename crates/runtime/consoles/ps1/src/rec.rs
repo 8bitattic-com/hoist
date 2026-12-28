@@ -16,10 +16,12 @@
 //! sooner: an I/O access ([`Machine::replan`]), a change to the status or
 //! cause register, or a store to compiled code.
 //!
-//! [`CodeWatch`]: crate::machine::CodeWatch
+//! [`CodeWatch`]: hoist_core::ram_code::CodeWatch
 
 use crate::cpu::{self, CpuError, Progress, Ps1, RegFile};
-use crate::machine::{Machine, PAGE_BITS};
+use crate::machine::{Machine, RAM_SIZE};
+pub use hoist_core::ram_code::Variant;
+use hoist_core::ram_code::{PAGE, PAGE_BITS, Variants};
 use hoist_ir::{Reg, Size};
 use hoist_isa_r3000 as isa;
 
@@ -30,13 +32,6 @@ pub const SLOTS: usize = 40;
 pub const ILLEGAL: u32 = 1;
 
 pub type RunFn = fn(&mut Ctx, &mut [u32; SLOTS], u32) -> u32;
-
-/// One page's code as a build compiled it: the page's address (as the CPU
-/// runs it), and every word of its instructions, by index in the page.
-pub struct Variant {
-    pub page: u32,
-    pub words: &'static [(u16, u32)],
-}
 
 /// A compiled program: its entry, and the RAM code it was compiled from.
 #[derive(Clone, Copy)]
@@ -50,9 +45,7 @@ pub struct Ctx<'a> {
     pub m: &'a mut Machine,
     /// Compiled code returns to the dispatcher once `m.clock >= budget`.
     pub budget: u64,
-    variants: &'static [Variant],
-    /// The page generation each variant was last found good at (0: never).
-    checked: &'a mut [u32],
+    variants: &'a mut Variants,
 }
 
 impl Ctx<'_> {
@@ -101,31 +94,12 @@ impl Ctx<'_> {
     /// code at `pc` and is what RAM holds now.
     #[inline(never)]
     pub fn variant(&mut self, pc: u32, ids: &[u16]) -> Option<u16> {
-        let page = ((pc & 0x1F_FFFF) >> PAGE_BITS) as usize;
-        let generation = self.m.code.generation[page];
-        let index = ((pc >> 2) & ((1 << (PAGE_BITS - 2)) - 1)) as u16;
-        let variants = self.variants;
-        let has = |id: u16| {
-            variants[id as usize]
-                .words
-                .binary_search_by_key(&index, |&(i, _)| i)
-                .is_ok()
-        };
-        if let Some(&id) = ids
-            .iter()
-            .find(|&&id| self.checked[id as usize] == generation && has(id))
-        {
-            return Some(id);
-        }
-        let base = pc & 0x1F_F000;
-        let found = ids.iter().copied().filter(|&id| has(id)).find(|&id| {
-            variants[id as usize]
-                .words
-                .iter()
-                .all(|&(i, w)| self.m.ram_word(base + i as u32 * 4) == w)
-        })?;
-        self.checked[found as usize] = generation;
-        Some(found)
+        let base = pc & (RAM_SIZE as u32 - 1) & !(PAGE - 1);
+        let page = base >> PAGE_BITS;
+        let m = &*self.m;
+        let now = (page, m.code.generation[page as usize]);
+        let word = |i: u16| m.ram_word(base + i as u32 * 4);
+        Some(self.variants.find(pc, ids, now, word)?.0)
     }
 }
 
@@ -134,7 +108,7 @@ pub struct Compiled {
     pub regs: [u32; SLOTS],
     pub pc: u32,
     program: Program,
-    checked: Vec<u32>,
+    variants: Variants,
 }
 
 impl Compiled {
@@ -151,7 +125,7 @@ impl Compiled {
             regs,
             pc: ps1.pc,
             program,
-            checked: vec![0; program.variants.len()],
+            variants: Variants::new(program.variants),
         }
     }
 
@@ -202,8 +176,7 @@ impl Compiled {
             let mut cx = Ctx {
                 m,
                 budget,
-                variants: self.program.variants,
-                checked: &mut self.checked,
+                variants: &mut self.variants,
             };
             let out = (self.program.run)(&mut cx, &mut self.regs, entry);
             budget = cx.budget;

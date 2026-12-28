@@ -16,13 +16,15 @@
 //! ([`Machine::replan`]), a write to coprocessor 0, `ERET`, an exception,
 //! or a store to compiled code.
 //!
-//! [`CodeWatch`]: crate::code::CodeWatch
+//! [`CodeWatch`]: hoist_core::ram_code::CodeWatch
 
-use crate::code::{PAGE_BITS, mapped};
+use crate::code::mapped;
 use crate::cpu::{CpuError, N64, is_idle_loop};
 use crate::machine::{Machine, RDRAM_SIZE};
 use crate::moved::{Found, MovedCode};
 use crate::rsp_rec::RspProgram;
+pub use hoist_core::ram_code::Variant;
+use hoist_core::ram_code::{PAGE, PAGE_BITS, Variants};
 use hoist_interp::Bus;
 use hoist_ir::{Reg, Size};
 use hoist_isa_vr4300 as isa;
@@ -34,40 +36,6 @@ pub const SLOTS: usize = 36;
 pub const ILLEGAL: u32 = 1;
 
 pub type RunFn = fn(&mut Ctx, &mut [u64; SLOTS], u32) -> u32;
-
-/// One page's code as a build compiled it: the page's address (as the CPU
-/// runs it, or [`crate::code::IMEM_BASE`]), and every word of its
-/// instructions, by index in the page (1024 is the next RDRAM page's first
-/// word, a delay slot; IMEM's wraps to 0, and a page the TLB maps has none).
-pub struct Variant {
-    pub page: u32,
-    pub words: &'static [(u16, u32)],
-}
-
-/// Which words of a page a variant has, a bit each (1025: the next
-/// page's first word too).
-pub type Words = [u64; 17];
-
-/// Each variant's [`Words`].
-pub fn word_sets(variants: &[Variant]) -> Vec<Words> {
-    variants
-        .iter()
-        .map(|v| {
-            let mut set = [0u64; 17];
-            for &(i, _) in v.words {
-                set[i as usize >> 6 & 15 | (i as usize >> 10) << 4] |= 1 << (i & 63);
-            }
-            set
-        })
-        .collect()
-}
-
-/// Whether `set` has word `index`.
-#[inline(always)]
-pub fn has_word(set: &Words, index: u16) -> bool {
-    let i = index as usize;
-    set[(i >> 6) & 15 | (i >> 10) << 4] >> (i & 63) & 1 != 0
-}
 
 /// A compiled program: its entry, and the RDRAM code it was compiled
 /// from, and the RSP's microcode.
@@ -85,12 +53,7 @@ pub struct Ctx<'a> {
     pub m: &'a mut Machine,
     /// Compiled code returns to the dispatcher once `m.clock >= budget`.
     pub budget: u64,
-    variants: &'static [Variant],
-    /// Each variant's words.
-    words: &'a [Words],
-    /// The physical page each variant was last found good in, and the
-    /// page's generation then (0: never).
-    checked: &'a mut [(u32, u32)],
+    variants: &'a mut Variants,
 }
 
 /// The RDRAM offset of `addr` when it is unmapped RDRAM (KSEG0 or KSEG1).
@@ -208,36 +171,21 @@ impl Ctx<'_> {
             None => self.m.phys(pc)?,
         };
         let page = phys >> PAGE_BITS;
-        let good = (page, *self.m.code.generation.get(page as usize)?);
-        let index = ((pc >> 2) & ((1 << (PAGE_BITS - 2)) - 1)) as u16;
-        let variants = self.variants;
-        let words = self.words;
-        let has = |id: u16| has_word(&words[id as usize], index);
-        if let Some(&id) = ids
-            .iter()
-            .find(|&&id| self.checked[id as usize] == good && has(id))
-        {
-            return Some(id);
-        }
-        let base = phys & !((1 << PAGE_BITS) - 1);
-        let rdram = &self.m.rdram;
-        let word = |a: u32| {
-            let a = (a as usize) % RDRAM_SIZE;
+        let base = phys & !(PAGE - 1);
+        let m = &mut *self.m;
+        let now = (page, *m.code.generation.get(page as usize)?);
+        let rdram = &m.rdram;
+        let word = |i: u16| {
+            let a = (base as usize + i as usize * 4) % RDRAM_SIZE;
             u32::from_be_bytes([rdram[a], rdram[a + 1], rdram[a + 2], rdram[a + 3]])
         };
-        let found = ids.iter().copied().filter(|&id| has(id)).find(|&id| {
-            variants[id as usize]
-                .words
-                .iter()
-                .all(|&(i, w)| word(base + i as u32 * 4) == w)
-        })?;
-        if mapped(pc) {
+        let (found, checked) = self.variants.find(pc, ids, now, word)?;
+        if checked && mapped(pc) {
             // Where it is wasn't known when the program started.
-            for &(i, _) in variants[found as usize].words {
-                self.m.code.watch(base + i as u32 * 4);
+            for &(i, _) in self.variants.list()[found as usize].words {
+                m.code.watch(base + i as u32 * 4);
             }
         }
-        self.checked[found as usize] = good;
         Some(found)
     }
 }
@@ -247,8 +195,7 @@ pub struct Compiled {
     pub regs: [u64; SLOTS],
     pub pc: u32,
     program: Program,
-    words: Vec<Words>,
-    checked: Vec<(u32, u32)>,
+    variants: Variants,
     /// Moved code found in RDRAM.
     found: Found,
 }
@@ -271,8 +218,7 @@ impl Compiled {
             regs,
             pc: n64.pc,
             program,
-            words: word_sets(program.variants),
-            checked: vec![(0, 0); program.variants.len()],
+            variants: Variants::new(program.variants),
             found: Found::new(&program.moved),
         }
     }
@@ -330,9 +276,7 @@ impl Compiled {
             let mut cx = Ctx {
                 m,
                 budget,
-                variants: self.program.variants,
-                words: &self.words,
-                checked: &mut self.checked,
+                variants: &mut self.variants,
             };
             let mut out = (self.program.run)(&mut cx, &mut self.regs, entry);
             budget = cx.budget;
@@ -348,9 +292,7 @@ impl Compiled {
                 let mut cx = Ctx {
                     m,
                     budget,
-                    variants: self.program.variants,
-                    words: &self.words,
-                    checked: &mut self.checked,
+                    variants: &mut self.variants,
                 };
                 self.regs[isa::DELTA.0 as usize] = delta as u64;
                 let here = entry.wrapping_sub(delta);
@@ -406,13 +348,10 @@ mod tests {
         rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
         rom[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
         let mut m = Machine::new(rom.leak()).unwrap();
-        let words = word_sets(&VARIANTS);
         let mut cx = Ctx {
             m: &mut m,
             budget: 0,
-            variants: &VARIANTS,
-            words: &words,
-            checked: &mut [(0, 0)],
+            variants: &mut Variants::new(&VARIANTS),
         };
         cx.store32(0x8001_0004, CODE);
         assert_eq!(cx.variant(PC, &[0]), None, "not mapped");

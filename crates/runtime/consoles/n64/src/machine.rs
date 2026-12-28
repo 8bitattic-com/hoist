@@ -8,7 +8,7 @@
 
 use crate::ai::Ai;
 use crate::cart::{Cic, Header, Region};
-use crate::code::{CodeWatch, PageLog};
+use crate::code::CodeWatch;
 use crate::cop0::{Cop0, status};
 use crate::fpu::Fpu;
 use crate::pi::Pi;
@@ -16,6 +16,7 @@ use crate::rdp::Dp;
 use crate::rsp::{Events, Irq, RspCore, Sp, status as sp_status};
 use crate::si::{self, Si};
 use crate::vi::{self, Vi};
+use hoist_core::ram_code::PageLog;
 use hoist_interp::Bus;
 use hoist_ir::Size;
 use hoist_isa_vr4300 as isa;
