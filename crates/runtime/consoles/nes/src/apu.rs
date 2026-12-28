@@ -2,8 +2,8 @@
 //! noise channel, the delta modulation (DMC) sample channel, and the frame
 //! counter that clocks their envelopes and lengths and can raise an IRQ.
 //!
-//! The APU is caught up lazily ([`Apu::run_to`]) and jumps from one change
-//! to the next. Output is the hardware's non-linear mix, averaged over each
+//! The APU is caught up lazily ([`Apu::run_to`]) and jumps from one change of
+//! what the channels put out to the next: silent ones don't hold it up. Output is the hardware's non-linear mix, averaged over each
 //! output sample, then high-passed like the console's output stage.
 
 use crate::cart::Cartridge;
@@ -66,6 +66,20 @@ impl Envelope {
     }
 }
 
+/// Run a timer that starts again from `period` when it runs out for `n`
+/// cycles. Returns how many times it ran out.
+fn count_down(timer: &mut u64, n: u64, period: u64) -> u64 {
+    // It has yet to be set when the console starts.
+    let first = (*timer).max(1);
+    if n < first {
+        *timer -= n;
+        return 0;
+    }
+    let past = n - first;
+    *timer = period - past % period;
+    1 + past / period
+}
+
 #[derive(Default)]
 struct Pulse {
     second: bool,
@@ -102,9 +116,17 @@ impl Pulse {
         self.period < 8 || self.target() > 0x7FF
     }
 
+    fn silent(&self) -> bool {
+        self.length == 0 || self.muted() || self.env.volume() == 0
+    }
+
+    /// The duty cycle from the current step on, from the top bit down.
+    fn wave(&self) -> u8 {
+        DUTIES[self.duty as usize].rotate_left(self.step as u32)
+    }
+
     fn output(&self) -> u8 {
-        if self.length == 0 || self.muted() || (DUTIES[self.duty as usize] << self.step) & 0x80 == 0
-        {
+        if self.silent() || self.wave() & 0x80 == 0 {
             0
         } else {
             self.env.volume()
@@ -113,6 +135,23 @@ impl Pulse {
 
     fn cycle_period(&self) -> u64 {
         (self.period as u64 + 1) * 2
+    }
+
+    /// CPU cycles its output stays as it is, if nothing but the sequencer
+    /// changes it.
+    fn holds(&self) -> u64 {
+        if self.silent() {
+            return u64::MAX;
+        }
+        let wave = self.wave();
+        let same = wave.leading_ones().max(wave.leading_zeros()) as u64;
+        self.timer.max(1) + (same - 1) * self.cycle_period()
+    }
+
+    fn advance(&mut self, n: u64) {
+        let period = self.cycle_period();
+        let steps = count_down(&mut self.timer, n, period);
+        self.step = (self.step as u64 + steps) as u8 & 7;
     }
 
     fn clock_sweep(&mut self) {
@@ -202,18 +241,38 @@ struct Noise {
 }
 
 impl Noise {
+    fn silent(&self) -> bool {
+        self.length == 0 || self.env.volume() == 0
+    }
+
     fn output(&self) -> u8 {
-        if self.length == 0 || self.lfsr & 1 != 0 {
+        if self.silent() || self.lfsr & 1 != 0 {
             0
         } else {
             self.env.volume()
         }
     }
 
-    fn step(&mut self) {
+    /// As [`Pulse::holds`].
+    fn holds(&self) -> u64 {
+        if self.silent() {
+            return u64::MAX;
+        }
+        // Its low bit is what is put out, and the others follow.
+        let same = self.lfsr.trailing_ones().max(self.lfsr.trailing_zeros());
+        self.timer.max(1) + (same as u64 - 1) * self.period as u64
+    }
+
+    fn advance(&mut self, n: u64) {
+        let mut steps = count_down(&mut self.timer, n, self.period as u64);
         let other = if self.mode { 6 } else { 1 };
-        let fb = (self.lfsr ^ (self.lfsr >> other)) & 1;
-        self.lfsr = (self.lfsr >> 1) | (fb << 14);
+        while steps > 0 {
+            // As many at once as the bits they need are there for.
+            let k = steps.min(15 - other);
+            let fb = (self.lfsr ^ (self.lfsr >> other)) & ((1 << k) - 1);
+            self.lfsr = (self.lfsr >> k) | (fb << (15 - k));
+            steps -= k;
+        }
     }
 }
 
@@ -618,32 +677,23 @@ impl Apu {
                 }
             }
             // Cycles until something changes.
-            let mut n = to - self.cycles;
-            n = n.min(self.to_frame_step());
+            let to_frame_step = self.to_frame_step();
+            let mut n = (to - self.cycles).min(to_frame_step);
             if let Some((at, _)) = self.pending_4017 {
                 n = n.min(at - self.cycles);
             }
-            n = n.min(self.p1.timer.max(1)).min(self.p2.timer.max(1));
+            n = n.min(self.p1.holds()).min(self.p2.holds());
             if self.tri.running() && self.tri.period >= 2 {
                 n = n.min(self.tri.timer.max(1));
             }
-            n = n.min(self.noise.timer.max(1)).min(self.dmc.timer.max(1));
-            let to_sample = (CPU_HZ - self.sample_clock).div_ceil(SAMPLE_RATE as u64);
-            n = n.min(to_sample.max(1));
+            n = n.min(self.noise.holds()).min(self.dmc.timer.max(1));
 
-            self.acc += self.mix() as f64 * n as f64;
-            self.acc_n += n;
+            self.put_out(n);
             self.cycles += n;
             self.frame_pos += n;
 
-            for p in [&mut self.p1, &mut self.p2] {
-                if p.timer <= n {
-                    p.timer = p.cycle_period();
-                    p.step = (p.step + 1) & 7;
-                } else {
-                    p.timer -= n;
-                }
-            }
+            self.p1.advance(n);
+            self.p2.advance(n);
             if self.tri.timer <= n {
                 // The timer counts on while the sequencer is stopped, when `n`
                 // can run past several reloads: keep its phase, so the
@@ -656,21 +706,30 @@ impl Apu {
             } else {
                 self.tri.timer -= n;
             }
-            if self.noise.timer <= n {
-                self.noise.timer = self.noise.period as u64;
-                self.noise.step();
-            } else {
-                self.noise.timer -= n;
-            }
+            self.noise.advance(n);
             if self.dmc.timer <= n {
                 self.dmc.timer = self.dmc.rate as u64;
                 self.dmc_clock(cart);
             } else {
                 self.dmc.timer -= n;
             }
-            self.frame_step();
+            if n == to_frame_step {
+                self.frame_step();
+            }
+        }
+    }
 
-            self.sample_clock += n * SAMPLE_RATE as u64;
+    /// Put out what the channels now do for `n` cycles.
+    fn put_out(&mut self, mut n: u64) {
+        let mix = self.mix() as f64;
+        while n > 0 {
+            let to_sample = (CPU_HZ - self.sample_clock).div_ceil(SAMPLE_RATE as u64);
+            let k = n.min(to_sample);
+            n -= k;
+            // This is exact, so it doesn't matter how time is split.
+            self.acc += mix * k as f64;
+            self.acc_n += k;
+            self.sample_clock += k * SAMPLE_RATE as u64;
             if self.sample_clock >= CPU_HZ {
                 self.sample_clock -= CPU_HZ;
                 let s = (self.acc / self.acc_n as f64) as f32;
@@ -738,6 +797,77 @@ mod tests {
         assert!(!whole.is_empty());
         for step in [1, 3, 7, 113] {
             assert_eq!(run(step), whole, "catching up {step} cycles at a time");
+        }
+    }
+
+    /// The quietest note is still one, until the frame counter ends it.
+    #[test]
+    fn a_quiet_note_is_heard_until_its_length_runs_out() {
+        let mut rom = b"NES\x1a\x01\x01".to_vec();
+        rom.resize(16 + 0x4000 + 0x2000, 0);
+        let cart = Cartridge::new(&rom).unwrap();
+        // A pulse and the noise, at volume 1 for two half frames.
+        for (addr, first, bit) in [
+            (0x4000, [0x91, 0, 0x55, 0x18], 1),
+            (0x400C, [0x11, 0, 0x03, 0x18], 8),
+        ] {
+            let mut apu = Apu::new();
+            // The output stage settles, then the frame counter starts again.
+            apu.run_to(200_000, &cart);
+            apu.take_samples();
+            apu.write(0x4017, 0, &cart);
+            apu.write(0x4015, 0x0F, &cart);
+            for (i, v) in first.into_iter().enumerate() {
+                apu.write(addr + i as u16, v, &cart);
+            }
+            apu.run_to(214_000, &cart);
+            assert!(
+                apu.take_samples().iter().any(|s| s.abs() > 0.001),
+                "{addr:x}"
+            );
+            assert_eq!(apu.read_status() & bit, bit);
+            apu.run_to(230_000, &cart);
+            assert_eq!(apu.read_status() & bit, 0, "{addr:x}");
+        }
+    }
+
+    /// The same, for whatever a game may write.
+    #[test]
+    fn no_change_is_missed() {
+        let mut rom = b"NES\x1a\x01\x01".to_vec();
+        rom.resize(16, 0);
+        rom.resize(16 + 0x4000 + 0x2000, 0x5A);
+        let cart = Cartridge::new(&rom).unwrap();
+        let run = |step: u64| {
+            let mut apu = Apu::new();
+            let mut seed = 0x2545_F491u32;
+            let mut at = 0;
+            let mut seen = Vec::new();
+            for _ in 0..3000 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let (r, v) = (seed >> 8, (seed >> 24) as u8);
+                at += [3, 40, 700, 9000][r as usize & 3] + (r >> 2 & 0x1F) as u64;
+                run_in_steps(&mut apu, &cart, at, step);
+                let (addr, v) = match r >> 7 & 0x1F {
+                    a @ 0..=0x13 => (0x4000 + a as u16, v),
+                    // Short periods, which have the most to miss.
+                    0x14 | 0x15 => (0x4002, v & 0x1F),
+                    0x16 => (0x4003, v & 0xF8),
+                    0x17 => (0x400E, v & 0x83),
+                    0x18 => (0x4017, v),
+                    _ => (0x4015, v | 0x0F),
+                };
+                apu.write(addr, v, &cart);
+                seen.push((apu.p1.step, apu.p1.timer, apu.noise.lfsr, apu.noise.timer));
+            }
+            (apu.take_samples(), seen)
+        };
+        let whole = run(u64::MAX / 2);
+        assert!(whole.0.iter().any(|s| s.abs() > 0.1));
+        for step in [1, 5, 37] {
+            assert!(run(step) == whole, "catching up {step} cycles at a time");
         }
     }
 }
