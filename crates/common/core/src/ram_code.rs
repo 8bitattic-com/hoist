@@ -16,13 +16,22 @@ pub const PAGE_BITS: u32 = 12;
 pub const PAGE: u32 = 1 << PAGE_BITS;
 /// Words in a page.
 const PAGE_WORDS: usize = PAGE as usize / 4;
+/// Numbers in a set of a page's words, a bit each.
+const WORDS_LEN: usize = PAGE_WORDS / 64;
 
 /// Which words of `RAM` bytes of RAM (a power of two) hold compiled code,
 /// and how often each page of them has been written: compiled code for a page
 /// is good while the page's count is the one it was checked at.
+///
+/// Words are watched for good ([`CodeWatch::watch`]), or in a watch made by
+/// [`CodeWatch::for_checked`] only while a check of their page is good
+/// ([`CodeWatch::watch_checked`]). A store then costs nothing where another
+/// variant of the page has code but the one in RAM has data.
 #[derive(Clone)]
 pub struct CodeWatch<const RAM: usize> {
     bits: Vec<u64>,
+    /// A page's marks go when its count moves on.
+    only_checked: bool,
     pub generation: Vec<u32>,
     /// A store hit compiled code since the dispatcher last looked.
     pub hit: bool,
@@ -33,6 +42,7 @@ impl<const RAM: usize> Default for CodeWatch<RAM> {
         const { assert!(RAM.is_power_of_two()) };
         CodeWatch {
             bits: vec![0; RAM / 4 / 64],
+            only_checked: false,
             generation: vec![1; Self::PAGES],
             hit: false,
         }
@@ -41,6 +51,25 @@ impl<const RAM: usize> Default for CodeWatch<RAM> {
 
 impl<const RAM: usize> CodeWatch<RAM> {
     const PAGES: usize = RAM >> PAGE_BITS;
+
+    /// A watch that marks only the words of variants found good.
+    pub fn for_checked() -> Self {
+        CodeWatch {
+            only_checked: true,
+            ..Self::default()
+        }
+    }
+
+    /// Variant `words` of `page` is what RAM holds at the page's count now:
+    /// mark them until that moves on.
+    pub fn watch_checked(&mut self, page: usize, words: &Words) {
+        let first = page * WORDS_LEN;
+        for (i, &set) in words.iter().enumerate() {
+            // The last is the next page's first word; RAM repeats.
+            let at = (first + i) % self.bits.len();
+            self.bits[at] |= set;
+        }
+    }
 
     /// Mark the word at `phys` as compiled code.
     pub fn watch(&mut self, phys: u32) {
@@ -53,14 +82,34 @@ impl<const RAM: usize> CodeWatch<RAM> {
     pub fn written(&mut self, phys: u32) {
         let w = (phys as usize % RAM) >> 2;
         if self.bits[w >> 6] >> (w & 63) & 1 != 0 {
-            let page = w / PAGE_WORDS;
-            self.generation[page] += 1;
-            // A page's first word can be the delay slot of a branch that
-            // ends the page before, whose code checked it too.
-            if w.is_multiple_of(PAGE_WORDS) {
-                self.generation[page.wrapping_sub(1) % Self::PAGES] += 1;
+            self.changed(w);
+        }
+    }
+
+    /// Watched word `w` was written: checks of its page are no longer good.
+    #[cold]
+    #[inline(never)]
+    fn changed(&mut self, w: usize) {
+        let page = w / PAGE_WORDS;
+        self.next_count(page);
+        // A page's first word can be the delay slot of a branch that ends the
+        // page before, whose code checked it too.
+        if w.is_multiple_of(PAGE_WORDS) {
+            self.next_count(page.wrapping_sub(1) % Self::PAGES);
+            if self.only_checked {
+                self.bits[w >> 6] &= !1;
             }
-            self.hit = true;
+        }
+        self.hit = true;
+    }
+
+    fn next_count(&mut self, page: usize) {
+        self.generation[page] += 1;
+        if self.only_checked {
+            // Its first word stays marked, as the page before may have it.
+            let first = page * WORDS_LEN;
+            self.bits[first] &= 1;
+            self.bits[first + 1..first + WORDS_LEN].fill(0);
         }
     }
 
@@ -85,7 +134,7 @@ pub struct Variant {
 
 /// Which words of a page a variant has, a bit each (1025: the next
 /// page's first word too).
-type Words = [u64; PAGE_WORDS / 64 + 1];
+pub type Words = [u64; WORDS_LEN + 1];
 
 /// What a variant was checked against: a page of RAM, and its count of
 /// writes then ([`CodeWatch::generation`], which starts at 1).
@@ -101,7 +150,7 @@ pub struct Variants {
 impl Variants {
     pub fn new(list: &'static [Variant]) -> Variants {
         let words = |v: &Variant| {
-            let mut set = [0; PAGE_WORDS / 64 + 1];
+            let mut set = [0; WORDS_LEN + 1];
             for &(i, _) in v.words {
                 set[i as usize >> 6] |= 1 << (i & 63);
             }
@@ -116,6 +165,11 @@ impl Variants {
 
     pub fn list(&self) -> &'static [Variant] {
         self.list
+    }
+
+    /// Which words variant `id` has.
+    pub fn words(&self, id: u16) -> &Words {
+        &self.words[id as usize]
     }
 
     /// Which of the variants `ids`, compiled for the page `pc` is in, has
@@ -154,7 +208,7 @@ impl Variants {
 pub struct PageLog {
     copies: Copies,
     /// Which words of each kept page ran, a bit each, so `ran` lists each once.
-    seen: Vec<[u64; PAGE_WORDS / 64]>,
+    seen: Vec<[u64; WORDS_LEN]>,
     /// Pages kept and instructions noted so far: a cheap sign of change.
     pub changes: u64,
 }
@@ -202,7 +256,7 @@ impl PageLog {
         let now = |b: usize| bytes.get(b).copied();
         let i = self.copies.copy(page, off, len as usize, now, take)?;
         if i == self.seen.len() {
-            self.seen.push([0; PAGE_WORDS / 64]);
+            self.seen.push([0; WORDS_LEN]);
             self.changes += 1;
         }
         Some(i)
@@ -248,6 +302,135 @@ mod tests {
         assert_eq!(watch.generation, [2, 3, 2, 2]);
         watch.written_range(0x1006, 0xFFB);
         assert_eq!(watch.generation, [2, 5, 3, 2]);
+    }
+
+    #[test]
+    fn only_words_checked_are_watched() {
+        let set = |list: &[usize]| {
+            let mut set: Words = [0; WORDS_LEN + 1];
+            for i in list {
+                set[i >> 6] |= 1 << (i & 63);
+            }
+            set
+        };
+        let mut watch = CodeWatch::<RAM>::for_checked();
+        watch.watch_checked(1, &set(&[0, 2, 700, 1024]));
+        watch.written(0x1004);
+        assert!(!watch.hit);
+        watch.written(0x1008);
+        assert!(watch.hit);
+        assert_eq!(watch.generation, [1, 2, 1, 1]);
+        // The rest of the page has to be checked again before it counts.
+        watch.hit = false;
+        watch.written_range(0x1004, 0xFFC);
+        assert!(!watch.hit);
+        // The page's first word, and the next page's, may be another's.
+        watch.written(0x1000);
+        assert_eq!(watch.generation, [2, 3, 1, 1]);
+        watch.written(0x2000);
+        assert_eq!(watch.generation, [2, 4, 2, 1]);
+        watch.hit = false;
+        watch.written_range(0, RAM as u32);
+        assert!(!watch.hit);
+        // The word after RAM's last page is RAM's first.
+        watch.watch_checked(3, &set(&[1024]));
+        watch.written(0);
+        assert!(watch.hit);
+        assert_eq!(watch.generation, [3, 4, 2, 2]);
+    }
+
+    /// Whatever is stored where, a variant that needs no check is what RAM
+    /// holds, and a store to a word of one that ran last hits.
+    #[test]
+    fn a_known_variant_is_what_ram_holds() {
+        const WORDS: usize = RAM / 4;
+        static LIST: [Variant; 6] = [
+            Variant {
+                page: 0,
+                words: &[(0, 1), (1, 1), (5, 1), (1023, 1), (1024, 1)],
+            },
+            Variant {
+                page: 0,
+                words: &[(0, 1), (1, 0), (6, 1)],
+            },
+            Variant {
+                page: 0x1000,
+                words: &[(0, 1), (1, 1), (1023, 0)],
+            },
+            Variant {
+                page: 0x1000,
+                words: &[(0, 0), (1, 1), (64, 1), (1024, 0)],
+            },
+            Variant {
+                page: 0x3000,
+                words: &[(1, 1), (1023, 1), (1024, 1)],
+            },
+            Variant {
+                page: 0x3000,
+                words: &[(1, 1), (1023, 0), (1024, 0)],
+            },
+        ];
+        let places = [0, 1, 5, 6, 1023, 1024, 1025, 1088, 2047, 2048, 3073, 4095];
+        let mut watch = CodeWatch::<RAM>::for_checked();
+        let mut variants = Variants::new(&LIST);
+        let mut ram = vec![0u32; WORDS];
+        let holds = |ram: &[u32], v: &Variant| {
+            let at = |i: u16| ram[(v.page as usize / 4 + i as usize) % WORDS];
+            v.words.iter().all(|&(i, w)| at(i) == w)
+        };
+        let mut seed = 1u32;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % n
+        };
+        let mut running: Option<&Variant> = None;
+        let (mut known, mut checked, mut missed) = (0, 0, 0);
+        for _ in 0..200_000 {
+            if random(3) == 0 {
+                let (w, v) = (places[random(places.len())], random(4) as u32 / 3);
+                let v = v ^ 1;
+                watch.hit = false;
+                ram[w] = v;
+                watch.written(w as u32 * 4 + random(4) as u32);
+                let in_it = |v: &Variant| {
+                    let words = v.words.iter();
+                    let mut at = words.map(|x| (v.page as usize / 4 + x.0 as usize) % WORDS);
+                    at.any(|x| x == w)
+                };
+                assert!(watch.hit || !running.is_some_and(in_it));
+                if watch.hit {
+                    running = None;
+                }
+                continue;
+            }
+            let (page, ids): (u32, &[u16]) =
+                [(0, &[0, 1][..]), (1, &[2, 3]), (3, &[4, 5])][random(3)];
+            let index = [0, 1, 6, 64, 1023][random(5)];
+            let pc = page * PAGE + index * 4;
+            let now = (page, watch.generation[page as usize]);
+            let word = |i: u16| ram[(page as usize * PAGE_WORDS + i as usize) % WORDS];
+            let has = |v: &Variant| v.words.iter().any(|x| x.0 as u32 == index);
+            match variants.find(pc, ids, now, word) {
+                Some((id, new)) => {
+                    let v = &LIST[id as usize];
+                    assert!(has(v) && holds(&ram, v), "variant {id}");
+                    if new {
+                        watch.watch_checked(page as usize, variants.words(id));
+                        checked += 1;
+                    } else {
+                        known += 1;
+                    }
+                    running = Some(v);
+                }
+                None => {
+                    let good =
+                        |&&id: &&u16| has(&LIST[id as usize]) && holds(&ram, &LIST[id as usize]);
+                    assert_eq!(ids.iter().find(good), None);
+                    missed += 1;
+                }
+            }
+        }
+        assert!(known > 1000 && checked > 1000 && missed > 1000);
     }
 
     #[test]

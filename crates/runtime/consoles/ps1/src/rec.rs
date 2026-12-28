@@ -96,10 +96,15 @@ impl Ctx<'_> {
     pub fn variant(&mut self, pc: u32, ids: &[u16]) -> Option<u16> {
         let base = pc & (RAM_SIZE as u32 - 1) & !(PAGE - 1);
         let page = base >> PAGE_BITS;
-        let m = &*self.m;
+        let m = &mut *self.m;
         let now = (page, m.code.generation[page as usize]);
         let word = |i: u16| m.ram_word(base + i as u32 * 4);
-        Some(self.variants.find(pc, ids, now, word)?.0)
+        let (found, checked) = self.variants.find(pc, ids, now, word)?;
+        if checked {
+            m.code
+                .watch_checked(page as usize, self.variants.words(found));
+        }
+        Some(found)
     }
 }
 
@@ -112,15 +117,10 @@ pub struct Compiled {
 }
 
 impl Compiled {
-    /// Start from the interpreter's state, watching the program's RAM code.
+    /// Start from the interpreter's state.
     pub fn new(program: Program, ps1: &mut Ps1) -> Self {
         let mut regs = [0u32; SLOTS];
         regs[..isa::COUNT].copy_from_slice(ps1.regs.values());
-        for v in program.variants {
-            for &(i, _) in v.words {
-                ps1.machine.code.watch((v.page & 0x1F_FFFF) + i as u32 * 4);
-            }
-        }
         Compiled {
             regs,
             pc: ps1.pc,
@@ -191,5 +191,88 @@ impl Compiled {
             }
             self.pc = out;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disc::Discs;
+
+    /// Two versions of a page, whose code differs at word 4 and in the first
+    /// word of the next page; only the second has code at word 8. And the
+    /// next page's own code.
+    static VARIANTS: [Variant; 3] = [
+        Variant {
+            page: 0x8001_0000,
+            words: &[(0, 7), (4, 1), (1023, 7), (1024, 1)],
+        },
+        Variant {
+            page: 0x8001_0000,
+            words: &[(0, 7), (4, 2), (8, 2), (1023, 7), (1024, 1)],
+        },
+        Variant {
+            page: 0x8001_1000,
+            words: &[(0, 1), (1, 1)],
+        },
+    ];
+
+    /// A store that changes the code that runs sends it back to the
+    /// dispatcher, which then finds what RAM holds; one beside it doesn't.
+    #[test]
+    fn a_store_to_the_code_that_runs_has_it_checked_again() {
+        let mut m = Machine::new(Vec::new(), Discs::new(Vec::new(), &[]), 0);
+        let mut variants = Variants::new(&VARIANTS);
+        let mut cx = Ctx {
+            m: &mut m,
+            budget: u64::MAX,
+            variants: &mut variants,
+        };
+        let which = |cx: &mut Ctx| {
+            cx.m.code.hit = false;
+            cx.m.replan = false;
+            cx.budget = u64::MAX;
+            let known = cx.variant(0x8001_0000, &[0, 1]);
+            assert_eq!(cx.variant(0xA001_0000, &[0, 1]), known);
+            known
+        };
+        for (at, v) in [(0, 7), (0x10, 1), (0xFFC, 7), (0x1000, 1), (0x1004, 1)] {
+            cx.store32(0x8001_0000 + at, v);
+        }
+        assert_eq!(which(&mut cx), Some(0));
+        // Beside the code, though the other version has code there.
+        cx.store32(0x8001_0020, 2);
+        cx.store8(0x8001_0017, 1);
+        assert_eq!(cx.budget, u64::MAX);
+        // By a byte, and through the other addresses of RAM.
+        cx.store8(0x8001_0010, 2);
+        assert_eq!(cx.budget, 0);
+        assert_eq!(which(&mut cx), Some(1));
+        cx.store16(0xA061_0010, 1);
+        assert_eq!(cx.budget, 0);
+        assert_eq!(which(&mut cx), Some(0));
+        // The other version's code no longer matters.
+        cx.store32(0x8001_0020, 3);
+        assert_eq!(cx.budget, u64::MAX);
+        // A delay slot on the next page, which has code of its own.
+        assert_eq!(cx.variant(0x8001_1000, &[2]), Some(2));
+        cx.store32(0x8001_1004, 5);
+        assert_eq!(cx.budget, 0);
+        assert_eq!(which(&mut cx), Some(0));
+        assert_eq!(cx.variant(0x8001_1000, &[2]), None);
+        cx.store32(0x0001_1000, 3);
+        assert_eq!(cx.budget, 0);
+        assert_eq!(which(&mut cx), None);
+        cx.store32(0x0001_1000, 1);
+        assert_eq!(which(&mut cx), Some(0));
+        // By DMA: an ordering table's clear, down from word 5.
+        cx.store32(0x1F80_10F0, 8 << 24);
+        cx.store32(0x1F80_10E0, 0x1_0014);
+        cx.store32(0x1F80_10E4, 2);
+        assert_eq!(which(&mut cx), Some(0));
+        cx.store32(0x1F80_10E8, 0x1100_0002);
+        assert!(cx.m.code.hit);
+        assert_eq!(cx.budget, 0);
+        assert_eq!(which(&mut cx), None);
     }
 }

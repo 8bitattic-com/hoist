@@ -142,7 +142,7 @@ impl Machine {
             cache_control: 0,
             frame_done: false,
             replan: false,
-            code: CodeWatch::default(),
+            code: CodeWatch::for_checked(),
             tty: Vec::new(),
         }
     }
