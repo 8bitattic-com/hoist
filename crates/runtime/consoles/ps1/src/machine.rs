@@ -2,8 +2,9 @@
 //! the interrupt controller, DMA, and the devices.
 //!
 //! Hardware is caught up lazily: [`Machine::sync`] runs every device up to
-//! the clock, which happens when the CPU touches I/O and when
-//! [`Machine::due`], the next time any device needs a look, is reached.
+//! the clock, which happens when the CPU writes to I/O and when
+//! [`Machine::due`], the next time any device needs a look, is reached. A
+//! read before then runs only the device it shows.
 //! Both the interpreter and compiled code reach memory through here, and
 //! charge the same cycles for it.
 
@@ -138,6 +139,10 @@ pub struct Machine {
     /// interrupt may now be due: compiled code returns to the dispatcher.
     pub replan: bool,
     pub code: CodeWatch,
+    /// No device does anything by itself before this clock.
+    quiet_until: u64,
+    /// The clock of the last I/O read that left devices behind.
+    left_at: u64,
     /// Text the game printed (the BIOS's console output), for tests.
     pub tty: Vec<u8>,
 }
@@ -180,6 +185,8 @@ impl Machine {
             frame_done: false,
             replan: false,
             code: CodeWatch::for_checked(),
+            quiet_until: 0,
+            left_at: 0,
             tty: Vec::new(),
         }
     }
@@ -207,6 +214,12 @@ impl Machine {
         self.timers.vblank = self.gpu.vblank_lines();
         let t = self.timers.run(c);
         self.raise(t);
+        if self.cdrom.next_event() <= c {
+            // Samples up to that read are made without the sound of a sector
+            // that comes now.
+            let irq = self.spu.run(self.left_at, &mut self.cdrom.audio);
+            debug_assert!(!irq, "it was quiet");
+        }
         if self.cdrom.run(c, &mut self.disc, &self.discs) {
             self.raise(irq::CDROM);
         }
@@ -221,6 +234,28 @@ impl Machine {
         }
     }
 
+    /// Catch up what a read of the I/O register at `p` can show.
+    fn sync_for(&mut self, p: u32) {
+        let c = self.clock;
+        if c >= self.quiet_until {
+            self.sync();
+            return;
+        }
+        self.left_at = c;
+        match p {
+            0x1F80_1040..=0x1F80_104F => {
+                self.sio.run(c);
+            }
+            0x1F80_1C00..=0x1F80_1FFF => {
+                self.spu.run(c, &mut self.cdrom.audio);
+            }
+            // A timer counts as it is read, and the GPU's and MDEC's status
+            // are worked out from the clock. The rest changes only when a
+            // device does something.
+            _ => {}
+        }
+    }
+
     /// When the macroblock DMA channel 1 waits for is decoded, if it waits.
     fn mdec_waiting(&self) -> Option<u64> {
         let on = self.dma.chcr[1] & (1 << 24) != 0 && self.dma.dpcr & (8 << 4) != 0;
@@ -228,18 +263,17 @@ impl Machine {
     }
 
     /// The next clock at which a device needs a look.
-    pub fn due(&self) -> u64 {
-        self.gpu
+    pub fn due(&mut self) -> u64 {
+        let at = self
+            .gpu
             .next_event()
             .min(self.timers.next_event())
             .min(self.cdrom.next_event())
             .min(self.spu.next_event())
-            .min(self.sio.next_event())
-            .min(
-                self.mdec_waiting()
-                    .filter(|&at| at > self.clock)
-                    .unwrap_or(u64::MAX),
-            )
+            .min(self.sio.next_event());
+        let mdec = self.mdec_waiting().unwrap_or(u64::MAX);
+        self.quiet_until = at.min(mdec);
+        if mdec > self.clock { at.min(mdec) } else { at }
     }
 
     /// The drive waits for a sector the host has not supplied.
@@ -257,6 +291,7 @@ impl Machine {
         {
             self.raise(irq::CDROM);
         }
+        self.quiet_until = 0;
         self.replan = true;
     }
 
@@ -333,7 +368,7 @@ impl Machine {
         }
         if (0x1F80_1000..0x1F80_3000).contains(&p) {
             self.clock += IO_LOAD;
-            self.sync();
+            self.sync_for(p);
             return match size {
                 Size::Word => self.io_read(p & !3),
                 _ => {
@@ -379,6 +414,7 @@ impl Machine {
         let p = addr & 0x1FFF_FFFF;
         if (0x1F80_1000..0x1F80_3000).contains(&p) {
             self.sync();
+            self.quiet_until = 0;
             self.replan = true;
             if (0x1F80_1800..0x1F80_1804).contains(&p) {
                 if self.cdrom.write(self.clock, p, v as u8) {
@@ -944,5 +980,209 @@ mod tests {
         // Turning the SPU off acknowledges.
         m.write(ATTR, Size::Half, 0x0040);
         assert_eq!(m.read(0x1F80_1DAE, Size::Half) & 0x40, 0);
+    }
+
+    /// Two consoles driven alike, as the dispatchers drive one. The second
+    /// catches up every device for every read.
+    struct Pair {
+        m: [Machine; 2],
+        budget: [u64; 2],
+        /// Reads that caught up only what they show.
+        quiet: u32,
+        /// Sectors of sound that came.
+        sectors: u32,
+    }
+
+    impl Pair {
+        /// Let `cycles` pass, then read or write a register: a little after
+        /// something is due, or on its own, as in one instruction, at times.
+        fn access(&mut self, cycles: u64, addr: u32, size: Size, write: Option<u32>) -> u32 {
+            let look = |m: &mut Machine, budget: &mut u64| {
+                let mut came = 0;
+                if m.clock >= *budget || m.replan {
+                    m.replan = false;
+                    let had = m.cdrom.audio.len();
+                    m.sync();
+                    came = (m.cdrom.audio.len() > had) as u32;
+                    *budget = m.due();
+                }
+                came
+            };
+            let seen = [0, 1].map(|i| {
+                let (m, budget) = (&mut self.m[i], &mut self.budget[i]);
+                let until = m.clock + cycles;
+                while m.clock < until {
+                    // The last instruction of a run ends a little late.
+                    m.clock = until.min(budget.saturating_add(m.clock % 7).max(m.clock + 1));
+                    self.sectors += look(m, budget);
+                }
+                m.clock += if m.replan { 40 } else { cycles % 5 };
+                if i == 0 {
+                    let quiet = write.is_none() && m.clock + IO_LOAD < m.quiet_until;
+                    self.quiet += quiet as u32;
+                } else if write.is_none() {
+                    m.clock += IO_LOAD;
+                    m.sync();
+                    m.clock -= IO_LOAD;
+                    // So the read itself has nothing left to do.
+                    m.quiet_until = u64::MAX;
+                }
+                let v = match write {
+                    Some(v) => {
+                        m.write(addr, size, v);
+                        0
+                    }
+                    None => m.read(addr, size),
+                };
+                if i == 1 {
+                    m.quiet_until = 0;
+                }
+                let seen = (v, m.clock, m.i_stat, m.replan);
+                if !cycles.is_multiple_of(3) {
+                    self.sectors += look(m, budget);
+                }
+                (seen, m.i_stat, *budget)
+            });
+            assert_eq!(seen[0], seen[1], "{addr:x} {write:x?}");
+            seen[0].0.0
+        }
+    }
+
+    /// A read shows the same whether every device is caught up for it or only
+    /// what it shows, and leaves them the same.
+    #[test]
+    fn a_read_catches_up_what_it_shows() {
+        use crate::disc::{DiscInfo, Track};
+        let mut seed = 1u32;
+        let mut random = move |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        let info = DiscInfo {
+            tracks: vec![Track {
+                number: 1,
+                audio: true,
+                pregap: 0,
+                start: 0,
+            }],
+            sectors: 100,
+            gaps: vec![],
+            files: vec![],
+            licence: String::new(),
+        };
+        let noise: Vec<u8> = (0..100 * 2352).map(|_| random(256) as u8).collect();
+        let discs = || Discs::new(vec![info.clone()], &noise);
+        let mut p = Pair {
+            m: [0; 2].map(|_| Machine::new(Vec::new(), discs(), 0)),
+            budget: [0; 2],
+            quiet: 0,
+            sectors: 0,
+        };
+        let io = 0x1F80_1000;
+        let (byte, half, word) = (Size::Byte, Size::Half, Size::Word);
+        for (reg, v) in [
+            (0xD80, 0x3FFF),
+            (0xD82, 0x3FFF),
+            (0xDB0, 0x7FFF),
+            (0xDB2, 0x7FFF),
+        ] {
+            p.access(1, io + reg, half, Some(v));
+        }
+        for _ in 0..60_000 {
+            let wait = [20, 200, 200, 3000][random(4) as usize];
+            let wait = random(wait) as u64 * (random(4) != 0) as u64;
+            if random(4) != 0 {
+                let (reg, size) = match random(10) {
+                    0 => (0x070, word),
+                    1 | 2 => (0x100 + random(3) * 0x10 + random(3) * 4, word),
+                    3 => (0x810 + random(2) * 4, word),
+                    4 => (0x040 + random(2) * 4, byte),
+                    5 => (0x800 + random(4), byte),
+                    6 => (0x820 + random(2) * 4, word),
+                    7 => (0x080 + random(32) * 4, word),
+                    // Levels, and what has ended, is captured or interrupts.
+                    8 => (0xC0C + random(24) * 0x10, half),
+                    _ => ([0xD9C, 0xD9E, 0xDAE, 0xE00][random(4) as usize], half),
+                };
+                p.access(wait, io + reg, size, None);
+                continue;
+            }
+            let mut write = |reg, size, v| p.access(v as u64 % 4, io + reg, size, Some(v));
+            match random(14) {
+                0 => write(0x104 + random(3) * 0x10, word, random(0x400)),
+                1 => write(0x108 + random(3) * 0x10, word, random(20)),
+                2 => write(0x100 + random(2) * 8, word, random(0x1_0000)),
+                3 | 4 => write(0xC00 + random(0xC0) * 2, half, random(0x1_0000)),
+                5 => write(0xD88 + random(4) * 2, half, random(0x1_0000)),
+                6 => {
+                    write(0xDA4, half, random(0x1_0000));
+                    let irq = (random(8) == 0) as u32;
+                    write(0xDAA, half, 0xC081 | irq << 6)
+                }
+                7 => write(0x04A, half, [0x1003, 0x1013, 0x1003, 0][random(4) as usize]),
+                8 => write(0x040, byte, [1, 0x42, 0, 0][random(4) as usize]),
+                // Seldom, for a sector to come before the next.
+                9 if random(20) == 0 => {
+                    write(0x800, byte, 0);
+                    let command = [3, 3, 9, 2, 0xE, 1][random(6) as usize];
+                    let params: &[u32] = match command {
+                        2 => &[0, 2, 0],
+                        0xE => &[[0x00, 0x80, 0x84][random(3) as usize]],
+                        _ => &[],
+                    };
+                    for &v in params {
+                        write(0x802, byte, v);
+                    }
+                    write(0x801, byte, command)
+                }
+                9 | 10 => {
+                    write(0x800, byte, 1);
+                    write(0x802, byte, 0x1F);
+                    write(0x803, byte, 0x1F)
+                }
+                11 => write(0x814, word, 0x0800_0000 | random(0x80)),
+                12 => write(0x070, word, random(0x800)),
+                _ => {
+                    // One-colour macroblocks, a word each, that DMA fetches.
+                    write(0x0F0, word, 8 << 4);
+                    write(0x824, word, 3 << 29);
+                    write(0x820, word, 1 << 29 | 8);
+                    for _ in 0..8 {
+                        write(0x820, word, 0xFE00_0400 | random(0x200));
+                    }
+                    write(0x090, word, random(0x1_0000) * 4);
+                    write(0x094, word, random(16) << 16 | 8);
+                    write(0x098, word, 0x0100_0200);
+                    // Now and then the CPU fetches some itself.
+                    for _ in 0..random(3) * 20 {
+                        p.access(random(100) as u64, io + 0x820, word, None);
+                    }
+                    0
+                }
+            };
+        }
+        for m in &mut p.m {
+            m.sync();
+        }
+        let [m, all] = &p.m;
+        let sound = |m: &Machine| {
+            m.spu
+                .samples
+                .iter()
+                .map(|s| s.to_bits())
+                .collect::<Vec<_>>()
+        };
+        assert!(sound(m) == sound(all), "the sound differs");
+        assert!(
+            m.ram == all.ram && m.spu.ram == all.spu.ram,
+            "memory differs"
+        );
+        assert!(
+            p.quiet > 10_000 && p.sectors > 20,
+            "{} {}",
+            p.quiet,
+            p.sectors
+        );
+        assert!(m.ram.iter().any(|&b| b != 0));
     }
 }
