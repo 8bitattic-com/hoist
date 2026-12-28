@@ -1,5 +1,5 @@
 // What `hoist learn` should learn from, per game, kept in local storage
-// until it is downloaded: the misses, every instruction a module ran
+// until the player clears it: the misses, every instruction a module ran
 // through its interpreter because the build did not compile it, and the
 // pages of RAM that code ran from. Each download is its own file: its pages
 // are the only copy of that code until it is learned from.
@@ -10,6 +10,8 @@ const downloadJson = (doc, name) => {
   a.href = URL.createObjectURL(new Blob([JSON.stringify(doc)], { type: "application/json" }));
   a.download = `${name}.json`;
   a.click();
+  // Not at once: the browser may not have read it yet.
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 };
 
 // A file name made from a game's title.

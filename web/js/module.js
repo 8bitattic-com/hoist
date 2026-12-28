@@ -41,8 +41,8 @@ function moduleMemory(bytes) {
 // What a module imports besides its memory: the few WASI calls Rust's
 // standard library makes. `spawn(arg)` starts a thread running the
 // module's wasi_thread_start(tid, arg) and returns its tid, or a negative
-// number if it can't.
-function moduleImports(memory, spawn) {
+// number if it can't. `say(line)` gets the lines it prints.
+function moduleImports(memory, spawn, say = (line) => console.error(line)) {
   const view = () => new DataView(memory.buffer);
   const stderr = [];
   const wasi = {
@@ -55,7 +55,7 @@ function moduleImports(memory, spawn) {
       view().setBigUint64(out, ns, true);
       return 0;
     },
-    // Output (panic messages): to the console, a line at a time.
+    // Output (panic messages), a line at a time.
     fd_write: (_fd, iovs, count, written) => {
       const v = view();
       let total = 0;
@@ -65,7 +65,7 @@ function moduleImports(memory, spawn) {
         total += len;
       }
       for (let nl; (nl = stderr.indexOf(10)) >= 0;) {
-        console.error(new TextDecoder().decode(new Uint8Array(stderr.splice(0, nl + 1))));
+        say(new TextDecoder().decode(new Uint8Array(stderr.splice(0, nl + 1))).trimEnd());
       }
       v.setUint32(written, total, true);
       return 0;
@@ -103,9 +103,17 @@ class GameModule {
       spawn(module, memory, tid, arg);
       return tid;
     });
-    const instance = await WebAssembly.instantiate(module, moduleImports(memory, start));
+    const printed = [];
+    const say = (line) => {
+      console.error(line);
+      printed.push(line);
+    };
+    const instance = await WebAssembly.instantiate(module, moduleImports(memory, start, say));
     instance.exports._initialize?.();
-    return new GameModule(instance.exports, memory);
+    const game = new GameModule(instance.exports, memory);
+    // What it printed: only a crash prints, to say why.
+    game.printed = printed;
+    return game;
   }
 
   constructor(exports, memory) {

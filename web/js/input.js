@@ -1,7 +1,8 @@
 // Player input: keyboard, gamepads and the motion sensor, as a button mask
 // in the bit order of a module's port's buttons, and a value for each of
 // its axes. The keyboard and the first gamepad play port 0; with two ports,
-// the second gamepad plays port 1 (with one, every gamepad plays port 0).
+// the second gamepad plays port 1 (with one, every gamepad plays port 0). A
+// gamepad keeps its port when another is unplugged.
 
 const KEYS = {
   ArrowRight: "right", ArrowLeft: "left", ArrowUp: "up", ArrowDown: "down",
@@ -68,8 +69,8 @@ class Controls {
     window.addEventListener("devicemotion", (e) => {
       const a = e.accelerationIncludingGravity;
       if (a?.x == null || a?.y == null) return;
-      // Turned to the screen's orientation.
-      const t = ((screen.orientation?.angle ?? 0) * Math.PI) / 180;
+      // Turned to the screen's orientation (`screen` alone is host.js's).
+      const t = ((window.screen.orientation?.angle ?? 0) * Math.PI) / 180;
       const [c, s] = [Math.cos(t), Math.sin(t)];
       this.motion = { x: (a.x * c - a.y * s) / 9.81, y: (a.x * s + a.y * c) / 9.81 };
     });
@@ -101,10 +102,16 @@ class Controls {
     return axis || bit !== 0;
   }
 
+  // Lets go of every key.
+  release() {
+    this.keys = 0;
+    this.held.clear();
+  }
+
   // The gamepads playing this port.
   gamepads() {
     const pads = gamepads();
-    return this.ports > 1 ? pads.slice(this.number, this.number + 1) : pads;
+    return this.ports > 1 ? pads.filter((p) => p.index === seats[this.number]) : pads;
   }
 
   mask() {
@@ -146,8 +153,19 @@ class Controls {
   }
 }
 
+// The gamepad on each port (its `index`, or null), when there are several:
+// a new one takes the first port free.
+const seats = [];
+
 function gamepads() {
-  return (navigator.getGamepads?.() ?? []).filter(Boolean);
+  const pads = (navigator.getGamepads?.() ?? []).filter(Boolean);
+  for (const [port, index] of seats.entries()) if (!pads.some((p) => p.index === index)) seats[port] = null;
+  for (const { index } of pads) {
+    if (seats.includes(index)) continue;
+    const free = seats.indexOf(null);
+    seats[free < 0 ? seats.length : free] = index;
+  }
+  return pads;
 }
 
 // Plays each port's rumble strength on its gamepads, if they can vibrate.

@@ -122,6 +122,14 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
 }
 
+/// As [`with`], but also after a crash, which leaves the state borrowed for good.
+fn with_crashed<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    // SAFETY: only the host's thread has this state, and it never calls an
+    // export from inside another. So a call that still borrows it is one
+    // that ended in a trap, and is not coming back.
+    STATE.with(|s| f(unsafe { &mut *s.as_ptr() }))
+}
+
 fn with_core<R>(default: R, f: impl FnOnce(&mut dyn GameCore) -> R) -> R {
     with(|s| match s.core.as_deref_mut() {
         Some(c) => f(c),
@@ -332,7 +340,7 @@ pub extern "C" fn hoist_gpu_shaders_len() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn hoist_misses() -> *const u8 {
-    with(|s| {
+    with_crashed(|s| {
         s.misses = match s.core.as_deref() {
             Some(c) => {
                 let info = c.info();
@@ -351,7 +359,7 @@ pub extern "C" fn hoist_misses() -> *const u8 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn hoist_misses_len() -> u32 {
-    with(|s| s.misses.len() as u32)
+    with_crashed(|s| s.misses.len() as u32)
 }
 
 /// Changes whenever the misses do, so a host need only fetch them then.

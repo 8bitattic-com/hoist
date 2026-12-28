@@ -69,6 +69,8 @@ from a worker).
 | F | Full screen |
 | Tab, held | Run as fast as the computer can |
 
+The game also pauses while its tab is out of sight.
+
 A gamepad works too. On consoles with two controller ports, a second
 gamepad plays player 2.
 
@@ -97,7 +99,7 @@ phone or tablet with a motion sensor.
 
 When code the build did not compile runs, on the module's interpreter, the page
 lists these misses under *For the next build*. *Download* saves them as a
-misses file. Keep these in any folder, for any number of games, then add a
+misses file, and *Clear* empties the list once you have it. Keep these in any folder, for any number of games, then add a
 game's to its library and [build](./building.md) it again:
 
 ```sh
@@ -120,9 +122,9 @@ they found. After that the library does, so back it up.
 
 ## Saves
 
-Saves stay in the browser's local storage, with the misses not yet downloaded,
+Saves stay in the browser's local storage, with the misses not yet cleared,
 each under the ROM's SHA-1. It holds about 5 MB for all games together. When a
-save doesn't fit, the page says so and keeps trying until downloading misses
+save doesn't fit, the page says so and keeps trying until clearing misses
 makes room.
 
 ## How the player works

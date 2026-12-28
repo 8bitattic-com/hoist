@@ -14,8 +14,10 @@ class FrameShare {
   // (-1: none), then each slot's width, height and frame number.
   static HEADER = 64;
 
-  static create(bytes) {
+  // `frames` is the number of the last frame written, to one this replaces.
+  static create(bytes, frames = 0) {
     const share = new FrameShare(new SharedArrayBuffer(FrameShare.HEADER + 3 * bytes));
+    share.frames = frames;
     Atomics.store(share.head, 0, -1);
     Atomics.store(share.head, 1, -1);
     return share;
@@ -125,8 +127,10 @@ function hoistScreen() {
   // buffers by id, the module's `shaders`, `draw` (a pass of one over a
   // texture), `present` (the texture to show), `submit` (the frame's
   // work is all there), `redraw` (show the presented texture at the
-  // canvas's size) and `readback` (a texture's RGBA, for checking).
-  async function webgpu(canvas) {
+  // canvas's size) and `readback` (a texture's RGBA, for checking). One
+  // that loses its graphics device calls `lost(message, ready)`, with a
+  // promise of when it can be made again.
+  async function webgpu(canvas, lost) {
     const adapter = await navigator.gpu?.requestAdapter();
     const device = await adapter?.requestDevice();
     if (!device) return null;
@@ -151,6 +155,7 @@ function hoistScreen() {
       encoder = null;
     };
     const presentGroups = new WeakMap();
+    device.lost.then((info) => lost(info.message, Promise.resolve()));
     return {
       name: "WebGPU",
       level: 1,
@@ -257,7 +262,7 @@ function hoistScreen() {
     };
   }
 
-  function webgl2(canvas) {
+  function webgl2(canvas, lost) {
     const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false });
     if (!gl) return null;
     const compile = (vertex, fragment) => {
@@ -286,6 +291,10 @@ function hoistScreen() {
       [GPU.R32UI]: [gl.R32UI, gl.RED_INTEGER, gl.UNSIGNED_INT, Uint32Array],
     };
     let resources = new Map(), programs = [], shown = null;
+    canvas.addEventListener("webglcontextlost", (e) => {
+      e.preventDefault(); // Or it is never restored.
+      lost(e.statusMessage, new Promise((resolve) => canvas.addEventListener("webglcontextrestored", resolve, { once: true })));
+    }, { once: true });
     return {
       name: "WebGL2",
       level: 1,
@@ -394,6 +403,7 @@ function hoistScreen() {
   // Runs no module work.
   function canvas2d(canvas) {
     const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
     const textures = new Map();
     let shown = null;
     return {
@@ -428,7 +438,8 @@ function hoistScreen() {
     const from = Math.max(0, all.findIndex(([name]) => name === first));
     for (const [name, make] of all.slice(from)) {
       try {
-        const backend = await make(canvas);
+        const again = async () => make(canvas, (message, ready) => remake(again, message, ready));
+        const backend = await again();
         if (backend) return backend;
         postMessage({ type: "skipped", message: `${name}: not available` });
       } catch (err) {
@@ -445,6 +456,35 @@ function hoistScreen() {
   // A module drawing on the GPU: its memory, the ring there, and whether
   // to check its pictures against the ones it shares (`check`).
   let gpu = null;
+
+  // Compiles the module's shaders, once there is a backend to.
+  const prepare = () => {
+    if (!gpu || !backend) return;
+    try {
+      backend.shaders(gpu.shaders);
+    } catch (err) {
+      gpu = null;
+      postMessage({ type: "error", message: `the module's shaders: ${err.message}` });
+    }
+  };
+
+  // The backend lost its graphics device: makes it `again` once it is
+  // `ready`, trying until it works. Every frame stands alone, so the next
+  // one puts the picture back.
+  const remake = async (again, message, ready) => {
+    backend = null;
+    postMessage({ type: "lost", message });
+    await ready;
+    while (!backend) {
+      // A pause first: a device in trouble may be lost again at once.
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      backend = await again().catch(() => null);
+    }
+    shown = 0;
+    prepare();
+    postMessage({ type: "backend", name: backend.name, level: backend.level });
+  };
+
   // Copies out of shared memory, which GPU uploads may not read.
   let staging = new Uint8Array(0);
   const copyOut = (source) => {
@@ -564,6 +604,9 @@ function hoistScreen() {
   };
 
   const tick = () => {
+    // First, so that no error below ends the loop.
+    next(tick);
+    if (!backend) return;
     if (gpu) {
       drain();
     } else {
@@ -584,7 +627,6 @@ function hoistScreen() {
     if (resize()) dirty = true;
     if (dirty) backend.redraw();
     dirty = false;
-    next(tick);
   };
 
   onmessage = async ({ data }) => {
@@ -596,7 +638,7 @@ function hoistScreen() {
           postMessage({ type: "backend", name: backend.name, level: backend.level });
           next(tick);
         } catch (err) {
-          postMessage({ type: "error", message: err.message });
+          postMessage({ type: "failed", message: err.message });
         }
         break;
       // A new game: its worker talks to the screen through `port`.
@@ -617,12 +659,11 @@ function hoistScreen() {
               break;
             // The module draws on the GPU: where its ring is, and its shaders.
             case "gpu":
-              try {
-                backend.shaders(JSON.parse(msg.shaders).shaders);
-                gpu = { memory: msg.memory, ring: msg.ring, check: msg.check, formats: new Map(), buffer: null };
-              } catch (err) {
-                postMessage({ type: "error", message: `the module's shaders: ${err.message}` });
-              }
+              gpu = {
+                memory: msg.memory, ring: msg.ring, check: msg.check, formats: new Map(), buffer: null,
+                shaders: JSON.parse(msg.shaders).shaders,
+              };
+              prepare();
               break;
           }
         };
@@ -643,16 +684,28 @@ class Screen {
     this.worker = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })));
     this.backend = null;
     this.onbackend = null;
-    // The GPU level the screen can offer a module, once it knows.
-    this.ready = new Promise((resolve) => { this.offer = resolve; });
+    // The GPU level the screen can offer a module, once it knows; fails if
+    // there is no way to draw.
+    let offer, fail;
+    this.ready = new Promise((resolve, reject) => { [offer, fail] = [resolve, reject]; });
+    this.ready.catch((err) => console.error(`screen: ${err.message}`));
+    this.worker.onerror = (e) => fail(new Error(e.message || "the screen's worker did not start"));
+    // Whether the graphics device is lost, until the screen has it back.
+    this.lost = false;
     // Pictures the GPU drew and the module made alike, and ones that
     // differed (each with how many pixels did), in `?check` mode.
     this.checks = { same: 0, differ: [] };
     this.worker.onmessage = ({ data }) => {
       if (data.type === "backend") {
         this.backend = data.name;
-        this.offer(data.level);
+        this.lost = false;
+        offer(data.level);
         this.onbackend?.(data.name);
+      } else if (data.type === "lost") {
+        this.lost = true;
+        console.warn(`screen: the graphics device was lost: ${data.message}`);
+      } else if (data.type === "failed") {
+        fail(new Error(data.message));
       } else if (data.type === "check") {
         if (data.differ) {
           this.checks.differ.push([data.number, data.differ]);

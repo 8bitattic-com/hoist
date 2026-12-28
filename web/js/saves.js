@@ -25,12 +25,18 @@ class Saves {
     return `hoist:${this.info.console}:${game}:save${slot}`;
   }
 
-  // The stored saves, as [slot, bytes] pairs, to load before init.
+  // The stored saves, as [slot, bytes] pairs, to load before init. One that
+  // can't be read is left out, and stays stored until the game saves again.
   stored() {
     return this.slots.flatMap((slot) => {
       // Saves from before modules had their ROM's SHA-1 are under the title.
       const stored = localStorage.getItem(this.key(slot)) ?? localStorage.getItem(this.key(slot, this.info.title));
-      return stored ? [[slot, base64.decode(stored)]] : [];
+      try {
+        return stored ? [[slot, base64.decode(stored)]] : [];
+      } catch (err) {
+        console.error(`save ${slot} in local storage is damaged: ${err.message}`);
+        return [];
+      }
     });
   }
 

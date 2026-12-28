@@ -30,12 +30,6 @@ const MAX_IN_FLIGHT = 3;
 const params = new URLSearchParams(location.search);
 
 class Session {
-  static async start(game, discs) {
-    const audio = await AudioOut.create(game.info.audio.sample_rate, game.info.audio.channels);
-    const gpu = params.get("gpu") === "0" ? 0 : await screen.ready;
-    return new Session(game, audio, discs, gpu);
-  }
-
   constructor(game, audio, discs, gpu) {
     const { info } = game;
     this.game = game;
@@ -79,7 +73,7 @@ class Session {
     // Whether local storage had room for the saves and for the issues.
     this.stored = { saves: true, issues: true };
     // This session's misses (and pages, by pageKey) that were already
-    // downloaded or cleared, and the module's misses as last sent.
+    // cleared, and the module's misses as last sent.
     this.handedOver = new Set();
     this.handedOverPages = new Map();
     this.misses = null;
@@ -114,8 +108,8 @@ class Session {
   store() {
     this.stored.saves = this.saves.persist();
     const { saves, issues } = this.stored;
-    const room = this.issues.empty ? "open your other games and download their files to make room"
-      : "download the files below to make room";
+    const room = this.issues.empty ? "open your other games and download and clear their files to make room"
+      : "download and clear the files below to make room";
     $("storage").textContent = saves ? "Browser storage is full: download the files below, or closing this tab loses what is new in them."
       : `Browser storage is full, and this game's latest save is not stored: ${room}. Until then, closing this tab loses it.`;
     $("storage").hidden = saves && issues;
@@ -126,8 +120,12 @@ class Session {
     this.running = false;
     this.store();
     this.audio.close();
+    this.game.onmessage = null;
     this.game.terminate();
   }
+
+  // Whether no frames should run: a tab out of sight is paused too.
+  get idle() { return this.paused || document.hidden; }
 
   get speed() { return this.turbo ? Infinity : sliderSpeed(); }
 
@@ -154,14 +152,14 @@ class Session {
   // as fast as frames come.
   pump() {
     if (!this.running || !this.ready) return;
-    const auto = !this.paused && this.speed === 1 && this.audio.running;
+    const auto = !this.idle && this.speed === 1 && this.audio.running;
     if (auto !== this.auto) this.setAuto(auto);
     if (this.auto) {
       if (this.pendingMedia !== undefined) this.game.post({ type: "media", media: this.pendingMedia });
       this.pendingMedia = undefined;
       return;
     }
-    if (this.autoStopping || this.loading || this.paused) return;
+    if (this.autoStopping || this.loading || this.idle) return;
     const speed = this.speed;
     while (this.inFlight < MAX_IN_FLIGHT) {
       if (speed !== Infinity) {
@@ -199,7 +197,8 @@ class Session {
   }
 
   message(msg) {
-    if (!this.running) return;
+    // A game that crashed still sends its last misses.
+    if (!this.running && msg.type !== "misses") return;
     switch (msg.type) {
       case "ready":
         this.disc = msg.disc;
@@ -241,14 +240,15 @@ class Session {
       rumble(this.players, msg.rumble);
     }
     this.disc = msg.disc;
+    // The once-a-second report waits until the tab is seen again.
+    if (document.hidden) this.store();
     this.pump();
   }
 
-  // The game stopped: keep its misses, which may say why.
+  // The game stopped.
   failed(msg) {
     this.running = false;
     this.store();
-    if (msg.misses) this.noteMisses(msg.misses);
     const where = msg.tag === undefined ? "" : ` at frame ${msg.tag}`;
     showStatus(`Stopped${where}: ${msg.message}.`);
   }
@@ -328,7 +328,8 @@ class Session {
     this.dry = dry;
     if (!this.paused) {
       const gapText = gaps > 0 ? ` Sound gaps: ${gaps}.` : "";
-      showStatus(`Running at ${this.frames} fps${speed === 1 ? "" : ` (${speedLabel(speed)})`}.${gapText}`);
+      const lost = screen.lost ? " The graphics device was lost: waiting for it to come back." : "";
+      showStatus(`Running at ${this.frames} fps${speed === 1 ? "" : ` (${speedLabel(speed)})`}.${gapText}${lost}`);
     }
     this.showDiscs();
     this.frames = 0;
@@ -351,7 +352,7 @@ class Session {
     if (added.length || pages.length) this.showIssues();
   }
 
-  // Empties the list once its files are downloaded (or thrown away). The
+  // Empties the list, once the player has its files (or throws it away). The
   // module still reports the misses this session already had: leave those
   // out, so only new ones come back.
   handOver() {
@@ -385,6 +386,12 @@ class Session {
     }));
   }
 
+  // Lets go of every key: the page lost focus, so it won't hear them released.
+  release() {
+    this.turbo = false;
+    for (const c of this.players) c.release();
+  }
+
   key(e, down) {
     if (e.code === "Tab") {
       e.preventDefault();
@@ -400,6 +407,26 @@ class Session {
 }
 
 let session = null;
+// The number of games opened: a game still loading when the next is opened
+// gives way to it.
+let opened = 0;
+
+// Starts a loaded game, the `n`th opened.
+async function start(game, discs, n) {
+  let audio = null;
+  try {
+    audio = await AudioOut.create(game.info.audio.sample_rate, game.info.audio.channels);
+    const level = await screen.ready;
+    if (n === opened) {
+      session = new Session(game, audio, discs, params.get("gpu") === "0" ? 0 : level);
+      return;
+    }
+  } catch (err) {
+    if (n === opened) showStatus(`Cannot start ${game.info.title}: ${err.message}.`);
+  }
+  audio?.close();
+  game.terminate();
+}
 
 // Picks a file from an <input type="file">, clearing it so the same file can
 // be picked again.
@@ -415,6 +442,7 @@ let waitingForDisc = null;
 picked("file", async (file) => {
   if (!screen) return;
   if (session && !session.store() && !confirm("Browser storage is full, so this game's latest save is not stored. Open another game and lose it?")) return;
+  const n = ++opened;
   session?.stop();
   session = null;
   waitingForDisc?.terminate();
@@ -424,6 +452,10 @@ picked("file", async (file) => {
   showStatus(`Loading ${file.name}…`);
   try {
     const game = await RemoteGame.load(await file.arrayBuffer());
+    if (n !== opened) {
+      game.terminate();
+      return;
+    }
     const { media } = game.info;
     if (media) {
       waitingForDisc = game;
@@ -434,9 +466,9 @@ picked("file", async (file) => {
       showStatus(`${game.info.title} is on ${which}.`);
       return;
     }
-    session = await Session.start(game, null);
+    await start(game, null, n);
   } catch (err) {
-    showStatus(`Cannot start ${file.name}: ${err.message}.`);
+    if (n === opened) showStatus(`Cannot start ${file.name}: ${err.message}.`);
   }
 });
 
@@ -457,20 +489,16 @@ $("disc").addEventListener("change", async (e) => {
     return;
   }
   waitingForDisc = null;
-  try {
-    session = await Session.start(game, discs);
-  } catch (err) {
-    showStatus(`Cannot start ${game.info.title}: ${err.message}.`);
-  }
+  await start(game, discs, opened);
 });
 
 $("discSelect").addEventListener("change", (e) => session?.changeDisc(+e.target.value));
 
 $("issuesDownload").addEventListener("click", () => {
   if (!session) return;
+  // The browser doesn't say whether it was saved, so the list stays.
   session.issues.download();
-  session.handOver();
-  showStatus(`Downloaded, and the list is cleared. Run hoist learn on them before the next hoist build.`);
+  showStatus("Downloading. Clear the list once you have the file.");
 });
 $("issuesClear").addEventListener("click", () => session?.handOver());
 
@@ -483,5 +511,11 @@ window.addEventListener("keydown", (e) => {
   else session?.key(e, true);
 });
 window.addEventListener("keyup", (e) => session?.key(e, false));
+window.addEventListener("blur", () => session?.release());
+// Out of sight, no animation frames come: stop or carry on here.
+document.addEventListener("visibilitychange", () => {
+  session?.store();
+  session?.pump();
+});
 // Asks before leaving loses a save that doesn't fit in local storage.
 window.addEventListener("beforeunload", (e) => { if (session && !session.store()) e.preventDefault(); });

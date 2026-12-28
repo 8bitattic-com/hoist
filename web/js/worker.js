@@ -23,10 +23,12 @@ function hoistWorker() {
   let check = false;
   // Running frames on its own (see "auto"): the next frame's number, how
   // much sound to keep queued (in frames), when the next is due by the
-  // clock while the game is silent, and a disc change for the next frame.
+  // clock while the game is silent.
   let auto = null;
   let autoTimer = null;
   let sounding = false;
+  // A disc change for the next frame, whichever way that is run.
+  let media;
   // Messages waiting their turn while a frame waits for disc sectors.
   const queue = [];
   let waiting = false;
@@ -73,7 +75,7 @@ function hoistWorker() {
       if (!frames?.fits(pixels.length)) {
         // Room for a frame four times this one's size, so a change of
         // resolution rarely needs another.
-        frames = FrameShare.create(pixels.length * 4);
+        frames = FrameShare.create(pixels.length * 4, frames?.frames);
         screen.postMessage({ type: "share", share: frames.buffer });
       }
       frames.write(pixels, width, height);
@@ -83,7 +85,21 @@ function hoistWorker() {
 
   const fail = (err) => {
     stopped = true;
-    postMessage({ type: "error", message: err.message, tag: current?.tag, misses: changedMisses() });
+    // After a crash the error is only "unreachable": what was printed says why.
+    const why = game.printed.filter((l) => l && !l.startsWith("note:")).join(" ");
+    postMessage({ type: "error", message: why || err.message, tag: current?.tag });
+    // On their own, as a crashed module may not be able to say.
+    try {
+      postMessage({ type: "misses", doc: game.misses() });
+    } catch (e) {
+      console.error(`no misses after the crash: ${e.message}`);
+    }
+  };
+
+  const takeMedia = () => {
+    const taken = media;
+    media = undefined;
+    return taken;
   };
 
   const handle = (msg) => {
@@ -107,7 +123,8 @@ function hoistWorker() {
         break;
       case "frame":
         current = msg;
-        ran(game.runFrame(msg.input));
+        media = msg.input.media ?? media;
+        ran(game.runFrame({ ...msg.input, media: takeMedia() }));
         break;
       case "misses":
         postMessage({ type: "misses", doc: changedMisses() });
@@ -120,7 +137,7 @@ function hoistWorker() {
         if (msg.on) {
           auto = {
             tag: msg.tag, least: msg.target, target: msg.target, most: msg.most, frameMs: msg.frameMs,
-            due: performance.now(), media: undefined, dry: ring.dry(), calm: performance.now(),
+            due: performance.now(), dry: ring.dry(), calm: performance.now(),
           };
           sounding = true;
         } else {
@@ -129,7 +146,7 @@ function hoistWorker() {
         }
         break;
       case "media":
-        if (auto) auto.media = msg.media;
+        media = msg.media;
         break;
     }
   };
@@ -156,8 +173,7 @@ function hoistWorker() {
     }
     // By the clock: on schedule, without saving up more than a few frames.
     auto.due = Math.max(auto.due, now - 3 * auto.frameMs) + auto.frameMs;
-    const frameInput = { ...input.read(), media: auto.media };
-    auto.media = undefined;
+    const frameInput = { ...input.read(), media: takeMedia() };
     current = { tag: auto.tag++, auto: true };
     try {
       ran(game.runFrame(frameInput));
