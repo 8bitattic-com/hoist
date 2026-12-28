@@ -1,5 +1,5 @@
 mod common;
-use common::{Rom, start};
+use common::Rom;
 
 include!(concat!(env!("OUT_DIR"), "/n64.rs"));
 

@@ -1,8 +1,7 @@
 //! Third-party test ROMs run on the real machine, from the BIOS on: jsmolka's
 //! gba-tests, FuzzARM, and the hardware tests NanoBoyAdvance's author wrote
 //! against a console. The BIOS is Cult of GBA's, a free one. Fetch them all
-//! with `scripts/fetch-test-roms.sh gba`. Tests are skipped, with a note,
-//! without them.
+//! with `scripts/fetch-test-roms.sh gba`.
 //!
 //! What is known to fail is listed; a test also fails when one of those
 //! passes, so the lists (and the compatibility page) stay accurate.
@@ -11,36 +10,20 @@ use hoist_core::GameCore;
 use hoist_gba::Gba;
 use hoist_gba::core::GbaCore;
 use hoist_gba::pack;
-use std::path::PathBuf;
 
-fn rom_dir() -> PathBuf {
-    std::env::var_os("HOIST_TEST_ROMS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../test-roms"))
-        .join("gba")
+/// The console with a test ROM in.
+fn boot(rom: &str) -> Gba {
+    let rom = hoist_test_roms::read(&format!("gba/{rom}"));
+    let bios = hoist_test_roms::read("gba/bios/cult-of-gba.bin");
+    hoist_gba::core::boot(pack::write(&bios, &rom).leak()).unwrap()
 }
 
-/// The console with a test ROM in, or `None` (and a note) without the ROM.
-fn boot(rom: &str) -> Option<Gba> {
-    let path = rom_dir().join(rom);
-    let Ok(rom) = std::fs::read(&path) else {
-        eprintln!(
-            "skipping: {} not found (run scripts/fetch-test-roms.sh gba)",
-            path.display()
-        );
-        return None;
-    };
-    let bios = std::fs::read(rom_dir().join("bios/cult-of-gba.bin"))
-        .expect("its BIOS (run scripts/fetch-test-roms.sh gba)");
-    Some(hoist_gba::core::boot(pack::write(&bios, &rom).leak()).unwrap())
-}
-
-fn run(rom: &str, frames: u32) -> Option<Gba> {
-    let mut gba = boot(rom)?;
+fn run(rom: &str, frames: u32) -> Gba {
+    let mut gba = boot(rom);
     for _ in 0..frames {
         gba.run_frame();
     }
-    Some(gba)
+    gba
 }
 
 /// Frames the BIOS takes to start a game, with some to spare for a test.
@@ -94,9 +77,7 @@ fn jsmolka() {
         // write over it.
         ("nes", 1),
     ] {
-        let Some(gba) = run(&format!("jsmolka/{name}.gba"), BOOT + 80) else {
-            continue;
-        };
+        let gba = run(&format!("jsmolka/{name}.gba"), BOOT + 80);
         assert_eq!(gba.regs.get(hoist_isa_arm7tdmi::gpr(12)), failed, "{name}");
         if failed == 0 {
             // "All tests passed".
@@ -114,9 +95,7 @@ fn jsmolka_pictures() {
         ("shades", 0x19E7_C5AF_1FB0_BF25),
         ("stripes", 0x2F1E_64B4_8356_B525),
     ] {
-        let Some(gba) = run(&format!("jsmolka/{name}.gba"), BOOT + 80) else {
-            continue;
-        };
+        let gba = run(&format!("jsmolka/{name}.gba"), BOOT + 80);
         assert_eq!(hash(&gba.machine.ppu.frame), want, "{name}");
     }
 }
@@ -126,9 +105,7 @@ const PASSED: u64 = 0xE5AB_36D2_FCA9_6065;
 #[test]
 fn fuzzarm() {
     for name in ["ARM_Any", "THUMB_Any"] {
-        let Some(gba) = run(&format!("fuzzarm/{name}.gba"), 3000) else {
-            continue;
-        };
+        let gba = run(&format!("fuzzarm/{name}.gba"), 3000);
         // "End of testing", and no failures before it.
         assert_eq!(
             hash(&gba.machine.ppu.frame),
@@ -169,9 +146,7 @@ fn hardware_timing() {
             &["DMA DEC 0801FFF0: FAIL 68", "DMA DEC 0803FFF0: FAIL 68"],
         ),
     ] {
-        let Some(gba) = run(&format!("hw-test/{name}.gba"), BOOT + 80) else {
-            continue;
-        };
+        let gba = run(&format!("hw-test/{name}.gba"), BOOT + 80);
         assert_eq!(failures(&gba), known, "{name}");
         let passes = text(&gba).iter().filter(|l| l.contains("PASS")).count();
         assert!(passes > 0, "{name} printed nothing: {:?}", text(&gba));
@@ -182,9 +157,7 @@ fn hardware_timing() {
 #[test]
 fn hardware_picture_timing() {
     for (item, frames) in [(0, 3200), (1, 400), (2, 1500), (3, 100)] {
-        let Some(mut gba) = run("hw-test/status-irq-dma.gba", BOOT + 20) else {
-            return;
-        };
+        let mut gba = run("hw-test/status-irq-dma.gba", BOOT + 20);
         let press = |gba: &mut Gba, mask| {
             for mask in [mask, 0] {
                 gba.machine.set_buttons(mask);
@@ -215,9 +188,7 @@ fn hardware_pictures() {
         ("dispcnt-latch", 0xAF2D_FBEE_E54B_FD61),
         ("sprite-hmosaic", 0xCF42_3452_C3F1_E193),
     ] {
-        let Some(gba) = run(&format!("hw-test/{name}.gba"), BOOT + 80) else {
-            continue;
-        };
+        let gba = run(&format!("hw-test/{name}.gba"), BOOT + 80);
         assert_eq!(hash(&gba.machine.ppu.frame), want, "{name}");
     }
 }
@@ -225,9 +196,7 @@ fn hardware_pictures() {
 /// What the module shows of the console, and a save that survives a reset.
 #[test]
 fn saves_survive_a_reset() {
-    let Some(gba) = boot("jsmolka/flash128.gba") else {
-        return;
-    };
+    let gba = boot("jsmolka/flash128.gba");
     let image = pack::write(&gba.machine.bios[..], gba.machine.cart.rom).leak();
     let mut core = GbaCore::new(image, None).unwrap();
     let info = core.info();

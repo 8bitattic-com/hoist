@@ -1,27 +1,16 @@
-//! Third-party NES test ROMs, run when present in `test-roms/nes/`.
-//! Fetch them with `scripts/fetch-test-roms.sh` (they are not committed).
+//! Third-party NES test ROMs. Fetch them with
+//! `scripts/fetch-test-roms.sh` (they are not committed).
 
 use hoist_nes::Nes;
-use std::path::PathBuf;
 
-fn load(rel: &str) -> Option<Nes> {
-    let dir = std::env::var_os("HOIST_TEST_ROMS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../test-roms"));
-    let path = dir.join("nes").join(rel);
-    let Ok(rom) = std::fs::read(&path) else {
-        eprintln!(
-            "skipping: {} not found (run scripts/fetch-test-roms.sh)",
-            path.display()
-        );
-        return None;
-    };
-    Some(Nes::new(&rom).expect("cartridge"))
+fn load(rel: &str) -> Nes {
+    let rom = hoist_test_roms::read(&format!("nes/{rel}"));
+    Nes::new(&rom).expect("cartridge")
 }
 
 /// blargg's newer tests report through $6000 (status) and $6004 (text).
 fn blargg(rel: &str) {
-    let Some(mut nes) = load(rel) else { return };
+    let mut nes = load(rel);
     for _ in 0..60 * 60 {
         nes.run_frame().unwrap();
         let ram = &nes.machine.cart.prg_ram;
@@ -40,7 +29,7 @@ fn blargg(rel: &str) {
 
 /// Older tests only print their result: look for it in the nametables.
 fn on_screen(rel: &str, frames: u32, word: &[u8]) {
-    let Some(mut nes) = load(rel) else { return };
+    let mut nes = load(rel);
     for _ in 0..frames {
         nes.run_frame().unwrap();
     }

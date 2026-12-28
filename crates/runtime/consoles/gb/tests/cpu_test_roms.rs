@@ -1,18 +1,12 @@
-//! Runs third-party CPU test ROMs when they are present.
-//!
-//! Fetch them with `scripts/fetch-test-roms.sh` (they are not committed).
-//! Tests are skipped, with a note, when the ROMs are missing.
+//! Runs third-party CPU test ROMs. Fetch them with
+//! `scripts/fetch-test-roms.sh` (they are not committed).
 
-mod common;
 mod testbench;
 
 use testbench::run_test_rom;
 
 fn check(rel: &str) {
-    let Some(rom) = common::read(rel) else {
-        return;
-    };
-    let run = run_test_rom(rom, 4_194_304 * 120);
+    let run = run_test_rom(hoist_test_roms::read(rel), 4_194_304 * 120);
     assert_eq!(
         run.passed,
         Some(true),

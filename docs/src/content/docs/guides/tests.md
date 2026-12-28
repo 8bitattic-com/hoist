@@ -11,8 +11,8 @@ cargo test --release
 ```
 
 Name consoles to fetch only theirs, as in `scripts/fetch-test-roms.sh gb n64`,
-and test one alone with `cargo test --release -p 'hoist-gb*'`. Tests that need
-the test ROMs are skipped when they are missing. The PlayStation's and the Game
+and test one alone with `cargo test --release -p 'hoist-nes*'`. A test whose
+ROMs are missing fails, and says what to fetch. The PlayStation's and the Game
 Boy Advance's come with a free BIOS to run on,
 [OpenBIOS](https://github.com/pcsx-redux/nugget/tree/main/openbios) and
 [Cult of GBA's](https://github.com/Cult-of-GBA/BIOS).

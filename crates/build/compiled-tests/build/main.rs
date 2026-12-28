@@ -3,7 +3,8 @@
 //! misses, and the pages of RAM they ran from, as what play showed.
 //!
 //! Writes a file per console, which its test includes: `ROMS`, and a module of
-//! compiled code for each. Without test ROMs there are none.
+//! compiled code for each. In place of one that is missing goes one that says
+//! so when it is started: its test fails, but this crate still builds.
 
 #[cfg(feature = "genesis")]
 mod genesis;
@@ -174,13 +175,11 @@ fn generate(build: &Build, rom: &Rom, root: &Path, dir: &Path) -> Result<(), Str
 fn main() {
     println!("cargo:rerun-if-env-changed=HOIST_TEST_ROMS");
     println!("cargo:rerun-if-changed=build");
-    let root = env::var_os("HOIST_TEST_ROMS").map_or_else(
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../test-roms"),
-        PathBuf::from,
-    );
+    let root = hoist_test_roms::dir();
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
 
     let mut roms = Vec::new();
+    let mut missing = Vec::new();
     for suite in roms::SUITES {
         let folder = root.join(suite.console);
         if build_of(suite.console).is_some() {
@@ -188,12 +187,9 @@ fn main() {
             let mut found = Vec::new();
             find(&folder.join(suite.path), &mut found);
             found.sort();
-            assert!(
-                !found.is_empty() || !folder.exists(),
-                "{}: no ROMs in {}",
-                suite.path,
-                folder.display()
-            );
+            if found.is_empty() {
+                missing.push((suite.console, format!("{}/{}", suite.console, suite.path)));
+            }
             roms.extend(found.into_iter().map(|path| Rom {
                 console: suite.console,
                 name: path.strip_prefix(&root).unwrap().display().to_string(),
@@ -225,9 +221,7 @@ fn main() {
     #[cfg(feature = "ps1")]
     println!("cargo:rerun-if-changed={}", root.join("ps1").display());
     #[cfg(feature = "ps1")]
-    if root.join("ps1").exists() {
-        let bios = fs::read(root.join("ps1/bios/openbios.bin"))
-            .expect("the PlayStation's BIOS (run scripts/fetch-test-roms.sh ps1)");
+    if let Ok(bios) = fs::read(root.join("ps1/bios/openbios.bin")) {
         let path = out.join("openbios.image");
         fs::write(&path, ps1::image(bios)).unwrap();
         roms.push(Rom {
@@ -236,6 +230,8 @@ fn main() {
             path,
             frames: 600,
         });
+    } else {
+        missing.push(("ps1", "ps1/bios/openbios.bin".to_string()));
     }
 
     // One on each CPU: they don't depend on each other.
@@ -281,8 +277,15 @@ fn main() {
             let _ = writeln!(
                 table,
                 "    Rom {{\n        name: {:?},\n        frames: {},\n        \
-                 start: |compiled| start::<rom{n}::game::Runtime>(rom{n}::ROM, rom{n}::game::PROGRAM, compiled),\n    }},",
+                 start: |compiled| common::start::<rom{n}::game::Runtime>(rom{n}::ROM, rom{n}::game::PROGRAM, compiled),\n    }},",
                 rom.name, rom.frames,
+            );
+        }
+        for (_, name) in missing.iter().filter(|(console, _)| *console == id) {
+            let _ = writeln!(
+                table,
+                "    Rom {{ name: {name:?}, frames: 0, start: |_| Err({:?}.into()) }},",
+                hoist_test_roms::missing(name),
             );
         }
         fs::write(

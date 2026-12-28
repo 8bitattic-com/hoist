@@ -1,5 +1,5 @@
-//! PeterLemon's N64 tests, run when present in `test-roms/n64/`. Fetch them
-//! with `scripts/fetch-test-roms.sh` (they are not committed).
+//! PeterLemon's N64 tests. Fetch them with `scripts/fetch-test-roms.sh` (they
+//! are not committed).
 //!
 //! Each test draws its cases' results, PASS in green and FAIL in red, and
 //! comes with a screenshot of them. Some screenshots come from slightly
@@ -16,13 +16,6 @@ use hoist_n64::machine::Machine;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-fn dir() -> PathBuf {
-    std::env::var_os("HOIST_TEST_ROMS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../test-roms"))
-        .join("n64")
-}
 
 /// RGB pixels of a PNG, with its size.
 fn read_png(path: &Path) -> (Vec<[u8; 3]>, u32, u32) {
@@ -54,6 +47,9 @@ fn colours<'a>(px: impl Iterator<Item = &'a [u8]>) -> (usize, usize) {
     }
     (green, red)
 }
+
+/// The tests that come without one, so aren't run here.
+const NO_SCREENSHOT: [&str; 3] = ["COP0Register.N64", "CP1TIMINGNTSC.N64", "CPUTIMINGNTSC.N64"];
 
 /// Frames in a row that must match for a test to be done. Tests repeat,
 /// and some are only right the first time round.
@@ -168,7 +164,7 @@ fn tests(sub: &str) -> Vec<(String, PathBuf, PathBuf)> {
             }
         }
     }
-    let root = dir().join(sub);
+    let root = hoist_test_roms::folder(&format!("n64/{sub}"));
     let mut roms = Vec::new();
     walk(&root, &mut roms);
     roms.sort();
@@ -176,7 +172,11 @@ fn tests(sub: &str) -> Vec<(String, PathBuf, PathBuf)> {
         .filter_map(|rom| {
             let png = rom.with_extension("png");
             let name = rom.strip_prefix(&root).ok()?.display().to_string();
-            png.exists().then_some((name, rom, png))
+            if NO_SCREENSHOT.iter().any(|n| rom.ends_with(n)) {
+                return None;
+            }
+            assert!(png.exists(), "{sub}/{name} has no screenshot");
+            Some((name, rom, png))
         })
         .collect()
 }
@@ -201,13 +201,7 @@ fn suite_with(
     // Parallel work on several threads: what is drawn mustn't change.
     hoist_core::jobs::set_threads(4);
     let all = tests(sub);
-    if all.is_empty() {
-        eprintln!(
-            "skipping {sub}: no tests in {} (run scripts/fetch-test-roms.sh)",
-            dir().display()
-        );
-        return;
-    }
+    assert!(!all.is_empty(), "{sub}: no tests");
     for k in known {
         assert!(all.iter().any(|(n, ..)| n == k), "{sub}: {k} is not a test");
     }

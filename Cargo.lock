@@ -199,6 +199,7 @@ dependencies = [
  "hoist-sms-build",
  "hoist-snes",
  "hoist-snes-build",
+ "hoist-test-roms",
  "hoist-toolchain",
 ]
 
@@ -225,6 +226,7 @@ dependencies = [
  "hoist-interp",
  "hoist-ir",
  "hoist-isa-sm83",
+ "hoist-test-roms",
  "png",
 ]
 
@@ -249,6 +251,7 @@ dependencies = [
  "hoist-interp",
  "hoist-ir",
  "hoist-isa-arm7tdmi",
+ "hoist-test-roms",
 ]
 
 [[package]]
@@ -307,6 +310,7 @@ version = "0.1.0"
 dependencies = [
  "hoist-interp",
  "hoist-ir",
+ "hoist-test-roms",
 ]
 
 [[package]]
@@ -323,6 +327,7 @@ version = "0.1.0"
 dependencies = [
  "hoist-interp",
  "hoist-ir",
+ "hoist-test-roms",
 ]
 
 [[package]]
@@ -331,6 +336,7 @@ version = "0.1.0"
 dependencies = [
  "hoist-interp",
  "hoist-ir",
+ "hoist-test-roms",
 ]
 
 [[package]]
@@ -371,6 +377,7 @@ version = "0.1.0"
 dependencies = [
  "hoist-interp",
  "hoist-ir",
+ "hoist-test-roms",
  "hoist-util",
 ]
 
@@ -399,6 +406,7 @@ dependencies = [
  "hoist-isa-rsp",
  "hoist-isa-vr4300",
  "hoist-shaders",
+ "hoist-test-roms",
  "png",
 ]
 
@@ -424,6 +432,7 @@ dependencies = [
  "hoist-interp",
  "hoist-ir",
  "hoist-isa-6502",
+ "hoist-test-roms",
 ]
 
 [[package]]
@@ -447,6 +456,7 @@ dependencies = [
  "hoist-interp",
  "hoist-ir",
  "hoist-isa-r3000",
+ "hoist-test-roms",
  "hoist-util",
  "png",
 ]
@@ -481,6 +491,7 @@ dependencies = [
  "hoist-interp",
  "hoist-ir",
  "hoist-isa-z80",
+ "hoist-test-roms",
  "png",
 ]
 
@@ -505,6 +516,7 @@ dependencies = [
  "hoist-interp",
  "hoist-ir",
  "hoist-isa-65816",
+ "hoist-test-roms",
 ]
 
 [[package]]
@@ -520,6 +532,10 @@ dependencies = [
  "hoist-snes",
  "hoist-toolchain",
 ]
+
+[[package]]
+name = "hoist-test-roms"
+version = "0.1.0"
 
 [[package]]
 name = "hoist-toolchain"

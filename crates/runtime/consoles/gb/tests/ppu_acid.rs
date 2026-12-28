@@ -6,9 +6,8 @@ mod common;
 use hoist_gb::Model;
 
 fn check(name: &str, reference: &str, model: Model) {
-    let (Some(rom), Some(reference)) = (common::read(name), common::read(reference)) else {
-        return;
-    };
+    let rom = hoist_test_roms::read(name);
+    let reference = hoist_test_roms::read(reference);
     let mut gb = common::boot(&rom, false);
     assert_eq!(
         gb.model, model,

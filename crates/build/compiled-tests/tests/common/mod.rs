@@ -2,7 +2,7 @@
 //! and compares them after every frame. The interpreter's own tests say
 //! whether it is right; these say that compiling changes nothing. Fetch the
 //! ROMs with `scripts/fetch-test-roms.sh` (they are not committed). The Mega
-//! Drive's and the PlayStation's games are made up, and need no fetching.
+//! Drive's game, and one of the PlayStation's, are made up.
 
 use hoist_core::{GameCore, Runtime, differences};
 use std::sync::Mutex;
@@ -18,7 +18,7 @@ pub struct Rom {
     pub start: fn(compiled: bool) -> Result<Box<dyn GameCore>, String>,
 }
 
-// Without test ROMs nothing uses it.
+// Nothing uses it when all of a console's test ROMs are missing.
 #[allow(dead_code)]
 pub fn start<R: Runtime>(
     rom: &'static [u8],
@@ -82,10 +82,7 @@ fn compare(rom: &Rom) -> Result<(), String> {
 
 /// Compare all of a console's.
 pub fn check(roms: &[Rom]) {
-    if roms.is_empty() {
-        eprintln!("skipping: no test ROMs were compiled (run scripts/fetch-test-roms.sh)");
-        return;
-    }
+    assert!(!roms.is_empty());
     // One on each CPU: they don't depend on each other.
     let next = AtomicUsize::new(0);
     let wrong = Mutex::new(Vec::new());

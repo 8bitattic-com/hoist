@@ -1,22 +1,11 @@
-//! Third-party Super NES test ROMs, run when present in `test-roms/snes/`.
-//! Fetch them with `scripts/fetch-test-roms.sh` (they are not committed).
+//! Third-party Super NES test ROMs. Fetch them with
+//! `scripts/fetch-test-roms.sh` (they are not committed).
 
 use hoist_snes::Snes;
-use std::path::PathBuf;
 
-fn load(rel: &str) -> Option<Snes> {
-    let dir = std::env::var_os("HOIST_TEST_ROMS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../test-roms"));
-    let path = dir.join("snes").join(rel);
-    let Ok(rom) = std::fs::read(&path) else {
-        eprintln!(
-            "skipping: {} not found (run scripts/fetch-test-roms.sh)",
-            path.display()
-        );
-        return None;
-    };
-    Some(Snes::new(&rom).expect("cartridge"))
+fn load(rel: &str) -> Snes {
+    let rom = hoist_test_roms::read(&format!("snes/{rel}"));
+    Snes::new(&rom).expect("cartridge")
 }
 
 /// The text a test drew: its tilemap's tile numbers are character codes.
@@ -28,7 +17,7 @@ fn on_screen(snes: &Snes, word: &str) -> bool {
 /// gilyon's tests run every case, then print `Success`, or stop at the
 /// first that fails and print `Failed` with its number.
 fn gilyon(rel: &str, frames: u32) {
-    let Some(mut snes) = load(rel) else { return };
+    let mut snes = load(rel);
     for _ in 0..frames {
         snes.run_frame().unwrap();
         if on_screen(&snes, "Success") {

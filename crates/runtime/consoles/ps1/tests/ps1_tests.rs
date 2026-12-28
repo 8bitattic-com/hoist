@@ -1,6 +1,5 @@
-//! JaCzekanski's ps1-tests, run when present in `test-roms/ps1/`, on
-//! OpenBIOS, a free BIOS. Fetch them with `scripts/fetch-test-roms.sh` (they
-//! are not committed).
+//! JaCzekanski's ps1-tests, on OpenBIOS, a free BIOS. Fetch them with
+//! `scripts/fetch-test-roms.sh` (they are not committed).
 //!
 //! The tests that print `pass - <case>` and `fail - <case>` are checked
 //! against the log of a real console that comes with each (`psx.log`):
@@ -10,37 +9,24 @@
 
 use hoist_ps1::cpu::{Exe, Ps1};
 use hoist_ps1::machine::Machine;
-use std::path::PathBuf;
 
-fn dir() -> PathBuf {
-    std::env::var_os("HOIST_TEST_ROMS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../test-roms"))
-        .join("ps1")
+/// The BIOS and the test program `rel` (`cpu/cop`), with the console's log.
+fn load(rel: &str) -> (Vec<u8>, Exe, String) {
+    let (bios, exe) = load_exe(rel);
+    let log = String::from_utf8(read(&format!("{rel}/psx.log"))).expect("a text file");
+    (bios, exe, log)
 }
 
-/// The BIOS and the test program `rel` (`cpu/cop`), with the console's
-/// log, or `None` to skip.
-fn load(rel: &str) -> Option<(Vec<u8>, Exe, String)> {
-    let (bios, exe) = load_exe(rel)?;
-    let log = std::fs::read_to_string(dir().join(rel).join("psx.log")).expect("psx.log");
-    Some((bios, exe, log))
-}
-
-/// The BIOS and the test program `rel`, or `None` to skip.
-fn load_exe(rel: &str) -> Option<(Vec<u8>, Exe)> {
+/// The BIOS and the test program `rel`.
+fn load_exe(rel: &str) -> (Vec<u8>, Exe) {
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    let path = dir().join(rel).join(format!("{name}.exe"));
-    let Ok(exe) = std::fs::read(&path) else {
-        eprintln!(
-            "skipping: {} not found (run scripts/fetch-test-roms.sh)",
-            path.display()
-        );
-        return None;
-    };
-    let bios = std::fs::read(dir().join("bios/openbios.bin"))
-        .expect("its BIOS (run scripts/fetch-test-roms.sh ps1)");
-    Some((bios, Exe::parse(&exe).expect("a PS-X EXE")))
+    let exe = read(&format!("{rel}/{name}.exe"));
+    let exe = Exe::parse(&exe).expect("a PS-X EXE");
+    (read("bios/openbios.bin"), exe)
+}
+
+fn read(path: &str) -> Vec<u8> {
+    hoist_test_roms::read(&format!("ps1/{path}"))
 }
 
 /// The cases a log says passed and failed.
@@ -60,9 +46,7 @@ fn cases(log: &str) -> (Vec<String>, Vec<String>) {
 /// Run test `rel` until it has reported every case the console did, or
 /// stops, or `frames` pass; check the cases against `known_failures`.
 fn pass_fail(rel: &str, frames: u32, known_failures: &[&str]) {
-    let Some((bios, exe, log)) = load(rel) else {
-        return;
-    };
+    let (bios, exe, log) = load(rel);
     let (want, _) = cases(&log);
     for k in known_failures {
         assert!(want.iter().any(|w| w == k), "{rel}: {k} is not a case");
@@ -103,9 +87,7 @@ fn pass_fail(rel: &str, frames: u32, known_failures: &[&str]) {
 #[test]
 fn gte_all_commands() {
     // Every GTE command and register against values from a real console.
-    let Some((bios, exe, _)) = load("gte/test-all") else {
-        return;
-    };
+    let (bios, exe, _) = load("gte/test-all");
     let mut ps1 = Ps1::new(Machine::new(bios, Default::default(), 0));
     ps1.exe = Some(exe);
     ps1.tty = true;
@@ -190,10 +172,8 @@ fn spu_memory_transfer() {
 /// console's (`vram.png`, 5 bits a channel shown as 8) over `area` (x, y,
 /// width, height): every pixel must match.
 fn vram(rel: &str, frames: u32, area: (usize, usize, usize, usize)) {
-    let Some((bios, exe)) = load_exe(rel) else {
-        return;
-    };
-    let png = std::fs::read(dir().join(rel).join("vram.png")).expect("vram.png");
+    let (bios, exe) = load_exe(rel);
+    let png = read(&format!("{rel}/vram.png"));
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
     decoder.set_transformations(png::Transformations::EXPAND);
     let mut reader = decoder.read_info().expect("a PNG");

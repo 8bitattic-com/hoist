@@ -5,6 +5,7 @@ members = [
     "crates/common/core",
     "crates/common/ir",
     "crates/common/interp",
+    "crates/common/test-roms",
     "crates/common/isa/sm83",
     "crates/common/isa/6502",
     "crates/common/isa/65816",
@@ -50,6 +51,7 @@ publish = false
 hoist-core = { path = "crates/common/core" }
 hoist-util = { path = "crates/common/util" }
 hoist-ir = { path = "crates/common/ir" }
+hoist-test-roms = { path = "crates/common/test-roms" }
 hoist-interp = { path = "crates/common/interp" }
 hoist-discovery = { path = "crates/build/discovery" }
 hoist-codegen = { path = "crates/build/codegen" }

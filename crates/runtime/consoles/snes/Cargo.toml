@@ -12,3 +12,6 @@ hoist-core.workspace = true
 hoist-ir.workspace = true
 hoist-interp.workspace = true
 hoist-isa-65816.workspace = true
+
+[dev-dependencies]
+hoist-test-roms.workspace = true

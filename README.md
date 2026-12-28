@@ -63,8 +63,7 @@ scripts/fetch-test-roms.sh      # downloads free test ROMs into test-roms/<conso
 cargo test --release
 ```
 
-Tests that need the test ROMs, or a PlayStation or Game Boy Advance BIOS, are skipped without
-them.
+A test whose ROMs are missing fails, and says what to fetch.
 
 ## Licence
 

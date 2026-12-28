@@ -6,7 +6,6 @@
 use hoist_interp::{Bus, Registers, Scratch, execute};
 use hoist_ir::{Isa, Reg, Size};
 use hoist_isa_arm7tdmi::*;
-use std::path::Path;
 
 /// A bus cycle: what it does, its size, address and data, and whether it
 /// follows on from the last.
@@ -297,11 +296,7 @@ fn run(name: &str, t: &Test) -> Result<(), String> {
 
 #[test]
 fn single_step_tests() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../test-roms/gba/arm7tdmi");
-    let Ok(files) = std::fs::read_dir(&dir) else {
-        eprintln!("skipped: no {}", dir.display());
-        return;
-    };
+    let files = std::fs::read_dir(hoist_test_roms::folder("gba/arm7tdmi")).unwrap();
     let mut failed = false;
     let mut total = 0;
     for file in files {

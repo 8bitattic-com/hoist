@@ -12,3 +12,4 @@ hoist-ir.workspace = true
 
 [dev-dependencies]
 hoist-interp.workspace = true
+hoist-test-roms.workspace = true

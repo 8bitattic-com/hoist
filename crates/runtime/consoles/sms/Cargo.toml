@@ -14,4 +14,5 @@ hoist-interp.workspace = true
 hoist-isa-z80.workspace = true
 
 [dev-dependencies]
+hoist-test-roms.workspace = true
 png = "0.18"

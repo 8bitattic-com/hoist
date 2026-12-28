@@ -323,17 +323,7 @@ fn run(test: &Test) -> Result<(), String> {
 
 #[test]
 fn single_step_tests() {
-    let dir = std::env::var_os("HOIST_TEST_ROMS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../test-roms"))
-        .join("genesis/68000");
-    let Ok(files) = std::fs::read_dir(&dir) else {
-        eprintln!(
-            "skipping: {} not found (run scripts/fetch-test-roms.sh)",
-            dir.display()
-        );
-        return;
-    };
+    let files = std::fs::read_dir(hoist_test_roms::folder("genesis/68000")).unwrap();
     let only = std::env::var("HOIST_ONLY").ok();
     let mut paths: Vec<PathBuf> = files.map(|f| f.unwrap().path()).collect();
     paths.sort();
@@ -362,6 +352,6 @@ fn single_step_tests() {
         }
     }
     println!("{ran} tests of {} files", paths.len());
-    assert!(ran > 0, "no tests in {}", dir.display());
+    assert!(ran > 0, "no such tests");
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

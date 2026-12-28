@@ -239,11 +239,7 @@ fn tests(text: &str) -> Vec<Value> {
 
 #[test]
 fn single_step_tests() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../test-roms/sms/z80");
-    let Ok(files) = std::fs::read_dir(&dir) else {
-        eprintln!("skipping: run scripts/fetch-test-roms.sh sms");
-        return;
-    };
+    let files = std::fs::read_dir(hoist_test_roms::folder("sms/z80")).unwrap();
     let mut files: Vec<PathBuf> = files.map(|f| f.unwrap().path()).collect();
     files.sort();
     let (mut count, mut failed) = (0, 0);

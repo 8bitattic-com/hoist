@@ -8,7 +8,6 @@
 use hoist_interp::{Bus, Registers, Scratch, execute};
 use hoist_ir::{Exit, Isa};
 use hoist_isa_6502::*;
-use std::path::PathBuf;
 
 const OFFICIAL_LINES: usize = 5003;
 
@@ -46,16 +45,8 @@ fn field(line: &str, key: &str) -> u32 {
 
 #[test]
 fn nestest_official_opcodes() {
-    let dir = std::env::var_os("HOIST_TEST_ROMS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../test-roms"));
-    let (Ok(rom), Ok(log)) = (
-        std::fs::read(dir.join("nes/nestest/nestest.nes")),
-        std::fs::read_to_string(dir.join("nes/nestest/nestest.log")),
-    ) else {
-        eprintln!("skipping: test-roms/nes/nestest/ not found (run scripts/fetch-test-roms.sh)");
-        return;
-    };
+    let rom = hoist_test_roms::read("nes/nestest/nestest.nes");
+    let log = String::from_utf8(hoist_test_roms::read("nes/nestest/nestest.log")).unwrap();
     let prg_banks = rom[4] as usize;
     let mut bus = Nes {
         ram: [0; 0x800],

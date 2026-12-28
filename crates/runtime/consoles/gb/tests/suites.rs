@@ -21,16 +21,9 @@ struct Case {
 }
 
 /// The `.gb` and `.gbc` files under `test-roms/gb/<dir>`, sorted, that `keep`
-/// accepts (given their name relative to `dir`); `None` if the suite is missing.
-fn cases(dir: &str, keep: impl Fn(&str) -> bool) -> Option<Vec<Case>> {
-    let root = common::rom_dir().join("gb").join(dir);
-    if !root.is_dir() {
-        eprintln!(
-            "skipping: {} not found (run scripts/fetch-test-roms.sh)",
-            root.display()
-        );
-        return None;
-    }
+/// accepts (given their name relative to `dir`).
+fn cases(dir: &str, keep: impl Fn(&str) -> bool) -> Vec<Case> {
+    let root = hoist_test_roms::folder(&format!("gb/{dir}"));
     let mut out = Vec::new();
     let mut stack = vec![root.clone()];
     while let Some(d) = stack.pop() {
@@ -51,7 +44,7 @@ fn cases(dir: &str, keep: impl Fn(&str) -> bool) -> Option<Vec<Case>> {
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
-    Some(out)
+    out
 }
 
 /// Run every case (in parallel) and check the outcomes against the known
@@ -178,7 +171,7 @@ fn screenshot(gb: &mut GameBoy, frames: u32, reference: &Path) -> Result<(), Str
 /// or a suffix that includes the DMG.
 #[test]
 fn mooneye() {
-    let Some(cases) = cases("mooneye-test-suite", |n| {
+    let cases = cases("mooneye-test-suite", |n| {
         let suite = n.starts_with("acceptance/") || n.starts_with("emulator-only/");
         let stem = n.rsplit('/').next().unwrap().trim_end_matches(".gb");
         let for_dmg = match stem.rsplit_once('-') {
@@ -186,9 +179,7 @@ fn mooneye() {
             Some((_, model)) => ["dmgABC", "dmgABCmgb", "GS"].contains(&model),
         };
         suite && for_dmg
-    }) else {
-        return;
-    };
+    });
     judge(
         "mooneye",
         cases,
@@ -234,14 +225,12 @@ fn mooneye() {
 /// revisions and the Super Game Boy.
 #[test]
 fn same_suite() {
-    let Some(cases) = cases("same-suite", |n| {
+    let cases = cases("same-suite", |n| {
         !n.starts_with("sgb/")
             && !["-A.gb", "-cgb0B.gb", "-cgb0BC.gb"]
                 .iter()
                 .any(|s| n.ends_with(s))
-    }) else {
-        return;
-    };
+    });
     judge("SameSuite", cases, SAME_SUITE_FAILURES, |c| {
         run_until(&mut common::boot(&read(&c.path), false), 60 * 20, fibonacci)
     });
@@ -313,9 +302,7 @@ const SAME_SUITE_FAILURES: &[&str] = &[
 /// tests for the Game Boy run on it even where their header allows colour.
 #[test]
 fn blargg_singles() {
-    let Some(cases) = cases("blargg", |n| n.contains("rom_singles/")) else {
-        return;
-    };
+    let cases = cases("blargg", |n| n.contains("rom_singles/"));
     judge(
         "Blargg",
         cases,
@@ -365,10 +352,9 @@ fn blargg_screens() {
             3,
         ),
     ];
-    let Some(cases) = cases("blargg", |n| TESTS.iter().any(|t| t.0 == n)) else {
-        return;
-    };
-    let root = common::rom_dir().join("gb/blargg");
+    let cases = cases("blargg", |n| TESTS.iter().any(|t| t.0 == n));
+    assert_eq!(cases.len(), TESTS.len(), "a test ROM is missing");
+    let root = hoist_test_roms::folder("gb/blargg");
     judge("Blargg screens", cases, &["halt_bug.gb"], |c| {
         let (_, reference, seconds) = TESTS.iter().find(|t| t.0 == c.name).unwrap();
         screenshot(
@@ -385,13 +371,11 @@ fn blargg_screens() {
 /// accesses timed to the cycle.
 #[test]
 fn mealybug() {
-    let root = common::rom_dir().join("gb/mealybug-tearoom-tests");
+    let root = hoist_test_roms::folder("gb/mealybug-tearoom-tests");
     let reference = |c: &Case| root.join(c.name.replace(".gb", "_dmg_blob.png"));
-    let Some(cases) = cases("mealybug-tearoom-tests", |n| {
+    let cases = cases("mealybug-tearoom-tests", |n| {
         n.starts_with("ppu/") && root.join(n.replace(".gb", "_dmg_blob.png")).is_file()
-    }) else {
-        return;
-    };
+    });
     judge("Mealybug", cases, MEALYBUG_FAILURES, |c| {
         screenshot(&mut common::boot(&read(&c.path), false), 60, &reference(c))
     });

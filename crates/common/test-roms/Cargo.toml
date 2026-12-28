@@ -1,0 +1,10 @@
+[package]
+name = "hoist-test-roms"
+description = "Finds the free test ROMs for the tests, which fail without them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]

@@ -1,31 +1,24 @@
 //! Runs third-party test ROMs, which check the video chip and its timing from
 //! inside. Fetch them with `scripts/fetch-test-roms.sh sms` (they are not
-//! committed). Tests are skipped, with a note, when the ROMs are missing.
+//! committed).
 
 use hoist_sms::cart::Cartridge;
 use hoist_sms::cpu::Cpu;
 use hoist_sms::header::{Header, Standard};
 use hoist_sms::machine::{Console, Machine};
-use std::path::PathBuf;
 
 const DOWN: u8 = 0x02;
 const BUTTON_1: u8 = 0x10;
 
-fn boot(name: &str, standard: Standard) -> Option<Console> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../test-roms/sms")
-        .join(name);
-    let Ok(rom) = std::fs::read(path) else {
-        eprintln!("skipping: {name} not found (run scripts/fetch-test-roms.sh sms)");
-        return None;
-    };
+fn boot(name: &str, standard: Standard) -> Console {
+    let rom = hoist_test_roms::read(&format!("sms/{name}"));
     let mut header = Header::parse(&rom).unwrap();
     header.standard = standard;
-    Some(Console {
+    Console {
         cpu: Cpu::after_bios(),
         machine: Machine::new(Cartridge::new(&rom, &header), &header),
         header,
-    })
+    }
 }
 
 fn run(console: &mut Console, frames: u32) {
@@ -45,9 +38,7 @@ fn press(console: &mut Console, buttons: u8) {
 /// set within a line, and sprites. It was checked on a Master System and
 /// expects that console's results.
 fn vdp_test(standard: Standard) {
-    let Some(mut console) = boot("VDPTEST.sms", standard) else {
-        return;
-    };
+    let mut console = boot("VDPTEST.sms", standard);
     // The tests, of those given, that don't have a pass (0) in their place.
     let failed = |console: &Console, tests: std::ops::RangeInclusive<u16>| {
         tests
@@ -111,9 +102,7 @@ fn text(console: &Console, space: u16) -> String {
 #[test]
 fn test_suite_knows_the_console() {
     for (standard, tv) in [(Standard::Ntsc, "60Hz"), (Standard::Pal, "50Hz")] {
-        let Some(mut console) = boot("SMSTestSuite.sms", standard) else {
-            return;
-        };
+        let mut console = boot("SMSTestSuite.sms", standard);
         run(&mut console, 60);
         (0..3).for_each(|_| press(&mut console, DOWN));
         press(&mut console, BUTTON_1);

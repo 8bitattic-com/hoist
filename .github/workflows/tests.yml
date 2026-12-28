@@ -18,7 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: Game Boy, roms: gb, crates: -p hoist-gb* }
+          - { name: Game Boy, roms: gb, crates: -p hoist-gb -p hoist-gb-build }
           # The 6502's own test is a NES ROM.
           - { name: NES, roms: nes, crates: -p hoist-nes* -p hoist-isa-6502 }
           - { name: Super NES, roms: snes, crates: -p hoist-snes* }
