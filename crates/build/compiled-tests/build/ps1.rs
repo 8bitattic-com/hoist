@@ -17,8 +17,23 @@ const SIZE: usize = 512 << 10;
 const IN_RAM: u32 = 0x8010_0000;
 const RAM_STEP: u32 = 0x800;
 const RAM_BLOCK: u32 = 0x100;
+/// Others change instructions of their own just before those run: two at
+/// each place too, each alone on a page. Half end across the page's end, and
+/// change their last delay slot, on the next: nothing else, as any change to
+/// a page has the whole of it checked again. Each block runs twice, and the
+/// first time what it stores is what was there.
+const CHANGING: u32 = 0x8014_0000;
+const CHANGING_STEP: u32 = 0x2000;
+/// What such a block stores, a word for each of its changes.
+const CHANGED: u32 = 0x8002_0000;
+const CHANGES: u32 = 2;
 /// What loads and stores reach, 32 KiB each way.
-const DATA: u32 = 0x8003_0000;
+const DATA: u32 = 0x0003_0000;
+/// The status register: vectors in ROM, the GTE on, interrupts on.
+const STATUS: u32 = 0x5040_0401;
+/// With the cache taking the stores, among them an interrupt handler's, so
+/// interrupts are off.
+const ISOLATED: u32 = 0x5041_0400;
 
 // Registers that random instructions leave alone.
 const COUNT: u32 = 19;
@@ -48,6 +63,8 @@ const fn jr(rs: u32) -> u32 {
 
 const NOP: u32 = 0;
 const RFE: u32 = 0x4200_0010;
+/// mtc0 r24, the status register
+const SET_STATUS: u32 = 0x4098_6000;
 
 struct Writer {
     bios: Vec<u32>,
@@ -188,6 +205,31 @@ impl Writer {
         }
     }
 
+    /// Change `i` of a block: a store to the instruction `on` past it.
+    /// Returns the `set` that needs that one's address, and the address,
+    /// here in the BIOS.
+    fn change(&mut self, i: u32, on: u32) -> (u32, u32) {
+        self.set(FAR, CHANGED + i * 4);
+        self.put(&[immediate(0x23, FAR, 24, 0)]); // lw r24,(FAR)
+        let set = self.here();
+        self.set(FAR, 0);
+        self.put(&[immediate(0x2B, FAR, 24, 0)]); // sw r24,(FAR)
+        (set, self.here() + on * 4)
+    }
+
+    /// Have a block's changes store other words than the ones there, then
+    /// run it at `ram` again.
+    fn again(&mut self, ram: u32) {
+        self.set(FAR, CHANGED);
+        for i in 0..CHANGES {
+            let word = self.slot();
+            self.set(24, word);
+            self.put(&[immediate(0x2B, FAR, 24, i * 4)]); // sw r24,i*4(FAR)
+        }
+        self.set(FAR, ram);
+        self.put(&[jr(FAR), NOP]);
+    }
+
     /// A block's instructions, with a loop, branches and a call.
     fn body(&mut self, subroutine: Option<u32>) {
         let count = 8 + self.random.next() % 8;
@@ -240,9 +282,8 @@ pub fn random() -> Vec<u8> {
     for (at, v) in [(0x1128, 5000), (0x1124, 0x58), (0x1074, 0x41)] {
         w.put(&[immediate(0x09, 0, 9, v), immediate(0x2B, 8, 9, at)]);
     }
-    // The status register: vectors in ROM, the GTE on, interrupts on.
-    w.set(9, 0x5040_0401);
-    w.put(&[0x4089_6000]);
+    w.set(24, STATUS);
+    w.put(&[SET_STATUS]);
     let first = w.here() + 16;
     w.set(NEXT, first);
     w.put(&[jr(NEXT), NOP]);
@@ -289,7 +330,11 @@ pub fn random() -> Vec<u8> {
             let v = w.random.next();
             let v = match (reg, v >> 28) {
                 (PAD, _) => 0x1F80_0000,
-                (20..=22, _) => DATA + (v & 0x3FFC),
+                // RAM shows four times over, in each of three segments.
+                (20..=22, _) => {
+                    let segment = [0, 0x8000_0000, 0xA000_0000][(v >> 20) as usize % 3];
+                    segment | (v >> 16 & 3) << 21 | (DATA + (v & 0x3FFC))
+                }
                 (_, 0) => 0,
                 (_, 1) => 0x8000_0000,
                 (_, 2..4) => v & 0xFF,
@@ -301,13 +346,24 @@ pub fn random() -> Vec<u8> {
                 w.set(reg, v);
             }
         }
-        let in_ram = n % 8 == 7;
-        let ram = IN_RAM + n / 8 % (BLOCKS / 16) * RAM_STEP;
+        if let 5 | 6 = n % 8 {
+            w.set(24, if n % 8 == 5 { ISOLATED } else { STATUS });
+            w.put(&[SET_STATUS]);
+        }
+        let changing = n % 8 == 3;
+        let crossing = changing && n < BLOCKS / 2;
+        let in_ram = n % 8 == 7 || changing;
+        let mut ram = IN_RAM + n / 8 % (BLOCKS / 16) * RAM_STEP;
         let mut source = 0;
+        // What sets where it goes, and where it is jumped to.
+        let mut places = [0; 2];
+        // And what sets the words it stores at first.
+        let mut stored = Vec::new();
         if in_ram {
             source = w.here();
             w.set(24, 0);
-            w.set(25, ram);
+            places[0] = w.here();
+            w.set(25, 0);
             w.put(&[
                 immediate(0x09, 25, 8, RAM_BLOCK), // addiu r8,r25,RAM_BLOCK
                 immediate(0x23, 24, 9, 0),         // lw r9,(r24)
@@ -317,21 +373,70 @@ pub fn random() -> Vec<u8> {
                 immediate(0x05, 25, 8, 0xFFFB),    // bne r25,r8,-5
                 NOP,
             ]);
-            w.set(FAR, ram);
+            if changing {
+                w.set(FAR, CHANGED);
+                for i in 0..CHANGES {
+                    stored.push(w.here());
+                    w.set(24, 0);
+                    w.put(&[immediate(0x2B, FAR, 24, i * 4)]); // sw r24,i*4(FAR)
+                }
+            }
+            places[1] = w.here();
+            w.set(FAR, 0);
             w.put(&[jr(FAR), NOP]);
             let at = w.here();
             w.patch(source, at);
         }
         let start = w.here();
+        let mut changes = Vec::new();
+        if changing && !crossing {
+            // The next instruction, then one a branch goes to, from its
+            // delay slot.
+            changes.push(w.change(0, 0));
+            let word = w.instruction();
+            w.put(&[word]);
+            let (set, _) = w.change(1, 0);
+            let store = w.bios.pop().unwrap();
+            w.put(&[immediate(0x04, 0, 0, 2), store]); // b past the next
+            let words = [w.instruction(), w.instruction()];
+            w.put(&words);
+            changes.push((set, w.here() - 4));
+        }
         let call = w.random.one_in(4);
         let call = call.then(|| w.random.pick(&subroutines));
         w.body(call);
+        if crossing {
+            // The last delay slot.
+            changes.push(w.change(0, 1));
+        }
         let slot = w.slot();
         w.put(&[jr(NEXT), slot]);
-        assert!(
-            !in_ram || w.here() - start <= RAM_BLOCK,
-            "a block too long from {source:#x}"
-        );
+        if in_ram {
+            let length = w.here() - start;
+            assert!(length <= RAM_BLOCK, "a block too long from {source:#x}");
+            if changing {
+                ram = CHANGING + n / 8 % (BLOCKS / 16) * CHANGING_STEP;
+                if crossing {
+                    ram += CHANGING_STEP / 2 + 4 - length;
+                }
+            }
+            for at in places {
+                w.patch(at, ram);
+            }
+            for (&(set, at), &stored) in changes.iter().zip(&stored) {
+                w.patch(set, ram + at - start);
+                let word = w.bios[(at - BIOS) as usize / 4];
+                w.patch(stored, word);
+            }
+        }
+        let mut next = next;
+        if changing {
+            let again = w.here();
+            w.patch(next, again);
+            next = again;
+            w.set(NEXT, 0);
+            w.again(ram);
+        }
         let after = if n == BLOCKS - 1 { blocks } else { w.here() };
         w.patch(next, after);
     }
