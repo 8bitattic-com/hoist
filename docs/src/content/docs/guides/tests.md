@@ -16,6 +16,13 @@ the test ROMs are skipped when they are missing. The PlayStation's also need a
 BIOS, which can't be fetched: set `HOIST_PS1_BIOS` to a BIOS file to run them.
 Most of the Game Boy Advance's need its own: `HOIST_GBA_BIOS`.
 
+The archives come from `test-roms.8bitattic.com` and are checked against the
+SHA-256 in the script. `scripts/pack-test-roms.sh` made them from where each
+suite is published, with its licence in `licences/`. To change one, run it with
+the next version (`scripts/pack-test-roms.sh 2 nes`), upload
+`out/test-roms/nes/roms-v2.tar.gz` as `nes/roms-v2.tar.gz`, and put the line it
+prints in `scripts/fetch-test-roms.sh`.
+
 Each [console's page](../compatibility/index.md) lists the suites it runs and
 what passes. A test known to fail is listed with the suite, which fails if
 another one does, or if a known failure passes.
