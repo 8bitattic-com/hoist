@@ -301,24 +301,26 @@ impl Gpu {
             return;
         }
         let depth24 = self.mode & (1 << 4) != 0;
-        for y in 0..h {
-            let vy = (self.display_y + y) as usize % VRAM_H;
+        // A line's halfwords: three to every two pixels, or one each.
+        let len = if depth24 { w / 2 * 3 } else { w } as usize;
+        let from = self.display_x as usize;
+        let mut round = Vec::new();
+        for (y, out) in self.frame.chunks_exact_mut(w as usize * 4).enumerate() {
+            let vy = (self.display_y as usize + y) % VRAM_H;
             let row = &self.vram[vy * VRAM_W..(vy + 1) * VRAM_W];
-            let out = &mut self.frame[(y * w * 4) as usize..((y + 1) * w * 4) as usize];
-            for x in 0..w as usize {
-                let (r, g, b) = if depth24 {
-                    let byte = |i: usize| {
-                        let hw = row[(self.display_x as usize + i / 2) % VRAM_W];
-                        (hw >> ((i & 1) * 8)) as u8
-                    };
-                    let i = x * 3;
-                    (byte(i), byte(i + 1), byte(i + 2))
-                } else {
-                    let c = row[(self.display_x as usize + x) % VRAM_W];
-                    let e = |v: u16| ((v & 31) << 3 | (v & 31) >> 2) as u8;
-                    (e(c), e(c >> 5), e(c >> 10))
-                };
-                out[x * 4..x * 4 + 4].copy_from_slice(&[r, g, b, 0xFF]);
+            let shown = match row.get(from..from + len) {
+                Some(shown) => shown,
+                // Past the right of VRAM, a line goes on from its left.
+                None => {
+                    round.clear();
+                    round.extend(row.iter().cycle().skip(from).take(len));
+                    &round[..]
+                }
+            };
+            if depth24 {
+                rgba_from_24(shown, out);
+            } else {
+                rgba_from_15(shown, out);
             }
         }
     }
@@ -748,6 +750,24 @@ impl Gpu {
     }
 }
 
+/// Pixels of 5 bits a colour, for the host: each colour's top bits fill in
+/// its bottom ones.
+fn rgba_from_15(row: &[u16], out: &mut [u8]) {
+    for (out, &c) in out.as_chunks_mut::<4>().0.iter_mut().zip(row) {
+        let c = c as u32;
+        let top = (c & 31) << 3 | (c & 31 << 5) << 6 | (c & 31 << 10) << 9;
+        *out = (top | top >> 5 & 0x07_0707 | 0xFF << 24).to_le_bytes();
+    }
+}
+
+/// Pixels of 3 bytes, two to every three halfwords, for the host.
+fn rgba_from_24(row: &[u16], out: &mut [u8]) {
+    for (out, &[a, b, c]) in out.as_chunks_mut::<8>().0.iter_mut().zip(row.as_chunks().0) {
+        let ([r0, g0], [b0, r1], [g1, b1]) = (a.to_le_bytes(), b.to_le_bytes(), c.to_le_bytes());
+        *out = [r0, g0, b0, 0xFF, r1, g1, b1, 0xFF];
+    }
+}
+
 /// A 24-bit colour as a 15-bit one.
 fn to15(c: u32) -> u16 {
     ((c >> 3) & 31 | ((c >> 11) & 31) << 5 | ((c >> 19) & 31) << 10) as u16
@@ -857,5 +877,43 @@ mod tests {
         g.gp1(0x0800_000B);
         g.gp1(0x06C7_E27E);
         assert_eq!(g.display_size(), (640, 256));
+    }
+
+    /// Each pixel of the picture worked out on its own.
+    fn shown(g: &Gpu, x: usize, y: usize) -> [u8; 4] {
+        let row = (g.display_y as usize + y) % VRAM_H * VRAM_W;
+        let at = |i: usize| g.vram[row + (g.display_x as usize + i) % VRAM_W];
+        if g.mode & (1 << 4) != 0 {
+            let byte = |i: usize| at(i / 2).to_le_bytes()[i % 2];
+            [byte(x * 3), byte(x * 3 + 1), byte(x * 3 + 2), 0xFF]
+        } else {
+            let five = |v: u16| ((v & 31) << 3 | (v & 31) >> 2) as u8;
+            [five(at(x)), five(at(x) >> 5), five(at(x) >> 10), 0xFF]
+        }
+    }
+
+    #[test]
+    fn the_picture_is_the_part_of_vram_shown() {
+        let mut g = Gpu::new(video::NTSC);
+        for (i, v) in g.vram.iter_mut().enumerate() {
+            *v = ((i as u32).wrapping_mul(0x9E37_79B1) >> 16) as u16;
+        }
+        g.gp1(0x0300_0000);
+        // 256, 320, 512, 640 and 368 dots, in 15 and 24 bits and 480 lines,
+        // from places where a line and the picture go round VRAM's sides.
+        for mode in [0, 1, 2, 3, 0x40, 0x10, 0x11, 0x13, 0x27, 0x37] {
+            for (x, y) in [(0, 0), (320, 16), (640, 400), (1022, 511)] {
+                g.gp1(0x0800_0000 | mode);
+                g.gp1(0x0500_0000 | y << 10 | x);
+                g.gp1(0x0600_0000 | 3288 << 12 | 488);
+                g.present();
+                let (w, h) = (g.frame_w as usize, g.frame_h as usize);
+                assert_eq!(g.frame.len(), w * h * 4);
+                for (i, got) in g.frame.as_chunks::<4>().0.iter().enumerate() {
+                    let want = shown(&g, i % w, i / w);
+                    assert_eq!(*got, want, "{mode:x} from {x},{y}: pixel {i}");
+                }
+            }
+        }
     }
 }
