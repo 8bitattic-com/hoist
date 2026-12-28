@@ -208,8 +208,10 @@ Not compiled until play finds it, so run on the interpreter at first:
 
 Never compiled:
 
-- Code that rewrites itself: a module keeps at most 32 copies of a page, and
-  1024 pages in all.
+- The instructions that change in code that rewrites itself: a module keeps at
+  most 32 copies of a page, and 1024 pages in all, and where more than 8
+  versions of such code were on a page, the build compiles only the
+  instructions they agree on.
 
 ## Testing
 

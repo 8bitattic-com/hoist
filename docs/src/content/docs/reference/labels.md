@@ -93,6 +93,9 @@ in this format too, with no locations.
 On the Nintendo 64, the page at `04001000` is the RSP's instruction memory.
 
 `hoist learn` takes files that end in `.json`, of up to 64 MiB and 16,384 pages.
+A library holds as many pages, and up to 256 copies of one, enough for a game
+that loads many overlays at one address. Of code that rewrites itself, it keeps
+16 versions.
 It refuses one that is damaged, or names code the game can't run. A library
 holds as many pages, and up to 256 with different bytes at one address: `learn`
 says how many it left out.

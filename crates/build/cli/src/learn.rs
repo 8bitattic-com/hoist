@@ -88,6 +88,12 @@ pub fn learn(args: &[String]) -> Result<ExitCode, String> {
                 added.left_out
             );
         }
+        if added.rewritten > 0 {
+            eprintln!(
+                "library: {} pages not needed: more versions of code that rewrites itself",
+                added.rewritten
+            );
+        }
     }
     eprintln!(
         "misses: {} files used, {} refused, {others} not this game's",

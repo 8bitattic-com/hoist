@@ -10,8 +10,8 @@ use crate::discovery::{PagePlatform, is_imem};
 use crate::moved::{self, Block};
 use hoist_codegen::regions::{self, Generated, Space};
 use hoist_codegen::{Target, Val};
-use hoist_discovery::play::RamImage;
-use hoist_discovery::{CodeMap, Platform};
+use hoist_discovery::play::{self, RamImage};
+use hoist_discovery::{CodeMap, Loc, Platform};
 use hoist_ir::{Exit, Inst, Op, RegInfo, Size};
 use hoist_isa_rsp as rsp;
 use hoist_isa_vr4300::{self as isa, Moved};
@@ -220,6 +220,14 @@ fn image_word(image: &RamImage, index: u16) -> Option<u32> {
 /// and its instructions.
 type Seen = (usize, BTreeMap<u16, u32>, Vec<Inst>);
 
+/// The code found, less what keeps changing in it.
+fn settled(images: &[RamImage], map: &CodeMap) -> CodeMap {
+    let image = |space: u16| &images[space as usize - 1];
+    let page = |l: Loc| (l.space != 0).then(|| image(l.space).base);
+    let word = |l: Loc| PagePlatform::new(image(l.space), l.space).word(l);
+    play::settled(map, page, |l| word(l).unwrap_or(0))
+}
+
 /// Group the code found that stays where it is (what the TLB maps, and
 /// microcode) into variants.
 fn variants(images: &[RamImage], map: &CodeMap) -> Vec<Variant> {
@@ -240,7 +248,7 @@ fn variants(images: &[RamImage], map: &CodeMap) -> Vec<Variant> {
         let mut words = BTreeMap::new();
         let mut insts = Vec::new();
         for addr in addrs {
-            let Some(inst) = p.lift(hoist_discovery::Loc { space, addr }) else {
+            let Some(inst) = p.lift(Loc { space, addr }) else {
                 continue;
             };
             for o in (0..inst.len).step_by(4) {
@@ -454,6 +462,7 @@ pub fn generate(images: &[RamImage], map: &CodeMap, dir: &Path) -> Result<Genera
     let io = |e: std::io::Error| format!("{}: {e}", dir.display());
     std::fs::create_dir_all(dir).map_err(io)?;
     let dir = std::fs::canonicalize(dir).map_err(io)?;
+    let map = &settled(images, map);
     let variants = variants(images, map);
     let blocks = moved::blocks(images, map);
     if blocks.len() >= u16::MAX as usize {
@@ -505,4 +514,34 @@ pub fn generate(images: &[RamImage], map: &CodeMap, dir: &Path) -> Result<Genera
     )
     .map_err(io)?;
     Ok(g)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_that_rewrites_itself_is_compiled_once() {
+        // Code the TLB maps is a page, and other code is a block.
+        for base in [0x7F00_1000u32, 0x8001_0000] {
+            let images: Vec<RamImage> = (0..40u32)
+                .map(|k| {
+                    // A counter in the second of 16 `addiu`s, then `jr ra`.
+                    let words = (0..16).map(|i| 0x2442_0001 + if i == 1 { k } else { 0 });
+                    let words = words.chain([0x03E0_0008]).chain([0; 1007]);
+                    RamImage {
+                        base,
+                        bytes: words.flat_map(u32::to_be_bytes).collect(),
+                        ran: vec![base, base + 4, base + 8],
+                    }
+                })
+                .collect();
+            let map = crate::discovery::discover(&images, &[]);
+            assert_eq!(map.insts.len(), 40 * 17);
+            let map = settled(&images, &map);
+            assert_eq!(map.insts.len(), 40 * 16);
+            let compiled = variants(&images, &map).len() + moved::blocks(&images, &map).len();
+            assert_eq!(compiled, 1);
+        }
+    }
 }

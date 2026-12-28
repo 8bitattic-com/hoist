@@ -16,7 +16,7 @@
 use crate::discovery::{self, Ps1Platform};
 use hoist_codegen::regions::{self, Generated, Space};
 use hoist_codegen::{Target, Val};
-use hoist_discovery::play::RamImage;
+use hoist_discovery::play::{self, RamImage};
 use hoist_discovery::{CodeMap, Loc, Platform};
 use hoist_ir::{Inst, Op, Reg, RegInfo, Size};
 use hoist_isa_r3000 as isa;
@@ -121,6 +121,11 @@ type Seen = (usize, BTreeMap<u16, u32>, Vec<Inst>);
 
 /// Group the RAM code into variants.
 fn variants(bios: &[u8], images: &[RamImage], map: &CodeMap) -> Vec<Variant> {
+    let map = &play::settled(
+        map,
+        |l| (l.space != 0).then_some(l.addr & !(PAGE - 1)),
+        |l| image_word(&images[l.space as usize - 1], l.addr, 0),
+    );
     // Per page: each snapshot's instructions there, with their words.
     let mut pages: BTreeMap<u32, Vec<Seen>> = BTreeMap::new();
     for (k, addrs) in discovery::by_image(map) {
@@ -302,4 +307,35 @@ pub fn generate(
     )
     .map_err(io)?;
     Ok(g)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_that_rewrites_itself_is_one_page() {
+        let base = 0x8001_0000u32;
+        let images: Vec<RamImage> = (0..40u32)
+            .map(|k| {
+                let mut bytes = vec![0; 0x20_0000];
+                // A counter in the second of 16 `addiu`s, then `jr ra`.
+                let words = (0..16).map(|i| 0x2442_0001 + if i == 1 { k } else { 0 });
+                for (i, w) in words.chain([0x03E0_0008, 0]).enumerate() {
+                    bytes[0x1_0000 + i * 4..][..4].copy_from_slice(&w.to_le_bytes());
+                }
+                RamImage {
+                    base: 0,
+                    bytes,
+                    ran: vec![base, base + 4, base + 8],
+                }
+            })
+            .collect();
+        let map = discovery::discover(&[], &images, &[]);
+        let found = variants(&[], &images, &map);
+        assert_eq!(found.len(), 1);
+        let insts: Vec<u32> = found[0].insts.keys().map(|a| (a - base) / 4).collect();
+        assert!(insts.starts_with(&[0, 2, 3]), "{insts:?}");
+        assert!(insts.contains(&16), "{insts:?}");
+    }
 }

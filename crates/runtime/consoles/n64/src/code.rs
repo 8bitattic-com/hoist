@@ -79,7 +79,8 @@ impl CodeWatch {
 pub const IMEM_BASE: u32 = 0x0400_1000;
 
 /// Pages of RDRAM that code ran from, as they were then, with the word
-/// after each (a delay slot on the next page), and IMEM as the RSP ran it.
+/// after each (a delay slot on the next page) unless the TLB maps it, and
+/// IMEM as the RSP ran it.
 pub struct PageLog {
     copies: Copies,
     /// Which words of each kept page ran, a bit each.
@@ -115,8 +116,15 @@ impl PageLog {
         };
         let base = (phys & !(PAGE - 1)) as usize;
         let off = phys as usize - base;
-        let bytes = &rdram[base..(base + PAGE as usize + 4).min(RDRAM_SIZE)];
         // By the CPU's address: a page the TLB maps can be anywhere in RDRAM.
+        // What follows it there isn't the next page of code, and would make
+        // each place it is loaded another copy.
+        let (after, len) = if mapped(pc) {
+            (0, len.min(PAGE - off as u32))
+        } else {
+            (4, len)
+        };
+        let bytes = &rdram[base..(base + PAGE as usize + after).min(RDRAM_SIZE)];
         self.note_in(bytes, off, pc, len);
     }
 
@@ -186,6 +194,12 @@ mod tests {
             note(&rdram, 0x9000, 0x8000_9000);
         }
         note(&rdram, 0xA000, 0x8000_A000);
+        // A branch at the end of a page the TLB maps, with others after it: its delay
+        // slot isn't there.
+        for phys in [0x2000, 0x5000, 0x7000] {
+            rdram[phys as usize + 0x1000] = phys as u8 | (phys >> 12) as u8;
+            log.note(&rdram, Some(phys + 0xFFC), 0x7F00_1FFC, 8);
+        }
         // Two tasks' microcode, with other data after it each time.
         let mut imem = vec![0u8; PAGE as usize];
         for task in 0..5000u32 {

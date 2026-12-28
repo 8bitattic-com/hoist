@@ -211,8 +211,10 @@ Not compiled until play finds it, so run on the interpreter at first:
 Never compiled:
 
 - Code run from the cart.
-- Code that rewrites itself: a module keeps at most 32 copies of a page,
-  and at most 32 of IMEM.
+- The instructions that change in code that rewrites itself: a module keeps at
+  most 32 copies of a page, and at most 32 of IMEM, and where more than 8
+  versions of such code were on a page, the build compiles only the
+  instructions they agree on.
 
 Once a game is learned, most of a frame's time is the RDP, drawing in software:
 about two thirds, on one thread, in Ocarina of Time's opening.

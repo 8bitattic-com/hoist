@@ -8,6 +8,7 @@
 //! it compares with a [`CodeMap`], and the routines code ran in RAM.
 
 use crate::{CodeMap, Loc, Platform, RAM_SPACE};
+use hoist_core::pages::rewrites_itself;
 use hoist_ir::{Exit, Inst};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -284,6 +285,97 @@ fn agreed<'a>(versions: &[Seen<'a>]) -> Vec<Seen<'a>> {
         .collect()
 }
 
+/// One copy's instructions on a page, by address: the bytes of each.
+type Code = BTreeMap<u32, u64>;
+
+/// `map`'s instructions, less the ones that keep changing in code that
+/// rewrites itself, for consoles that compile RAM code a page at a time: one
+/// changed word is a page of its own to compile, and to check for as the game
+/// runs. Where a page has more than [`RamRoutine::VERSIONS`] versions of such
+/// code, only the instructions they agree on are left, and make one page.
+/// Other code loaded there, however much, isn't touched.
+///
+/// `page` is the page a location is on (`None` for ROM), and `word` the word
+/// there: an instruction is one, or two with a delay slot.
+pub fn settled(
+    map: &CodeMap,
+    page: impl Fn(Loc) -> Option<u32>,
+    word: impl Fn(Loc) -> u32,
+) -> CodeMap {
+    let mut pages: BTreeMap<u32, BTreeMap<u16, Code>> = BTreeMap::new();
+    for (&l, &len) in &map.insts {
+        if let Some(p) = page(l) {
+            let slot = Loc {
+                addr: l.addr.wrapping_add(4),
+                ..l
+            };
+            let slot = if len > 4 { word(slot) } else { 0 };
+            let copy = pages.entry(p).or_default().entry(l.space).or_default();
+            copy.insert(l.addr, (word(l) as u64) << 32 | slot as u64);
+        }
+    }
+    let mut insts = map.insts.clone();
+    for copies in pages.values().filter(|c| c.len() > RamRoutine::VERSIONS) {
+        let mut groups: Vec<Versions> = Vec::new();
+        for (&space, code) in copies {
+            if !groups.iter_mut().any(|g| g.add(space, code)) {
+                groups.push(Versions {
+                    all: vec![(space, code)],
+                    different: vec![code],
+                });
+            }
+        }
+        groups.retain(|g| g.different.len() > RamRoutine::VERSIONS);
+        for g in groups {
+            let mut first = Code::new();
+            let mut changing = BTreeSet::new();
+            for (&addr, &code) in g.all.iter().flat_map(|(_, c)| *c) {
+                if *first.entry(addr).or_insert(code) != code {
+                    changing.insert(addr);
+                }
+            }
+            for (space, _) in g.all {
+                for &addr in &changing {
+                    insts.remove(&Loc { space, addr });
+                }
+            }
+        }
+    }
+    CodeMap {
+        insts,
+        ..CodeMap::default()
+    }
+}
+
+/// The copies of a page that have one piece of code, as it rewrote itself.
+struct Versions<'a> {
+    /// Each copy's space and code.
+    all: Vec<(u16, &'a Code)>,
+    /// The ones that aren't the same.
+    different: Vec<&'a Code>,
+}
+
+impl<'a> Versions<'a> {
+    /// Add a copy, if it has this code.
+    fn add(&mut self, space: u16, code: &'a Code) -> bool {
+        let mut new = true;
+        let mut fits = false;
+        for v in &self.different {
+            let both = code.iter().filter_map(|(a, c)| Some((c, v.get(a)?)));
+            let (differ, both) = both.fold((0, 0), |(d, n), (x, y)| (d + (x != y) as usize, n + 1));
+            new &= differ > 0;
+            fits |= both > 0 && differ == 0 || rewrites_itself(differ, both);
+        }
+        if fits {
+            self.all.push((space, code));
+            if new {
+                self.different.push(code);
+            }
+        }
+        fits
+    }
+}
+
 /// What play showed: every instruction modules ran through their
 /// interpreter, and RAM as code ran from it, from the pages modules kept.
 #[derive(Default)]
@@ -494,5 +586,46 @@ mod tests {
         let images: Vec<_> = (1..=9).map(|n| copy(&[n; 4], 0..4)).collect();
         assert_eq!(found(&images[..8]).len(), 8);
         assert_eq!(found(&images), []);
+    }
+    #[test]
+    fn only_what_changes_in_code_that_rewrites_itself_is_left_out() {
+        // Pages of 64 instructions, the last with a delay slot.
+        let base = 0x8001_0000;
+        let at = |space, i: u32| Loc {
+            space,
+            addr: base + i * 4,
+        };
+        // Copy `k` of code `code(k)`, whose word 5 is `counter(k)`.
+        let left = |copies: u16, code: fn(u16) -> u32, counter: fn(u16) -> u32| {
+            let mut map = CodeMap::default();
+            for k in 0..=copies {
+                map.insts.extend((0..64).map(|i| (at(k, i), 4)));
+                map.insts.insert(at(k, 64), 8);
+            }
+            let word = |l: Loc| match (l.addr - base) / 4 {
+                5 => counter(l.space),
+                i => code(l.space) << 16 | i,
+            };
+            let page = |l: Loc| (l.space != 0).then_some(base);
+            let left = settled(&map, page, word).insts;
+            // ROM, which is space 0, is never touched.
+            assert!((0..65).all(|i| left.contains_key(&at(0, i))));
+            map.insts
+                .into_keys()
+                .filter(|l| !left.contains_key(l))
+                .collect::<Vec<Loc>>()
+        };
+        let n = RamRoutine::VERSIONS as u16;
+        // One more version than is compiled, then as many as are.
+        let changing: Vec<Loc> = (1..=n + 1).map(|k| at(k, 5)).collect();
+        assert_eq!(left(n + 1, |_| 1, |k| k as u32), changing);
+        assert_eq!(left(n, |_| 1, |k| k as u32), []);
+        // Copies that differ elsewhere aren't more versions.
+        assert_eq!(left(40, |_| 1, |k| k as u32 % 4), []);
+        // Overlays, some with a counter of their own, are other code.
+        assert_eq!(left(40, |k| k as u32, |k| k as u32), []);
+        // Two pieces of code that both rewrite themselves.
+        let all: Vec<Loc> = (1..=40).map(|k| at(k, 5)).collect();
+        assert_eq!(left(40, |k| k as u32 % 2, |k| k as u32), all);
     }
 }

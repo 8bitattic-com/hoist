@@ -16,6 +16,14 @@ pub const PAGE: u32 = 0x100;
 /// page and runs past it: the longest instruction, less one.
 pub const TAIL: u32 = 3;
 
+/// Whether two copies of a page hold one piece of code that rewrites itself,
+/// such as a counter in an instruction's operand, rather than other code
+/// loaded there: only a few of the instructions they have at the same places
+/// (`differ` of `both`) aren't the same.
+pub fn rewrites_itself(differ: usize, both: usize) -> bool {
+    differ > 0 && differ <= (both / 16).max(4) && differ * 2 <= both
+}
+
 /// The copies kept of pages code ran from. A page is kept again when code
 /// runs from it that no copy of it holds (other code loaded there), up to
 /// a number of copies of each page: code that keeps rewriting itself, such

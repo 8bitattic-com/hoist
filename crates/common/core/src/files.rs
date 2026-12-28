@@ -3,6 +3,7 @@
 //! it ran from). `hoist learn` merges them into the library, which keeps the
 //! pages in a file of the same format, and `hoist build` compiles from it.
 
+use crate::pages::rewrites_itself;
 use crate::{Loc, RAM_SPACE};
 use hoist_util::base64;
 use hoist_util::json::Value;
@@ -15,10 +16,17 @@ pub const MISSES_FORMAT: &str = "hoist-misses-1";
 /// store for a page.
 pub const MAX_FILE: u64 = 64 << 20;
 /// Most pages one has: four times what a module keeps, as the test host
-/// gathers several runs' in a file.
+/// gathers several runs' in a file, and a library every run's.
 const MAX_PAGES: usize = 4 * 4096;
-/// Most copies of one page it has: eight times what a module keeps.
+/// Most copies of one page it has: eight times what a module keeps. Games
+/// load many overlays at one address.
 const MAX_COPIES: usize = 8 * 32;
+/// Most versions a library takes of code that rewrites itself, which would
+/// otherwise add some with every run until there is no room for other code.
+/// Builds compile what stays the same in it, from fewer than these.
+const MAX_REWRITTEN: usize = 16;
+/// The most bytes an instruction has, on any console.
+const LONGEST: usize = 10;
 /// The longest page, with the word some have after it.
 const MAX_PAGE: usize = 4096 + 4;
 
@@ -81,6 +89,50 @@ impl CodePage {
     /// hold the mode the code ran in, on consoles with 24-bit addresses.
     fn offset(&self, ran: u32) -> u32 {
         ran.wrapping_sub(self.addr) & 0xFF_FFFF
+    }
+
+    /// Where in the page instructions ran from, in order.
+    fn offsets(&self) -> Vec<usize> {
+        let mut offsets: Vec<usize> = self.ran.iter().map(|&a| self.offset(a) as usize).collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        offsets
+    }
+
+    /// The bytes of the instruction at offset `at`, when the next that ran
+    /// is at `next`: as many as one can have, without its length. Thumb
+    /// code's addresses are odd, but not where it is.
+    fn code(&self, at: usize, next: Option<&usize>) -> Option<&[u8]> {
+        let end = next.map_or(usize::MAX, |n| n & !1).min(at + LONGEST);
+        self.bytes.get(at & !1..end.min(self.bytes.len()))
+    }
+
+    /// Of the instructions that ran in both, how many aren't the same, and
+    /// how many there are.
+    fn differ(&self, other: &CodePage) -> (usize, usize) {
+        let (a, b) = (self.offsets(), other.offsets());
+        let mut all: Vec<usize> = a.iter().chain(&b).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        let (mut differ, mut both) = (0, 0);
+        for (i, &at) in all.iter().enumerate() {
+            if a.binary_search(&at).is_ok() && b.binary_search(&at).is_ok() {
+                let next = all.get(i + 1);
+                both += 1;
+                differ += (self.code(at, next) != other.code(at, next)) as usize;
+            }
+        }
+        (differ, both)
+    }
+
+    /// Add the instructions of `ran`, in order and each once. Returns how
+    /// many are new.
+    fn add_ran(&mut self, ran: &[u32]) -> usize {
+        let before = self.ran.len();
+        self.ran.extend(ran);
+        self.ran.sort_unstable();
+        self.ran.dedup();
+        self.ran.len().saturating_sub(before)
     }
 }
 
@@ -174,30 +226,42 @@ pub struct Merged {
     pub instructions: usize,
     /// Pages there was no room for.
     pub left_out: usize,
+    /// Pages not needed, of code that rewrites itself.
+    pub rewritten: usize,
 }
 
 /// Add `new` to `pages`, each page with the same bytes at the same place
-/// once. Pages over what a file may hold are left out.
+/// once. Pages over what a file may hold are left out, and so are more than a
+/// few versions of code that rewrites itself: what such a page ran is noted
+/// in the versions that have it too.
 pub fn merge_pages(pages: &mut Vec<CodePage>, new: Vec<CodePage>) -> Merged {
     let mut at: HashMap<(u32, Vec<u8>), usize> = HashMap::new();
-    let mut copies: HashMap<u32, usize> = HashMap::new();
+    let mut copies: HashMap<u32, Vec<usize>> = HashMap::new();
     for (i, p) in pages.iter().enumerate() {
         at.insert((p.addr, p.bytes.clone()), i);
-        *copies.entry(p.addr).or_default() += 1;
+        copies.entry(p.addr).or_default().push(i);
     }
     let mut merged = Merged::default();
     for p in new {
         let i = match at.get(&(p.addr, p.bytes.clone())) {
             Some(&i) => i,
             None => {
-                let n = copies.entry(p.addr).or_default();
-                if *n == MAX_COPIES || pages.len() == MAX_PAGES {
+                let copies = copies.entry(p.addr).or_default();
+                if versions(pages, copies, &p) >= MAX_REWRITTEN {
+                    merged.rewritten += 1;
+                    for &i in copies.iter() {
+                        let ran = shared(&p, &pages[i]);
+                        merged.instructions += pages[i].add_ran(&ran);
+                    }
+                    continue;
+                }
+                if copies.len() == MAX_COPIES || pages.len() == MAX_PAGES {
                     merged.left_out += 1;
                     continue;
                 }
-                *n += 1;
                 merged.pages += 1;
                 at.insert((p.addr, p.bytes.clone()), pages.len());
+                copies.push(pages.len());
                 pages.push(CodePage {
                     ran: Vec::new(),
                     ..p.clone()
@@ -205,14 +269,40 @@ pub fn merge_pages(pages: &mut Vec<CodePage>, new: Vec<CodePage>) -> Merged {
                 pages.len() - 1
             }
         };
-        let ran = &mut pages[i].ran;
-        let before = ran.len();
-        ran.extend(p.ran);
-        ran.sort_unstable();
-        ran.dedup();
-        merged.instructions += ran.len().saturating_sub(before);
+        merged.instructions += pages[i].add_ran(&p.ran);
     }
     merged
+}
+
+/// How many versions the `copies` in `pages` have of the code in `new`, if
+/// it is code that rewrites itself, up to the most there may be.
+fn versions(pages: &[CodePage], copies: &[usize], new: &CodePage) -> usize {
+    if copies.len() < MAX_REWRITTEN {
+        return 0;
+    }
+    let mut found: Vec<&CodePage> = Vec::new();
+    for p in copies.iter().map(|&i| &pages[i]) {
+        let (differ, both) = p.differ(new);
+        // Copies can also differ in data alone.
+        if rewrites_itself(differ, both) && found.iter().all(|f| f.differ(p).0 > 0) {
+            found.push(p);
+            if found.len() == MAX_REWRITTEN {
+                break;
+            }
+        }
+    }
+    found.len()
+}
+
+/// What `new` ran that `page` has the same bytes of.
+fn shared(new: &CodePage, page: &CodePage) -> Vec<u32> {
+    let offsets = new.offsets();
+    let same = |a: &&u32| {
+        let at = new.offset(**a) as usize;
+        let next = offsets.get(offsets.partition_point(|&o| o <= at));
+        new.code(at, next) == page.code(at, next)
+    };
+    new.ran.iter().filter(same).copied().collect()
 }
 
 /// The locations in a parsed misses document.
@@ -289,7 +379,7 @@ mod tests {
         let merged = Merged {
             pages: 2,
             instructions: 4,
-            left_out: 0,
+            ..Merged::default()
         };
         assert_eq!(merge_pages(&mut pages, new.clone()), merged);
         let all = [
@@ -314,6 +404,48 @@ mod tests {
             read_miss_pages(&json::parse(&text).unwrap()).unwrap(),
             pages
         );
+    }
+
+    /// A counter in an instruction's operand, on a page of 64 that stay.
+    #[test]
+    fn code_that_rewrites_itself_leaves_room_for_other_code() {
+        let base = 0x8001_0000;
+        let page = |fill: u8, counter: u32, ran: std::ops::Range<u32>| {
+            let mut bytes = vec![fill; 0x1000];
+            bytes[16..20].copy_from_slice(&counter.to_le_bytes());
+            CodePage {
+                addr: base,
+                bytes,
+                ran: ran.map(|i| base + i * 4).collect(),
+            }
+        };
+        let mut pages = Vec::new();
+        let mut merged = Merged::default();
+        for run in 0..20 {
+            let new = (0..32).map(|i| page(1, 1000 + run * 32 + i, 0..64));
+            merged = merge_pages(&mut pages, new.collect());
+        }
+        assert_eq!(pages.len(), MAX_REWRITTEN);
+        assert_eq!((merged.rewritten, merged.left_out), (32, 0));
+        // What a version that isn't kept ran is new in the ones that are,
+        // but for the counter.
+        let merged = merge_pages(&mut pages, vec![page(1, 7, 0..65)]);
+        assert_eq!((merged.pages, merged.rewritten), (0, 1));
+        assert_eq!(merged.instructions, MAX_REWRITTEN);
+        assert!(pages.iter().all(|p| p.ran.len() == 65));
+        // Overlays, however many, are other code.
+        let overlays = (2..60).map(|fill| page(fill, 0, 0..64)).collect();
+        assert_eq!(merge_pages(&mut pages, overlays).pages, 58);
+        // So is the same code with other data after it, and then a change.
+        let mut pages = Vec::new();
+        let with_data = |data: u8, counter| {
+            let mut p = page(1, counter, 0..64);
+            p.bytes[0x800] = data;
+            p
+        };
+        let new = (0..40).map(|data| with_data(data, 0)).collect();
+        assert_eq!(merge_pages(&mut pages, new).pages, 40);
+        assert_eq!(merge_pages(&mut pages, vec![with_data(0, 1)]).pages, 1);
     }
 
     #[test]
