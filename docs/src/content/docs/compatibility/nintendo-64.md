@@ -97,10 +97,9 @@ bits and clamps only its end result, so the first of two cycles can leave the
 range a colour has. The blender weighs by the top five bits of its alphas, as
 the RDP's does.
 
-88 of PeterLemon's 127 RDP tests match their screenshots. 26 more differ in
-under 9% of their pixels, at edges and in how textures filter. The rest move
-their picture, use YUV textures or the chroma key, or draw to an 8-bit
-framebuffer.
+89 of PeterLemon's 127 RDP tests match their screenshots. 31 more differ in
+under 6% of their pixels, at edges and in how textures filter. The rest use YUV
+textures or the chroma key, or draw to an 8-bit framebuffer.
 
 How a primitive's pixels go through the pipeline (the texture format and
 filter, the combiner's inputs, the blender) is worked out once for the
@@ -224,4 +223,6 @@ about two thirds, on one thread, in Ocarina of Time's opening.
 results, and is compared with its screenshot: tests that print a pass or fail
 per case by how much pass and fail they show, pictures by how many pixels
 differ (a match is under 1% of them). The ones that differ are listed with the
-reason.
+reason and by how much, and a test fails if that changes: record the new amount
+when it is closer. A test that moves its picture is compared at the closest of
+its frames.

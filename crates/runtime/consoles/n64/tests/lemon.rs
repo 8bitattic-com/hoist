@@ -7,8 +7,8 @@
 //! show the picture line-doubled or a few lines more than the video range
 //! covers. So a test's frame must show as much green and red as the same
 //! lines of its screenshot (scaled to its height), except for the
-//! tests listed as known to differ. A test also fails if a known
-//! difference now matches, so the list stays current.
+//! tests listed as known to differ. Those must differ by just as much
+//! as the list says: more is a new fault, and less is for the list to record.
 
 use hoist_n64::N64;
 use hoist_n64::cart::normalize;
@@ -100,33 +100,78 @@ fn check(rom: &Path, png: &Path, frames: u32) -> Result<(), String> {
     result
 }
 
+/// The tests that move their picture, and for how many frames to look for the
+/// moment their screenshot shows.
+const MOVING: [(&str, u32); 6] = [
+    ("CubeFillTriangle16BPP320X240.N64", 30),
+    ("CubeFillTriangle32BPP320X240.N64", 30),
+    ("RotateLeftMajorTriangle16BPP320X240.N64", 120),
+    ("RotateLeftMajorTriangle32BPP320X240.N64", 120),
+    ("RotateRightMajorTriangle16BPP320X240.N64", 120),
+    ("RotateRightMajorTriangle32BPP320X240.N64", 120),
+];
+
 /// Run `rom` for `frames` frames, and compare its picture with `png`'s:
-/// `Ok` when under 1% of pixels are more than 32 off in any channel, else
-/// the share that is.
+/// `Ok` when under 1% of pixels differ, else how many do. A test in
+/// [`MOVING`] is compared after every frame, and the closest counts.
 fn check_picture(rom: &Path, png: &Path, frames: u32) -> Result<(), String> {
+    let moving = MOVING.iter().find(|(name, _)| rom.ends_with(name));
+    let frames = moving.map_or(frames, |m| m.1);
     let bytes = std::fs::read(rom).map_err(|e| e.to_string())?;
     let rom: &'static [u8] = normalize(&bytes).ok_or("not an N64 image")?.leak();
     let mut n64 = N64::new(Machine::new(rom)?);
+    let want = read_png(png);
+    let mut closest: Option<(usize, f64)> = None;
     for f in 0..frames {
         n64.run_frame().map_err(|e| format!("frame {f}: {e}"))?;
+        let last = f + 1 == frames;
+        if moving.is_none() && !last {
+            continue;
+        }
+        let vi = &n64.machine.vi;
+        // Nothing is shown yet in a moving test's first frames.
+        let Some(differ) = pixels_differing(&vi.pixels, vi.width, vi.height, &want) else {
+            if last && closest.is_none() {
+                let (_, w, h) = want;
+                return Err(format!(
+                    "{}x{} frame, {w}x{h} screenshot",
+                    vi.width, vi.height
+                ));
+            }
+            continue;
+        };
+        let share = differ as f64 / (vi.width * vi.height) as f64;
+        if closest.is_none_or(|c| share < c.1) {
+            closest = Some((differ, share));
+        }
+        if share < 0.01 {
+            return Ok(());
+        }
     }
-    let vi = &n64.machine.vi;
-    let (want, w, h) = read_png(png);
-    if vi.width != w {
-        return Err(format!(
-            "{}x{} frame, {w}x{h} screenshot",
-            vi.width, vi.height
-        ));
+    let (differ, share) = closest.ok_or("no frames")?;
+    Err(format!("{differ} pixels differ, {:.1}%", share * 100.0))
+}
+
+/// How many pixels of a frame are more than 32 off a screenshot's in any
+/// channel; `None` if their widths don't go together.
+fn pixels_differing(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    (want, w, h): &(Vec<[u8; 3]>, u32, u32),
+) -> Option<usize> {
+    if width == 0 || height == 0 || w % width != 0 {
+        return None;
     }
-    // Some screenshots show our lines as they are, others stretched (or
-    // doubled) to their height: compare both ways and keep the closer.
-    let lines = (vi.height as usize).min(h as usize);
+    let (width, height, w, h) = (width as usize, height as usize, *w as usize, *h as usize);
+    // A narrow frame's screenshot has each pixel more than once.
+    let across = w / width;
     let count = |row: &dyn Fn(usize) -> usize| {
         let mut bad = 0;
-        for y in 0..vi.height as usize {
-            for x in 0..w as usize {
-                let got = &vi.pixels[(y * w as usize + x) * 4..][..3];
-                let exp = want[row(y).min(h as usize - 1) * w as usize + x];
+        for y in 0..height {
+            for x in 0..width {
+                let got = &pixels[(y * width + x) * 4..][..3];
+                let exp = want[row(y).min(h - 1) * w + x * across];
                 if (0..3).any(|i| got[i].abs_diff(exp[i]) > 32) {
                     bad += 1;
                 }
@@ -134,19 +179,13 @@ fn check_picture(rom: &Path, png: &Path, frames: u32) -> Result<(), String> {
         }
         bad
     };
-    let stretched = |y: usize| ((y as f64 + 0.5) * h as f64 / vi.height as f64) as usize;
-    let bad = count(&stretched).min(if lines == vi.height as usize {
-        count(&|y| y)
-    } else {
-        usize::MAX
-    });
-    let lines = vi.height as usize;
-    let share = bad as f64 / (lines * w as usize) as f64;
-    if share < 0.01 {
-        Ok(())
-    } else {
-        Err(format!("{:.1}% of pixels differ", share * 100.0))
+    // Some screenshots show our lines as they are, others stretched (or
+    // doubled) to their height: compare both ways and keep the closer.
+    let stretched = count(&|y| ((y as f64 + 0.5) * h as f64 / height as f64) as usize);
+    if height > h {
+        return Some(stretched);
     }
+    Some(stretched.min(count(&|y| y)))
 }
 
 /// Every test ROM under `sub` that has a screenshot beside it, by its path from `sub`.
@@ -181,28 +220,33 @@ fn tests(sub: &str) -> Vec<(String, PathBuf, PathBuf)> {
         .collect()
 }
 
+/// A test known to differ from its screenshot, and what it reports. That must
+/// not change, so that a new fault shows in it too; a change that moves it
+/// closer records the new one.
+type Known<'a> = &'a [(&'a str, &'a str)];
+
 /// Run every test under `sub` for `frames` frames; those in `known` must
-/// differ from their screenshots, and the rest must match.
-fn suite(sub: &str, frames: u32, known: &[&str]) {
+/// differ from their screenshots as they are said to, and the rest must match.
+fn suite(sub: &str, frames: u32, known: Known) {
     suite_with(sub, frames, known, check);
 }
 
 /// [`suite`] for tests that draw a picture rather than results.
-fn picture_suite(sub: &str, frames: u32, known: &[&str]) {
+fn picture_suite(sub: &str, frames: u32, known: Known) {
     suite_with(sub, frames, known, check_picture);
 }
 
 fn suite_with(
     sub: &str,
     frames: u32,
-    known: &[&str],
+    known: Known,
     check: fn(&Path, &Path, u32) -> Result<(), String>,
 ) {
     // Parallel work on several threads: what is drawn mustn't change.
     hoist_core::jobs::set_threads(4);
     let all = tests(sub);
     assert!(!all.is_empty(), "{sub}: no tests");
-    for k in known {
+    for (k, _) in known {
         assert!(all.iter().any(|(n, ..)| n == k), "{sub}: {k} is not a test");
     }
     // The tests don't depend on each other: run one on each core.
@@ -215,9 +259,15 @@ fn suite_with(
                 while let Some((name, rom, png)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let result = check(rom, png, frames);
                     eprintln!("{sub}/{name}: {result:?}");
-                    if result.is_ok() == known.contains(&name.as_str()) {
-                        wrong.lock().unwrap().push(format!("{name}: {result:?}"));
-                    }
+                    let known = known.iter().find(|k| k.0 == name).map(|k| k.1);
+                    let problem = match (&result, known) {
+                        (Ok(()), None) => continue,
+                        (Err(now), Some(known)) if now == known => continue,
+                        (Ok(()), Some(known)) => format!("matches now, known as: {known}"),
+                        (Err(now), Some(known)) => format!("{now}; known as: {known}"),
+                        (Err(now), None) => now.clone(),
+                    };
+                    wrong.lock().unwrap().push(format!("{name}: {problem}"));
                 }
             });
         }
@@ -254,18 +304,51 @@ fn exceptions() {
         60,
         &[
             // An exception in a delay slot stops the game as illegal.
-            "Syscall/ExceptionSyscallDelay.n64",
-            "Syscall/ExceptionSyscallDelay2.n64",
-            "Trap/ExceptionTEQDelay.n64",
+            (
+                "Syscall/ExceptionSyscallDelay.n64",
+                "frame 1: illegal instruction 0x10000003 at 0x80001218",
+            ),
+            (
+                "Syscall/ExceptionSyscallDelay2.n64",
+                "frame 1: illegal instruction 0x14000003 at 0x80001218",
+            ),
+            (
+                "Trap/ExceptionTEQDelay.n64",
+                "frame 1: illegal instruction 0x10000003 at 0x80001218",
+            ),
             // TLB misses and unaligned accesses raise no exception.
-            "TLB/ExceptionTLBReadMiss.n64",
-            "TLB/ExceptionTLBReadMissDelay.n64",
-            "TLB/ExceptionTLBReadMissNested.n64",
-            "TLB/ExceptionTLBReadMissNestedDelay.n64",
-            "TLB/ExceptionTLBWriteMiss.n64",
-            "TLB/ExceptionTLBWriteMissDelay.n64",
-            "Unaligned/ExceptionUnaligned.n64",
-            "Unaligned/ExceptionUnalignedDelay.n64",
+            (
+                "TLB/ExceptionTLBReadMiss.n64",
+                "green 0 and red 1197 (x1); the screenshot has 0 and 0",
+            ),
+            (
+                "TLB/ExceptionTLBReadMissDelay.n64",
+                "green 0 and red 1197 (x1); the screenshot has 0 and 0",
+            ),
+            (
+                "TLB/ExceptionTLBReadMissNested.n64",
+                "green 0 and red 1197 (x1); the screenshot has 0 and 0",
+            ),
+            (
+                "TLB/ExceptionTLBReadMissNestedDelay.n64",
+                "green 0 and red 1197 (x1); the screenshot has 0 and 0",
+            ),
+            (
+                "TLB/ExceptionTLBWriteMiss.n64",
+                "green 0 and red 1197 (x1); the screenshot has 0 and 0",
+            ),
+            (
+                "TLB/ExceptionTLBWriteMissDelay.n64",
+                "green 0 and red 1197 (x1); the screenshot has 0 and 0",
+            ),
+            (
+                "Unaligned/ExceptionUnaligned.n64",
+                "green 0 and red 1026 (x1); the screenshot has 0 and 0",
+            ),
+            (
+                "Unaligned/ExceptionUnalignedDelay.n64",
+                "green 0 and red 1026 (x1); the screenshot has 0 and 0",
+            ),
         ],
     );
 }
@@ -298,16 +381,43 @@ fn rsp() {
         &[
             // LWV, and the reserved vector opcodes, which accumulate on a
             // console: microcode doesn't use them.
-            "CP2/LOADSTORE/LWV/RSPCP2LWV.N64",
-            "CP2/RESERVED/V073/RSPCP2V073.N64",
-            "CP2/RESERVED/VACC/RSPCP2VACC.N64",
-            "CP2/RESERVED/VEXTN/RSPCP2VEXTN.N64",
-            "CP2/RESERVED/VEXTQ/RSPCP2VEXTQ.N64",
-            "CP2/RESERVED/VEXTT/RSPCP2VEXTT.N64",
-            "CP2/RESERVED/VMULQ/RSPCP2VMULQ.N64",
-            "CP2/RESERVED/VSAC/RSPCP2VSAC.N64",
+            (
+                "CP2/LOADSTORE/LWV/RSPCP2LWV.N64",
+                "green 0 and red 3537 (x1); the screenshot has 0 and 2340",
+            ),
+            (
+                "CP2/RESERVED/V073/RSPCP2V073.N64",
+                "green 0 and red 2652 (x1); the screenshot has 0 and 1968",
+            ),
+            (
+                "CP2/RESERVED/VACC/RSPCP2VACC.N64",
+                "green 0 and red 3284 (x1); the screenshot has 0 and 1916",
+            ),
+            (
+                "CP2/RESERVED/VEXTN/RSPCP2VEXTN.N64",
+                "green 0 and red 2677 (x1); the screenshot has 0 and 1993",
+            ),
+            (
+                "CP2/RESERVED/VEXTQ/RSPCP2VEXTQ.N64",
+                "green 0 and red 2679 (x1); the screenshot has 0 and 1995",
+            ),
+            (
+                "CP2/RESERVED/VEXTT/RSPCP2VEXTT.N64",
+                "green 0 and red 2699 (x1); the screenshot has 0 and 2015",
+            ),
+            (
+                "CP2/RESERVED/VMULQ/RSPCP2VMULQ.N64",
+                "green 0 and red 2853 (x1); the screenshot has 0 and 1998",
+            ),
+            (
+                "CP2/RESERVED/VSAC/RSPCP2VSAC.N64",
+                "green 0 and red 2600 (x1); the screenshot has 0 and 1916",
+            ),
             // Its picture, drawn over the XBUS, differs.
-            "XBUS/RSPXBUSRDP.N64",
+            (
+                "XBUS/RSPXBUSRDP.N64",
+                "green 0 and red 26880 (x1); the screenshot has 0 and 27120",
+            ),
         ],
     );
 }
@@ -318,52 +428,159 @@ fn rdp() {
         "RDP",
         30,
         &[
-            // The test moves its picture, so the frame differs.
-            "16BPP/Triangle/Cube/FillTriangle320x240/CubeFillTriangle16BPP320X240.N64",
-            "16BPP/Triangle/Rotate/FillTriangle/LeftMajorTriangle320x240/RotateLeftMajorTriangle16BPP320X240.N64",
-            "16BPP/Triangle/Rotate/FillTriangle/RightMajorTriangle320x240/RotateRightMajorTriangle16BPP320X240.N64",
-            "32BPP/Triangle/Cube/FillTriangle320x240/CubeFillTriangle32BPP320X240.N64",
-            "32BPP/Triangle/Rotate/FillTriangle/LeftMajorTriangle320x240/RotateLeftMajorTriangle32BPP320X240.N64",
-            "32BPP/Triangle/Rotate/FillTriangle/RightMajorTriangle320x240/RotateRightMajorTriangle32BPP320X240.N64",
+            // These move, and the closest of their frames is a little apart.
+            (
+                "16BPP/Triangle/Cube/FillTriangle320x240/CubeFillTriangle16BPP320X240.N64",
+                "1180 pixels differ, 1.6%",
+            ),
+            (
+                "16BPP/Triangle/Rotate/FillTriangle/LeftMajorTriangle320x240/RotateLeftMajorTriangle16BPP320X240.N64",
+                "917 pixels differ, 1.2%",
+            ),
+            (
+                "16BPP/Triangle/Rotate/FillTriangle/RightMajorTriangle320x240/RotateRightMajorTriangle16BPP320X240.N64",
+                "924 pixels differ, 1.2%",
+            ),
+            (
+                "32BPP/Triangle/Cube/FillTriangle320x240/CubeFillTriangle32BPP320X240.N64",
+                "1181 pixels differ, 1.6%",
+            ),
+            (
+                "32BPP/Triangle/Rotate/FillTriangle/LeftMajorTriangle320x240/RotateLeftMajorTriangle32BPP320X240.N64",
+                "917 pixels differ, 1.2%",
+            ),
             // YUV textures aren't converted.
-            "16BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleYUV16B320x240/Cycle1TextureRectangle16BPPYUV16B320X240.N64",
-            "16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleYUV16B320x240/Cycle1TextureTriangle16BPPYUV16B320X240.N64",
-            "32BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleYUV16B320x240/Cycle1TextureRectangle32BPPYUV16B320X240.N64",
-            "32BPP/Triangle/TextureTriangle/Cycle1TextureTriangleYUV16B320x240/Cycle1TextureTriangle32BPPYUV16B320X240.N64",
+            (
+                "16BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleYUV16B320x240/Cycle1TextureRectangle16BPPYUV16B320X240.N64",
+                "8064 pixels differ, 10.6%",
+            ),
+            (
+                "16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleYUV16B320x240/Cycle1TextureTriangle16BPPYUV16B320X240.N64",
+                "8064 pixels differ, 10.6%",
+            ),
+            (
+                "32BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleYUV16B320x240/Cycle1TextureRectangle32BPPYUV16B320X240.N64",
+                "8064 pixels differ, 10.6%",
+            ),
+            (
+                "32BPP/Triangle/TextureTriangle/Cycle1TextureTriangleYUV16B320x240/Cycle1TextureTriangle32BPPYUV16B320X240.N64",
+                "8064 pixels differ, 10.6%",
+            ),
             // Coverage isn't blended into the picture and there is no dither:
             // edges and gradients differ a little. The combiner reads the
             // chroma key's constants as nothing.
-            "16BPP/Triangle/FillZBufferTriangle320x240/Cycle1FillZBufferTriangle16BPP320X240.N64",
-            "32BPP/Triangle/FillZBufferTriangle320x240/Cycle1FillZBufferTriangle32BPP320X240.N64",
-            "AlphaCompare/AlphaCompare.N64",
-            "AlphaCoverage/AlphaCoverage.N64",
-            "CombinerLongTailConstants/CombinerLongTailConstants.N64",
-            "RDPModeInput/RDPModeInput.N64",
-            "RDPTex0And1/RDPTex0And1.N64",
+            (
+                "16BPP/Triangle/FillZBufferTriangle320x240/Cycle1FillZBufferTriangle16BPP320X240.N64",
+                "825 pixels differ, 1.1%",
+            ),
+            (
+                "32BPP/Triangle/FillZBufferTriangle320x240/Cycle1FillZBufferTriangle32BPP320X240.N64",
+                "825 pixels differ, 1.1%",
+            ),
+            ("AlphaCompare/AlphaCompare.N64", "944 pixels differ, 1.2%"),
+            (
+                "AlphaCoverage/AlphaCoverage.N64",
+                "4810 pixels differ, 1.6%",
+            ),
+            (
+                "CombinerLongTailConstants/CombinerLongTailConstants.N64",
+                "29256 pixels differ, 9.6%",
+            ),
+            (
+                "RDPModeInput/RDPModeInput.N64",
+                "33230 pixels differ, 43.8%",
+            ),
+            ("RDPTex0And1/RDPTex0And1.N64", "3584 pixels differ, 1.2%"),
             // Texture rectangles are still sampled at pixel centres, and
             // 4-bit and intensity texels and palettes filter a little apart.
-            "16BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleI4B320x240/Cycle1TextureRectangle16BPPI4B320X240.N64",
-            "16BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleI8B320x240/Cycle1TextureRectangle16BPPI8B320X240.N64",
-            "16BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleIA4B320x240/Cycle1TextureRectangle16BPPIA4B320X240.N64",
-            "16BPP/Rectangle/TextureRectangle/TLUT/Cycle1TextureRectangleTLUTIA4B320x240/Cycle1TextureRectangle16BPPTLUTIA4B320X240.N64",
-            "16BPP/Rectangle/TextureRectangle/TLUT/Cycle1TextureRectangleTLUTRGBA4B320x240/Cycle1TextureRectangle16BPPTLUTRGBA4B320X240.N64",
-            "16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleI4B320x240/Cycle1TextureTriangle16BPPI4B320X240.N64",
-            "16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleI8B320x240/Cycle1TextureTriangle16BPPI8B320X240.N64",
-            "16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleIA4B320x240/Cycle1TextureTriangle16BPPIA4B320X240.N64",
-            "16BPP/Triangle/TextureTriangle/TLUT/CopyTextureTriangleTLUTRGBA4B320x240/CopyTextureTriangle16BPPTLUTRGBA4B320X240.N64",
-            "16BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTIA4B320x240/Cycle1TextureTriangle16BPPTLUTIA4B320X240.N64",
-            "16BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTRGBA4B320x240/Cycle1TextureTriangle16BPPTLUTRGBA4B320X240.N64",
-            "32BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleI4B320x240/Cycle1TextureRectangle32BPPI4B320X240.N64",
-            "32BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleIA4B320x240/Cycle1TextureRectangle32BPPIA4B320X240.N64",
-            "32BPP/Rectangle/TextureRectangle/TLUT/Cycle1TextureRectangleTLUTIA4B320x240/Cycle1TextureRectangle32BPPTLUTIA4B320X240.N64",
-            "32BPP/Rectangle/TextureRectangle/TLUT/Cycle1TextureRectangleTLUTRGBA4B320x240/Cycle1TextureRectangle32BPPTLUTRGBA4B320X240.N64",
-            "32BPP/Triangle/TextureTriangle/Cycle1TextureTriangleI4B320x240/Cycle1TextureTriangle32BPPI4B320X240.N64",
-            "32BPP/Triangle/TextureTriangle/Cycle1TextureTriangleIA4B320x240/Cycle1TextureTriangle32BPPIA4B320X240.N64",
-            "32BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTIA4B320x240/Cycle1TextureTriangle32BPPTLUTIA4B320X240.N64",
-            "32BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTRGBA4B320x240/Cycle1TextureTriangle32BPPTLUTRGBA4B320X240.N64",
-            "8BPP/Rectangle/TextureRectangle/TLUT/InternalPalette/InternalPalette.N64",
-            "TEXRECT_Palette/TEXRECT_Palette.N64",
-            "TextureCoordinates1/TextureCoordinates1.N64",
+            (
+                "16BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleI4B320x240/Cycle1TextureRectangle16BPPI4B320X240.N64",
+                "1489 pixels differ, 2.0%",
+            ),
+            (
+                "16BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleI8B320x240/Cycle1TextureRectangle16BPPI8B320X240.N64",
+                "1035 pixels differ, 1.4%",
+            ),
+            (
+                "16BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleIA4B320x240/Cycle1TextureRectangle16BPPIA4B320X240.N64",
+                "1187 pixels differ, 1.6%",
+            ),
+            (
+                "16BPP/Rectangle/TextureRectangle/TLUT/Cycle1TextureRectangleTLUTIA4B320x240/Cycle1TextureRectangle16BPPTLUTIA4B320X240.N64",
+                "4170 pixels differ, 5.5%",
+            ),
+            (
+                "16BPP/Rectangle/TextureRectangle/TLUT/Cycle1TextureRectangleTLUTRGBA4B320x240/Cycle1TextureRectangle16BPPTLUTRGBA4B320X240.N64",
+                "784 pixels differ, 1.0%",
+            ),
+            (
+                "16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleI4B320x240/Cycle1TextureTriangle16BPPI4B320X240.N64",
+                "1489 pixels differ, 2.0%",
+            ),
+            (
+                "16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleI8B320x240/Cycle1TextureTriangle16BPPI8B320X240.N64",
+                "1035 pixels differ, 1.4%",
+            ),
+            (
+                "16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleIA4B320x240/Cycle1TextureTriangle16BPPIA4B320X240.N64",
+                "1187 pixels differ, 1.6%",
+            ),
+            (
+                "16BPP/Triangle/TextureTriangle/TLUT/CopyTextureTriangleTLUTRGBA4B320x240/CopyTextureTriangle16BPPTLUTRGBA4B320X240.N64",
+                "2295 pixels differ, 3.0%",
+            ),
+            (
+                "16BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTIA4B320x240/Cycle1TextureTriangle16BPPTLUTIA4B320X240.N64",
+                "4170 pixels differ, 5.5%",
+            ),
+            (
+                "16BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTRGBA4B320x240/Cycle1TextureTriangle16BPPTLUTRGBA4B320X240.N64",
+                "784 pixels differ, 1.0%",
+            ),
+            (
+                "32BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleI4B320x240/Cycle1TextureRectangle32BPPI4B320X240.N64",
+                "772 pixels differ, 1.0%",
+            ),
+            (
+                "32BPP/Rectangle/TextureRectangle/Cycle1TextureRectangleIA4B320x240/Cycle1TextureRectangle32BPPIA4B320X240.N64",
+                "1175 pixels differ, 1.5%",
+            ),
+            (
+                "32BPP/Rectangle/TextureRectangle/TLUT/Cycle1TextureRectangleTLUTIA4B320x240/Cycle1TextureRectangle32BPPTLUTIA4B320X240.N64",
+                "4163 pixels differ, 5.5%",
+            ),
+            (
+                "32BPP/Rectangle/TextureRectangle/TLUT/Cycle1TextureRectangleTLUTRGBA4B320x240/Cycle1TextureRectangle32BPPTLUTRGBA4B320X240.N64",
+                "772 pixels differ, 1.0%",
+            ),
+            (
+                "32BPP/Triangle/TextureTriangle/Cycle1TextureTriangleI4B320x240/Cycle1TextureTriangle32BPPI4B320X240.N64",
+                "772 pixels differ, 1.0%",
+            ),
+            (
+                "32BPP/Triangle/TextureTriangle/Cycle1TextureTriangleIA4B320x240/Cycle1TextureTriangle32BPPIA4B320X240.N64",
+                "1175 pixels differ, 1.5%",
+            ),
+            (
+                "32BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTIA4B320x240/Cycle1TextureTriangle32BPPTLUTIA4B320X240.N64",
+                "4163 pixels differ, 5.5%",
+            ),
+            (
+                "32BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTRGBA4B320x240/Cycle1TextureTriangle32BPPTLUTRGBA4B320X240.N64",
+                "772 pixels differ, 1.0%",
+            ),
+            (
+                "8BPP/Rectangle/TextureRectangle/TLUT/InternalPalette/InternalPalette.N64",
+                "11404 pixels differ, 30.1%",
+            ),
+            (
+                "TEXRECT_Palette/TEXRECT_Palette.N64",
+                "1536 pixels differ, 2.0%",
+            ),
+            (
+                "TextureCoordinates1/TextureCoordinates1.N64",
+                "672 pixels differ, 3.6%",
+            ),
         ],
     );
 }
