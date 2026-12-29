@@ -141,8 +141,6 @@ pub struct Machine {
     pub code: CodeWatch,
     /// No device does anything by itself before this clock.
     quiet_until: u64,
-    /// The clock of the last I/O read that left devices behind.
-    left_at: u64,
     /// Text the game printed (the BIOS's console output), for tests.
     pub tty: Vec<u8>,
 }
@@ -186,7 +184,6 @@ impl Machine {
             replan: false,
             code: CodeWatch::for_checked(),
             quiet_until: 0,
-            left_at: 0,
             tty: Vec::new(),
         }
     }
@@ -214,23 +211,30 @@ impl Machine {
         self.timers.vblank = self.gpu.vblank_lines();
         let t = self.timers.run(c);
         self.raise(t);
-        if self.cdrom.next_event() <= c {
-            // Samples up to that read are made without the sound of a sector
-            // that comes now.
-            let irq = self.spu.run(self.left_at, &mut self.cdrom.audio);
-            debug_assert!(!irq, "it was quiet");
-        }
-        if self.cdrom.run(c, &mut self.disc, &self.discs) {
-            self.raise(irq::CDROM);
-        }
-        if self.spu.run(c, &mut self.cdrom.audio) {
-            self.raise(irq::SPU);
-        }
+        self.sync_sound(c);
         if self.sio.run(c) {
             self.raise(irq::SIO);
         }
         if self.mdec_waiting().is_some_and(|at| c >= at) {
             self.mdec_dma();
+        }
+    }
+
+    /// Run the drive and the SPU up to `c` in turns, so each sample is made
+    /// from the sound that has come by its time, and none that comes later.
+    fn sync_sound(&mut self, c: u64) {
+        loop {
+            let at = self.cdrom.next_event().min(c);
+            if self.spu.run(at, &mut self.cdrom.audio) {
+                self.raise(irq::SPU);
+            }
+            if self.cdrom.run(at, &mut self.disc, &self.discs) {
+                self.raise(irq::CDROM);
+            }
+            // While the drive waits for the host, so do the samples after.
+            if at == c || self.cdrom.waiting {
+                break;
+            }
         }
     }
 
@@ -241,7 +245,6 @@ impl Machine {
             self.sync();
             return;
         }
-        self.left_at = c;
         match p {
             0x1F80_1040..=0x1F80_104F => {
                 self.sio.run(c);
@@ -982,6 +985,75 @@ mod tests {
         assert_eq!(m.read(0x1F80_1DAE, Size::Half) & 0x40, 0);
     }
 
+    /// A disc that is one audio track of `sectors` sectors.
+    fn audio_disc(sectors: u32) -> crate::disc::DiscInfo {
+        crate::disc::DiscInfo {
+            tracks: vec![crate::disc::Track {
+                number: 1,
+                audio: true,
+                pregap: 0,
+                start: 0,
+            }],
+            sectors,
+            gaps: vec![],
+            files: vec![],
+            licence: String::new(),
+        }
+    }
+
+    /// The drive's sound starts with the first sample after its sector comes,
+    /// whether the hardware is caught up often or after many sectors, and
+    /// when the host supplies the sector late.
+    #[test]
+    fn a_sample_has_the_sound_that_came_before_it() {
+        const SECTORS: u32 = 40;
+        const END: u64 = CLOCK_HZ / 4;
+        // Every sample of the disc its own, and none silent.
+        let track: Vec<u8> = (0..SECTORS * 588)
+            .flat_map(|i| ((i % 0x7000 + 0x400) * 0x1_0001).to_le_bytes())
+            .collect();
+        let play = |step: u64, hosted: bool| {
+            let on_disc: &[u8] = if hosted { &[] } else { &track };
+            let discs = Discs::new(vec![audio_disc(SECTORS)], on_disc);
+            let mut m = Machine::new(Vec::new(), discs, 0);
+            for (reg, v) in [
+                (0xD80, 0x3FFF),
+                (0xD82, 0x3FFF),
+                (0xDB0, 0x7FFF),
+                (0xDB2, 0x7FFF),
+                (0xDAA, 0xC001),
+            ] {
+                m.write(0x1F80_1000 + reg, Size::Half, v);
+            }
+            m.write(0x1F80_1801, Size::Byte, 3);
+            // When the first sector comes.
+            let (mut first, mut came) = (0, false);
+            while m.clock < END {
+                came |= !m.cdrom.audio.is_empty();
+                if !came {
+                    first = m.cdrom.next_event();
+                }
+                m.clock = (m.clock + step).min(END);
+                m.sync();
+                while m.media_wait() {
+                    let d = m.disc.as_mut().unwrap();
+                    let (at, count) = d.wanted().unwrap();
+                    let bytes = |sector: u32| sector as usize * crate::disc::SECTOR;
+                    d.supply(at, &track[bytes(at)..bytes(at + count)]);
+                    m.sync();
+                }
+            }
+            (m.spu.take_samples(), first)
+        };
+        // Often enough to see each sector come.
+        let (often, first) = play(100, false);
+        let silent = often.iter().take_while(|&&v| v == 0.0).count() as u64 / 2;
+        assert_eq!(silent, first / crate::spu::CYCLES_PER_SAMPLE);
+        for (step, hosted) in [(5_000, false), (END, false), (100, true), (END, true)] {
+            assert!(play(step, hosted).0 == often, "{step} {hosted}");
+        }
+    }
+
     /// Two consoles driven alike, as the dispatchers drive one. The second
     /// catches up every device for every read.
     struct Pair {
@@ -1052,26 +1124,13 @@ mod tests {
     /// what it shows, and leaves them the same.
     #[test]
     fn a_read_catches_up_what_it_shows() {
-        use crate::disc::{DiscInfo, Track};
         let mut seed = 1u32;
         let mut random = move |n: u32| {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (seed >> 8) % n
         };
-        let info = DiscInfo {
-            tracks: vec![Track {
-                number: 1,
-                audio: true,
-                pregap: 0,
-                start: 0,
-            }],
-            sectors: 100,
-            gaps: vec![],
-            files: vec![],
-            licence: String::new(),
-        };
         let noise: Vec<u8> = (0..100 * 2352).map(|_| random(256) as u8).collect();
-        let discs = || Discs::new(vec![info.clone()], &noise);
+        let discs = || Discs::new(vec![audio_disc(100)], &noise);
         let mut p = Pair {
             m: [0; 2].map(|_| Machine::new(Vec::new(), discs(), 0)),
             budget: [0; 2],
