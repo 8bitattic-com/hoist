@@ -128,7 +128,8 @@ table, loops, ADSR envelopes, volume sweeps (with negative phase), pitch
 modulation, noise and reverb, the CD audio input, capture buffers and the
 SPU interrupt: for voices, the reverb, the capture buffers and transfers,
 with DMA reads running 40h bytes ahead of their data. Envelopes and sweeps step as the hardware's envelope unit
-does, as psx-spx documents it. Output is 44.1 kHz.
+does, as psx-spx documents it. Switching the SPU off ends every voice, as on a
+console, and leaves the drive's audio and the reverb on. Output is 44.1 kHz.
 
 Not implemented:
 

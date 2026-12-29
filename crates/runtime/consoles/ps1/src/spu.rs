@@ -239,6 +239,15 @@ impl Spu {
         let non = self.regs[0xCA] as u32 | (self.regs[0xCB] as u32) << 16;
         let eon = self.regs[0xCC] as u32 | (self.regs[0xCD] as u32) << 16;
         self.step_noise();
+        if self.cnt & (1 << 15) == 0 {
+            // Switched off, the SPU holds every envelope at 0, and what was
+            // playing, or keyed on since, doesn't come back with it. All the
+            // rest goes on (nugget's tests/spu/spu-off, which consoles pass).
+            for vo in &mut self.voices {
+                vo.phase = Phase::Off;
+                vo.level = 0;
+            }
+        }
         for v in 0..24 {
             let prev_out = if v > 0 { self.voices[v - 1].out } else { 0 };
             let (s, touched) = self.voice(
@@ -912,6 +921,63 @@ mod tests {
     }
 
     #[test]
+    fn switching_the_spu_off_ends_its_voices() {
+        const ON: u16 = 0xC001;
+        const OFF: u16 = 0x4001;
+        let mut s = Spu::new();
+        // A block that repeats, loud, on voice 1, whose sound is captured.
+        s.ram[0x1000..0x1010].copy_from_slice(&[0x77; 16]);
+        s.ram[0x1001] = 7;
+        for (reg, v) in [
+            (0x1D80, 0x3FFF),
+            (0x1D82, 0x3FFF),
+            (0x1C10, 0x3FFF),
+            (0x1C12, 0x3FFF),
+            (0x1C14, 0x1000),
+            (0x1C16, 0x1000 / 8),
+            (0x1DB0, 0x4000),
+            (0x1DAA, ON),
+            (0x1D88, 2),
+            // Voice 2's volume sweeps up.
+            (0x1C20, 0x8040),
+        ] {
+            s.write(0x1F80_0000 + reg, v);
+        }
+        // Voice 1's envelope, and the loudest there is on each side: the
+        // right has only the voice, the left the drive too.
+        let after = |s: &mut Spu, cnt: u16, key_on: bool, cd: i16| {
+            s.write(0x1F80_1DAA, cnt);
+            if key_on {
+                s.write(0x1F80_1D88, 2);
+            }
+            s.run(s.next_sample + 599 * CYCLES_PER_SAMPLE, &mut {
+                VecDeque::from([(cd, 0); 600])
+            });
+            let out = s.take_samples();
+            let loudest = |side: usize| {
+                let side = out.iter().skip(side).step_by(2);
+                side.fold(0f32, |m, v| m.max(v.abs()))
+            };
+            (s.read(0x1F80_1C1C), loudest(0), loudest(1))
+        };
+        let (envelope, _, right) = after(&mut s, ON, false, 0);
+        assert!(envelope > 0x7000 && right > 0.1, "{envelope:x} {right}");
+        let sweep = s.read(0x1F80_1E08);
+        // Off: only the drive is heard, sweeps go on, and silence is captured.
+        let (envelope, left, right) = after(&mut s, OFF, false, 8000);
+        assert_eq!((envelope, right), (0, 0.0));
+        assert!((left - 4000.0 / 32768.0).abs() < 0.001, "{left}");
+        assert!(s.read(0x1F80_1E08) > sweep);
+        assert!(s.ram[0x800..0xC00].iter().all(|&b| b == 0));
+        // Nothing comes back, nor a voice keyed on while it was off.
+        assert_eq!(after(&mut s, ON, false, 0), (0, 0.0, 0.0));
+        assert_eq!(after(&mut s, OFF, true, 0), (0, 0.0, 0.0));
+        assert_eq!(after(&mut s, ON, false, 0), (0, 0.0, 0.0));
+        let (envelope, _, right) = after(&mut s, ON, true, 0);
+        assert!(envelope > 0x7000 && right > 0.1, "{envelope:x} {right}");
+    }
+
+    #[test]
     fn loud_reverb_does_not_overflow() {
         let mut s = Spu::new();
         s.write(0x1F80_1DAA, 0xC080);
@@ -939,6 +1005,7 @@ mod tests {
             // The last block of sound RAM ends a loop.
             s.ram[RAM - 16..].copy_from_slice(&[0x77; 16]);
             s.ram[RAM - 15] = 3;
+            s.write(0x1F80_1DAA, 0xC000);
             s.write(0x1F80_1C04, 0x1000);
             s.write(0x1F80_1C06, start);
             s.write(0x1F80_1D88, 1);
