@@ -212,6 +212,8 @@ fn main() {
         ("gb", "changing code, small RAM", ram::gb_small),
         #[cfg(feature = "nes")]
         ("nes", "changing code", ram::nes),
+        #[cfg(feature = "nes")]
+        ("nes", "changing code, MMC5", ram::nes_mmc5),
         #[cfg(feature = "snes")]
         ("snes", "changing code", ram::snes),
         #[cfg(feature = "sms")]

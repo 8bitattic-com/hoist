@@ -286,8 +286,10 @@ pub fn sms() -> Vec<u8> {
     rom
 }
 
+/// A NES game of two 16 KiB banks on `mapper`. `play` writes what it does, and
+/// its interrupts start with `first`.
 #[cfg(feature = "nes")]
-pub fn nes() -> Vec<u8> {
+fn nes_game(mapper: u8, first: &[u8], play: fn(&mut Game)) -> Vec<u8> {
     const LOOP: u32 = 0x0700;
     /// The last bank, which is always there.
     const START: u32 = 0xE000;
@@ -309,32 +311,75 @@ pub fn nes() -> Vec<u8> {
     g.put(&[0x78, 0xD8, 0xA2, 0xFF, 0x9A, 0xE8]);
     let again = START + g.code.len() as u32;
     g.set(0x2000, 0x80); // the frame's interrupt
-    for (at, alias) in [
-        (0x0010, 0x0010),
-        (0x0040, 0x0840),
-        (0x0300, 0x0300),
-        (0x0400, 0x1C00),
-        (0x0D00, 0x0500),
-        (0x1E00, 0x1600),
-        (0x6100, 0x6100),
-    ] {
-        g.stores(at, alias);
-    }
+    play(&mut g);
     g.waits(LOOP);
     g.put(&op16(0x4C, again)); // jmp
-    // pha; lda LOOP; eor #up^down; sta LOOP; pla; rti
+    // pha; ...; lda LOOP; eor #up^down; sta LOOP; pla; rti
     let interrupt = START + g.code.len() as u32;
     let change = [op16(0xAD, LOOP), vec![0x49, 0xE8 ^ 0xCA], op16(0x8D, LOOP)].concat();
-    g.put(&[&[0x48][..], &change, &[0x68, 0x40]].concat());
+    g.put(&[&[0x48], first, &change, &[0x68, 0x40]].concat());
 
     let mut rom = vec![0; 0x10 + 0x8000 + 0x2000];
-    // An MMC3 with RAM.
-    place(&mut rom, 0, b"NES\x1A\x02\x01\x40");
+    place(&mut rom, 0, &[b'N', b'E', b'S', 0x1A, 2, 1, mapper << 4]);
     place(&mut rom, 0x10 + 0x6000, &g.code);
     for (at, to) in [(0x7FFA, interrupt), (0x7FFC, START), (0x7FFE, interrupt)] {
         place(&mut rom, 0x10 + at, &(to as u16).to_le_bytes());
     }
     rom
+}
+
+/// On an MMC3 with RAM.
+#[cfg(feature = "nes")]
+pub fn nes() -> Vec<u8> {
+    nes_game(4, &[], |g| {
+        for (at, alias) in [
+            (0x0010, 0x0010),
+            (0x0040, 0x0840),
+            (0x0300, 0x0300),
+            (0x0400, 0x1C00),
+            (0x0D00, 0x0500),
+            (0x1E00, 0x1600),
+            (0x6100, 0x6100),
+        ] {
+            g.stores(at, alias);
+        }
+    })
+}
+
+/// On an MMC5, whose RAM can be in the windows ROM is in on other boards, and
+/// in several of them at once.
+#[cfg(feature = "nes")]
+pub fn nes_mmc5() -> Vec<u8> {
+    // Reading $5204 acknowledges the line's interrupt.
+    nes_game(5, &[0xAD, 0x04, 0x52], |g| {
+        g.set(0x2001, 0x08); // lines, and an interrupt at one
+        g.set(0x5203, 100);
+        g.set(0x5204, 0x80);
+        g.put(&[0x58]); // cli
+        g.set(0x5104, 2); // both kinds of RAM can be written
+        g.set(0x5102, 2);
+        g.set(0x5103, 1);
+        for (window, bank) in [(0x5113, 1), (0x5114, 1), (0x5115, 2), (0x5116, 2)] {
+            g.set(window, bank);
+        }
+        for (at, alias) in [
+            (0x5C80, 0x5C80),
+            (0x6100, 0x8100),
+            (0x8200, 0x6200),
+            (0x8300, 0x8300),
+            (0xA100, 0xC100),
+            (0xC200, 0xC200),
+        ] {
+            g.stores(at, alias);
+        }
+        // Bank switches, by code in the bank that goes.
+        for (bank, count) in [(5, 0xCA), (4, 0xE8)] {
+            g.set(0x5114, bank);
+            g.copy(0x8400, &[0x8D, 0x14, 0x51, count, 0x60]); // sta 5114
+        }
+        g.call(0x8400, 4, 1, 0);
+        g.call(0x8400, 5, 1, 0);
+    })
 }
 
 #[cfg(feature = "snes")]
