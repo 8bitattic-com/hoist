@@ -769,7 +769,7 @@ impl Vdp {
             c => SPRITE_COLORS | c,
         };
         for column in 0..40 {
-            let name = self.vram[names + (y >> 3) * 40 + column] as usize;
+            let name = self.vram[(names + (y >> 3) * 40 + column) & 0x3FFF] as usize;
             let bits = self.vram[(tiles + name * 8 + (y & 7)) & 0x3FFF];
             for i in 0..6 {
                 if bits << i & 0x80 != 0 {
@@ -1032,6 +1032,29 @@ mod tests {
             reg(&mut vdp, 1, 0x40 | mode);
             frame(&mut vdp);
             assert_eq!(vdp.picture().2, height);
+        }
+    }
+
+    /// Registers can change part way along a line that only the taller pictures
+    /// have, into any mode, with every table at the end of video memory.
+    #[test]
+    fn any_mode_can_follow_a_taller_picture() {
+        for (tall, line) in [(0x50, 216), (0x48, 232)] {
+            for modes in (0..0x80).filter(|m| m & 4 == 0) {
+                let mut vdp = mode4();
+                for r in 2..7 {
+                    reg(&mut vdp, r, 0xFF);
+                }
+                reg(&mut vdp, 0, 0x06);
+                reg(&mut vdp, 1, tall);
+                frame(&mut vdp);
+                while vdp.line != line || !(1..WIDTH).contains(&vdp.passed()) {
+                    vdp.step(1);
+                }
+                reg(&mut vdp, 0, modes >> 4 & 0x06);
+                reg(&mut vdp, 1, 0x40 | modes & 0x1B);
+                frame(&mut vdp);
+            }
         }
     }
 

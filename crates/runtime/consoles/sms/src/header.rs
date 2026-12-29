@@ -4,7 +4,8 @@
 //! Sega's header is 16 bytes, `TMR SEGA` first, at `7FF0` (or, in small ROMs,
 //! `3FF0` or `1FF0`). Only machines sold outside Japan checked it, so some
 //! Japanese games have none. Codemasters put a header of their own at `7FE0`.
-//! Neither names the game, but homebrew's SDSC header does.
+//! Neither names the game, but homebrew's SDSC header does. What no header says
+//! comes from lists of the games it matters to, by the ROM's CRC-32.
 
 use hoist_ir::{Exit, Isa, JumpKind};
 use hoist_isa_z80::{IM, SP, Z80};
@@ -95,6 +96,37 @@ pub const BANK: usize = 0x4000;
 
 const MARK: &[u8] = b"TMR SEGA";
 
+/// Games that need a PAL console's longer frame, and whose header doesn't say
+/// so: the ones other emulators and lists agree on.
+const PAL: &[u32] = &[
+    0x7242_0F38, // The Addams Family
+    0x2D48_C1D3, // Back to the Future Part III
+    0x1CBB_7BF1, // Battlemaniacs (Brazil)
+    0x1B10_A951, // Bram Stoker's Dracula
+    0xC0E2_5D62, // California Games II
+    0x45C5_0294, // California Games II (Brazil, Korea)
+    0xC9DB_F936, // Home Alone
+    0x332A_847D, // NBA Jam (prototype)
+    0xA109_A6FE, // Power Strike II
+    0x0047_B615, // Predator 2
+    0xF42E_145C, // Quest for the Shaven Yak (Brazil)
+    0x9F95_1756, // RoboCop 3
+    0xF817_6918, // Sensible Soccer
+    0x1575_581D, // Shadow of the Beast
+    0x96B3_F29E, // Sonic Blast (Brazil)
+    0x5B3B_922C, // Sonic the Hedgehog 2
+    0xD6F2_BFCA, // Sonic the Hedgehog 2, version 1
+    0xCA1D_3752, // Space Harrier (Europe)
+    0x85CF_C9C9, // Taito Chase H.Q.
+];
+
+/// Codemasters' Game Gear cartridges that put it in the Master System's mode.
+/// Its screen is still 60 Hz.
+const GAME_GEAR_AS_MASTER_SYSTEM: &[u32] = &[
+    0xAA14_0C9C, // The Excellent Dizzy Collection
+    0xC888_222B, // Fantastic Dizzy
+];
+
 impl Header {
     pub fn parse(rom: &[u8]) -> Result<Header, HeaderError> {
         if rom.is_empty() || rom.len() > 4 << 20 {
@@ -103,6 +135,11 @@ impl Header {
         if rom.len() % 0x2000 == 0x200 {
             return Err(HeaderError::CopierHeader);
         }
+        Ok(Header::of(rom, crc32(rom)))
+    }
+
+    /// The header of the ROM whose CRC-32 is `crc`.
+    fn of(rom: &[u8], crc: u32) -> Header {
         let sega = SegaHeader::find(rom);
         let codemasters = is_codemasters(rom);
         let (model, region) = match sega.as_ref().map(|h| h.region) {
@@ -115,13 +152,19 @@ impl Header {
             None if reads_start(rom) => (Model::GameGear, Region::Japan),
             None => (Model::MasterSystem, Region::Japan),
         };
-        Ok(Header {
+        let as_master_system = GAME_GEAR_AS_MASTER_SYSTEM.contains(&crc);
+        let model = if as_master_system {
+            Model::MasterSystem
+        } else {
+            model
+        };
+        // Codemasters sold its Master System games in Europe only and wrote
+        // them for PAL. Every Game Gear has the same 60 Hz screen.
+        let codemasters_pal = codemasters && model == Model::MasterSystem && !as_master_system;
+        Header {
             model,
             region,
-            // No header says PAL. Codemasters sold its Master System games in
-            // Europe only and wrote them for PAL, so its header does. Every
-            // Game Gear has the same 60 Hz screen.
-            standard: if codemasters && model == Model::MasterSystem {
+            standard: if codemasters_pal || PAL.contains(&crc) {
                 Standard::Pal
             } else {
                 Standard::Ntsc
@@ -135,7 +178,7 @@ impl Header {
             },
             sega,
             title: sdsc_title(rom),
-        })
+        }
     }
 }
 
@@ -175,6 +218,27 @@ impl SegaHeader {
             checksum_ok: sum == Some(checksum),
         })
     }
+}
+
+/// The CRC-32 that lists of games know a ROM by.
+fn crc32(rom: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                c = c >> 1 ^ if c & 1 != 0 { 0xEDB8_8320 } else { 0 };
+                bit += 1;
+            }
+            table[i] = c;
+            i += 1;
+        }
+        table
+    };
+    !rom.iter()
+        .fold(!0, |c, &b| TABLE[(c as u8 ^ b) as usize] ^ c >> 8)
 }
 
 /// Codemasters' header: how many banks the ROM has, then the date and time it
@@ -312,6 +376,24 @@ mod tests {
             (h.mapper, h.standard),
             (Mapper::Codemasters, Standard::Ntsc)
         );
+    }
+
+    #[test]
+    fn listed_games_run_at_their_speed() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        let sega = rom(16, 4);
+        assert_eq!(Header::parse(&sega).unwrap().standard, Standard::Ntsc);
+        assert_eq!(Header::of(&sega, PAL[0]).standard, Standard::Pal);
+        // A Game Gear in the Master System's mode, whichever its header names.
+        for region in [4, 6] {
+            let mut gg = rom(16, region);
+            codemasters(&mut gg);
+            let h = Header::of(&gg, GAME_GEAR_AS_MASTER_SYSTEM[0]);
+            assert_eq!(
+                (h.model, h.mapper, h.standard),
+                (Model::MasterSystem, Mapper::Codemasters, Standard::Ntsc)
+            );
+        }
     }
 
     #[test]

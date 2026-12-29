@@ -19,13 +19,19 @@ A ROM's name says nothing for certain, so everything comes from the ROM:
 | --- | --- |
 | Master System or Game Gear, and Japan or elsewhere | The region in Sega's header (`TMR SEGA`), whatever the file's extension. A Game Gear cartridge whose header names the Master System runs as one, with the whole picture, as such cartridges put a real Game Gear in that mode |
 | The same, without a header | Code that reads the Game Gear's Start button makes it a Game Gear game. Else it is a Japanese Master System game, as every game sold elsewhere had to have the header |
-| NTSC or PAL | No header says. Codemasters' Master System games run on a PAL console, everything else on an NTSC one |
+| NTSC or PAL | No header says. Codemasters' Master System games and a list of others run on a PAL console, everything else on an NTSC one |
 | That it is a ROM for these consoles at all | Either header, or code that starts as their games do: interrupt mode 1, then the stack at the top of RAM |
 
 Codemasters sold its Master System games only in Europe, and wrote them for
-PAL's longer frame; its own header marks them. Other games made for PAL alone
-run a fifth too fast here, and a few that need its longer blanking show a
-broken picture.
+PAL's longer frame; its own header marks them. The others that need it are known
+by the CRC-32 of their ROM, 19 in all, such as both versions of Sonic the
+Hedgehog 2. A changed copy of one, such as a translation, isn't recognised, and
+runs a fifth too fast. Other games sold only in Europe run at 60 Hz, faster than
+players there knew them.
+
+Two Codemasters Game Gear cartridges, The Excellent Dizzy Collection and
+Fantastic Dizzy, put a Game Gear in the Master System's mode, and are listed too:
+they run as Master System games at the Game Gear's 60 Hz.
 
 A ROM with a copier's 512 extra bytes is refused.
 
@@ -153,8 +159,10 @@ Never compiled:
 
 Unit tests cover the headers and the rules above, the mappers, the older video
 modes, scrolling, sprites, the Game Gear's window, the sound chip, both
-controllers, saves, discovery's bank tracking, and interrupts in compiled code.
+controllers, saves, a change of mode part way down a tall picture, discovery's
+bank tracking, and interrupts in compiled code.
 
-Not tested: the older video modes with a real game, Codemasters' RAM, and the
-240 line picture beyond its size. Compiled code is compared with the interpreter
-per game with `crates/runtime/module/examples/diff.rs`.
+Not tested: the listed PAL games themselves, the older video modes with a real
+game, Codemasters' RAM, and the 240 line picture beyond its size. Compiled code
+is compared with the interpreter per game with
+`crates/runtime/module/examples/diff.rs`.
