@@ -160,6 +160,17 @@ fn finish(sum: i32) -> i32 {
     clamp16(sum >> 1) as i32
 }
 
+/// How far a voice moves on in a sample, 1000h for one of its own. `by` is the
+/// output of the voice below, if that modulates it: then the pitch is signed,
+/// and is only limited after it (nugget's tests/spu/pitch-mod).
+fn step(pitch: u16, by: Option<i32>) -> u32 {
+    let step = match by {
+        Some(out) => ((pitch as i16 as i32 * ((out + 0x8000) & !1)) >> 15) as u16,
+        None => pitch,
+    };
+    step.min(0x3FFF) as u32
+}
+
 /// The reverb runs at 22.05 kHz, half the SPU's rate. A 39-tap filter takes
 /// its input down to that and its output back up (psx-spx, "Reverb Buffer
 /// Resampling"). These are every other tap; between them all are 0 but the
@@ -475,11 +486,7 @@ impl Spu {
     fn read_on(&mut self, v: usize, modulate: bool, prev_out: i32) -> Option<u32> {
         let mut touched = None;
         let vo = &mut self.voices[v];
-        let mut step = vo.pitch.min(0x4000) as i32;
-        if modulate {
-            step = ((step * (prev_out.clamp(-0x8000, 0x7FFF) + 0x8000)) >> 15).min(0x3FFF);
-        }
-        vo.counter += step as u32;
+        vo.counter += step(vo.pitch, modulate.then_some(prev_out));
         while vo.counter >= 0x1000 {
             vo.counter -= 0x1000;
             vo.hist = [vo.hist[1], vo.hist[2], vo.buf[vo.idx]];
@@ -1094,6 +1101,22 @@ mod tests {
         assert_eq!(envelope(&mut s, 0), 0x7FFF);
         pass(&mut s, 100);
         assert_eq!(envelope(&mut s, 0), 0x7FF7);
+    }
+
+    #[test]
+    fn a_modulated_pitch_is_signed_and_limited_last() {
+        assert_eq!(step(0x3FFF, None), 0x3FFF);
+        assert_eq!(step(0x8000, None), 0x3FFF);
+        // A silent voice leaves it as it is.
+        assert_eq!(step(0x1235, Some(0)), 0x1235);
+        assert_eq!(step(0x7FFF, Some(-0x4000)), 0x3FFF);
+        assert_eq!(step(0x7FFF, Some(-0x6000)), 0x1FFF);
+        // The modulator's lowest bit doesn't count.
+        assert_eq!(step(0x7FFF, Some(-0x7FFF)), 0);
+        // From 8000h on it is negative, and what is left of the product isn't.
+        assert_eq!(step(0x8000, Some(0)), 0x3FFF);
+        assert_eq!(step(0x8000, Some(0x7FFE)), 2);
+        assert_eq!(step(0xC000, Some(-0x7FFE)), 0x3FFF);
     }
 
     #[test]

@@ -261,8 +261,10 @@ impl Ps1 {
 
     /// Note what the game prints through the BIOS's `putchar`.
     fn print(&mut self) {
+        // Called at any of RAM's addresses.
+        let pc = self.pc & 0x1FFF_FFFF;
         let f = self.regs.get(isa::gpr(9));
-        if (self.pc == 0xA0 && f == 0x3C) || (self.pc == 0xB0 && f == 0x3D) {
+        if (pc == 0xA0 && f == 0x3C) || (pc == 0xB0 && f == 0x3D) {
             let c = self.regs.get(isa::gpr(4)) as u8;
             self.machine.tty.push(c);
         }
