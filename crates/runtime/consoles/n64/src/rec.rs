@@ -231,12 +231,12 @@ impl Compiled {
     }
 
     /// Run the instruction at `pc` through the interpreter.
-    fn interpret_one(&mut self, n64: &mut N64, budget: u64) -> Result<(), CpuError> {
+    fn interpret_one(&mut self, n64: &mut N64, due: u64) -> Result<(), CpuError> {
         for (i, &v) in self.regs[..isa::COUNT].iter().enumerate() {
             n64.regs.set64(Reg(i as u16), v);
         }
         n64.pc = self.pc;
-        n64.set_budget(budget);
+        n64.set_budget(due);
         let r = n64.step();
         for (i, r) in self.regs.iter_mut().enumerate().take(isa::COUNT) {
             *r = n64.regs.get64(Reg(i as u16));
@@ -249,21 +249,20 @@ impl Compiled {
     /// through the interpreter (which notes it in `n64.trace`).
     pub fn run_frame(&mut self, n64: &mut N64) -> Result<(), CpuError> {
         n64.machine.frame_done = false;
-        let mut budget = 0;
+        let mut due = 0;
         loop {
             let m = &mut n64.machine;
-            if m.clock >= budget || m.replan || m.code.hit {
-                m.replan = false;
-                m.code.hit = false;
-                m.sync();
-                if m.frame_done {
+            // Compiled code can come back sooner than that, as after a store
+            // to code. The hardware isn't looked at then: how far the RSP runs
+            // at a time shows in what it reads, so it must be when the
+            // interpreter does.
+            if m.clock >= due || m.replan {
+                let Some(next) = N64::hardware(m, self.pc) else {
                     return Ok(());
-                }
-                if let Some(pc) = N64::interrupt(m, self.pc) {
-                    self.pc = pc;
-                }
-                budget = m.due();
+                };
+                (due, self.pc) = next;
             }
+            m.code.hit = false;
             let entry = self.pc;
             // An idle loop: nothing changes until the hardware's next event.
             let words = match direct(entry).filter(|&p| p + 8 <= RDRAM_SIZE) {
@@ -271,29 +270,28 @@ impl Compiled {
                 None => m.words(entry),
             };
             if is_idle_loop(entry, words) {
-                m.clock = m.clock.max(budget);
+                m.clock = m.clock.max(due);
                 continue;
             }
             let before = m.clock;
             let mut cx = Ctx {
                 m,
-                budget,
+                budget: due,
                 variants: &mut self.variants,
             };
             let mut out = (self.program.run)(&mut cx, &mut self.regs, entry);
-            budget = cx.budget;
             if out == entry && n64.machine.clock == before {
                 // No page compiled here: perhaps moved code.
                 let m = &mut n64.machine;
                 let moved = &self.program.moved;
                 let Some((block, delta)) = self.found.at(moved, &m.rdram[..], &mut m.code, entry)
                 else {
-                    self.interpret_one(n64, budget)?;
+                    self.interpret_one(n64, due)?;
                     continue;
                 };
                 let mut cx = Ctx {
                     m,
-                    budget,
+                    budget: due,
                     variants: &mut self.variants,
                 };
                 self.regs[isa::DELTA.0 as usize] = delta as u64;
@@ -301,9 +299,8 @@ impl Compiled {
                 let o = (moved.run)(&mut cx, &mut self.regs, block, here);
                 // Not the CPU's: it holds nothing between blocks.
                 self.regs[isa::DELTA.0 as usize] = 0;
-                budget = cx.budget;
                 if o == here && n64.machine.clock == before {
-                    self.interpret_one(n64, budget)?;
+                    self.interpret_one(n64, due)?;
                     continue;
                 }
                 out = o.wrapping_add(delta);

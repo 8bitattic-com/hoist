@@ -1,7 +1,10 @@
-//! A Nintendo 64 game made up of random FPU instructions, which it runs over
+//! Two made up Nintendo 64 games. One is random FPU instructions, which it runs over
 //! and over. Each pass takes other numbers, special ones
 //! among them, in other rounding modes and with registers in pairs or not. The
 //! FPU is often unusable: the exception that raises makes it usable again.
+//!
+//! In the other the RSP keeps loading a word the CPU keeps changing, and adds
+//! up what it saw, so that the sum shows when each ran.
 
 use crate::random::Random;
 
@@ -140,7 +143,19 @@ fn instruction(r: &mut Random, out: &mut Vec<u32>) {
     }
 }
 
-pub fn rom() -> Vec<u8> {
+/// The game's first MiB is loaded: its `code`, which is what runs, then `numbers`.
+fn cart(code: Vec<u32>, numbers: impl Iterator<Item = u64>) -> Vec<u8> {
+    let mut rom = vec![0; 0x1000];
+    rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    rom[8..12].copy_from_slice(&ENTRY.to_be_bytes());
+    rom.extend(code.into_iter().flat_map(u32::to_be_bytes));
+    rom.resize((NUMBERS - ENTRY) as usize + 0x1000, 0);
+    rom.extend(numbers.flat_map(u64::to_be_bytes));
+    rom.resize(0x10_1000, 0);
+    rom
+}
+
+pub fn random() -> Vec<u8> {
     let r = &mut Random(0x1234_5678);
     let mut code = Vec::new();
     // The exception handler: make the FPU usable, and try again.
@@ -179,13 +194,113 @@ pub fn rom() -> Vec<u8> {
     }
     code.extend([2 << 26 | (start & 0x0FFF_FFFF) >> 2, 0]);
 
-    let mut rom = vec![0; 0x1000];
-    rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
-    rom[8..12].copy_from_slice(&ENTRY.to_be_bytes());
-    rom.extend(code.into_iter().flat_map(u32::to_be_bytes));
-    rom.resize((NUMBERS - ENTRY) as usize + 0x1000, 0);
-    rom.extend((0..COUNT).flat_map(|_| number(r).to_be_bytes()));
-    // The first MiB is loaded.
-    rom.resize(0x10_1000, 0);
-    rom
+    cart(code, (0..COUNT).map(|_| number(r)))
+}
+
+/// Store `words` from `to` on.
+fn copy(code: &mut Vec<u32>, to: u32, words: &[u32]) {
+    code.extend(set(K0, to));
+    for (i, &w) in words.iter().enumerate() {
+        code.extend(set(K1, w));
+        code.push(immediate(0x2B, K0, K1, i as u32 * 4));
+    }
+}
+
+pub fn side_by_side() -> Vec<u8> {
+    // The CPU's registers: the word and where it is, some code, and the SP's registers.
+    const WORD: u32 = 8;
+    const AT: u32 = 9;
+    const CODE: u32 = 10;
+    const SP: u32 = 13;
+    const T: u32 = 12;
+    const MTC0: u32 = 0x4080_0000;
+    const SW: u32 = 0x2B;
+    const LW: u32 = 0x23;
+    const ADDIU: u32 = 0x09;
+    let r = &mut Random(0x1234_5678);
+    let mut code = Vec::new();
+    // Exceptions: go on after a `syscall`, and end the RSP's interrupt.
+    copy(
+        &mut code,
+        VECTOR,
+        &[
+            0x4000_6800 | K0 << 16, // mfc0 k0, cause
+            immediate(0x0C, K0, K0, 0x7C),
+            immediate(0x05, K0, 0, 4), // bne to `mfc0`
+            immediate(ADDIU, 0, K1, 8),
+            immediate(SW, SP, K1, 0x10),
+            0x4200_0018, // eret
+            0,
+            0x4000_7000 | K0 << 16, // mfc0 k0, epc
+            immediate(ADDIU, K0, K0, 4),
+            MTC0 | K0 << 16 | 14 << 11,
+            0x4200_0018,
+            0,
+        ],
+    );
+    // The microcode: load the word, add it up, and interrupt the CPU now and then.
+    copy(
+        &mut code,
+        0xA400_1000,
+        &[
+            immediate(0x0F, 0, 1, (NUMBERS & 0xFF_FFFF) >> 16),
+            immediate(ADDIU, 0, 2, 7),
+            immediate(ADDIU, 0, 6, 1 << 4),
+            MTC0,
+            MTC0 | 1 << 16 | 1 << 11,
+            MTC0 | 2 << 16 | 2 << 11,
+            immediate(LW, 0, 4, 0),
+            special(0, 0, 3, 7) | 5 << 6,
+            special(0x21, 3, 7, 3),
+            special(0x26, 3, 4, 3),
+            immediate(ADDIU, 5, 5, 1),
+            immediate(0x0C, 5, 7, 63),
+            immediate(0x05, 7, 0, 0u32.wrapping_sub(10)),
+            immediate(SW, 0, 3, 16),
+            MTC0 | 6 << 16 | 4 << 11,
+            2 << 26 | 3,
+            0,
+        ],
+    );
+    code.extend(set(AT, NUMBERS));
+    code.extend(set(SP, 0xA404_0000));
+    // Interrupts from the SP, and start it.
+    code.extend(set(T, 0xA430_0000));
+    code.push(immediate(ADDIU, 0, K1, 2));
+    code.push(immediate(SW, T, K1, 0x0C));
+    // The VI's each field too, but only the MI hears of those.
+    code.extend(set(T, 0xA440_0000));
+    code.push(immediate(ADDIU, 0, K1, 200));
+    code.push(immediate(SW, T, K1, 0x0C));
+    code.extend(set(STATUS, CU1 | FR | 1 << 10 | 1));
+    code.push(set_status(STATUS));
+    code.push(immediate(ADDIU, 0, K1, 1));
+    code.push(immediate(SW, SP, K1, 0x10));
+    let start = ENTRY + code.len() as u32 * 4;
+    code.extend(set(CODE, start));
+    for _ in 0..INSTRUCTIONS {
+        let v = r.next();
+        match v >> 8 & 63 {
+            // What the hardware needn't be looked at for: another of
+            // coprocessor 0's registers, a TLB command, an exception, and a
+            // store to code, which stays as it was.
+            0 => code.push(MTC0 | WORD << 16 | 14 << 11),
+            1 => code.push(0x4200_0008),
+            2 => code.push(0x0000_000C),
+            3 | 4 => code.extend([immediate(LW, CODE, T, 0), immediate(SW, CODE, T, 0)]),
+            // What it is: the SP's status.
+            5 => code.push(immediate(LW, SP, T, 0x10)),
+            6 | 7 => code.push(cop1(4, WORD, 0)),
+            8..11 => {
+                let next = ENTRY + code.len() as u32 * 4 + 8;
+                code.extend([2 << 26 | (next & 0x0FFF_FFFF) >> 2, 0]);
+            }
+            _ => code.extend([
+                immediate(ADDIU, WORD, WORD, v >> 16),
+                immediate(SW, AT, WORD, 0),
+            ]),
+        }
+    }
+    code.extend([2 << 26 | (start & 0x0FFF_FFFF) >> 2, 0]);
+    cart(code, std::iter::empty())
 }

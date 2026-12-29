@@ -225,7 +225,9 @@ fn main() {
         #[cfg(feature = "ps1")]
         ("ps1", "random instructions", ps1::random),
         #[cfg(feature = "n64")]
-        ("n64", "random instructions", n64::rom),
+        ("n64", "random instructions", n64::random),
+        #[cfg(feature = "n64")]
+        ("n64", "CPU and RSP side by side", n64::side_by_side),
     ];
     for &(console, what, rom) in made {
         let path = out.join(format!("{console} {what}"));

@@ -151,6 +151,20 @@ impl N64 {
         m.cop0.pending(line).then(|| m.cop0.interrupt(pc))
     }
 
+    /// Catch the hardware up, before the instruction at `pc`, and take an
+    /// interrupt if one is due. Returns the clock it next needs a look at,
+    /// and where the CPU goes on, or `None` when the frame is done.
+    pub fn hardware(m: &mut Machine, pc: u32) -> Option<(u64, u32)> {
+        m.sync();
+        // What that raised is looked at here: it asks for no other look.
+        m.replan = false;
+        if m.frame_done {
+            return None;
+        }
+        let pc = N64::interrupt(m, pc).unwrap_or(pc);
+        Some((m.due(), pc))
+    }
+
     /// Set the clock the hardware next needs a look at, which an idle loop skips to.
     pub fn set_budget(&mut self, budget: u64) {
         self.budget = budget;
@@ -159,19 +173,13 @@ impl N64 {
     /// Run until the frame is done (a field of video ends).
     pub fn run_frame(&mut self) -> Result<(), CpuError> {
         self.machine.frame_done = false;
-        let mut budget = 0;
+        self.budget = 0;
         loop {
-            if self.machine.clock >= budget || self.machine.replan {
-                self.machine.replan = false;
-                self.machine.sync();
-                if self.machine.frame_done {
+            if self.machine.clock >= self.budget || self.machine.replan {
+                let Some(next) = N64::hardware(&mut self.machine, self.pc) else {
                     return Ok(());
-                }
-                if let Some(pc) = N64::interrupt(&mut self.machine, self.pc) {
-                    self.pc = pc;
-                }
-                budget = self.machine.due();
-                self.budget = budget;
+                };
+                (self.budget, self.pc) = next;
             }
             self.step()?;
         }
