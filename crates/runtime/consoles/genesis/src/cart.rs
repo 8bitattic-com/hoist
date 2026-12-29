@@ -2,6 +2,7 @@
 //! serial EEPROMs, and the J-Cart's two controller ports.
 
 use crate::eeprom::{Eeprom, Kind};
+use hoist_util::crc32::crc32;
 
 /// The CPU's 4 MiB of cartridge space is mapped in banks of this size.
 pub const BANK: u32 = 0x8_0000;
@@ -88,7 +89,8 @@ impl Header {
         }
         // "GM T-120096-50": the product's kind, its number and its version.
         let serial = text(rom, 0x182, 12).replace(' ', "");
-        let ram = (&rom[0x1B0..0x1B2] == b"RA")
+        let listed = RAM.iter().find(|(code, _)| serial.starts_with(code));
+        let in_header = (&rom[0x1B0..0x1B2] == b"RA")
             .then(|| {
                 let (start, end) = (long(rom, 0x1B4) & 0xFF_FFFF, long(rom, 0x1B8) & 0xFF_FFFF);
                 let lanes = match rom[0x1B2] >> 3 & 3 {
@@ -99,6 +101,9 @@ impl Header {
                 (start & !1, end | 1, lanes)
             })
             .filter(|&(start, end, _)| (0x20_0000..0x40_0000).contains(&start) && end > start);
+        let ram = listed
+            .map(|&(_, end)| (0x20_0000, end, Lanes::Odd))
+            .or(in_header);
         Ok(Header {
             title,
             region: region(&rom[0x1F0..0x200], &serial),
@@ -270,6 +275,25 @@ const EEPROMS: &[(&str, Wiring)] = &[
 const J_CARTS: &[&str] = &[
     "T-120066", // Pete Sampras Tennis
     "T-120096", // Micro Machines 2
+    "T-123456", // Pete Sampras Tennis 96
+];
+
+/// J-Carts without a product code, by the ROM's CRC-32, and their EEPROMs.
+const UNCODED_J_CARTS: &[(u32, Option<Kind>)] = &[
+    (0xB3AB_B15E, Some(Kind::C24C08)), // Micro Machines Military
+    (0x7492_B1DE, Some(Kind::C24C16)), // Micro Machines Turbo Tournament 96
+    (0x2331_9D0D, Some(Kind::C24C16)), // The same, version 1.1
+    (0x4A9C_62F9, None),               // Super Skidmarks
+    (0xA61A_0F0C, None),               // Super Skidmarks (prototype)
+];
+
+/// Battery RAM the header leaves out or has wrong, by product code: its last
+/// address. It starts at 200001, on the odd bytes.
+const RAM: &[(&str, u32)] = &[
+    ("ACLD007", 0x20_0FFF), // Winter Challenge
+    ("T-26013", 0x20_3FFF), // Psy-O-Blade
+    ("T-50086", 0x20_3FFF), // PGA Tour Golf
+    ("T-50286", 0x20_3FFF), // Buck Rogers: Countdown to Doomsday
 ];
 
 /// What a 512 KiB bank of the cartridge's space reaches.
@@ -304,6 +328,11 @@ pub struct Cartridge {
 
 impl Cartridge {
     pub fn new(image: &[u8]) -> Result<Cartridge, CartError> {
+        Cartridge::of(image, crc32(image))
+    }
+
+    /// The cartridge whose ROM has the CRC-32 `crc`.
+    fn of(image: &[u8], crc: u32) -> Result<Cartridge, CartError> {
         let header = Header::read(image)?;
         let mut rom = image.to_vec();
         rom.resize(image.len().next_power_of_two().max(BANK as usize), 0xFF);
@@ -314,10 +343,15 @@ impl Cartridge {
             rom.copy_within(0..len, at);
         }
         let coded = |code: &str| header.serial.starts_with(code);
-        let eeprom = EEPROMS
-            .iter()
-            .find(|(code, _)| coded(code))
-            .map(|(_, w)| (*w, Eeprom::new(w.kind)));
+        let uncoded = UNCODED_J_CARTS.iter().find(|(c, _)| *c == crc);
+        let wiring = match uncoded {
+            Some((_, kind)) => kind.map(|kind| Wiring {
+                kind,
+                ..CODEMASTERS
+            }),
+            None => EEPROMS.iter().find(|(c, _)| coded(c)).map(|(_, w)| *w),
+        };
+        let eeprom = wiring.map(|w| (w, Eeprom::new(w.kind)));
         let ram = match header.ram {
             Some((start, end, lanes)) if eeprom.is_none() => {
                 let bytes = (end - start + 1).min(0x1_0000) as usize;
@@ -332,7 +366,7 @@ impl Cartridge {
             }
             _ => Vec::new(),
         };
-        let j_cart = J_CARTS.iter().any(|code| coded(code));
+        let j_cart = uncoded.is_some() || J_CARTS.iter().any(|code| coded(code));
         let mut cart = Cartridge {
             rom,
             rom_len: image.len(),
@@ -627,5 +661,23 @@ mod tests {
         c.write(0x38_FFFE, 0, None);
         assert_eq!(c.read(0x38_FFFE, pads) & 0x3F7F, 0x3233);
         assert_eq!(c.save(), Some(("eeprom", 1024)));
+    }
+
+    #[test]
+    fn listed_cartridges_have_what_their_header_leaves_out() {
+        for (code, bytes) in [("ACLD007-00", 0x800), ("T-50086-00", 0x2000)] {
+            let mut c = Cartridge::new(&image(0x10_0000, code, "UE")).unwrap();
+            assert_eq!(c.save(), Some(("cart_ram", bytes)));
+            c.write(0x20_0002, 0x1234, None);
+            assert_eq!(c.read(0x20_0002, none), 0xFF34);
+        }
+        let pads = |_: bool| [0x3F, 0x3E];
+        let uncoded = image(0x20_0000, "00000000-00", "E");
+        assert_eq!(Cartridge::new(&uncoded).unwrap().save(), None);
+        for &(crc, kind) in UNCODED_J_CARTS {
+            let c = Cartridge::of(&uncoded, crc).unwrap();
+            assert_eq!(c.save(), kind.map(|k| ("eeprom", k.size())));
+            assert_eq!(c.read(0x38_FFFE, pads) & 0x3F7F, 0x3E7F);
+        }
     }
 }

@@ -2,5 +2,6 @@
 //! covering only what hoist uses.
 
 pub mod base64;
+pub mod crc32;
 pub mod json;
 pub mod sha1;

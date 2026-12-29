@@ -22,8 +22,12 @@ Super Street Fighter II, battery RAM where the header puts it, serial EEPROMs
 two controller ports.
 
 The header doesn't say how an EEPROM is wired or that a cartridge is a
-J-Cart, so both are looked up by product code. The boards' wiring comes from
-public documentation. Only Micro Machines 2's has been tried with its game.
+J-Cart, so both are looked up: by product code, or by the ROM's CRC-32 for the
+three Codemasters games without one (Micro Machines Military, Micro Machines
+Turbo Tournament 96 and Super Skidmarks). Four games whose header leaves out
+their battery RAM, or has it wrong, are listed too: PGA Tour Golf, Winter
+Challenge, Buck Rogers and Psy-O-Blade. All of this comes from public
+documentation and other emulators. Only Micro Machines 2 has been tried.
 
 Not implemented:
 
@@ -34,7 +38,7 @@ Not implemented:
 | Unlicensed cartridges' mappers and protection | Not done yet |
 | The Mega-CD and 32X | They are other consoles |
 | Interleaved dumps (`.smd` files) | Not done yet: they are refused |
-| Overriding the region | Not done yet |
+| Overriding the region | The game decides, so that one ROM makes one kind of module |
 
 ## CPU
 
@@ -143,10 +147,10 @@ ROM's size, rather than compiling less.
 | SingleStepTests `m68000` (every 68000 instruction) | All 39,949 of the part that is fetched: results, flags, cycles and memory accesses |
 
 Unit tests cover the header, banks, battery RAM, EEPROMs, the J-Cart,
-controllers, the PSG, the YM2612's notes, timers and DAC, and the VDP's
-transfers, FIFO, counters, interrupts, sprite limits, shadow and highlight and
-colour changes. Not tested against a suite: the VDP and the sound chips as a
-whole, as no suitable test ROMs could be fetched. Compiled code is compared
-with the interpreter in two made up games, one of random instructions and one
-whose Z80 changes the 68000's code in RAM, and per game with
-`crates/runtime/module/examples/diff.rs`.
+controllers, the PSG, the YM2612's notes, timers and DAC, the Z80's interrupt
+and reset, and the VDP's transfers, FIFO, counters, interrupts, sprite limits,
+shadow and highlight and colour changes. Not tested against a suite: the VDP and
+the sound chips as a whole, as no suitable test ROMs could be fetched. Compiled
+code is compared with the interpreter in two made up games, one of random
+instructions and one whose Z80 changes the 68000's code in RAM, and per game
+with `crates/runtime/module/examples/diff.rs`.

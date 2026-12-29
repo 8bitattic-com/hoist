@@ -9,6 +9,7 @@
 
 use hoist_ir::{Exit, Isa, JumpKind};
 use hoist_isa_z80::{IM, SP, Z80};
+use hoist_util::crc32::crc32;
 
 /// Which machine a game is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,27 +221,6 @@ impl SegaHeader {
     }
 }
 
-/// The CRC-32 that lists of games know a ROM by.
-fn crc32(rom: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let mut table = [0; 256];
-        let mut i = 0;
-        while i < 256 {
-            let mut c = i as u32;
-            let mut bit = 0;
-            while bit < 8 {
-                c = c >> 1 ^ if c & 1 != 0 { 0xEDB8_8320 } else { 0 };
-                bit += 1;
-            }
-            table[i] = c;
-            i += 1;
-        }
-        table
-    };
-    !rom.iter()
-        .fold(!0, |c, &b| TABLE[(c as u8 ^ b) as usize] ^ c >> 8)
-}
-
 /// Codemasters' header: how many banks the ROM has, then the date and time it
 /// was made, a checksum, and the checksum taken from 0.
 fn is_codemasters(rom: &[u8]) -> bool {
@@ -380,7 +360,6 @@ mod tests {
 
     #[test]
     fn listed_games_run_at_their_speed() {
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         let sega = rom(16, 4);
         assert_eq!(Header::parse(&sega).unwrap().standard, Standard::Ntsc);
         assert_eq!(Header::of(&sega, PAL[0]).standard, Standard::Pal);

@@ -11,8 +11,9 @@ use std::rc::Rc;
 
 /// Master clocks in one of its cycles.
 pub const CYCLE: u64 = 15;
-/// How long the VDP holds its interrupt line: a line of the picture.
-const INTERRUPT: u64 = crate::vdp::LINE;
+/// How long the VDP holds its interrupt line: about 171.5 cycles, as measured
+/// for BlastEm.
+const INTERRUPT: u64 = 2573;
 /// What an access to the 68000's bus costs it, on average, and the 68000,
 /// which has to let go of it.
 const WINDOW_WAIT: u64 = 3 * CYCLE;
@@ -68,7 +69,8 @@ impl Z80 {
         z
     }
 
-    /// What the reset line does.
+    /// What the reset line does. The window's address is not the Z80's, and
+    /// stays.
     pub fn restart(&mut self) {
         let cpu = self.cpu.as_mut().expect("not running");
         cpu.pc = 0;
@@ -77,7 +79,6 @@ impl Z80 {
             cpu.regs.set(r, 0);
         }
         cpu.regs.set(isa::EI_PENDING, 0);
-        self.bank = 0;
     }
 
     /// Its registers and where it is, for tools.
@@ -280,5 +281,53 @@ impl Bus for Z80Bus<'_> {
     fn call(&mut self, _func: u16, _args: &[u32]) -> u32 {
         self.time();
         0xFF
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cart::Cartridge;
+
+    fn machine(program: &[(usize, &[u8])]) -> Machine {
+        let mut rom = vec![0; 0x1000];
+        rom[0x100..0x104].copy_from_slice(b"SEGA");
+        let mut m = Machine::new(Cartridge::new(&rom).unwrap());
+        for (at, code) in program {
+            m.z80.ram[*at..at + code.len()].copy_from_slice(code);
+        }
+        m.z80.reset = false;
+        m
+    }
+
+    #[test]
+    fn a_handler_runs_once_for_each_interrupt() {
+        // It turns interrupts back on as it returns, about 200 cycles after it came.
+        let mut m = machine(&[
+            (0, &[0xED, 0x56, 0xFB, 0x18, 0xFE]), // im 1; ei; jr $
+            (
+                0x38,
+                &[
+                    0x21, 0x00, 0x10, 0x34, // ld hl,$1000; inc (hl)
+                    0x06, 0x0C, 0x10, 0xFE, // ld b,12; djnz $
+                    0xFB, 0xC9, // ei; ret
+                ],
+            ),
+        ]);
+        for n in 1..=5 {
+            let t = n * 262 * crate::vdp::LINE;
+            m.run_z80(t);
+            m.z80.vint(t);
+            m.run_z80(t + 10 * crate::vdp::LINE);
+            assert_eq!(m.z80.ram[0x1000] as u64, n);
+        }
+    }
+
+    #[test]
+    fn its_reset_leaves_the_window_where_it_was() {
+        let mut m = machine(&[]);
+        (0..9).for_each(|bit| m.z80.set_bank((0x155u32 >> bit) as u8 & 1));
+        m.z80.restart();
+        assert_eq!(m.z80.bank, 0x155);
     }
 }

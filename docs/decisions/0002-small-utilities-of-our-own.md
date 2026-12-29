@@ -9,10 +9,10 @@ what it does. With what they pulled in, the lock file had 51 packages.
 
 ## Decision
 
-Where we use a small part of a crate, `hoist-util` has our own: SHA-1, JSON and
-base64. Bigger things still come from crates, such as `naga` to translate
-shaders. Cargo ignores crate versions under 7 days old (`.cargo/config.toml`), as
-a compromised release is usually found within days.
+Where we use a small part of a crate, `hoist-util` has our own: SHA-1, CRC-32,
+JSON and base64. Bigger things still come from crates, such as `naga` to
+translate shaders. Cargo ignores crate versions under 7 days old
+(`.cargo/config.toml`), as a compromised release is usually found within days.
 
 ## Alternatives
 
