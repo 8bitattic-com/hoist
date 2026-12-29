@@ -216,12 +216,12 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
     /// Its RAM, and high RAM.
     pub fn memory(&self) -> (&[u8], &[u8]) {
         (&self.wram[..], &self.hram)
     }
 
+    #[inline(always)]
     fn wram_index(&self, addr: u16) -> usize {
         let a = addr as usize & 0x1FFF;
         if a < 0x1000 {
@@ -341,7 +341,6 @@ impl Machine {
         }
     }
 
-    /// Handle the CPU's STOP instruction: a CGB speed switch if one was requested.
     /// Start a frame: clear the last one's sound and the frame flag. Returns
     /// the most cycles it can take (one frame's worth, if the screen is off).
     pub fn start_frame(&mut self) -> u64 {
