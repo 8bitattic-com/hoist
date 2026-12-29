@@ -128,8 +128,8 @@ loops, ADSR envelopes, volume sweeps (with negative phase), pitch modulation,
 noise and reverb, which runs at half the rate behind the hardware's resampling
 filter, the CD audio input, capture buffers and the SPU interrupt: for voices,
 the reverb, the capture buffers and transfers, with DMA reads running 40h bytes
-ahead of their data. Envelopes and sweeps step as the hardware's envelope unit
-does, as psx-spx documents it. Decoding, interpolation, the reverb and the mix
+ahead of their data. Envelopes and sweeps step together, by one counter, and go
+through the same levels as a console's. Decoding, interpolation, the reverb and the mix
 round as the hardware does, bit for bit. Keys are looked at every other sample,
 and a voice's attack starts four samples after its key-on is taken. Voices read
 four samples at a time, ahead of what is heard, and read on when they are

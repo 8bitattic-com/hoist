@@ -22,6 +22,10 @@ const START: u32 = 5;
 /// seven of them after its header.
 const GROUP: usize = 4;
 const GROUPS: u32 = 7;
+/// What the count of samples starts from. Where it is against the capture
+/// buffers' position changes each time a console is switched on; this is as
+/// one was (nugget's tests/spu/spu).
+const CLOCK: u32 = 78;
 /// Bytes DMA reads run ahead of the data given: 32 halfwords.
 const READ_AHEAD: u32 = 0x40;
 
@@ -49,43 +53,42 @@ struct Rate {
 }
 
 impl Rate {
-    /// One 44.1 kHz tick of the envelope unit, on `level` with its step
-    /// `counter` (psx-spx, "Envelope Operation").
-    fn tick(self, level: &mut i32, counter: &mut u32) {
-        let mut step = 7 - self.step as i32;
-        if self.decreasing != self.negative {
-            step = !step;
-        }
-        step <<= 11u32.saturating_sub(self.shift);
-        let mut inc = 0x8000u32 >> self.shift.saturating_sub(11).min(31);
-        if self.exponential && !self.decreasing && *level > 0x6000 {
-            match self.shift {
-                0..10 => step >>= 2,
-                10 => {
-                    step >>= 1;
-                    inc >>= 1;
-                }
-                _ => inc >>= 2,
-            }
-        } else if self.exponential && self.decreasing {
-            step = (step * *level) >> 15;
-        }
-        if !self.never {
-            inc = inc.max(1);
-        }
-        *counter += inc;
-        if *counter & 0x8000 == 0 {
+    /// One sample of the envelope unit, on `level`. All that have the same
+    /// rate step in the same samples, by `clock`, which counts them (psx-spx,
+    /// "Envelope Operation", and nugget's tests/spu/sweep-steps, key-timing
+    /// and envx-write).
+    fn tick(self, level: &mut i32, clock: u32) {
+        let falls_from = if self.negative { -*level } else { *level };
+        if self.decreasing && !(self.negative && self.exponential) && falls_from <= 0 {
+            // At its end, or a sample ago past it.
+            *level = 0;
             return;
         }
-        *counter = 0;
-        *level += step;
-        *level = if !self.decreasing {
-            (*level).clamp(-0x8000, 0x7FFF)
-        } else if self.negative {
-            (*level).clamp(-0x8000, 0)
-        } else {
-            (*level).max(0)
-        };
+        if self.never {
+            return;
+        }
+        let mut shift = self.shift;
+        if self.exponential && !self.decreasing && !(-0x6000..0x6000).contains(level) {
+            // A rise is slower from here on, but the two slowest wrap.
+            shift += 2;
+            if shift > 31 {
+                shift -= 16;
+            }
+        }
+        // Nothing is slower than a step every 8000h samples.
+        let every = 1 << (shift.clamp(11, 26) - 11);
+        if clock & (every - 1) != every / 2 {
+            return;
+        }
+        let mut step = 7 - self.step as i32;
+        if self.decreasing != self.negative || self.decreasing && self.exponential {
+            step = !step;
+        }
+        step <<= 11u32.saturating_sub(shift);
+        if self.exponential && self.decreasing {
+            step = (step * *level) >> 15;
+        }
+        *level = (*level + step).clamp(-0x8000, 0x7FFF);
     }
 }
 
@@ -94,21 +97,15 @@ impl Rate {
 struct Volume {
     reg: u16,
     level: i32,
-    counter: u32,
 }
 
 impl Volume {
-    fn write(&mut self, v: u16) {
-        self.reg = v;
-        self.counter = 0;
-        if v & 0x8000 == 0 {
-            self.level = (v << 1) as i16 as i32;
-        }
-    }
-
-    fn tick(&mut self) {
+    /// The level for the next sample. A fixed one is taken then too, so a
+    /// sweep written right after it starts from the one before.
+    fn tick(&mut self, clock: u32) {
         let v = self.reg;
         if v & 0x8000 == 0 {
+            self.level = (v << 1) as i16 as i32;
             return;
         }
         Rate {
@@ -119,7 +116,7 @@ impl Volume {
             negative: v & (1 << 12) != 0,
             never: v & 0x7F == 0x7F,
         }
-        .tick(&mut self.level, &mut self.counter);
+        .tick(&mut self.level, clock);
     }
 }
 
@@ -134,7 +131,6 @@ struct Voice {
     adsr: u32,
     level: i32,
     phase: Phase,
-    env_counter: u32,
     /// Samples until the attack starts, after a key-on.
     starting: u32,
     /// The block it is reading, and how many of its groups it has read.
@@ -174,7 +170,6 @@ impl Voice {
                     self.left = 0;
                     self.counter = 0;
                     self.phase = Phase::Attack;
-                    self.env_counter = 0;
                     self.repeat_written = false;
                     self.ended = false;
                 }
@@ -268,6 +263,57 @@ impl Voice {
         self.next = (self.next + GROUP) % self.ring.len();
         self.left += GROUP;
         self.groups += 1;
+    }
+
+    /// A sample of the envelope. A phase ends in the sample after the one that
+    /// reaches its end, and the next takes that one's step.
+    fn envelope(&mut self, clock: u32) {
+        if self.phase == Phase::Release && self.level == 0 {
+            // Over, but a level written now falls again.
+            return;
+        }
+        let lo = self.adsr & 0xFFFF;
+        let hi = self.adsr >> 16;
+        if self.phase == Phase::Attack && self.level == 0x7FFF {
+            self.phase = Phase::Decay;
+        }
+        // Only these four bits of the level count, but the top is never there.
+        let level = (self.level as u32 >> 11) & 0xF;
+        if self.phase == Phase::Decay && self.level != 0x7FFF && level <= lo & 0xF {
+            self.phase = Phase::Sustain;
+        }
+        let rate = match self.phase {
+            Phase::Attack => Rate {
+                shift: (lo >> 10) & 0x1F,
+                step: (lo >> 8) & 3,
+                exponential: lo & 0x8000 != 0,
+                never: (lo >> 8) & 0x7F == 0x7F,
+                ..Rate::default()
+            },
+            Phase::Decay => Rate {
+                shift: (lo >> 4) & 0xF,
+                decreasing: true,
+                exponential: true,
+                ..Rate::default()
+            },
+            Phase::Sustain => Rate {
+                shift: (hi >> 8) & 0x1F,
+                step: (hi >> 6) & 3,
+                decreasing: hi & (1 << 14) != 0,
+                exponential: hi & 0x8000 != 0,
+                never: (hi >> 6) & 0x7F == 0x7F,
+                ..Rate::default()
+            },
+            Phase::Release => Rate {
+                shift: hi & 0x1F,
+                decreasing: true,
+                exponential: hi & (1 << 5) != 0,
+                never: hi & 0x1F == 0x1F,
+                ..Rate::default()
+            },
+            Phase::Off => return,
+        };
+        rate.tick(&mut self.level, clock);
     }
 
     /// The sound between the samples in the window.
@@ -389,8 +435,6 @@ pub struct Spu {
     endx: u32,
     /// Voices keyed on and off since the last look at them.
     keys: [u32; 2],
-    /// Whether this sample looks at them.
-    look: bool,
     /// The voices the last look keyed on.
     keyed: u32,
     noise_level: u16,
@@ -398,10 +442,13 @@ pub struct Spu {
     reverb_addr: u32,
     /// Its output, with a bit below the result.
     reverb_out: [i32; 2],
-    /// Whose turn it is: the left side's (0) or the right's.
+    /// Whose turn it is: the left side's (0) or the right's, in the samples
+    /// that look at the keys (nugget's tests/spu/mute).
     reverb_side: usize,
     resamplers: [Resampler; 2],
     capture: u32,
+    /// Counts samples. Envelopes and volume sweeps all step by it.
+    clock: u32,
     /// The clock of the next sample.
     next_sample: u64,
     pub samples: Vec<f32>,
@@ -425,15 +472,15 @@ impl Spu {
             transfer_addr: 0,
             endx: 0,
             keys: [0; 2],
-            look: false,
             keyed: 0,
             noise_level: 1,
             noise_timer: 0,
             reverb_addr: 0,
             reverb_out: [0; 2],
-            reverb_side: 0,
+            reverb_side: 1,
             resamplers: [Resampler::default(); 2],
             capture: 0,
+            clock: CLOCK,
             next_sample: CYCLES_PER_SAMPLE,
             samples: Vec::new(),
         }
@@ -485,6 +532,7 @@ impl Spu {
     }
 
     fn sample(&mut self, cd: &mut VecDeque<(i16, i16)>) -> bool {
+        self.clock = self.clock.wrapping_add(1);
         self.look_at_keys();
         let mut irq = false;
         // Sums of products.
@@ -500,10 +548,10 @@ impl Spu {
             let (s, interrupts) = self.voice(v, modulator, non & (1 << v) != 0);
             irq |= interrupts;
             let vo = &mut self.voices[v];
+            vo.vol[0].tick(self.clock);
+            vo.vol[1].tick(self.clock);
             let l = product(s, vo.vol[0].level);
             let r = product(s, vo.vol[1].level);
-            vo.vol[0].tick();
-            vo.vol[1].tick();
             mix[0] += l;
             mix[1] += r;
             if eon & (1 << v) != 0 {
@@ -539,8 +587,8 @@ impl Spu {
         let mut out = [0f32; 2];
         for c in 0..2 {
             let sum = finish(mix[c] + self.reverb_out[c]);
+            self.main_vol[c].tick(self.clock);
             let v = (sum * self.main_vol[c].level) >> 15;
-            self.main_vol[c].tick();
             out[c] = clamp16(v) as f32 / 32768.0;
         }
         self.samples.extend_from_slice(&out);
@@ -612,61 +660,10 @@ impl Spu {
             vo.phase = Phase::Off;
             vo.level = 0;
         } else {
-            Self::envelope(vo);
+            vo.envelope(self.clock);
         }
         vo.play_on(step(vo.pitch, modulator));
         (vo.out, irq)
-    }
-
-    fn envelope(vo: &mut Voice) {
-        let lo = vo.adsr & 0xFFFF;
-        let hi = vo.adsr >> 16;
-        let rate = match vo.phase {
-            Phase::Attack => Rate {
-                shift: (lo >> 10) & 0x1F,
-                step: (lo >> 8) & 3,
-                exponential: lo & 0x8000 != 0,
-                never: (lo >> 8) & 0x7F == 0x7F,
-                ..Rate::default()
-            },
-            Phase::Decay => Rate {
-                shift: (lo >> 4) & 0xF,
-                decreasing: true,
-                exponential: true,
-                ..Rate::default()
-            },
-            Phase::Sustain => Rate {
-                shift: (hi >> 8) & 0x1F,
-                step: (hi >> 6) & 3,
-                decreasing: hi & (1 << 14) != 0,
-                exponential: hi & 0x8000 != 0,
-                never: (hi >> 6) & 0x7F == 0x7F,
-                ..Rate::default()
-            },
-            Phase::Release => Rate {
-                shift: hi & 0x1F,
-                decreasing: true,
-                exponential: hi & (1 << 5) != 0,
-                never: hi & 0x1F == 0x1F,
-                ..Rate::default()
-            },
-            Phase::Off => return,
-        };
-        rate.tick(&mut vo.level, &mut vo.env_counter);
-        let sustain = (((lo & 0xF) + 1) * 0x800) as i32;
-        match vo.phase {
-            Phase::Attack if vo.level >= 0x7FFF => {
-                vo.phase = Phase::Decay;
-                vo.env_counter = 0;
-            }
-            // The top never counts as there: it holds until the first step.
-            Phase::Decay if vo.level != 0x7FFF && vo.level <= sustain => {
-                vo.phase = Phase::Sustain;
-                vo.env_counter = 0;
-            }
-            Phase::Release if vo.level == 0 => vo.phase = Phase::Off,
-            _ => {}
-        }
     }
 
     /// The reverb's part of a sample: a step of one side, from `input`, and
@@ -776,8 +773,7 @@ impl Spu {
 
     /// See which keys were written, in every other sample.
     fn look_at_keys(&mut self) {
-        self.look = !self.look;
-        if !self.look {
+        if self.clock & 1 == 0 {
             return;
         }
         // A voice doesn't see its keys with its own key-on, nor in the look
@@ -797,7 +793,6 @@ impl Spu {
         for (v, vo) in self.voices.iter_mut().enumerate() {
             if bits & (1 << v) != 0 && vo.phase != Phase::Off {
                 vo.phase = Phase::Release;
-                vo.env_counter = 0;
             }
         }
     }
@@ -839,8 +834,8 @@ impl Spu {
         if i < 0xC0 {
             let vo = &mut self.voices[i / 8];
             match i & 7 {
-                0 => vo.vol[0].write(v),
-                1 => vo.vol[1].write(v),
+                0 => vo.vol[0].reg = v,
+                1 => vo.vol[1].reg = v,
                 2 => vo.pitch = v,
                 3 => vo.start = (v as u32) * 8,
                 4 => vo.adsr = (vo.adsr & 0xFFFF_0000) | v as u32,
@@ -858,8 +853,8 @@ impl Spu {
             return false;
         }
         match i {
-            0xC0 => self.main_vol[0].write(v),
-            0xC1 => self.main_vol[1].write(v),
+            0xC0 => self.main_vol[0].reg = v,
+            0xC1 => self.main_vol[1].reg = v,
             // A second write before they are looked at replaces the first.
             0xC4..=0xC7 => {
                 let keys = &mut self.keys[(i - 0xC4) / 2];
@@ -1161,8 +1156,8 @@ mod tests {
         s.write(0x1F80_1C08, 0x00FF);
         s.write(0x1F80_1C0A, 0x1FC0);
         s.write(0x1F80_1D88, 1);
-        pass(&mut s, 10);
-        assert_eq!(envelope(&mut s, 0), 0x7FFF);
+        until(&mut s, |s| envelope(s, 0) == 0x7FFF);
+        until(&mut s, |s| envelope(s, 0) != 0x7FFF);
         pass(&mut s, 100);
         assert_eq!(envelope(&mut s, 0), 0x7FF7);
     }
@@ -1216,6 +1211,7 @@ mod tests {
             }
             s.write(0x1F80_1DA2, 0xF000);
             // One step of the reverb, the left side and the right.
+            s.reverb_side = 0;
             s.run(CYCLES_PER_SAMPLE * 2, &mut VecDeque::new())
         };
         const BASE: u32 = 0x78000;
@@ -1519,6 +1515,7 @@ mod tests {
         // What it stores from the sample it is switched on in.
         let stored = |before: u16| {
             let mut s = Spu::new();
+            s.reverb_side = 0;
             s.write(0x1F80_1DA2, 0xE000);
             // Straight from the input: vIIR, mLSAME and vLIN.
             for (reg, v) in [(2, 0x7FFF), (10, 0x100), (30, 0x7FFF)] {
@@ -1541,6 +1538,7 @@ mod tests {
     #[test]
     fn loud_reverb_does_not_overflow() {
         let mut s = Spu::new();
+        s.reverb_side = 0;
         s.write(0x1F80_1DAA, 0xC080);
         s.write(0x1F80_1DA2, 0x1000); // work area at 8000h
         let mut set = |i: u32, v: u16| s.write(0x1F80_1DC0 + i * 2, v);
@@ -1877,36 +1875,138 @@ mod tests {
         assert_eq!((s.voices[0].block, s.voices[0].groups), (0x1020, 6));
     }
 
+    /// The levels sweep `reg` goes through from `level`, a sample each.
+    fn sweep(reg: u16, level: i32, samples: u32) -> Vec<i32> {
+        let mut v = Volume { reg, level };
+        (0..samples)
+            .map(|clock| {
+                v.tick(clock);
+                v.level
+            })
+            .collect()
+    }
+
+    const DOWN: u16 = 1 << 13;
+    const EXPONENTIAL: u16 = 1 << 14;
+    const NEGATIVE: u16 = 1 << 12;
+
     #[test]
     fn sweeps_volume() {
-        let mut v = Volume::default();
-        v.write(0x2000); // fixed at 4000h
-        assert_eq!(v.level, 0x4000);
-        // Linear decrease, shift 0, step -8: 8 << 11 a sample.
-        v.write(0x8000 | 1 << 13);
-        v.tick();
-        assert_eq!(v.level, 0x4000 - 0x4000);
-        v.tick();
-        assert_eq!(v.level, 0, "stops at zero");
-        // Linear increase at shift 12: a step every other sample.
-        v.write(0x8000 | 12 << 2);
-        v.tick();
-        assert_eq!(v.level, 0);
-        v.tick();
-        assert_eq!(v.level, 7);
+        let fixed = |v| sweep(v, 0x1234, 1)[0];
+        assert_eq!([fixed(0x2000), fixed(0x6000)], [0x4000, -0x4000]);
+        // Linear, shift 0 and step -8: 8 << 11 a sample. The last step may go
+        // past zero, for a sample.
+        let levels = sweep(0x8000 | DOWN, 0x5000, 4);
+        assert_eq!(levels, [0x1000, -0x3000, 0, 0]);
+        // Shift 12 takes a step every other sample, 13 every fourth.
+        assert_eq!(sweep(0x8000 | 12 << 2, 0, 4), [0, 7, 7, 14]);
+        assert_eq!(sweep(0x8000 | 13 << 2, 0, 8), [0, 0, 7, 7, 7, 7, 14, 14]);
         // Negative phase increases towards -8000h.
-        v.write(0x8000 | 1 << 12);
-        for _ in 0..8 {
-            v.tick();
+        let levels = sweep(0x8000 | NEGATIVE, -0x7000, 2);
+        assert_eq!(levels, [-0x8000; 2]);
+        // An exponential decrease doesn't mind the phase, and stops short of 0.
+        let levels = sweep(0x8000 | DOWN | EXPONENTIAL | NEGATIVE | 44, -0x4000, 40_000);
+        assert_eq!((levels[0], levels[39_999]), (-0x4000 + 4, -0xFFF));
+        // Every rate bit set never moves, but still ends past zero.
+        assert_eq!(
+            sweep(0x8000 | DOWN | 0x7F, 0x4000, 0x1_0000)[0xFFFF],
+            0x4000
+        );
+        assert_eq!(sweep(0x8000 | DOWN | 0x7F, -1, 1), [0]);
+    }
+
+    #[test]
+    fn slow_rises_wrap_near_the_top() {
+        let steps = |shift: u16, level: i32| {
+            let levels = sweep(0x8000 | EXPONENTIAL | shift << 2, level, 0x1_0000);
+            (levels[0xFFFF] - level) / 7
+        };
+        // Nothing is slower than every 8000h samples. Beyond 6000h, on either
+        // side of zero, the shift is 2 more, and 30 and 31 become 16 and 17.
+        assert_eq!([20, 26, 31].map(|s| steps(s, 0)), [128, 2, 2]);
+        assert_eq!([18, 29].map(|s| steps(s, 0x6000)), [128, 2]);
+        assert_eq!(steps(18, -0x7000), 128);
+        assert_eq!([30, 31].map(|s| steps(s, 0x6000)), [1170, 1024]);
+    }
+
+    #[test]
+    fn a_sweep_goes_on_from_the_level_of_the_last_sample() {
+        let mut s = Spu::new();
+        s.write(0x1F80_1D80, 0x1000);
+        pass(&mut s, 1);
+        assert_eq!(s.read(0x1F80_1DB8), 0x2000);
+        // The fixed level between is never taken.
+        s.write(0x1F80_1D80, 0x3000);
+        s.write(0x1F80_1D80, 0x807F);
+        pass(&mut s, 1);
+        assert_eq!(s.read(0x1F80_1DB8), 0x2000);
+    }
+
+    #[test]
+    fn envelopes_and_sweeps_step_together() {
+        // Two voices, keyed on at different times, and a sweep, all with a
+        // step every 64 samples.
+        for apart in [1, 20, 33] {
+            let mut s = ready();
+            for v in [0, 1] {
+                s.write(0x1F80_1C08 + v * 16, 17 << 10);
+            }
+            s.write(0x1F80_1D88, 1);
+            pass(&mut s, 10 + apart);
+            s.write(0x1F80_1D88, 2);
+            pass(&mut s, 10);
+            s.write(0x1F80_1D80, 0x8000 | 17 << 2);
+            let levels = |s: &mut Spu| [envelope(s, 0), envelope(s, 1), s.read(0x1F80_1DB8)];
+            for _ in 0..300 {
+                let before = levels(&mut s);
+                pass(&mut s, 1);
+                let now = levels(&mut s);
+                let moved = [0, 1, 2].map(|i| now[i] != before[i]);
+                assert!(moved == [false; 3] || moved == [true; 3], "{apart}");
+            }
         }
-        assert_eq!(v.level, -0x8000);
-        // Every rate bit set never moves.
-        v.write(0x2000);
-        v.write(0x8000 | 1 << 13 | 0x7F);
-        for _ in 0..100 {
-            v.tick();
+    }
+
+    #[test]
+    fn a_level_written_goes_on_in_its_phase() {
+        const LEVEL: u32 = 0x1F80_1C0C;
+        let mut s = playing(&[4, 3], 0x1000);
+        // Decay at its slowest, to half: the sustain level is only compared
+        // with four bits of the level, and the sustain rises slowly.
+        s.write(0x1F80_1C08, 0x00F8);
+        s.write(0x1F80_1C0A, 14 << 8);
+        until(&mut s, |s| envelope(s, 0) == 0x7FF7);
+        for (from, next) in [(0x4FFF, 0x4FFA), (0x47FF, 0x4806), (0x9000, 0x9007)] {
+            s.voices[0].phase = Phase::Decay;
+            s.write(LEVEL, from);
+            until(&mut s, |s| envelope(s, 0) != from);
+            assert_eq!(envelope(&mut s, 0), next, "{from:x}");
         }
-        assert_eq!(v.level, 0x4000);
+        // Released, it falls again from a level written after it ended.
+        s.write(0x1F80_1C0A, 12);
+        s.write(0x1F80_1D8C, 1);
+        for _ in 0..2 {
+            until(&mut s, |s| envelope(s, 0) == 0);
+            pass(&mut s, 10);
+            assert_eq!(envelope(&mut s, 0), 0);
+            s.write(LEVEL, 0x100);
+            pass(&mut s, 2);
+            assert_eq!(envelope(&mut s, 0), 0xF8);
+        }
+        // Not once the SPU has been off, or its sample has ended.
+        for end in [false, true] {
+            let mut s = playing(&[if end { 1 } else { 3 }], 0x1000);
+            if end {
+                pass(&mut s, 30);
+            } else {
+                s.write(0x1F80_1DAA, 0x4000);
+                pass(&mut s, 1);
+                s.write(0x1F80_1DAA, 0xC000);
+            }
+            s.write(LEVEL, 0x100);
+            pass(&mut s, 1);
+            assert_eq!(envelope(&mut s, 0), 0, "{end}");
+        }
     }
 
     #[test]
