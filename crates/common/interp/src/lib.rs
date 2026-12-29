@@ -88,6 +88,23 @@ impl Registers {
         self.high[i] = (v >> 32) as u32;
     }
 
+    /// Set every register, as [`Registers::set64`] does each.
+    pub fn set_all64(&mut self, values: &[u64]) {
+        let registers = self.values.iter_mut().zip(&mut self.high).zip(&self.masks);
+        for (((low, high), mask), v) in registers.zip(values) {
+            let v = v & mask;
+            *low = v as u32;
+            *high = (v >> 32) as u32;
+        }
+    }
+
+    /// Copy every register to `values`.
+    pub fn get_all64(&self, values: &mut [u64]) {
+        for (v, (low, high)) in values.iter_mut().zip(self.values.iter().zip(&self.high)) {
+            *v = *low as u64 | (*high as u64) << 32;
+        }
+    }
+
     /// Every register's low 32 bits.
     pub fn values(&self) -> &[u32] {
         &self.values

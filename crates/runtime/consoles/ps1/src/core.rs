@@ -9,9 +9,9 @@ use crate::sio::{AXES, BUTTONS, CARD_SIZE, PORTS};
 use crate::spu::SAMPLE_RATE;
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, MediaInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::loc::Trace;
 use hoist_core::ram_code::PageLog;
 use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime, to_bytes};
-use std::collections::HashSet;
 
 /// Start the console from a boot pack, with its first disc in: with the
 /// discs' sectors after it (a build), discs are read from there; without,
@@ -50,7 +50,7 @@ impl Ps1Core {
     /// compiled still runs, through the interpreter, which records where.
     pub fn with_program(mut self, program: Program) -> Self {
         self.compiled = Some(Compiled::new(program, &mut self.ps1));
-        self.ps1.trace = Some(HashSet::new());
+        self.ps1.trace = Some(Trace::default());
         self.ps1.page_log = Some(PageLog::new(RAM_SIZE));
         self
     }

@@ -9,10 +9,10 @@ use crate::si::{AXES, BUTTONS, PORTS};
 use crate::vi;
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, VideoInfo};
+use hoist_core::loc::Trace;
 use hoist_core::ram_code::PageLog;
 use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime, gpu, to_bytes};
 use hoist_ir::Reg;
-use std::collections::HashSet;
 
 pub struct N64Core {
     rom: &'static [u8],
@@ -27,7 +27,7 @@ impl N64Core {
     pub fn new(rom: &'static [u8], title: Option<String>) -> Result<Self, String> {
         let header = Header::parse(rom).ok_or("not an N64 ROM image")?;
         let mut n64 = N64::new(Machine::new(rom)?);
-        n64.trace = Some(HashSet::new());
+        n64.trace = Some(Trace::default());
         n64.machine.page_log = Some(PageLog::new(RDRAM_SIZE));
         Ok(N64Core {
             rom,

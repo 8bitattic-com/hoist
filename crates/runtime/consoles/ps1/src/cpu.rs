@@ -3,12 +3,13 @@
 //! (`PS-X EXE`) straight into RAM for tests.
 
 use crate::machine::{Machine, RAM_SIZE};
+use hoist_core::loc::{LocHash, Trace};
 use hoist_core::ram_code::{PAGE, PageLog};
 use hoist_core::{Loc, RAM_SPACE};
 use hoist_interp::{Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa, Reg};
 use hoist_isa_r3000::{self as isa, R3000};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Where the BIOS's shell starts. A program loaded for a test starts there instead.
@@ -189,10 +190,10 @@ pub struct Ps1 {
     pub machine: Machine,
     pub regs: Registers,
     pub pc: u32,
-    cache: HashMap<u32, (u64, Rc<Inst>)>,
+    cache: HashMap<u32, (u64, Rc<Inst>), LocHash>,
     scratch: Scratch,
     /// Every instruction the interpreter ran, when set.
-    pub trace: Option<HashSet<Loc>>,
+    pub trace: Option<Trace>,
     /// Pages of the RAM code the interpreter ran, when set.
     pub page_log: Option<PageLog>,
     /// A program to start in place of the BIOS's shell.
@@ -209,7 +210,7 @@ impl Ps1 {
             machine,
             regs,
             pc: isa::RESET,
-            cache: HashMap::new(),
+            cache: HashMap::default(),
             scratch: Scratch::default(),
             trace: None,
             page_log: None,

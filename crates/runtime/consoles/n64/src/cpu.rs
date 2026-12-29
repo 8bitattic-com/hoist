@@ -3,11 +3,12 @@
 
 use crate::code::note;
 use crate::machine::Machine;
+use hoist_core::loc::{LocHash, Trace};
 use hoist_core::{Loc, RAM_SPACE};
 use hoist_interp::{Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa};
 use hoist_isa_vr4300::{self as isa, Vr4300};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Where code at `pc` is, in traces, misses and labels: code runs from
@@ -40,10 +41,10 @@ pub struct N64 {
     pub machine: Machine,
     pub regs: Registers,
     pub pc: u32,
-    cache: HashMap<u32, (u64, Rc<Inst>)>,
+    cache: HashMap<u32, (u64, Rc<Inst>), LocHash>,
     scratch: Scratch,
     /// Every instruction the interpreter ran, when set.
-    pub trace: Option<HashSet<Loc>>,
+    pub trace: Option<Trace>,
     /// The clock the hardware next needs a look at, which an idle loop skips to.
     budget: u64,
 }
@@ -67,7 +68,7 @@ impl N64 {
             machine,
             regs,
             pc,
-            cache: HashMap::new(),
+            cache: HashMap::default(),
             scratch: Scratch::default(),
             trace: None,
             budget: 0,

@@ -232,15 +232,11 @@ impl Compiled {
 
     /// Run the instruction at `pc` through the interpreter.
     fn interpret_one(&mut self, n64: &mut N64, due: u64) -> Result<(), CpuError> {
-        for (i, &v) in self.regs[..isa::COUNT].iter().enumerate() {
-            n64.regs.set64(Reg(i as u16), v);
-        }
+        n64.regs.set_all64(&self.regs[..isa::COUNT]);
         n64.pc = self.pc;
         n64.set_budget(due);
         let r = n64.step();
-        for (i, r) in self.regs.iter_mut().enumerate().take(isa::COUNT) {
-            *r = n64.regs.get64(Reg(i as u16));
-        }
+        n64.regs.get_all64(&mut self.regs[..isa::COUNT]);
         self.pc = n64.pc;
         r
     }

@@ -27,7 +27,7 @@ use crate::cpu::{self, CpuError, Progress, Ps1, RegFile};
 use crate::machine::{Machine, RAM_LOAD, RAM_SIZE, is_ram, is_scratch, load, store};
 pub use hoist_core::ram_code::Variant;
 use hoist_core::ram_code::{PAGE, PAGE_BITS, Variants};
-use hoist_ir::{Reg, Size};
+use hoist_ir::Size;
 use hoist_isa_r3000 as isa;
 
 /// Length of the register array compiled code is passed.
@@ -230,9 +230,9 @@ impl Compiled {
 
     /// Run the instruction at `pc` through the interpreter.
     fn interpret_one(&mut self, ps1: &mut Ps1) -> Result<(), CpuError> {
-        for (i, &v) in self.regs[..isa::COUNT].iter().enumerate() {
-            ps1.regs.set(Reg(i as u16), v);
-        }
+        ps1.regs
+            .values_mut()
+            .copy_from_slice(&self.regs[..isa::COUNT]);
         ps1.pc = self.pc;
         let r = ps1.step();
         self.regs[..isa::COUNT].copy_from_slice(ps1.regs.values());
