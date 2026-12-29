@@ -74,7 +74,7 @@ impl Ctx<'_> {
     /// Go back to the dispatcher at the end of the block if the hardware may
     /// need a look, or compiled code was written.
     #[inline(always)]
-    pub fn after_io(&mut self) {
+    fn after_io(&mut self) {
         if self.m.replan || self.m.code.hit {
             self.budget = 0;
         }

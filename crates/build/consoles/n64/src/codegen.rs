@@ -45,7 +45,7 @@ impl Target for Bus {
     }
     fn call(&self, func: u16, args: &[Val]) -> String {
         // The FPU's functions reach nothing else: they are called directly,
-        // and checked after as `Ctx::call` does, here and in `effect`.
+        // here and in `effect`, with nothing to check after.
         let read = match (func, args) {
             (isa::FPU_READ, [n]) => Some(format!("cx.m.fpu.read32({n})")),
             (isa::FPU_READ_HI, [n]) => Some(format!("(cx.m.fpu.read64({n}) >> 32) as u32")),
@@ -53,7 +53,7 @@ impl Target for Bus {
             _ => None,
         };
         if let Some(read) = read {
-            return format!("{{ cx.after_io(); {read} }}");
+            return read;
         }
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         format!("cx.call({func}, &[{}])", args.join(", "))
@@ -71,7 +71,7 @@ impl Target for Bus {
             }
             _ => return None,
         };
-        Some(format!("{done}; cx.after_io()"))
+        Some(done)
     }
 }
 
@@ -124,17 +124,24 @@ impl Space for Code {
     fn stop(&self, inst: &Inst, _next: u32) -> String {
         format!("{:#x}", inst.addr | ILLEGAL)
     }
-    fn before(&self, inst: &Inst, out: &mut String) {
-        if uses_fpu(&inst.ops) {
-            // While the FPU is unusable the interpreter raises the
-            // exception: give the instruction back to the dispatcher, as
-            // if it hadn't started.
-            let _ = writeln!(
-                out,
-                "                if !cx.m.cop0.fpu_usable() {{ cx.m.clock -= {}; break 'run {:#x}; }}",
-                inst.cycles, inst.addr
-            );
-        }
+    fn enter(&self, run: &[Inst]) -> Option<String> {
+        let fpu: Vec<String> = run
+            .iter()
+            .filter(|i| uses_fpu(&i.ops))
+            .map(|i| format!("{:#x}", i.addr))
+            .collect();
+        // While the FPU is unusable the interpreter raises the exception:
+        // give an instruction using it back to the dispatcher, and run the
+        // others up to it one at a time. What makes it usable or not ends
+        // its run, so there is no need to check at each instruction.
+        (!fpu.is_empty()).then(|| {
+            format!(
+                "                if !cx.m.cop0.fpu_usable() {{\n                    \
+                 if matches!(pc, {}) {{ break 'run pc; }}\n                    \
+                 cx.budget = 0;\n                }}\n",
+                fpu.join(" | ")
+            )
+        })
     }
     fn leave(&self, inst: &Inst) -> Option<String> {
         changes_mode(&inst.ops)
