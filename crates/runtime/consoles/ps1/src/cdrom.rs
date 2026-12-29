@@ -455,6 +455,10 @@ impl Cdrom {
             Some(at) => at + travel,
             None => (now + travel).max(self.speed_at),
         };
+        // It seeks until the first sector has passed.
+        if after != After::Answer {
+            self.drive_at += self.sector_time();
+        }
     }
 
     /// Cycles the head takes from sector `from` to `to`, as measured on
@@ -535,7 +539,7 @@ impl Cdrom {
                         self.hold(now.saturating_sub(round * self.sector_time()));
                     }
                 }
-                self.drive_at = now + self.sector_time();
+                self.drive_at = now;
                 if after == After::Answer {
                     return Some(self.raise(2, vec![self.stat()], None));
                 }
@@ -797,6 +801,10 @@ impl Cdrom {
                     vec![self.stat()],
                 );
                 r
+            }
+            // Refused until the head is there.
+            0x09 if matches!(self.drive, Drive::Seeking(_)) => {
+                self.raise(5, vec![stat | 1, NOT_READY], None)
             }
             0x09 => {
                 let delay = if self.drive != Drive::Idle {
@@ -1330,6 +1338,28 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_waits_for_the_head() {
+        let discs = two_discs();
+        let (d, ds) = (&mut discs.disc(0), &discs);
+        d.as_mut().unwrap().supply(0, &[0; 100 * SECTOR]);
+        for cmd in [0x06, 0x15, 0x16, 0x03] {
+            let mut cd = Cdrom::new();
+            cd.irq_enable = 0x1F;
+            cd.setloc = Some(50);
+            let got = ask(&mut cd, 0, cmd, 30_000, d, ds);
+            assert_eq!(got, [(3, vec![2])]);
+            // Refused, and the drive goes on.
+            let got = ask(&mut cd, 30_000, 0x09, 60_000, d, ds);
+            assert_eq!(got, [(5, vec![0x43, 0x80])], "{cmd:x}");
+            let there = cd.drive_at;
+            cd.run(there, d, ds);
+            let got = ask(&mut cd, there, 0x09, there + CLOCK_HZ / 5, d, ds);
+            assert_eq!(got.last(), Some(&(2, vec![2])), "{cmd:x}");
+            assert!(got.iter().all(|g| g.0 != 5));
+        }
+    }
+
+    #[test]
     fn the_head_travels_as_measured() {
         let cd = Cdrom::new();
         let travel = |from, to| cd.travel(from, to) * 1000 / CLOCK_HZ;
@@ -1367,7 +1397,7 @@ mod tests {
         cd.run(ACK_DELAY, d, ds);
         ack(&mut cd);
         // The first sector interrupts, and is left for twenty more.
-        let first = cd.drive_at + SECTOR_TIME;
+        let first = cd.drive_at;
         cd.run(first + 20 * SECTOR_TIME, d, ds);
         assert_eq!((cd.irq_flags & 7, cd.sector[100]), (1, 0));
         // Then comes the newest, and nothing after it.

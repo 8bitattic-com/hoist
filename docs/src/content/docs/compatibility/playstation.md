@@ -154,7 +154,9 @@ Implemented: most commands, including reading at single and double speed,
 seeking, `GetID`, the table of contents, CD audio playback with its
 reports (absolute and track time in turn, with the peak level), and
 XA-ADPCM audio with its file and channel filter. The disc stops when a read
-or playback runs off its end, and takes a second to spin up again.
+or playback runs off its end, and takes a second to spin up again. `Pause` is
+refused with an error until the head has found the first sector of a read or
+playback, as on a console.
 
 Not implemented:
 
