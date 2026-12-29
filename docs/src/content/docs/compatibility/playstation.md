@@ -137,11 +137,15 @@ silent, so those can interrupt too. Switching
 the SPU off ends every voice, as on a console, leaves the drive's audio and the
 reverb on, and makes its DMA wait. Output is 44.1 kHz.
 
+Switching the reverb off stops it writing its buffer, and it plays what is there
+on. Some games do so while the end of the BIOS's sound is in it, which then
+repeats quietly until they set the sound chip up. Consoles do this too; how loud
+it is depends on how soon the game loads.
+
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| The reverb's buffer playing on while the reverb is switched off | Left out on purpose. A console plays it, so some games repeat the end of the BIOS's sound as they start, but its drive takes about three seconds longer to start them, and by then the sound has faded. Here it would be loud |
 | Reading back the hardware's state | Some registers read back what was written |
 
 ## CD-ROM drive
@@ -157,7 +161,7 @@ Not implemented:
 | Gap | Why not |
 | --- | --- |
 | `Sync`, `SetClock`, `GetClock`, `GetQ`, `VideoCD` | Not done yet. They return a drive error. Fast-forward, rewind and multisession do nothing |
-| Exact drive timing | Pauses, stops, changes of speed and spinning up take the times measured on consoles, but a command's acknowledgement is a fixed delay, and a seek takes a time by its distance where a console's varies. Games sensitive to drive timing may desync streaming or loading |
+| Exact drive timing | Pauses, stops, changes of speed and spinning up take the times measured on consoles, but a command's acknowledgement is a fixed delay, and seeks are fitted to the few times measured. Games sensitive to drive timing may desync streaming or loading |
 | XA audio's resampling filter, and a deeper drive audio buffer | XA audio is resampled linearly, and at most a quarter second of drive audio is held, so audio can drop out if the drive gets ahead |
 
 ## DMA, timers and interrupts

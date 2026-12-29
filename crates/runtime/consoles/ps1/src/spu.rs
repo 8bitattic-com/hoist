@@ -669,13 +669,10 @@ impl Spu {
     /// The reverb's part of a sample: a step of one side, from `input`, and
     /// the next output of both. Returns whether that interrupts.
     ///
-    /// While it is switched off it still takes its input, but its buffer isn't
-    /// written, and here it isn't heard either. A console plays the buffer on
-    /// (nugget's tests/spu/revread), and a game that switches the reverb off
-    /// as the BIOS's sound fades repeats the last second of that until it sets
-    /// the SPU up. A console's drive takes about three seconds longer to start
-    /// a game than ours, so there the sound has faded, and here it would be
-    /// loud.
+    /// While it is switched off its buffer isn't written, but what it holds is
+    /// still played (nugget's tests/spu/revread). A game that switches the
+    /// reverb off as the BIOS's sound fades repeats the end of that until it
+    /// sets the SPU up, on a console too.
     fn reverb(&mut self, input: [i32; 2]) -> bool {
         let side = self.reverb_side;
         self.reverb_side = 1 - side;
@@ -687,15 +684,6 @@ impl Spu {
         }
         for (c, filter) in self.resamplers.iter_mut().enumerate() {
             filter.take(c == side, clamp16(input[c]));
-            if !on {
-                filter.made = [0; 20];
-            }
-        }
-        if !on {
-            self.reverb_out = [0; 2];
-            if !self.irq_enabled() {
-                return false;
-            }
         }
         let addr = |off: u32| -> usize {
             // The offset is taken as 19 bits, and wraps once, at the top.
@@ -763,12 +751,10 @@ impl Spu {
         store(ram, m_apf2, apf2);
         let out = finish(product(apf2, v_apf2) + 2 * back2);
         let hit = hit.get();
-        if on {
-            push(&mut self.resamplers[side].made, out as i16);
-            for (c, filter) in self.resamplers.iter().enumerate() {
-                let volume = self.regs[0xC2 + c] as i16 as i32;
-                self.reverb_out[c] = product(filter.output(c == side), volume);
-            }
+        push(&mut self.resamplers[side].made, out as i16);
+        for (c, filter) in self.resamplers.iter().enumerate() {
+            let volume = self.regs[0xC2 + c] as i16 as i32;
+            self.reverb_out[c] = product(filter.output(c == side), volume);
         }
         hit && self.touch(irq_addr as u32, 2)
     }
@@ -1230,7 +1216,7 @@ mod tests {
     }
 
     #[test]
-    fn reverb_switched_off_goes_silent() {
+    fn reverb_switched_off_plays_its_buffer_on() {
         const BASE: usize = 0x78000;
         // With the interrupt off, and on for an address nothing uses.
         for irq in [0, 0x40] {
@@ -1252,7 +1238,7 @@ mod tests {
                 s.take_samples()[4..].iter().any(|&v| v != 0.0)
             };
             assert!(heard(0x80), "{irq:x}");
-            assert!(!heard(0), "{irq:x}");
+            assert!(heard(0), "{irq:x}");
             assert!(s.ram[BASE + 0x100..].iter().all(|&b| b == 0x20));
         }
     }
