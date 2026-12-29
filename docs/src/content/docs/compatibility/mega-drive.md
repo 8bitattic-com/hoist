@@ -147,4 +147,6 @@ controllers, the PSG, the YM2612's notes, timers and DAC, and the VDP's
 transfers, FIFO, counters, interrupts, sprite limits, shadow and highlight and
 colour changes. Not tested against a suite: the VDP and the sound chips as a
 whole, as no suitable test ROMs could be fetched. Compiled code is compared
-with the interpreter per game with `crates/runtime/module/examples/diff.rs`.
+with the interpreter in two made up games, one of random instructions and one
+whose Z80 changes the 68000's code in RAM, and per game with
+`crates/runtime/module/examples/diff.rs`.

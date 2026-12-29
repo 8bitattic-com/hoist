@@ -1,8 +1,9 @@
-//! A made up Mega Drive game, as there are no free test ROMs to build: blocks
-//! of random instructions, each with its own registers, that run one after
-//! another for ever. Interrupts come as they will. An instruction that fails,
-//! as one that reads a word from an odd address does, goes on to the next
-//! block.
+//! Made up Mega Drive games, as there are no free test ROMs to build.
+//!
+//! [`rom`] has blocks of random instructions, each with its own registers, that
+//! run one after another for ever. Interrupts come as they will. An instruction
+//! that fails, as one that reads a word from an odd address does, goes on to
+//! the next block. In [`z80`], the Z80 changes the 68000's code as it runs.
 
 use crate::random::Random;
 use hoist_genesis::cpu::lift;
@@ -223,9 +224,91 @@ pub fn rom() -> Vec<u8> {
         };
         w.patch(vector * 4, by);
     }
-    let mut rom: Vec<u8> = w.rom.iter().flat_map(|w| w.to_be_bytes()).collect();
+    image(&w.rom, b"INSTRUCTIONS")
+}
+
+/// A ROM of `words`, with a header.
+fn image(words: &[u16], title: &[u8]) -> Vec<u8> {
+    let mut rom: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
     rom[0x100..0x110].copy_from_slice(b"SEGA MEGA DRIVE ");
-    rom[0x150..0x15C].copy_from_slice(b"INSTRUCTIONS");
+    rom[0x150..0x150 + title.len()].copy_from_slice(title);
     rom[0x1F0..0x1F3].copy_from_slice(b"JUE");
     rom
+}
+
+/// Loops in RAM that read a register of the hardware, which catches the Z80 up,
+/// and count: a loop each for reads of a byte, a word and a long. The Z80 makes
+/// them count up and down in turn, and writes the VDP's control port.
+pub fn z80() -> Vec<u8> {
+    const LOOPS: u32 = 0xFF_1000;
+    // Its RAM, whose window here is from 8000.
+    let mut z80 = vec![0x21, 0x00, 0x60]; // ld hl,6000
+    let bank = LOOPS >> 15;
+    for bit in 0..9 {
+        z80.extend([0x36, (bank >> bit) as u8 & 1]); // ld (hl),bit
+    }
+    let again = z80.len();
+    for (count, wait) in [(0x53, 7), (0x52, 9)] {
+        z80.extend([0x3E, count]); // ld a,count
+        for n in 0..3 {
+            z80.extend([0x32, 0x06, 0x90 + n]); // ld (9006 + n * 100),a
+        }
+        z80.extend([0x3E, 0x8F, 0x32, 0x04, 0x7F]); // ld a,8F; ld (7F04),a
+        z80.extend([0x06, wait, 0x10, 0xFE]); // ld b,wait; djnz *
+    }
+    z80.extend([0x18, (again as u8).wrapping_sub(z80.len() as u8 + 2)]); // jr again
+    z80.resize(z80.len().next_multiple_of(2), 0);
+
+    let mut w = Writer {
+        rom: vec![0; START as usize / 2],
+        random: Random(0),
+    };
+    let interrupt = w.here();
+    w.put(&[0x4E73]); // rte
+    let z80_at = w.here();
+    let words: Vec<u16> = z80
+        .chunks(2)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]))
+        .collect();
+    w.put(&words);
+    let mut loops = Vec::new();
+    // move.b (a2),d0; move.w (a2),d0; move.l (a2),d0
+    for read in [0x1012, 0x3012, 0x2012] {
+        loops.push(w.here());
+        // move.w #999,d1; read; addq.w #1,d2; dbra d1,read; rts
+        w.put(&[0x323C, 999, read, 0x5242, 0x51C9, 0xFFFA, 0x4E75]);
+    }
+
+    let first = w.here();
+    let set = |w: &mut Writer, v: u16, at: u32| {
+        w.put(&[0x33FC, v, (at >> 16) as u16, at as u16]); // move.w #v,at
+    };
+    set(&mut w, 0x100, 0xA1_1200); // the Z80's reset, and its bus
+    set(&mut w, 0x100, 0xA1_1100);
+    let copy = |w: &mut Writer, from: u32, to: u32, len: usize| {
+        w.long(0x41F9, from); // lea from,a0
+        w.long(0x43F9, to); // lea to,a1
+        // move.w #len-1,d0; move.b (a0)+,(a1)+; dbra d0,*-2
+        w.put(&[0x303C, len as u16 - 1, 0x12D8, 0x51C8, 0xFFFC]);
+    };
+    copy(&mut w, z80_at, 0xA0_0000, z80.len());
+    for (n, &at) in loops.iter().enumerate() {
+        copy(&mut w, at, LOOPS + n as u32 * 0x100, 14);
+    }
+    set(&mut w, 0, 0xA1_1200);
+    set(&mut w, 0, 0xA1_1100);
+    w.long(0x45F9, 0xA1_1100); // lea A11100,a2
+    set(&mut w, 0x100, 0xA1_1200);
+    let again = w.here();
+    for n in 0..loops.len() as u32 {
+        w.long(0x4EB9, LOOPS + n * 0x100); // jsr
+    }
+    w.long(0x4EF9, again); // jmp
+
+    w.patch(0, STACK);
+    w.patch(4, first);
+    for vector in 2..64 {
+        w.patch(vector * 4, interrupt);
+    }
+    image(&w.rom, b"Z80")
 }

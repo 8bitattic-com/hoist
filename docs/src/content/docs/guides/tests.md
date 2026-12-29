@@ -36,8 +36,10 @@ game, runs each both ways at once, and compares them after every frame: the
 picture, sound and saves, the CPU's registers and cycles, and the console's
 memories and other processors, such as the Nintendo 64's FPU. The PlayStation's
 is OpenBIOS, up to its menu. The Mega Drive has no free one that suits: it runs
-a made up game of random instructions, as the PlayStation does too, whose game
-also rewrites its own code. The Nintendo 64 has one of random FPU instructions.
+two made up games, one of random instructions and one whose Z80 changes the
+68000's code. The PlayStation has a made up game of random instructions too,
+which also rewrites its own code, and the Nintendo 64 one of random FPU
+instructions.
 It is part of `cargo test --release`; for one console:
 
 ```sh

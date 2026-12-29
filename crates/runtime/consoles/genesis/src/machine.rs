@@ -68,7 +68,8 @@ pub struct Machine {
     pub region: Region,
     /// Master clocks since power-on, including the instruction being run.
     pub clock: u64,
-    /// An interrupt may be due sooner than the last [`Next::Run`] said.
+    /// An interrupt may be due sooner than the last [`Next::Run`] said, or
+    /// the Z80 wrote to RAM, where the 68000's code may be.
     pub replan: bool,
     /// From when to when a transfer to the VDP last had the 68000's bus.
     pub(crate) transfer_time: (u64, u64),
@@ -115,9 +116,10 @@ impl Machine {
         stopped: &mut bool,
     ) -> Result<Next, CpuError> {
         loop {
-            self.replan = false;
             self.vdp.advance(self.clock);
             self.sync_z80(self.clock);
+            // Whatever the Z80 did until now, the rest of this looks at.
+            self.replan = false;
             self.clock += std::mem::take(&mut self.z80.stolen);
             if std::mem::take(&mut self.vdp.frame_done) {
                 self.sound.run(self.clock);
@@ -190,9 +192,10 @@ impl Machine {
     /// Read a word, at an even address with its time in the top byte.
     #[inline]
     pub fn read16(&mut self, addr: u32) -> u16 {
-        match addr >> 21 & 7 {
-            0 | 1 | 7 => self.read_plain(addr),
-            _ => self.read_io(addr, None),
+        if is_hardware(addr) {
+            self.read_io(addr, None)
+        } else {
+            self.read_plain(addr)
         }
     }
 
@@ -210,9 +213,10 @@ impl Machine {
 
     #[inline]
     pub fn read8(&mut self, addr: u32) -> u8 {
-        let v = match addr >> 21 & 7 {
-            0 | 1 | 7 => self.read_plain(addr),
-            _ => self.read_io(addr & !1, Some(addr & 1)),
+        let v = if is_hardware(addr) {
+            self.read_io(addr & !1, Some(addr & 1))
+        } else {
+            self.read_plain(addr)
         };
         v.to_be_bytes()[addr as usize & 1]
     }
@@ -425,6 +429,12 @@ impl Machine {
         self.transfer_time = (t, at);
         at
     }
+}
+
+/// Whether a read of the bus address `addr` is of neither the cartridge nor RAM.
+#[inline]
+pub(crate) fn is_hardware(addr: u32) -> bool {
+    !matches!(addr >> 21 & 7, 0 | 1 | 7)
 }
 
 /// The bus address of a long's second word, from its first's.

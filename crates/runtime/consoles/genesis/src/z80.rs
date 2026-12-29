@@ -236,7 +236,10 @@ impl Machine {
                         let v = v as u16 * 0x101;
                         self.cart.write(at, v, Some(at & 1));
                     }
-                    0xE0.. => self.ram[at as usize & 0xFFFF] = v,
+                    0xE0.. => {
+                        self.ram[at as usize & 0xFFFF] = v;
+                        self.replan = true;
+                    }
                     _ => {}
                 }
             }

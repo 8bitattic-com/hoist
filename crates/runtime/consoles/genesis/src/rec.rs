@@ -11,7 +11,7 @@
 //! the same instruction boundaries ([`Machine::boundary`]).
 
 use crate::cpu::RAM;
-use crate::machine::{CpuError, Genesis, Machine, Next};
+use crate::machine::{CpuError, Genesis, Machine, Next, is_hardware};
 use hoist_isa_68000::{self as isa, sys};
 
 pub use hoist_core::routine::Routine;
@@ -46,44 +46,59 @@ impl Ctx<'_> {
     /// inlining it, which keeps every memory access small.
     #[inline(never)]
     pub fn read8(&mut self, addr: u32) -> u32 {
-        self.m.read8(addr) as u32
+        let v = self.m.read8(addr) as u32;
+        if is_hardware(addr) {
+            self.replan();
+        }
+        v
     }
 
     #[inline(never)]
     pub fn read16(&mut self, addr: u32) -> u32 {
-        self.m.read16(addr) as u32
+        let v = self.m.read16(addr) as u32;
+        if is_hardware(addr) {
+            self.replan();
+        }
+        v
     }
 
     #[inline(never)]
     pub fn read32(&mut self, addr: u32) -> u32 {
-        self.m.read32(addr)
+        let v = self.m.read32(addr);
+        if is_hardware(addr) {
+            self.replan();
+        }
+        v
     }
 
-    /// Write the low byte of `v` for compiled code. A write to the hardware
-    /// that may bring an interrupt closer ends the budget, so the region
-    /// returns to the dispatcher after this instruction.
-    #[inline(never)]
-    pub fn write8(&mut self, addr: u32, v: u32) {
-        self.m.write8(addr, v as u8);
+    /// After an access: one to the hardware may bring an interrupt closer, or
+    /// catch up the Z80, which can change the VDP's registers and code in RAM.
+    /// That ends the budget, so the region returns to the dispatcher after
+    /// this instruction.
+    #[inline]
+    fn replan(&mut self) {
         if self.m.replan {
             self.budget = 0;
         }
+    }
+
+    /// Write the low byte of `v` for compiled code.
+    #[inline(never)]
+    pub fn write8(&mut self, addr: u32, v: u32) {
+        self.m.write8(addr, v as u8);
+        self.replan();
     }
 
     #[inline(never)]
     pub fn write16(&mut self, addr: u32, v: u32) {
         self.m.write16(addr, v as u16);
-        if self.m.replan {
-            self.budget = 0;
-        }
+        self.replan();
     }
 
     #[inline(never)]
     pub fn write32(&mut self, addr: u32, v: u32) {
         self.m.write32(addr, v);
-        if self.m.replan {
-            self.budget = 0;
-        }
+        self.replan();
     }
 
     /// Whether RAM holds the routine `code`, so that it can run.
