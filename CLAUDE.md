@@ -40,6 +40,7 @@ commit. Its README says how.
 | --- | --- |
 | Crates and dependencies | [1](docs/decisions/0001-group-crates-by-role.md), [2](docs/decisions/0002-small-utilities-of-our-own.md) |
 | Interpreter, code in RAM, learning from play | [3](docs/decisions/0003-interpreter-in-every-module.md), [10](docs/decisions/0010-compile-ram-code-on-every-console.md), [13](docs/decisions/0013-build-without-running-the-game.md) |
+| Compiling games, releases | [16](docs/decisions/0016-generate-rust.md), [17](docs/decisions/0017-image-with-the-rust-compiler.md), [18](docs/decisions/0018-a-game-as-many-crates.md) |
 | Labels and libraries | [4](docs/decisions/0004-one-labels-format.md), [12](docs/decisions/0012-libraries-outside-the-repository.md) |
 | Module interface, threads, GPU | [7](docs/decisions/0007-require-shared-memory.md), [8](docs/decisions/0008-one-module-interface.md), [9](docs/decisions/0009-one-module-per-game.md), [11](docs/decisions/0011-nintendo-64-rdp-in-software.md) |
 | Console models, Nintendo 64 | [5](docs/decisions/0005-one-model-of-each-console.md), [6](docs/decisions/0006-nintendo-64-low-level.md), [11](docs/decisions/0011-nintendo-64-rdp-in-software.md) |

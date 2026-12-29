@@ -21,6 +21,9 @@ say why, and what was turned down.
 | [13](0013-build-without-running-the-game.md) | Never run the game to build it | Accepted |
 | [14](0014-one-disc-format.md) | One disc format of our own, loaded in pieces | Accepted, not built |
 | [15](0015-same-tests-everywhere.md) | Run the same tests locally and in CI | Accepted |
+| [16](0016-generate-rust.md) | Generate Rust, not WASM | Accepted |
+| [17](0017-image-with-the-rust-compiler.md) | Release an image with the whole Rust toolchain, and call rustc directly | Accepted |
+| [18](0018-a-game-as-many-crates.md) | Compile a game as many small crates | Accepted |
 
 ## Adding one
 
