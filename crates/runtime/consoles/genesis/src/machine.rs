@@ -16,12 +16,13 @@
 //! ([`Machine::replan`]).
 
 use crate::cart::{CartError, Cartridge, Region};
-use crate::cpu::{self, CYCLE, LONGEST, PageLog, RAM};
+use crate::cpu::{self, CYCLE, LONGEST, RAM};
 use crate::pads::{Pad, Port};
 use crate::sound::Sound;
 use crate::vdp::{Transfer, Vdp};
 use crate::z80::Z80;
 use hoist_core::loc::Trace;
+use hoist_core::pages::PageLog;
 use hoist_interp::{Bus, Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Size};
 use hoist_isa_68000::{self as isa, access_time, exception, sys};
@@ -589,7 +590,7 @@ impl Genesis {
                 trace.insert(cpu::ram_loc(pc));
             }
             if let Some(log) = &mut self.pages {
-                log.note(at | RAM, inst.len, |a| m.ram[a as usize & 0xFFFF]);
+                log.note(at | RAM, at | RAM, inst.len, |a| m.ram[a as usize & 0xFFFF]);
             }
             return inst;
         }

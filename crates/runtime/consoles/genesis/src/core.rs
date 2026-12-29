@@ -1,7 +1,7 @@
 //! [`GameCore`] for the Mega Drive.
 
 use crate::cart::Region;
-use crate::cpu::PageLog;
+use crate::cpu::TAIL;
 use crate::machine::Genesis;
 use crate::pads::BUTTONS;
 use crate::rec::{Compiled, RunFn};
@@ -10,6 +10,7 @@ use crate::ym2612::SAMPLE;
 use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
 use hoist_core::loc::Trace;
+use hoist_core::pages::PageLog;
 use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime, to_bytes};
 
 pub struct GenesisCore {
@@ -45,7 +46,7 @@ impl GenesisCore {
     pub fn with_program(mut self, run: RunFn) -> Self {
         self.compiled = Some(Compiled::new(run, &self.genesis));
         self.genesis.trace = Some(Trace::default());
-        self.genesis.pages = Some(PageLog::default());
+        self.genesis.pages = Some(PageLog::new(TAIL));
         self
     }
 

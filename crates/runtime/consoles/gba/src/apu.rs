@@ -7,9 +7,9 @@
 //! bits each.
 
 use crate::machine::CPU_HZ;
-use std::sync::LazyLock;
+use hoist_sound::Output;
+pub use hoist_sound::SAMPLE_RATE;
 
-pub const SAMPLE_RATE: u32 = 48_000;
 /// Cycles between steps of the sequencer that clocks lengths, envelopes and
 /// the sweep: 512 a second.
 const SEQUENCER: u32 = CPU_HZ / 512;
@@ -387,97 +387,6 @@ impl Fifo {
     }
 }
 
-/// Output samples a step in the level spreads over.
-const TAPS: usize = 32;
-/// Positions within a sample that steps are placed at.
-const PHASES: usize = 64;
-
-/// `KERNEL[p][j]`: how much of a step at position `p / PHASES` through the
-/// current sample lands in the `j`th sample after it. Each row is a
-/// band-limited step (a Blackman-windowed sinc cut off at 0.4 of the sample
-/// rate), sample by sample, so it sums to 1. Output is delayed by `TAPS / 2`.
-static KERNEL: LazyLock<[[f32; TAPS]; PHASES]> = LazyLock::new(|| {
-    use std::f64::consts::PI;
-    const CUTOFF: f64 = 0.4;
-    const SUB: usize = 16;
-    let half = TAPS as f64 / 2.0;
-    let impulse = |t: f64| {
-        if t.abs() >= half {
-            return 0.0;
-        }
-        let x = 2.0 * CUTOFF * t;
-        let sinc = if x == 0.0 {
-            1.0
-        } else {
-            (PI * x).sin() / (PI * x)
-        };
-        let w = (t + half) / TAPS as f64;
-        let window = 0.42 - 0.5 * (2.0 * PI * w).cos() + 0.08 * (4.0 * PI * w).cos();
-        sinc * window
-    };
-    let mut k = [[0f32; TAPS]; PHASES];
-    for (p, row) in k.iter_mut().enumerate() {
-        let at = p as f64 / PHASES as f64;
-        let v: [f64; TAPS] = std::array::from_fn(|j| {
-            let start = j as f64 - half - at;
-            (0..SUB)
-                .map(|s| impulse(start + (s as f64 + 0.5) / SUB as f64))
-                .sum()
-        });
-        let sum: f64 = v.iter().sum();
-        for (r, v) in row.iter_mut().zip(v) {
-            *r = (v / sum) as f32;
-        }
-    }
-    k
-});
-
-/// Turns the mixer's level, which changes in steps, into samples without
-/// aliasing: each step is added as a band-limited edge.
-#[derive(Default)]
-struct Output {
-    /// Position within the current sample, in cycles times [`SAMPLE_RATE`].
-    clock: u64,
-    level: [i32; 2],
-    /// Changes still to be added to the coming samples, from `head` on.
-    deltas: [[f32; 2]; TAPS],
-    head: usize,
-    sum: [f32; 2],
-    /// What the capacitors before the speaker hold back.
-    held: [f32; 2],
-}
-
-impl Output {
-    fn set_level(&mut self, level: [i32; 2]) {
-        if level == self.level {
-            return;
-        }
-        let phase = (self.clock * PHASES as u64 / CPU_HZ as u64) as usize;
-        let delta = [0, 1].map(|i| (level[i] - self.level[i]) as f32 / 512.0);
-        self.level = level;
-        for (j, k) in KERNEL[phase].iter().enumerate() {
-            let d = &mut self.deltas[(self.head + j) % TAPS];
-            d[0] += delta[0] * k;
-            d[1] += delta[1] * k;
-        }
-    }
-
-    fn advance(&mut self, cycles: u32, samples: &mut Vec<f32>) {
-        self.clock += cycles as u64 * SAMPLE_RATE as u64;
-        while self.clock >= CPU_HZ as u64 {
-            self.clock -= CPU_HZ as u64;
-            let d = std::mem::take(&mut self.deltas[self.head]);
-            self.head = (self.head + 1) % TAPS;
-            for (i, d) in d.into_iter().enumerate() {
-                self.sum[i] += d;
-                let out = self.sum[i] - self.held[i];
-                self.held[i] = self.sum[i] - out * 0.996;
-                samples.push(out.clamp(-1.0, 1.0));
-            }
-        }
-    }
-}
-
 pub struct Apu {
     now: u64,
     on: bool,
@@ -513,7 +422,7 @@ impl Default for Apu {
             bias: 0x200,
             seq_timer: SEQUENCER,
             seq_step: 0,
-            out: Output::default(),
+            out: Output::new(CPU_HZ, 0.004),
             samples: Vec::with_capacity(2048),
         }
     }
@@ -543,7 +452,7 @@ impl Apu {
                 want |= (f.pop() as u8) << i;
             }
         }
-        self.out.set_level(self.mix());
+        self.out.set_level(self.level());
         want
     }
 
@@ -586,7 +495,7 @@ impl Apu {
                 self.sequence();
             }
             if self.on {
-                self.out.set_level(self.mix());
+                self.out.set_level(self.level());
             }
         }
     }
@@ -611,6 +520,11 @@ impl Apu {
             self.ch2.env.clock();
             self.ch4.env.clock();
         }
+    }
+
+    /// What the mixer puts out, from -1 to 1.
+    fn level(&self) -> [f32; 2] {
+        self.mix().map(|v| v as f32 / 512.0)
     }
 
     /// The mixer's level per side, left first, -512 to 511.
@@ -657,7 +571,7 @@ impl Apu {
         };
         self.ch4 = Noise::default();
         self.mix_l = 0;
-        self.out.set_level([0; 2]);
+        self.out.set_level([0.0; 2]);
     }
 
     /// Write `v` to FIFO `i`.
@@ -695,7 +609,7 @@ impl Apu {
             _ => {}
         }
         if self.on {
-            self.out.set_level(self.mix());
+            self.out.set_level(self.level());
         }
     }
 

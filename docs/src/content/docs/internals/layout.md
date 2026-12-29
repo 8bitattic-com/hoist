@@ -11,12 +11,13 @@ may use runtime crates, never the other way round.
 
 | Path | Role |
 | --- | --- |
-| `crates/common/util` | Small utilities in place of external crates: SHA-1, JSON and base64 |
+| `crates/common/util` | Small utilities in place of external crates: SHA-1, CRC-32, JSON and base64 |
 | `crates/common/core` | What modules, runtimes and builds share: `GameCore` and `Runtime` (what every console's runtime implements), code locations, and the misses files |
 | `crates/common/ir` | The shared IR: ops, exits, register descriptions |
 | `crates/common/interp` | Generic IR interpreter: the fallback in every module, and the reference compiled code is tested against |
 | `crates/common/isa/{sm83,6502,65816,r3000,vr4300,rsp,z80,68000,arm7tdmi}` | CPUs described in IR |
 | `crates/runtime/consoles/{gb,nes,snes,ps1,n64,sms,genesis,gba}` | Each console's hardware runtime |
+| `crates/runtime/sound` | Sound parts several consoles' runtimes use: band-limited output, and Sega's PSG |
 | `crates/runtime/module` | The game module: one game and its runtime behind the `hoist_*` exports. Its `diff` example [compares compiled code with the interpreter](../guides/tests.md#comparing-compiled-code-with-the-interpreter) |
 | `crates/build/discovery` | Generic code discovery, and the RAM code play found |
 | `crates/build/codegen` | Generic code generator: IR to Rust, laid out as region functions |

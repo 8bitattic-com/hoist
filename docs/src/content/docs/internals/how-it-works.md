@@ -52,6 +52,9 @@ The first module of a PlayStation game also has its boot program, which the
 build reads from the disc. A Nintendo 64 game's has nothing compiled. Both are
 slow until the first round of learning.
 
+The Super NES's and Mega Drive's sound processors run their programs from RAM too.
+Those always run on the interpreter, which is fast enough for them.
+
 Nintendo 64 games also move code about, relocating it as a linker would. The
 build compiles that code to run at any address: see
 [its page](../compatibility/nintendo-64.md#compiled-code).

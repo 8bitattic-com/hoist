@@ -11,6 +11,7 @@ license.workspace = true
 hoist-core.workspace = true
 hoist-ir.workspace = true
 hoist-interp.workspace = true
+hoist-sound.workspace = true
 hoist-isa-z80.workspace = true
 hoist-util.workspace = true
 

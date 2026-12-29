@@ -126,7 +126,7 @@ Not compiled until play finds it, so run on the interpreter at first:
 
 Never compiled:
 
-- The Z80's program.
+- The Z80's program: the interpreter is fast enough for it.
 - Code run while tracing, and the ends of instructions that raise an address
   error.
 - Code that rewrites itself: a module keeps at most 16 copies of a page,

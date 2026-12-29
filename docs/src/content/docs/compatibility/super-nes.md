@@ -156,7 +156,7 @@ Not compiled until play finds it, so run on the interpreter at first:
 
 Never compiled:
 
-- The sound program, which the SPC700 runs.
+- The sound program, which the SPC700 runs: the interpreter is fast enough for it.
 - Code that rewrites itself: a module keeps at most 16 copies of a page,
   and where more than 8 versions of a routine were at one place, the build
   compiles only the instructions they agree on.

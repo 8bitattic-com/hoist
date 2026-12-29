@@ -13,7 +13,8 @@ use std::collections::HashMap;
 pub const PAGE: u32 = 0x100;
 
 /// Bytes kept past a page's end, for an instruction that starts on the
-/// page and runs past it: the longest instruction, less one.
+/// page and runs past it, unless a console's are longer ([`PageLog::new`]):
+/// the longest instruction, less one.
 pub const TAIL: u32 = 3;
 
 /// Whether two copies of a page hold one piece of code that rewrites itself,
@@ -130,6 +131,8 @@ impl Copies {
 /// Pages of RAM code ran from ([`Copies`]).
 pub struct PageLog {
     copies: Copies,
+    /// Bytes kept past a page's end.
+    tail: u32,
     /// What each kept page's `ran` holds, to keep each once: a bit for each
     /// low byte, by what is above it (which differs only by the mode).
     seen: Vec<Vec<(u32, [u64; PAGE as usize / 64])>>,
@@ -139,11 +142,7 @@ pub struct PageLog {
 
 impl Default for PageLog {
     fn default() -> Self {
-        PageLog {
-            copies: Copies::new(Self::LIMIT, Self::COPIES),
-            seen: Vec::new(),
-            changes: 0,
-        }
+        PageLog::new(TAIL)
     }
 }
 
@@ -152,6 +151,17 @@ impl PageLog {
     const LIMIT: usize = 4096;
     /// Most copies kept of one page.
     pub const COPIES: usize = 16;
+
+    /// Keeps `tail` bytes past a page's end: the console's longest
+    /// instruction, less the least it can have on the page.
+    pub fn new(tail: u32) -> PageLog {
+        PageLog {
+            copies: Copies::new(Self::LIMIT, Self::COPIES),
+            tail,
+            seen: Vec::new(),
+            changes: 0,
+        }
+    }
 
     pub fn pages(&self) -> &[CodePage] {
         &self.copies.pages
@@ -176,7 +186,7 @@ impl PageLog {
         let off = (pc - base) as usize;
         let page = || CodePage {
             addr: base,
-            bytes: (0..PAGE + TAIL).map(|k| peek(base + k)).collect(),
+            bytes: (0..PAGE + self.tail).map(|k| peek(base + k)).collect(),
             ran: Vec::new(),
         };
         let now = |b: usize| Some(peek(base + b as u32));

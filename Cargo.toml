@@ -15,6 +15,7 @@ members = [
     "crates/common/isa/z80",
     "crates/common/isa/68000",
     "crates/common/isa/arm7tdmi",
+    "crates/runtime/sound",
     "crates/runtime/consoles/gb",
     "crates/runtime/consoles/nes",
     "crates/runtime/consoles/snes",
@@ -66,6 +67,7 @@ hoist-isa-rsp = { path = "crates/common/isa/rsp" }
 hoist-isa-z80 = { path = "crates/common/isa/z80" }
 hoist-isa-68000 = { path = "crates/common/isa/68000" }
 hoist-isa-arm7tdmi = { path = "crates/common/isa/arm7tdmi" }
+hoist-sound = { path = "crates/runtime/sound" }
 hoist-gb = { path = "crates/runtime/consoles/gb" }
 hoist-nes = { path = "crates/runtime/consoles/nes" }
 hoist-snes = { path = "crates/runtime/consoles/snes" }

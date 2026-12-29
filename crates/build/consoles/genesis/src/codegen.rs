@@ -211,16 +211,17 @@ pub fn generate(
 mod tests {
     use super::*;
     use hoist_core::files::CodePage;
-    use hoist_genesis::cpu::{LONGEST, PageLog};
+    use hoist_core::pages::PageLog;
+    use hoist_genesis::cpu::{LONGEST, TAIL};
 
     fn page(code: &[u16]) -> CodePage {
         let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_be_bytes()).collect();
-        let mut log = PageLog::default();
+        let mut log = PageLog::new(TAIL);
         let mut at = 0xFF_1000;
         while at < 0xFF_1000 + bytes.len() as u32 {
             let mut peek = |a: u32| *bytes.get((a - 0xFF_1000) as usize).unwrap_or(&0);
             let inst = cpu::lift(at, &mut peek);
-            log.note(at, inst.len, peek);
+            log.note(at, at, inst.len, peek);
             at += inst.len;
         }
         log.pages()[0].clone()

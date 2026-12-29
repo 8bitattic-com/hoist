@@ -1,9 +1,9 @@
 //! Audio processing unit: two square channels (one with sweep), a wave
 //! channel and a noise channel, mixed to interleaved stereo `f32`.
 
-use std::sync::LazyLock;
+use hoist_sound::Output;
+pub use hoist_sound::SAMPLE_RATE;
 
-pub const SAMPLE_RATE: u32 = 48_000;
 const CPU_HZ: u32 = 4_194_304;
 /// Normal-speed cycles between frame sequencer steps: one fall of the DIV
 /// bit that clocks it.
@@ -444,124 +444,6 @@ impl Noise {
     }
 }
 
-/// Output samples per kernel: how far a step's band-limited edge spreads.
-const TAPS: usize = 32;
-/// Positions within a sample that steps are placed at.
-const PHASES: usize = 64;
-
-/// `KERNEL[p][j]`: how much of a unit step at position `p / PHASES` through
-/// the current sample lands in the `j`th sample after it. Each row is the
-/// difference of a band-limited step (a Blackman-windowed sinc cut off at
-/// 0.4 of the sample rate, 19.2 kHz), so it sums to 1. Output is delayed
-/// by `TAPS / 2` samples.
-static KERNEL: LazyLock<[[f32; TAPS]; PHASES]> = LazyLock::new(|| {
-    use std::f64::consts::PI;
-    const CUTOFF: f64 = 0.4;
-    const SUB: usize = 16;
-    let half = TAPS as f64 / 2.0;
-    let impulse = |t: f64| {
-        if t.abs() >= half {
-            return 0.0;
-        }
-        let x = 2.0 * CUTOFF * t;
-        let sinc = if x == 0.0 {
-            1.0
-        } else {
-            (PI * x).sin() / (PI * x)
-        };
-        let w = (t + half) / TAPS as f64;
-        let window = 0.42 - 0.5 * (2.0 * PI * w).cos() + 0.08 * (4.0 * PI * w).cos();
-        2.0 * CUTOFF * sinc * window
-    };
-    let mut k = [[0f32; TAPS]; PHASES];
-    for (p, row) in k.iter_mut().enumerate() {
-        let at = p as f64 / PHASES as f64;
-        let mut v = [0f64; TAPS];
-        for (j, v) in v.iter_mut().enumerate() {
-            // Integrate the impulse over the sample's interval.
-            let start = j as f64 + 1.0 - half - at - 1.0;
-            *v = (0..SUB)
-                .map(|s| impulse(start + (s as f64 + 0.5) / SUB as f64))
-                .sum::<f64>()
-                / SUB as f64;
-        }
-        let sum: f64 = v.iter().sum();
-        for (r, v) in row.iter_mut().zip(v) {
-            *r = (v / sum) as f32;
-        }
-    }
-    k
-});
-
-/// Turns the mixed level, which changes in steps, into 48 kHz samples
-/// without aliasing: each step is added as a band-limited edge.
-struct Output {
-    /// Position within the current sample, in CPU cycles scaled by
-    /// SAMPLE_RATE (below CPU_HZ).
-    clock: u32,
-    /// The level being output, per side.
-    level: [f32; 2],
-    /// Changes still to be added to the coming samples, per side: the next
-    /// sample's is at `head`, which is below `TAPS`.
-    deltas: [[f32; 2 * TAPS]; 2],
-    head: usize,
-    sum: [f32; 2],
-    hp: [f32; 2],
-}
-
-impl Output {
-    fn new() -> Self {
-        Output {
-            clock: 0,
-            level: [0.0; 2],
-            deltas: [[0.0; 2 * TAPS]; 2],
-            head: 0,
-            sum: [0.0; 2],
-            hp: [0.0; 2],
-        }
-    }
-
-    /// The level changes to `level` now.
-    fn set_level(&mut self, level: [f32; 2]) {
-        if level == self.level {
-            return;
-        }
-        let phase = (self.clock as u64 * PHASES as u64 / CPU_HZ as u64) as usize;
-        let kernel = &KERNEL[phase];
-        for (side, deltas) in self.deltas.iter_mut().enumerate() {
-            let delta = level[side] - self.level[side];
-            for (d, k) in deltas[self.head..][..TAPS].iter_mut().zip(kernel) {
-                *d += delta * k;
-            }
-        }
-        self.level = level;
-    }
-
-    /// Advance by `cycles` normal-speed cycles, adding the samples that
-    /// complete to `samples`.
-    fn advance(&mut self, cycles: u32, samples: &mut Vec<f32>) {
-        let clock = self.clock as u64 + cycles as u64 * SAMPLE_RATE as u64;
-        self.clock = (clock % CPU_HZ as u64) as u32;
-        for _ in 0..clock / CPU_HZ as u64 {
-            for i in 0..2 {
-                self.sum[i] += std::mem::take(&mut self.deltas[i][self.head]);
-                // DC-blocking high-pass, like the capacitor on real hardware.
-                let out = self.sum[i] - self.hp[i];
-                self.hp[i] = self.sum[i] - out * 0.996;
-                samples.push(out);
-            }
-            self.head += 1;
-            if self.head == TAPS {
-                self.head = 0;
-                for deltas in &mut self.deltas {
-                    deltas.copy_within(TAPS.., 0);
-                    deltas[TAPS..].fill(0.0);
-                }
-            }
-        }
-    }
-}
-
 pub struct Apu {
     cgb: bool,
     on: bool,
@@ -603,7 +485,7 @@ impl Apu {
             carry: 0,
             owed: 0,
             mix_cache: None,
-            out: Output::new(),
+            out: Output::new(CPU_HZ, 0.004),
             samples: Vec::with_capacity(2048),
         };
         // The boot chime leaves channel 1 on, its envelope run down to 0.

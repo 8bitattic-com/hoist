@@ -1,6 +1,7 @@
 # 10. Compile code in RAM on every console
 
-Status: Accepted, 2026-12-22
+Status: Accepted, 2026-12-22. [20](0020-interpret-sound-processors.md) leaves
+out the sound processors.
 
 ## Context
 
