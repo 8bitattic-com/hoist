@@ -38,8 +38,8 @@ memories and other processors, such as the Nintendo 64's FPU. The PlayStation's
 is OpenBIOS, up to its menu. The Mega Drive has no free one that suits: it runs
 two made up games, one of random instructions and one whose Z80 changes the
 68000's code. The PlayStation has a made up game of random instructions too,
-which also rewrites its own code, and the Nintendo 64 one of random FPU
-instructions.
+which also rewrites its own code. The Nintendo 64 has two: random FPU
+instructions, and an RSP that reads what the CPU keeps writing.
 It is part of `cargo test --release`; for one console:
 
 ```sh
