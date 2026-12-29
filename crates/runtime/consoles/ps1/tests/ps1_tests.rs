@@ -1,7 +1,7 @@
-//! JaCzekanski's ps1-tests, on OpenBIOS, a free BIOS. Fetch them with
-//! `scripts/fetch-test-roms.sh` (they are not committed).
+//! JaCzekanski's ps1-tests and nugget's sound tests, on OpenBIOS, a free BIOS.
+//! Fetch them with `scripts/fetch-test-roms.sh` (they are not committed).
 //!
-//! The tests that print `pass - <case>` and `fail - <case>` are checked
+//! JaCzekanski's tests that print `pass - <case>` and `fail - <case>` are checked
 //! against the log of a real console that comes with each (`psx.log`):
 //! every case it passed must pass, except the ones listed as known to fail.
 //! A test also fails if a known failure now passes, so the lists stay
@@ -20,7 +20,12 @@ fn load(rel: &str) -> (Vec<u8>, Exe, String) {
 /// The BIOS and the test program `rel`.
 fn load_exe(rel: &str) -> (Vec<u8>, Exe) {
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    let exe = read(&format!("{rel}/{name}.exe"));
+    load_file(&format!("{rel}/{name}.exe"))
+}
+
+/// The BIOS and the program in `path`.
+fn load_file(path: &str) -> (Vec<u8>, Exe) {
+    let exe = read(path);
     let exe = Exe::parse(&exe).expect("a PS-X EXE");
     (read("bios/openbios.bin"), exe)
 }
@@ -225,4 +230,101 @@ fn gpu_draws_as_a_console_does() {
     }
     // The console's VRAM held other things around the picture.
     vram("gpu/transparency", 120, (0, 0, 320, 240));
+}
+
+/// Run nugget's sound test `name` until it ends. Returns whether it passes, and
+/// what it printed, which names the cases that fail.
+fn sound_test(name: &str) -> (bool, String) {
+    let (bios, exe) = load_file(&format!("nugget/spu/{name}.exe"));
+    let mut ps1 = Ps1::new(Machine::new(bios, Default::default(), 0));
+    ps1.exe = Some(exe);
+    ps1.tty = true;
+    // It ends with a break OpenBIOS doesn't know, its result in a0: the BIOS
+    // prints the registers, and halts.
+    let result = |tty: &str| {
+        let (_, registers) = tty.split_once("=== Unimplemented a0:40")?;
+        let (_, a0) = registers.split_once("\na0 = 0x")?;
+        u32::from_str_radix(a0.get(..8)?, 16).ok()
+    };
+    for _ in 0..7200 {
+        let ran = ps1.run_frame();
+        ps1.machine.spu.take_samples();
+        let tty = String::from_utf8_lossy(&ps1.machine.tty);
+        if let Some(a0) = result(&tty) {
+            return (a0 == 0, tty.into_owned());
+        }
+        if let Err(e) = ran {
+            return (false, format!("{tty}\nstopped: {e}"));
+        }
+    }
+    (
+        false,
+        String::from_utf8_lossy(&ps1.machine.tty).into_owned(),
+    )
+}
+
+/// The sound chip against what nugget's author measured on consoles.
+#[test]
+fn spu_as_a_console_does() {
+    // Registers count for every voice at once, where on a console each voice
+    // reads them in its turn within a sample; and transfers are instant.
+    const KNOWN_FAILURES: [&str; 4] = ["pitch-write", "reverb-turns", "transfer", "voice-turns"];
+    // The longest first, so that none is left to run alone.
+    let tests = [
+        "sweep-steps",
+        "voice-turns",
+        "volsweep",
+        "irqrefire",
+        "revirq",
+        "upload-tail",
+        "keyon-decode",
+        "reverb-core",
+        "adpcm-decode",
+        "capring",
+        "endmute",
+        "endredirect",
+        "endx",
+        "envx-write",
+        "flag07",
+        "irq-position",
+        "key-timing",
+        "konlatch",
+        "mid-block",
+        "mute",
+        "offvoice",
+        "pitch-mod",
+        "pitch-write",
+        "read-ahead",
+        "register-width",
+        "reverb-address",
+        "reverb-send",
+        "reverb-turns",
+        "silent-pitch",
+        "spu-off",
+        "transfer",
+        "upload-exact",
+    ];
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let wrong = std::sync::Mutex::new(Vec::new());
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                while let Some(&name) =
+                    tests.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    let (passed, tty) = sound_test(name);
+                    let known = KNOWN_FAILURES.contains(&name);
+                    let what = match (passed, known) {
+                        (false, false) => format!("{name} fails:\n{tty}"),
+                        (true, true) => format!("{name} now passes (not a known failure)"),
+                        _ => continue,
+                    };
+                    wrong.lock().expect("no test panics").push(what);
+                }
+            });
+        }
+    });
+    let wrong = wrong.into_inner().expect("no test panics");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

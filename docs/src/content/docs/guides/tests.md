@@ -19,8 +19,8 @@ Boy Advance's come with a free BIOS to run on,
 
 The archives come from `test-roms.8bitattic.com` and are checked against the
 SHA-256 in the script. `scripts/pack-test-roms.sh` made them from where each
-suite is published, with its licence in `licences/`. It builds OpenBIOS from its
-source, in Docker, with `scripts/openbios.Dockerfile`. To change one, run it with
+suite is published, with its licence in `licences/`. It builds OpenBIOS and its
+sound tests from their source, in Docker, with `scripts/openbios.Dockerfile`. To change one, run it with
 the next version (`scripts/pack-test-roms.sh 2 nes`), upload
 `out/test-roms/nes/roms-v2.tar.gz` as `nes/roms-v2.tar.gz`, and put the line it
 prints in `scripts/fetch-test-roms.sh`.

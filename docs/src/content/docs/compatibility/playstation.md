@@ -220,7 +220,8 @@ Never compiled:
 
 ## Testing
 
-`scripts/fetch-test-roms.sh ps1` fetches JaCzekanski's ps1-tests, and
+`scripts/fetch-test-roms.sh ps1` fetches JaCzekanski's ps1-tests and
+[nugget's sound tests](https://github.com/pcsx-redux/nugget/tree/main/tests/spu), and
 `cargo test --release -p hoist-ps1` runs them on
 [OpenBIOS](https://github.com/pcsx-redux/nugget/tree/main/openbios), a free
 BIOS. Tests that print a pass or fail for each case are checked against the log
@@ -238,6 +239,13 @@ quarter of 15-bit values one step off, where the hardware's IDCT rounding is
 unknown), the timer and drive tests (timing that varies, or a modified console
 or a particular disc), and those of the pad, benchmarks, memory access time and
 width, DMA chopping, and the GPU's bandwidth and version.
+
+nugget's sound tests hold what its author measured on consoles. 28 of the 32 run
+pass, on decoding, envelopes, sweeps, keys, interrupts, capture buffers and the
+reverb. The four known to fail are about register writes within a sample, which a
+console's voices see in turn and these all at once, and the timing of transfers.
+Not run: the longest (`spu`, a minute and a half, whose 53 cases pass too), and those
+that need a console's recording to compare with.
 
 Unit tests cover the R3000 instructions, including delay slots, unaligned
 access and exceptions, plus some for the GTE, GPU, disc and cue sheets,
