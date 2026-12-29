@@ -440,6 +440,39 @@ mod tests {
         assert!(roms(&["a (Disc 1).cue", "a (Disc 2).cue"]).is_err());
     }
 
+    /// A game that needs a BIOS says so before anything else is looked at:
+    /// the disc here isn't there to read, nor are the labels.
+    #[test]
+    fn a_missing_bios_is_said_at_once() {
+        let folder = Work::temporary().unwrap();
+        let file = |name: &str| folder.dir.join(name).display().to_string();
+        let disc = "FILE \"none.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n";
+        std::fs::write(file("disc.cue"), disc).unwrap();
+        std::fs::write(file("discs.m3u"), "disc.cue\n").unwrap();
+        let mut advance = vec![0; 0xC0];
+        advance[4..8].copy_from_slice(&[0x24, 0xFF, 0xAE, 0x51]);
+        advance[0xB2] = 0x96;
+        std::fs::write(file("game.gba"), advance).unwrap();
+        let (misses, labels) = (folder.dir.display().to_string(), file("none.labels"));
+        for (game, console) in [
+            ("disc.cue", "PlayStation"),
+            ("discs.m3u", "PlayStation"),
+            ("game.gba", "Game Boy Advance"),
+        ] {
+            let game = file(game);
+            let said = [
+                build(std::slice::from_ref(&game)),
+                learn::learn(&[game.clone(), misses.clone()]),
+                add_cmd(&["--labels".into(), labels.clone(), game.clone()]),
+                info(&[game]),
+            ];
+            let needs = format!("a {console} game needs the console's BIOS: add --bios <file>");
+            for result in said {
+                assert_eq!(result.err(), Some(needs.clone()));
+            }
+        }
+    }
+
     #[test]
     fn a_failure_is_one_line_of_json() {
         let text = failure("a \"b\"\nc").to_string();

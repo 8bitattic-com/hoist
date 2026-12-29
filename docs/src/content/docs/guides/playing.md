@@ -107,6 +107,9 @@ cargo run --release -p hoist-cli -- learn --delete game.gbc misses
 cargo run --release -p hoist-cli -- build game.gbc
 ```
 
+Both need the console's BIOS too for a PlayStation or Game Boy Advance game, the
+one it was built with: add `--bios <file>`.
+
 `learn` looks for the game's files in the last folder and every folder in it,
 matching them by the ROM's SHA-1. It refuses those that are damaged or name
 code the game can't run, and adds the rest to the game's

@@ -19,10 +19,12 @@ use std::path::Path;
 /// PlayStation.
 pub struct Ps1Console;
 
+const NO_BIOS: &str = "a PlayStation game needs the console's BIOS: add --bios <file>";
+
 fn parts(rom: &[u8]) -> Result<(BootPack, &[u8]), String> {
     let (pack, data) = BootPack::read(rom)?;
     if pack.bios.is_empty() {
-        return Err("no BIOS: build with --bios <file>".into());
+        return Err(NO_BIOS.into());
     }
     Ok((pack, data))
 }
@@ -140,7 +142,7 @@ impl Console for Ps1Console {
             ));
         }
         if pack.bios.is_empty() {
-            problems.push("no BIOS: give one with --bios <file>".into());
+            problems.push(NO_BIOS.into());
         }
         Inspection { header, problems }
     }
@@ -152,6 +154,8 @@ impl Console for Ps1Console {
     fn load(&self, path: &Path, firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
         let cues = disc::cue_sheets(path)?;
         Some((|| {
+            // Before the discs, which take a while to read.
+            let bios = firmware.filter(|b| !b.is_empty()).ok_or(NO_BIOS)?;
             let mut discs = Vec::new();
             let mut images = Vec::new();
             for cue in cues? {
@@ -159,7 +163,7 @@ impl Console for Ps1Console {
                 discs.push(info);
                 images.push(data);
             }
-            let bios = firmware.map(<[u8]>::to_vec).unwrap_or_default();
+            let bios = bios.to_vec();
             let parts: Vec<&[u8]> = images.iter().map(Vec::as_slice).collect();
             let pack = BootPack { bios, discs }.write(&parts);
             let size: usize = parts.iter().map(|p| p.len()).sum();
