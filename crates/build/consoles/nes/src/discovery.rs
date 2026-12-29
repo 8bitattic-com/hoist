@@ -339,6 +339,8 @@ mod tests {
         const MMC1: u8 = 1;
         const UXROM: u8 = 2;
         const MMC3: u8 = 4;
+        const MMC2: u8 = 9;
+        const MMC4: u8 = 10;
         for (mapper, space, addr, next) in [
             // 16 KiB banks: both halves switch together.
             (UXROM, 2, 0x9FFE, Some(3)),
@@ -349,6 +351,10 @@ mod tests {
             (MMC3, 2, 0x9FFE, None),
             (MMC3, 2, 0xBFFE, None),
             (MMC3, 6, 0xDFFE, Some(7)),
+            (MMC2, 2, 0x9FFE, Some(5)),
+            (MMC2, 6, 0xDFFE, Some(7)),
+            (MMC4, 2, 0x9FFE, Some(3)),
+            (MMC4, 3, 0xBFFE, Some(6)),
         ] {
             // `clc; lda #n`, with n in the other bank.
             let start = Loc { space, addr };

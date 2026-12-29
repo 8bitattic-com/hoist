@@ -62,7 +62,23 @@ pub struct Ppu {
     skip_dot: bool,
     /// Whether the cartridge counts scanlines (MMC3).
     pub clock_scanlines: bool,
+    /// Whether the cartridge goes by every fetch ([`Cartridge::fetched`]).
+    pub watched: bool,
     rgb: [[u8; 3]; 64],
+}
+
+/// A line as it is drawn, with room for what sticks out of the picture of a
+/// tile at either end. A transparent pixel is 0.
+struct Row([u8; Row::LEN]);
+
+impl Row {
+    const START: usize = 8;
+    const LEN: usize = Self::START + 256 + 8;
+
+    /// What shows.
+    fn pixels(&mut self) -> &mut [u8; 256] {
+        self.0[Self::START..].first_chunk_mut().unwrap()
+    }
 }
 
 impl Ppu {
@@ -100,6 +116,7 @@ impl Ppu {
             suppress_vblank: false,
             skip_dot: false,
             clock_scanlines: false,
+            watched: false,
             rgb: crate::palette::ntsc(),
         }
     }
@@ -175,6 +192,9 @@ impl Ppu {
         if self.line == VBLANK_LINE || self.line == PRERENDER || visible {
             events[0] = 1;
         }
+        if self.watched && self.line == 240 {
+            events[0] = 1;
+        }
         if visible || self.line == PRERENDER {
             events[1] = 256;
             events[2] = 257;
@@ -238,7 +258,12 @@ impl Ppu {
                     self.odd = !self.odd;
                 }
             }
-            (l, 1) if l < 240 => self.draw_line(cart),
+            (l, 1) if l < 240 && !self.watched => self.draw_line::<false>(cart),
+            (l, 1) if l < 240 => self.draw_line::<true>(cart),
+            (240, 1) if rendering => {
+                // Line 239 ended with the fetches for a line nobody sees.
+                self.fetch_sprites(240, cart);
+            }
             (VBLANK_LINE, 1) => {
                 if !std::mem::take(&mut self.suppress_vblank) {
                     let before = self.nmi_line();
@@ -253,6 +278,10 @@ impl Ppu {
                 self.nmi_changed(before);
                 self.sprite0 = false;
                 self.overflow = false;
+                if self.watched && rendering {
+                    // This line fetches a background too, but shows nothing.
+                    self.draw_background::<true>(cart, &mut Row([0; Row::LEN]));
+                }
             }
             (_, 256) if rendering => self.increment_y(),
             (_, 257) if rendering => {
@@ -367,6 +396,9 @@ impl Ppu {
                 } else {
                     let b = self.read_buffer;
                     self.read_buffer = self.read_mem(addr, cart);
+                    if self.watched && addr < 0x2000 {
+                        cart.fetched(addr);
+                    }
                     b
                 };
                 self.increment_v();
@@ -443,73 +475,88 @@ impl Ppu {
 
     // ---- drawing ----
 
-    fn draw_line(&mut self, cart: &Cartridge) {
+    /// Both bytes of a tile's row.
+    fn pattern<const WATCHED: bool>(&self, addr: u16, cart: &mut Cartridge) -> (u8, u8) {
+        let row = (cart.chr_read(addr), cart.chr_read(addr + 8));
+        if WATCHED {
+            cart.fetched(addr + 8);
+        }
+        row
+    }
+
+    /// Draw the line. A `WATCHED` chip makes every fetch the hardware does
+    /// for it, in the hardware's order: the sprites, at the end of the line
+    /// before, then the background.
+    fn draw_line<const WATCHED: bool>(&mut self, cart: &mut Cartridge) {
         let y = self.line as usize;
-        let row = &mut [0u8; 256];
-        let mut opaque_bg = [false; 256];
         let show_bg = self.mask & 0x08 != 0;
         let show_sp = self.mask & 0x10 != 0;
+        let ahead = if WATCHED && self.rendering() && y > 0 {
+            self.fetch_sprites(y, cart)
+        } else {
+            [(0, 0); 8]
+        };
 
-        if show_bg {
-            let mut v = self.v;
-            let fine_y = (v >> 12) & 7;
-            let table = if self.ctrl & 0x10 != 0 { 0x1000 } else { 0 };
-            let mut x = 0i32 - self.fine_x as i32;
-            while x < 256 {
-                let nt = 0x2000 | (v & 0x0FFF);
-                let tile = self.read_mem(nt, cart) as u16;
-                let at_addr = 0x23C0 | (v & 0x0C00) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07);
-                let at = self.read_mem(at_addr, cart);
-                let shift = ((v >> 4) & 4) | (v & 2);
-                let pal = (at >> shift) & 3;
-                let lo = self.read_mem(table + tile * 16 + fine_y, cart);
-                let hi = self.read_mem(table + tile * 16 + fine_y + 8, cart);
-                for i in 0..8 {
-                    let px = x + i;
-                    if (0..256).contains(&px) {
-                        let bit = 7 - i;
-                        let c = ((lo >> bit) & 1) | (((hi >> bit) & 1) << 1);
-                        let px = px as usize;
-                        if c != 0 {
-                            row[px] = pal << 2 | c;
-                            opaque_bg[px] = true;
-                        }
-                    }
-                }
-                x += 8;
-                // Coarse X increment, wrapping into the next nametable.
-                if v & 0x1F == 31 {
-                    v = (v & !0x1F) ^ 0x0400;
-                } else {
-                    v += 1;
-                }
-            }
-            if self.mask & 0x02 == 0 {
-                for px in 0..8 {
-                    row[px] = 0;
-                    opaque_bg[px] = false;
-                }
-            }
+        let mut row = Row([0; Row::LEN]);
+        // The chip fetches both if it shows either.
+        if show_bg || WATCHED && self.rendering() {
+            self.draw_background::<WATCHED>(cart, &mut row);
+            let hidden = match (show_bg, self.mask & 0x02 != 0) {
+                (false, _) => 256,
+                (true, false) => 8,
+                (true, true) => 0,
+            };
+            row.pixels()[..hidden].fill(0);
         }
-
+        let row = row.pixels();
         if show_sp && y > 0 {
-            self.draw_sprites(y, row, &opaque_bg, show_bg, cart);
+            self.draw_sprites::<WATCHED>(y, row, show_bg, cart, &ahead);
         }
 
         let base = y * 256;
         self.indices[base..base + 256].copy_from_slice(row);
     }
 
-    fn draw_sprites(
-        &mut self,
-        y: usize,
-        row: &mut [u8; 256],
-        opaque_bg: &[bool; 256],
-        show_bg: bool,
-        cart: &Cartridge,
-    ) {
-        let tall = self.ctrl & 0x20 != 0;
-        let h = if tall { 16 } else { 8 };
+    /// The background's pixels, from the scroll position.
+    fn draw_background<const WATCHED: bool>(&self, cart: &mut Cartridge, row: &mut Row) {
+        let mut v = self.v;
+        let fine_y = (v >> 12) & 7;
+        let table = if self.ctrl & 0x10 != 0 { 0x1000 } else { 0 };
+        // The hardware fetches 34 tiles, whatever is seen of the last two.
+        let columns = match (WATCHED, self.fine_x) {
+            (true, _) => 34,
+            (false, 0) => 32,
+            (false, _) => 33,
+        };
+        for column in 0..columns {
+            let tile = self.vram[cart.nametable_index(v)] as u16;
+            let at_addr = 0x23C0 | (v & 0x0C00) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07);
+            let at = self.vram[cart.nametable_index(at_addr)];
+            let shift = ((v >> 4) & 4) | (v & 2);
+            let pal = (at >> shift) & 3;
+            let (lo, hi) = self.pattern::<WATCHED>(table + tile * 16 + fine_y, cart);
+            let at = Row::START - self.fine_x as usize + column as usize * 8;
+            let shows = lo | hi != 0;
+            if let Some(pixels) = row.0.get_mut(at..at + 8).filter(|_| shows) {
+                for (i, p) in pixels.iter_mut().enumerate() {
+                    let bit = 7 - i;
+                    let c = ((lo >> bit) & 1) | (((hi >> bit) & 1) << 1);
+                    *p = if c != 0 { pal << 2 | c } else { 0 };
+                }
+            }
+            // Coarse X increment, wrapping into the next nametable.
+            if v & 0x1F == 31 {
+                v = (v & !0x1F) ^ 0x0400;
+            } else {
+                v += 1;
+            }
+        }
+    }
+
+    /// The places in OAM of the first eight sprites on line `y`, how many
+    /// there are, and whether there are more.
+    fn sprites_on(&self, y: usize) -> ([usize; 8], usize, bool) {
+        let h = if self.ctrl & 0x20 != 0 { 16 } else { 8 };
         // Sprites are evaluated on the line before, so OAM Y is one line early.
         let mut found = [0usize; 8];
         let mut count = 0;
@@ -517,31 +564,69 @@ impl Ppu {
             let sy = self.oam[i * 4] as usize + 1;
             if y >= sy && y < sy + h {
                 if count == 8 {
-                    self.overflow = true;
-                    break;
+                    return (found, count, true);
                 }
                 found[count] = i;
                 count += 1;
             }
         }
-        let mut drawn = [false; 256];
-        for &i in &found[..count] {
-            let o = &self.oam[i * 4..i * 4 + 4];
-            let (sy, tile, attr, sx) = (o[0] as usize + 1, o[1] as u16, o[2], o[3] as usize);
-            let mut r = (y - sy) as u16;
-            if attr & 0x80 != 0 {
-                r = h as u16 - 1 - r;
-            }
-            let addr = if tall {
-                let table = (tile & 1) * 0x1000;
-                let t = (tile & 0xFE) + (r >> 3);
-                table + t * 16 + (r & 7)
+        (found, count, false)
+    }
+
+    /// Where the pattern of row `r` of a sprite is.
+    fn sprite_pattern(&self, tile: u8, attr: u8, mut r: u16) -> u16 {
+        let tile = tile as u16;
+        let tall = self.ctrl & 0x20 != 0;
+        if attr & 0x80 != 0 {
+            r = if tall { 15 } else { 7 } - r;
+        }
+        if tall {
+            let table = (tile & 1) * 0x1000;
+            let t = (tile & 0xFE) + (r >> 3);
+            table + t * 16 + (r & 7)
+        } else {
+            let table = if self.ctrl & 0x08 != 0 { 0x1000 } else { 0 };
+            table + tile * 16 + r
+        }
+    }
+
+    /// Fetch line `y`'s sprites as the hardware does, all eight places.
+    fn fetch_sprites(&self, y: usize, cart: &mut Cartridge) -> [(u8, u8); 8] {
+        let (found, count, _) = self.sprites_on(y);
+        std::array::from_fn(|k| {
+            let addr = if k < count {
+                let o = &self.oam[found[k] * 4..][..4];
+                self.sprite_pattern(o[1], o[2], (y - (o[0] as usize + 1)) as u16)
             } else {
-                let table = if self.ctrl & 0x08 != 0 { 0x1000 } else { 0 };
-                table + tile * 16 + r
+                // What an empty place holds: a sprite whose bytes are all $FF.
+                let h = if self.ctrl & 0x20 != 0 { 16 } else { 8 };
+                self.sprite_pattern(0xFF, 0xFF, y as u16 % h)
             };
-            let lo = self.read_mem(addr, cart);
-            let hi = self.read_mem(addr + 8, cart);
+            self.pattern::<true>(addr, cart)
+        })
+    }
+
+    /// Draw line `y`'s sprites over the background in `row`. A `WATCHED` chip
+    /// has their patterns `ahead`.
+    fn draw_sprites<const WATCHED: bool>(
+        &mut self,
+        y: usize,
+        row: &mut [u8; 256],
+        show_bg: bool,
+        cart: &mut Cartridge,
+        ahead: &[(u8, u8); 8],
+    ) {
+        let (found, count, more) = self.sprites_on(y);
+        self.overflow |= more;
+        let mut drawn = [false; 256];
+        for (&i, &ahead) in found[..count].iter().zip(ahead) {
+            let o = &self.oam[i * 4..i * 4 + 4];
+            let (sy, tile, attr, sx) = (o[0] as usize + 1, o[1], o[2], o[3] as usize);
+            let (lo, hi) = if WATCHED {
+                ahead
+            } else {
+                self.pattern::<false>(self.sprite_pattern(tile, attr, (y - sy) as u16), cart)
+            };
             for col in 0..8 {
                 let px = sx + col;
                 if px >= 256 {
@@ -552,9 +637,11 @@ impl Ppu {
                 if c == 0 || (px < 8 && self.mask & 0x04 == 0) {
                     continue;
                 }
+                // Sprite 0 comes first, so it's still the background there.
+                let opaque_bg = row[px] & 3 != 0;
                 if i == 0
                     && show_bg
-                    && opaque_bg[px]
+                    && opaque_bg
                     && px != 255
                     && !self.sprite0
                     && self.sprite0_dot.is_none()
@@ -566,7 +653,7 @@ impl Ppu {
                     continue;
                 }
                 drawn[px] = true;
-                if attr & 0x20 == 0 || !opaque_bg[px] {
+                if attr & 0x20 == 0 || !opaque_bg {
                     row[px] = 0x10 | (attr & 3) << 2 | c;
                 }
             }
@@ -615,5 +702,82 @@ mod tests {
             ppu.run_to(300, &mut cart);
             assert_eq!(ppu.oam_addr, left, "mask {mask:#x}");
         }
+    }
+
+    /// An MMC2 whose second table has bank 1 after tile $FD, in colour 1, and
+    /// bank 2 after $FE, in colour 2, and a chip that shows it as background.
+    /// The first table, for the sprites, has the same.
+    fn mmc2() -> (Ppu, Cartridge) {
+        let mut rom = b"NES\x1A\x08\x10\x91".to_vec();
+        rom.resize(16 + 8 * 0x4000, 0);
+        for bank in 0..32 {
+            for _ in 0..256 {
+                rom.extend([if bank == 1 { 0xFF } else { 0 }; 8]);
+                rom.extend([if bank == 2 { 0xFF } else { 0 }; 8]);
+            }
+        }
+        let mut cart = Cartridge::new(&rom).unwrap();
+        for (at, bank) in [(0xB000, 1), (0xC000, 2), (0xD000, 1), (0xE000, 2)] {
+            cart.cpu_write(at, bank, 0);
+        }
+        let mut ppu = Ppu::new();
+        ppu.watched = cart.watches_fetches();
+        ppu.write_register(0, 0x10, &mut cart);
+        ppu.write_register(1, 0x1E, &mut cart);
+        ppu.oam = [0xFF; 256];
+        (ppu, cart)
+    }
+
+    /// The colour of each tile across line `y`.
+    fn colours(ppu: &Ppu, y: usize) -> [u8; 32] {
+        std::array::from_fn(|x| ppu.indices[y * 256 + x * 8])
+    }
+
+    #[test]
+    fn a_tile_switches_the_banks_of_those_after_it() {
+        let (mut ppu, mut cart) = mmc2();
+        ppu.vram[5] = 0xFD;
+        ppu.vram[9] = 0xFE;
+        // Past the right edge, on the row below: seen only by the next line.
+        ppu.vram[0x420] = 0xFD;
+        ppu.run_to(20 * DOTS_PER_LINE, &mut cart);
+        // Tile $FD is itself still from the bank before.
+        let line =
+            |from: usize| std::array::from_fn(|x| if (from..=9).contains(&x) { 1 } else { 2 });
+        assert_eq!(colours(&ppu, 0), line(6));
+        assert_eq!(colours(&ppu, 7), line(6));
+        // Tile 32 of a line is fetched after all that shows of it.
+        assert_eq!(colours(&ppu, 8), [2; 32]);
+        assert_eq!(colours(&ppu, 9), [1; 32]);
+        assert_eq!(colours(&ppu, 15), [1; 32]);
+        assert_eq!(colours(&ppu, 16), [1; 32]);
+    }
+
+    #[test]
+    fn a_sprite_switches_the_banks_of_those_after_it() {
+        let (mut ppu, mut cart) = mmc2();
+        // On line 11, by tile $FD at the top row and not by $FE lower down.
+        ppu.oam[..12].copy_from_slice(&[8, 0xFE, 0, 0, 10, 0xFD, 0, 8, 6, 0, 0, 16]);
+        ppu.run_to(14 * DOTS_PER_LINE, &mut cart);
+        let line = |y: usize| -> [u8; 3] { std::array::from_fn(|x| colours(&ppu, y)[x]) };
+        // Where no sprite is, the background's colour 2 shows.
+        assert_eq!(line(9), [0x12, 2, 0x12]);
+        assert_eq!(line(11), [0x12, 0x12, 0x11]);
+        assert_eq!(line(12), [0x11, 0x11, 0x11]);
+    }
+
+    /// Empty places are fetched as tile $FF: with tall sprites, tile $FE's
+    /// rows on half of all lines.
+    #[test]
+    fn places_without_a_sprite_switch_banks_too() {
+        let (mut ppu, mut cart) = mmc2();
+        ppu.write_register(0, 0x30, &mut cart);
+        for y in 0..4 {
+            ppu.vram[y * 32 + 31] = 0xFD;
+        }
+        ppu.run_to(32 * DOTS_PER_LINE, &mut cart);
+        let first: Vec<u8> = (0..32).map(|y| colours(&ppu, y)[0]).collect();
+        let seen = |y: usize| if y == 0 || y % 16 >= 8 { 2 } else { 1 };
+        assert_eq!(first, (0..32).map(seen).collect::<Vec<_>>());
     }
 }

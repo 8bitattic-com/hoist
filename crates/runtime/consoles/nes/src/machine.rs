@@ -40,6 +40,7 @@ impl Machine {
     pub fn new(cart: Cartridge) -> Self {
         let mut ppu = Ppu::new();
         ppu.clock_scanlines = cart.counts_scanlines();
+        ppu.watched = cart.watches_fetches();
         Machine {
             cart,
             ppu,

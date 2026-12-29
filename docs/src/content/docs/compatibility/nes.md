@@ -5,7 +5,7 @@ sidebar:
   order: 2
 ---
 
-Runs NTSC games on NROM, UxROM, MMC1 and MMC3 boards.
+Runs NTSC games on NROM, UxROM, MMC1, MMC2, MMC3 and MMC4 boards.
 
 Each section below lists what is implemented, then what isn't and why.
 
@@ -17,6 +17,8 @@ Each section below lists what is implemented, then what isn't and why.
 | UxROM (2) | Supported |
 | MMC1 (1) | Supported, including SUROM's 512 KiB; not SOROM or SXROM save RAM banking |
 | MMC3 (4) | Supported, as MMC3B/C; not MMC3A's IRQ behaviour, and MMC6 is treated as MMC3 |
+| MMC2 (9) | Supported |
+| MMC4 (10) | Supported, but tried with no game: only unit tests cover it |
 | Every other mapper | Refused: the build stops with an error |
 
 iNES and NES 2.0 headers are read, with horizontal, vertical,
@@ -30,9 +32,7 @@ The mappers that aren't supported rule out, among others:
 | --- | --- |
 | CNROM (3) | Gradius, Arkanoid, Paperboy, Solomon's Key |
 | AxROM (7) | Battletoads, Marble Madness, Wizards & Warriors, R.C. Pro-Am, Solstice |
-| MMC2 (9) | Mike Tyson's Punch-Out!! |
 | MMC5 (5) | Castlevania III, Uncharted Waters, Just Breed |
-| MMC4 (10) | Fire Emblem |
 | GxROM (66) | Super Mario Bros. / Duck Hunt |
 | Camerica (71) | Micro Machines, Fire Hawk |
 | BNROM (34) | Deadly Towers |
@@ -78,13 +78,15 @@ Implemented: timing per dot, 341 by 262, with the odd-frame skip, V-blank
 flag and NMI timing, read suppression, and the scroll registers copied at
 the right dots. Sprite 0 hit is at the exact dot. The 8-sprite limit, 8×16
 sprites, left-edge clipping and the sprite priority quirk are all modelled.
+On MMC2 and MMC4 boards, whose pattern banks switch after particular tiles, a
+line makes every fetch the console does, in its order, whether it shows or not.
 The palette is generated from the NTSC signal levels.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Changes part way along a line (scroll, mask, CHR bank switches) | Each line is drawn whole at its start. Splits between lines, like status bars and MMC3 IRQ splits, are exact |
+| Changes the CPU makes part way along a line (scroll, mask, CHR bank switches) | Each line is drawn whole at its start. Splits between lines, like status bars and MMC3 IRQ splits, are exact |
 | Mid-frame palette and greyscale changes | They apply once per frame, so the whole frame shows the final palette |
 | Colour emphasis | Not done yet. Tints and flashes made with it don't show |
 | The 8 bytes of sprite memory overwritten if `$2003` is 8 or more as drawing starts | Games set it to 0 before copying their sprites |
@@ -168,7 +170,8 @@ speed only.
 | Blargg `instr_test-v5` | The official opcodes |
 | Blargg `cpu_timing_test6`, `ppu_vbl_nmi`, `oam_read`, `sprite_hit_tests_2005`, `apu_test` 1–8, `mmc3_test_2` 1–5 (6 is for the MMC3A) | All |
 
-Unit tests cover headers and banks (SUROM's too), instructions that cross banks,
+Unit tests cover headers and banks (SUROM's too), MMC2's and MMC4's switches as
+a line is drawn, instructions that cross banks,
 the generated palette, an unplugged controller, and the interpreter's timing
 inside a compiled game.
 

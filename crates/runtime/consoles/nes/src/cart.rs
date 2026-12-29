@@ -97,6 +97,17 @@ pub enum Mapper {
     },
     /// Mapper 2: one switchable 16 KiB bank, the last one fixed.
     Uxrom { bank: u8 },
+    /// Mappers 9 and 10 (Nintendo MMC2 and MMC4): two 4 KiB pattern banks for
+    /// each table. Which one is there depends on which of tiles $FD and $FE
+    /// the picture chip last fetched from that table.
+    Mmc2 {
+        mmc4: bool,
+        prg: u8,
+        /// For each table, its bank after tile $FD, and after $FE.
+        chr: [[u8; 2]; 2],
+        /// For each table, whether tile $FE came last.
+        latch: [bool; 2],
+    },
     /// Mapper 4 (Nintendo MMC3): eight bank registers and a scanline counter.
     Mmc3 {
         select: u8,
@@ -167,6 +178,12 @@ impl Cartridge {
                 irq_counter: 0,
                 irq_reload: false,
                 irq_enabled: false,
+            },
+            m @ (9 | 10) => Mapper::Mmc2 {
+                mmc4: m == 10,
+                prg: 0,
+                chr: [[0; 2]; 2],
+                latch: [true; 2],
             },
             m => return Err(CartError::UnsupportedMapper(m)),
         };
@@ -261,6 +278,24 @@ impl Cartridge {
                     2 => Mirroring::Vertical,
                     _ => Mirroring::Horizontal,
                 };
+            }
+            Mapper::Mmc2 {
+                mmc4,
+                prg,
+                chr,
+                latch,
+            } => {
+                let b = *prg as usize;
+                self.prg_map = if *mmc4 {
+                    [p8(b * 2), p8(b * 2 + 1), p8(last8 - 1), p8(last8)]
+                } else {
+                    // The chip puts out four bits of bank: 128 KiB.
+                    [p8(b), p8(0xD), p8(0xE), p8(0xF)]
+                };
+                self.chr_map = std::array::from_fn(|i| {
+                    let table = i / 4;
+                    c1(chr[table][latch[table] as usize] as usize * 4 + i % 4)
+                });
             }
             Mapper::Mmc3 { select, regs, .. } => {
                 let r = |i: usize| regs[i] as usize;
@@ -377,6 +412,21 @@ impl Cartridge {
                     *count = 0;
                 }
             }
+            Mapper::Mmc2 { prg, chr, .. } => match addr >> 12 {
+                0xA => *prg = v & 0x0F,
+                r @ 0xB..=0xE => {
+                    let r = r as usize - 0xB;
+                    chr[r / 2][r % 2] = v & 0x1F;
+                }
+                0xF => {
+                    self.mirroring = if v & 1 == 0 {
+                        Mirroring::Vertical
+                    } else {
+                        Mirroring::Horizontal
+                    };
+                }
+                _ => {}
+            },
             Mapper::Mmc3 {
                 select,
                 regs,
@@ -437,6 +487,33 @@ impl Cartridge {
         }
     }
 
+    /// Whether what the picture chip fetches changes what the cartridge
+    /// gives it (MMC2 and MMC4), so every fetch counts, seen or not.
+    pub fn watches_fetches(&self) -> bool {
+        matches!(self.mapper, Mapper::Mmc2 { .. })
+    }
+
+    /// The picture chip fetched the second byte of a tile's row, at `addr`.
+    /// The MMC2 and MMC4 switch banks after it, so tiles $FD and $FE
+    /// themselves still come from the bank before.
+    pub fn fetched(&mut self, addr: u16) {
+        let Mapper::Mmc2 { mmc4, latch, .. } = &mut self.mapper else {
+            return;
+        };
+        let table = addr as usize >> 12 & 1;
+        let fe = match addr & 0xFF8 {
+            0xFD8 => false,
+            0xFE8 => true,
+            _ => return,
+        };
+        // In the first table the MMC2 heeds only a tile's top row.
+        let heeded = *mmc4 || table == 1 || addr & 7 == 0;
+        if heeded && latch[table] != fe {
+            latch[table] = fe;
+            self.update_banks();
+        }
+    }
+
     /// Whether the cartridge counts scanlines (MMC3), so the PPU must report them.
     pub fn counts_scanlines(&self) -> bool {
         matches!(self.mapper, Mapper::Mmc3 { .. })
@@ -488,6 +565,7 @@ impl Cartridge {
             (Mapper::Nrom, w) => Some((self.prg_map[w] / 0x2000) as u16),
             (Mapper::Uxrom { .. }, 2) => Some(last - 1),
             (Mapper::Uxrom { .. }, 3) => Some(last),
+            (Mapper::Mmc2 { .. }, _) => self.never_switched(window),
             // MMC1 boards power on with the last 16 KiB at $C000, and most games keep it there.
             (Mapper::Mmc1 { .. }, 2) => Some(half_last - 1),
             (Mapper::Mmc1 { .. }, 3) => Some(half_last),
@@ -506,6 +584,9 @@ impl Cartridge {
             (Mapper::Nrom, w) => Some((self.prg_map[w] / 0x2000) as u16),
             (Mapper::Uxrom { .. }, 2) => Some(last - 1),
             (Mapper::Uxrom { .. }, 3) => Some(last),
+            (Mapper::Mmc2 { mmc4, .. }, w) if w > *mmc4 as usize => {
+                Some((self.prg_map[w] / 0x2000) as u16)
+            }
             (Mapper::Mmc3 { .. }, 3) => Some(last),
             _ => None,
         }
@@ -517,7 +598,10 @@ impl Cartridge {
         match (&self.mapper, window) {
             (_, 3) => None,
             // 16 KiB (or 32 KiB) banking switches both 8 KiB halves together.
-            (Mapper::Uxrom { .. } | Mapper::Mmc1 { .. }, 0 | 2) => Some(bank | 1),
+            (
+                Mapper::Uxrom { .. } | Mapper::Mmc1 { .. } | Mapper::Mmc2 { mmc4: true, .. },
+                0 | 2,
+            ) => Some(bank | 1),
             _ => self.never_switched(window + 1),
         }
     }
@@ -537,6 +621,10 @@ impl Cartridge {
             },
             // 16 KiB (or 32 KiB) banking keeps 8 KiB halves in place.
             Mapper::Mmc1 { .. } => bank as usize % 2 == window % 2,
+            Mapper::Mmc2 { mmc4, .. } => match self.never_switched(window) {
+                Some(fixed) => bank == fixed,
+                None => !mmc4 || bank as usize % 2 == window,
+            },
             Mapper::Mmc3 { .. } => window < 3 || bank == last,
         }
     }
@@ -637,6 +725,56 @@ mod tests {
                 set(&mut c, 0xE000, bank);
                 assert_eq!(banks(&c), [first + bank, first + 15]);
             }
+        }
+    }
+
+    #[test]
+    fn mmc2_and_mmc4_switch_and_fix_their_banks() {
+        // Which 8 KiB bank each window has once $A000 is given a 5.
+        for (mapper, windows) in [(0x90, [5, 13, 14, 15]), (0xA0, [10, 11, 14, 15])] {
+            let mut r = rom(mapper, 8, 16);
+            for bank in 0..16 {
+                r[16 + bank * 0x2000] = bank as u8;
+            }
+            let mut c = Cartridge::new(&r).unwrap();
+            c.cpu_write(0xAFFF, 0xF5, 0);
+            for (w, bank) in windows.into_iter().enumerate() {
+                assert_eq!(c.cpu_read(0x8000 + w as u16 * 0x2000), Some(bank as u8));
+                assert!(c.can_map(bank, w) && !c.can_map(bank ^ 1, w) || w == 0 && mapper == 0x90);
+                assert!(c.never_switched(w).is_none_or(|b| b == bank));
+            }
+            for (v, second) in [(1, 0), (0, 0x400)] {
+                c.cpu_write(0xF000, v, 0);
+                assert_eq!(c.nametable_index(0x2400), second);
+            }
+        }
+    }
+
+    #[test]
+    fn mmc2_and_mmc4_switch_patterns_after_tiles_fd_and_fe() {
+        for (mapper, mmc4) in [(0x90, false), (0xA0, true)] {
+            let mut r = rom(mapper, 8, 16);
+            let chr = 16 + 8 * 0x4000;
+            for bank in 0..32 {
+                r[chr + bank * 0x1000] = bank as u8;
+            }
+            let mut c = Cartridge::new(&r).unwrap();
+            for (at, bank) in [(0xB000, 1), (0xC000, 2), (0xD000, 3), (0xE000, 4)] {
+                c.cpu_write(at, 0xE0 | bank, 0);
+            }
+            let mut banks = |fetched: u16| {
+                c.fetched(fetched);
+                [0, 0x1000].map(|a| c.chr_read(a))
+            };
+            assert_eq!(banks(0x1FED), [2, 4]);
+            assert_eq!(banks(0x1FDF), [2, 3]);
+            assert_eq!(banks(0x1FE8), [2, 4]);
+            assert_eq!(banks(0x1FD7), [2, 4]);
+            // Only the MMC4 heeds every row of the first table's.
+            assert_eq!(banks(0x0FD9), [if mmc4 { 1 } else { 2 }, 4]);
+            assert_eq!(banks(0x0FD8), [1, 4]);
+            assert_eq!(banks(0x0FEF), [if mmc4 { 2 } else { 1 }, 4]);
+            assert_eq!(banks(0x0FE8), [2, 4]);
         }
     }
 
