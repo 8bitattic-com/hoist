@@ -17,6 +17,9 @@ const RAM: usize = 512 * 1024;
 /// Keeps the part of an address that picks a 16-byte ADPCM block. Voices'
 /// address registers count 8 bytes, but the hardware ignores the last bit.
 const BLOCK: u32 = !0xF;
+/// Samples from when a key-on is taken to the attack's first step. In the
+/// last of them the voice already reads on.
+const START: u32 = 4;
 /// Bytes DMA reads run ahead of the data given: 32 halfwords.
 const READ_AHEAD: u32 = 0x40;
 
@@ -132,6 +135,8 @@ struct Voice {
     env_counter: u32,
     addr: u32,
     counter: u32,
+    /// Samples until the attack starts, after a key-on.
+    starting: u32,
     buf: [i16; 28],
     idx: usize,
     /// The three samples before `buf[idx]`, oldest first.
@@ -141,6 +146,18 @@ struct Voice {
     flags: u8,
     /// Output before volume, for pitch modulation of the next voice.
     out: i32,
+}
+
+// Every product keeps one bit below the result. A stage adds them up in full
+// width, and only their sum is halved and clamped, as consoles do (nugget's
+// tests/spu/reverb-core).
+
+fn product(a: i32, b: i32) -> i32 {
+    (a * b) >> 14
+}
+
+fn finish(sum: i32) -> i32 {
+    clamp16(sum >> 1) as i32
 }
 
 /// The reverb runs at 22.05 kHz, half the SPU's rate. A 39-tap filter takes
@@ -155,9 +172,6 @@ const TAPS: [i16; 20] = [
 /// The filters of one side of the reverb. It works on the left side in one
 /// sample and on the right in the next, so each side has its turn in every
 /// other sample.
-///
-/// Every product keeps one bit below the result, and only their sum is
-/// halved and clamped, as consoles do (nugget's tests/spu/reverb-core).
 #[derive(Clone, Copy, Default)]
 struct Resampler {
     /// The input in this side's turns, newest first.
@@ -191,9 +205,9 @@ impl Resampler {
     /// The reverb's input, in this side's turn.
     fn input(&self) -> i32 {
         let taps = TAPS.iter().zip(&self.turns);
-        let sum: i32 = taps.map(|(&k, &v)| (k as i32 * v as i32) >> 14).sum();
+        let sum: i32 = taps.map(|(&k, &v)| product(k as i32, v as i32)).sum();
         // The middle tap, 19 samples back.
-        clamp16((sum + self.between[9] as i32) >> 1) as i32
+        finish(sum + self.between[9] as i32)
     }
 
     /// The next sample of output. In this side's turn that is once the reverb
@@ -204,10 +218,11 @@ impl Resampler {
         }
         let taps = TAPS.iter().zip(&self.made);
         let sum: i32 = taps.map(|(&k, &v)| (k as i32 * v as i32) >> 13).sum();
-        clamp16(sum >> 1) as i32
+        finish(sum)
     }
 }
 
+#[derive(Clone)]
 pub struct Spu {
     pub ram: Vec<u8>,
     regs: [u16; 0x200],
@@ -217,9 +232,16 @@ pub struct Spu {
     stat_irq: bool,
     transfer_addr: u32,
     endx: u32,
+    /// Voices keyed on and off since the last look at them.
+    keys: [u32; 2],
+    /// What the last look saw, in the sample after it.
+    looked: Option<[u32; 2]>,
+    /// The voices the look before that keyed on.
+    keyed: u32,
     noise_level: u16,
     noise_timer: i32,
     reverb_addr: u32,
+    /// Its output, with a bit below the result.
     reverb_out: [i32; 2],
     /// Whose turn it is: the left side's (0) or the right's.
     reverb_side: usize,
@@ -247,6 +269,9 @@ impl Spu {
             stat_irq: false,
             transfer_addr: 0,
             endx: 0,
+            keys: [0; 2],
+            looked: None,
+            keyed: 0,
             noise_level: 1,
             noise_timer: 0,
             reverb_addr: 0,
@@ -259,8 +284,13 @@ impl Spu {
         }
     }
 
+    /// Whether it is switched on.
+    pub fn on(&self) -> bool {
+        self.cnt & (1 << 15) != 0
+    }
+
     fn irq_enabled(&self) -> bool {
-        self.cnt & (1 << 15) != 0 && self.cnt & (1 << 6) != 0
+        self.on() && self.cnt & (1 << 6) != 0
     }
 
     fn irq_addr(&self) -> u32 {
@@ -300,17 +330,19 @@ impl Spu {
     }
 
     fn sample(&mut self, cd: &mut VecDeque<(i16, i16)>) -> bool {
-        let mut irq = false;
+        let mut irq = self.look_at_keys();
+        // Sums of products.
         let mut mix = [0i32; 2];
         let mut rev = [0i32; 2];
         let pmon = self.regs[0xC8] as u32 | (self.regs[0xC9] as u32) << 16;
         let non = self.regs[0xCA] as u32 | (self.regs[0xCB] as u32) << 16;
         let eon = self.regs[0xCC] as u32 | (self.regs[0xCD] as u32) << 16;
         self.step_noise();
-        if self.cnt & (1 << 15) == 0 {
+        if !self.on() {
             // Switched off, the SPU holds every envelope at 0, and what was
-            // playing, or keyed on since, doesn't come back with it. All the
-            // rest goes on (nugget's tests/spu/spu-off, which consoles pass).
+            // playing, or a key-on taken since, doesn't come back with it. All
+            // the rest goes on (nugget's tests/spu/spu-off, which consoles
+            // pass).
             for vo in &mut self.voices {
                 vo.phase = Phase::Off;
                 vo.level = 0;
@@ -328,8 +360,8 @@ impl Spu {
                 irq |= self.touch(a, 16);
             }
             let vo = &mut self.voices[v];
-            let l = (s * vo.vol[0].level) >> 15;
-            let r = (s * vo.vol[1].level) >> 15;
+            let l = product(s, vo.vol[0].level);
+            let r = product(s, vo.vol[1].level);
             vo.vol[0].tick();
             vo.vol[1].tick();
             mix[0] += l;
@@ -354,8 +386,8 @@ impl Spu {
         irq |= self.write_capture(0x400, cr as i32);
         self.capture = (self.capture + 1) & 0x1FF;
         if self.cnt & 1 != 0 {
-            let cdl = (cl as i32 * self.regs[0xD8] as i16 as i32) >> 15;
-            let cdr = (cr as i32 * self.regs[0xD9] as i16 as i32) >> 15;
+            let cdl = product(cl as i32, self.regs[0xD8] as i16 as i32);
+            let cdr = product(cr as i32, self.regs[0xD9] as i16 as i32);
             mix[0] += cdl;
             mix[1] += cdr;
             if self.cnt & 4 != 0 {
@@ -363,13 +395,13 @@ impl Spu {
                 rev[1] += cdr;
             }
         }
-        irq |= self.reverb(rev);
+        irq |= self.reverb(rev.map(finish));
         let mut out = [0f32; 2];
         for c in 0..2 {
-            let v =
-                ((mix[c] + self.reverb_out[c]).clamp(-32768, 32767) * self.main_vol[c].level) >> 15;
+            let sum = finish(mix[c] + self.reverb_out[c]);
+            let v = (sum * self.main_vol[c].level) >> 15;
             self.main_vol[c].tick();
-            out[c] = v.clamp(-32768, 32767) as f32 / 32768.0;
+            out[c] = clamp16(v) as f32 / 32768.0;
         }
         self.samples.extend_from_slice(&out);
         irq
@@ -411,18 +443,38 @@ impl Spu {
             self.voices[v].out = 0;
             return (0, None);
         }
+        if self.voices[v].starting > 0 {
+            let vo = &mut self.voices[v];
+            vo.starting -= 1;
+            vo.level = 0;
+            vo.out = 0;
+            if vo.starting == 0 {
+                touched = self.read_on(v, modulate, prev_out);
+            }
+            return (0, touched);
+        }
         let noise_level = self.noise_level as i16 as i32;
         let vo = &mut self.voices[v];
         let raw = if noise {
             noise_level
         } else {
             let i = ((vo.counter >> 4) & 0xFF) as usize;
-            let g = |k: usize, s: i16| (GAUSS[k] as i32 * s as i32) >> 15;
+            let g = |k: usize, s: i16| product(GAUSS[k] as i32, s as i32);
             let [oldest, older, old] = vo.hist;
-            g(0xFF - i, oldest) + g(0x1FF - i, older) + g(0x100 + i, old) + g(i, vo.buf[vo.idx])
+            let sum = g(0xFF - i, oldest) + g(0x1FF - i, older) + g(0x100 + i, old);
+            (sum + g(i, vo.buf[vo.idx])) >> 1
         };
         let s = (raw * vo.level) >> 15;
         vo.out = s;
+        touched = self.read_on(v, modulate, prev_out);
+        Self::envelope(&mut self.voices[v]);
+        (s, touched)
+    }
+
+    /// Move voice `v` on by its pitch. Returns a sound RAM address it read.
+    fn read_on(&mut self, v: usize, modulate: bool, prev_out: i32) -> Option<u32> {
+        let mut touched = None;
+        let vo = &mut self.voices[v];
         let mut step = vo.pitch.min(0x4000) as i32;
         if modulate {
             step = ((step * (prev_out.clamp(-0x8000, 0x7FFF) + 0x8000)) >> 15).min(0x3FFF);
@@ -450,29 +502,30 @@ impl Spu {
                 Self::decode(&self.ram, vo);
             }
         }
-        Self::envelope(vo);
-        (s, touched)
+        touched
     }
 
     fn decode(ram: &[u8], vo: &mut Voice) {
-        const POS: [i32; 5] = [0, 60, 115, 98, 122];
-        const NEG: [i32; 5] = [0, 0, -52, -55, -60];
+        // The filters from 5 on keep nothing of the samples before.
+        const POS: [i32; 6] = [0, 60, 115, 98, 122, 0];
+        const NEG: [i32; 6] = [0, 0, -52, -55, -60, 0];
         let a = vo.addr as usize;
         let block = &ram[a..a + 16];
-        let mut shift = (block[0] & 0xF) as i32;
-        if shift > 12 {
-            shift = 9;
-        }
-        let filter = ((block[0] >> 4) & 7).min(4) as usize;
+        let shift = block[0] & 0xF;
+        let filter = (block[0] >> 4).min(5) as usize;
         vo.flags = block[1];
         if vo.flags & 4 != 0 && !vo.repeat_written {
             vo.repeat = vo.addr;
         }
         for i in 0..28 {
             let nib = (block[2 + i / 2] >> ((i & 1) * 4)) & 0xF;
-            let raw = (((nib as i16) << 12) >> shift) as i32;
-            let s = (raw + ((vo.old * POS[filter] + vo.older * NEG[filter] + 32) >> 6))
-                .clamp(-32768, 32767);
+            let raw = match ((nib as i16) << 12, shift) {
+                (v, 0..=12) => (v >> shift) as i32,
+                (v, _) => (v >> 15) as i32 * 128,
+            };
+            // Each term keeps one bit below the result.
+            let kept = ((vo.old * POS[filter]) >> 5) + ((vo.older * NEG[filter]) >> 5);
+            let s = (raw + (kept >> 1)).clamp(-32768, 32767);
             vo.older = vo.old;
             vo.old = s;
             vo.buf[i] = s as i16;
@@ -520,7 +573,8 @@ impl Spu {
                 vo.phase = Phase::Decay;
                 vo.env_counter = 0;
             }
-            Phase::Decay if vo.level <= sustain => {
+            // The top never counts as there: it holds until the first step.
+            Phase::Decay if vo.level != 0x7FFF && vo.level <= sustain => {
                 vo.phase = Phase::Sustain;
                 vo.env_counter = 0;
             }
@@ -532,11 +586,11 @@ impl Spu {
     /// The reverb's part of a sample: a step of one side, from `input`, and
     /// the next output of both. Returns whether that interrupts.
     ///
-    /// While it is switched off its buffer isn't written, and here it isn't
-    /// heard either. psx-spx has the buffer still play, but a game that
-    /// switches it off as the BIOS's sound fades would then repeat the last
-    /// second of that until it sets the SPU up. Other emulators do; on a
-    /// console it isn't known to be heard.
+    /// While it is switched off it still takes its input, but its buffer isn't
+    /// written, and here it isn't heard either. A console plays the buffer on
+    /// (nugget's tests/spu/revread), but a game that switches the reverb off
+    /// as the BIOS's sound fades would then repeat the last second of that
+    /// until it sets the SPU up. Why that isn't heard on a console isn't known.
     fn reverb(&mut self, input: [i32; 2]) -> bool {
         let side = self.reverb_side;
         self.reverb_side = 1 - side;
@@ -546,12 +600,13 @@ impl Spu {
         if side == 1 {
             self.reverb_addr = ((at + 2) & 0x7FFFE).max(base);
         }
-        if on {
-            for (c, filter) in self.resamplers.iter_mut().enumerate() {
-                filter.take(c == side, clamp16(input[c]));
+        for (c, filter) in self.resamplers.iter_mut().enumerate() {
+            filter.take(c == side, clamp16(input[c]));
+            if !on {
+                filter.made = [0; 20];
             }
-        } else {
-            self.resamplers = [Resampler::default(); 2];
+        }
+        if !on {
             self.reverb_out = [0; 2];
             if !self.irq_enabled() {
                 return false;
@@ -568,58 +623,85 @@ impl Spu {
         // Every address read or written is compared with the interrupt's.
         let irq_addr = self.irq_addr() as usize;
         let hit = std::cell::Cell::new(false);
-        let rd = |off: u32| -> i32 {
+        let rd = |ram: &[u8], off: u32| -> i32 {
             let a = addr(off);
             hit.set(hit.get() | (a == irq_addr));
-            i16::from_le_bytes([self.ram[a], self.ram[a + 1]]) as i32
+            i16::from_le_bytes([ram[a], ram[a + 1]]) as i32
         };
-        let mul = |a: i32, b: u16| (a * b as i16 as i32) >> 15;
-        let sat = |v: i32| v.clamp(-32768, 32767);
         // The registers, by number: a volume, and an address. Most come in
         // pairs, left and right.
-        let vol = |i: usize| self.regs[0xE0 + i];
-        let m = |i: usize| (vol(i) as u32) * 8;
+        let vol = |i: usize| self.regs[0xE0 + i] as i16 as i32;
+        let m = |i: usize| (self.regs[0xE0 + i] as u32) * 8;
+        // -(-8000h) doesn't fit.
+        let negated = |v: i32| (-v).min(0x7FFF);
         let (d_apf1, d_apf2) = (m(0), m(1));
         let (v_iir, v_wall, v_apf1, v_apf2) = (vol(2), vol(7), vol(8), vol(9));
-        let lin = mul(self.resamplers[side].input(), vol(30 + side));
-        let reflect = |m_at: u32, d_at: u32| {
-            let was = rd(m_at.wrapping_sub(2));
-            // 17 bits by 16: any more would overflow.
-            let step = sat(lin + mul(rd(d_at), v_wall)) - was;
-            sat(mul(step, v_iir) + was)
+        let lin = product(self.resamplers[side].input(), vol(30 + side));
+        let reflect = |from: i32, was: i32| {
+            let input = finish(lin + product(from, v_wall));
+            let kept = match (v_iir, was) {
+                (-0x8000, -0x8000) => 0,
+                // 1 - vIIR is 2, which doesn't fit, and comes out as -2.
+                (-0x8000, _) => -4 * was,
+                _ => product(was, (0x8000 - v_iir) & !1),
+            };
+            finish(product(input, v_iir) + kept)
         };
-        let (m_same, m_diff) = (m(10 + side), m(18 + side));
-        let (m_apf1, m_apf2) = (m(26 + side), m(28 + side));
-        let same = reflect(m_same, m(16 + side));
-        // From the other side.
-        let diff = reflect(m_diff, m(25 - side));
-        let combs = [(12, 3), (14, 4), (20, 5), (22, 6)];
-        let comb = combs.map(|(at, v)| mul(rd(m(at + side)), vol(v)));
-        let a1 = rd(m_apf1.wrapping_sub(d_apf1));
-        let apf1 = sat(comb.iter().sum::<i32>() - mul(a1, v_apf1));
-        let out = sat(mul(apf1, v_apf1) + a1);
-        let a2 = rd(m_apf2.wrapping_sub(d_apf2));
-        let apf2 = sat(out - mul(a2, v_apf2));
-        let out = sat(mul(apf2, v_apf2) + a2);
-        for (off, v) in [
-            (m_same, same),
-            (m_diff, diff),
-            (m_apf1, apf1),
-            (m_apf2, apf2),
-        ] {
+        let store = |ram: &mut [u8], off: u32, v: i32| {
             let a = addr(off);
             hit.set(hit.get() | (a == irq_addr));
             if on {
-                self.ram[a..a + 2].copy_from_slice(&(v as i16).to_le_bytes());
+                ram[a..a + 2].copy_from_slice(&(v as i16).to_le_bytes());
             }
+        };
+        // Reads and stores take turns, so the order counts where two of the
+        // addresses are the same.
+        let ram = &mut self.ram;
+        let (m_same, m_diff) = (m(10 + side), m(18 + side));
+        let same = reflect(rd(ram, m(16 + side)), rd(ram, m_same.wrapping_sub(2)));
+        store(ram, m_same, same);
+        // From the other side.
+        let diff = reflect(rd(ram, m(25 - side)), rd(ram, m_diff.wrapping_sub(2)));
+        let mut comb = product(rd(ram, m(12 + side)), vol(3));
+        store(ram, m_diff, diff);
+        for (at, v) in [(14, 4), (20, 5), (22, 6)] {
+            comb += product(rd(ram, m(at + side)), vol(v));
         }
+        let (m_apf1, m_apf2) = (m(26 + side), m(28 + side));
+        let back1 = rd(ram, m_apf1.wrapping_sub(d_apf1));
+        let back2 = rd(ram, m_apf2.wrapping_sub(d_apf2));
+        let apf1 = finish(comb + product(back1, negated(v_apf1)));
+        store(ram, m_apf1, apf1);
+        // What the first all-pass hands on is a part of the second's sum.
+        let through = product(apf1, v_apf1) + 2 * back1;
+        let apf2 = finish(through + product(back2, negated(v_apf2)));
+        store(ram, m_apf2, apf2);
+        let out = finish(product(apf2, v_apf2) + 2 * back2);
+        let hit = hit.get();
         if on {
             push(&mut self.resamplers[side].made, out as i16);
             for (c, filter) in self.resamplers.iter().enumerate() {
-                self.reverb_out[c] = mul(filter.output(c == side), self.regs[0xC2 + c]);
+                let volume = self.regs[0xC2 + c] as i16 as i32;
+                self.reverb_out[c] = product(filter.output(c == side), volume);
             }
         }
-        hit.get() && self.touch(irq_addr as u32, 2)
+        hit && self.touch(irq_addr as u32, 2)
+    }
+
+    /// Keys are looked at in every other sample, and what is seen is taken
+    /// in the one after it. Returns whether that interrupts.
+    fn look_at_keys(&mut self) -> bool {
+        let Some([on, off]) = self.looked.take() else {
+            self.looked = Some(std::mem::take(&mut self.keys));
+            return false;
+        };
+        // A voice doesn't see its keys with its own key-on, nor in the look
+        // after it (nugget's tests/spu/key-timing).
+        let on = on & !self.keyed;
+        let off = off & !self.keyed & !on;
+        self.keyed = on;
+        self.key_off(off);
+        self.key_on(on)
     }
 
     /// Returns whether that interrupts: a voice reads its first block's
@@ -635,11 +717,13 @@ impl Spu {
                 vo.level = 0;
                 vo.env_counter = 0;
                 vo.counter = 0;
-                vo.idx = 0;
-                vo.hist = [0; 3];
+                vo.starting = START;
                 vo.old = 0;
                 vo.older = 0;
                 Self::decode(&self.ram, vo);
+                // It interpolates between the first four samples.
+                vo.hist = [vo.buf[0], vo.buf[1], vo.buf[2]];
+                vo.idx = 3;
                 let header = vo.addr;
                 self.endx &= !(1 << v);
                 irq |= self.touch(header, 8);
@@ -657,7 +741,7 @@ impl Spu {
         }
     }
 
-    pub fn read(&mut self, addr: u32) -> u16 {
+    pub fn read(&self, addr: u32) -> u16 {
         let i = ((addr - 0x1F80_1C00) / 2) as usize;
         match i {
             0..=0xBF if i & 7 == 6 => self.voices[i / 8].level as u16,
@@ -710,10 +794,12 @@ impl Spu {
         match i {
             0xC0 => self.main_vol[0].write(v),
             0xC1 => self.main_vol[1].write(v),
-            0xC4 => return self.key_on(v as u32),
-            0xC5 => return self.key_on((v as u32) << 16),
-            0xC6 => self.key_off(v as u32),
-            0xC7 => self.key_off((v as u32) << 16),
+            // A second write before they are looked at replaces the first.
+            0xC4..=0xC7 => {
+                let keys = &mut self.keys[(i - 0xC4) / 2];
+                let shift = (i & 1) * 16;
+                *keys = *keys & !(0xFFFF << shift) | (v as u32) << shift;
+            }
             0xCE | 0xCF => {}
             0xD1 => self.reverb_addr = (v as u32) * 8,
             0xD2 => return self.transfer_irq(),
@@ -889,8 +975,150 @@ mod tests {
         for (irq, comes) in [(0x1000, true), (0x1008, false), (0x1010, false)] {
             let mut s = watching(irq);
             s.write(0x1F80_1C06, 0x1000 / 8);
-            assert_eq!(s.write(0x1F80_1D88, 1), comes, "{irq:x}");
+            s.write(0x1F80_1D88, 1);
+            assert_eq!(pass(&mut s, 3), comes, "{irq:x}");
         }
+    }
+
+    /// Let `count` samples pass. Returns whether the SPU interrupts.
+    fn pass(s: &mut Spu, count: u64) -> bool {
+        let last = s.next_sample + (count - 1) * CYCLES_PER_SAMPLE;
+        s.run(last, &mut VecDeque::new())
+    }
+
+    /// An SPU, on, whose voices are ready for a note on a block that repeats.
+    fn ready() -> Spu {
+        let mut s = Spu::new();
+        s.ram[0x1000..0x1010].copy_from_slice(&[0x77; 16]);
+        s.ram[0x1000..0x1002].copy_from_slice(&[0, 7]);
+        s.write(0x1F80_1DAA, 0xC000);
+        for v in 0..24 {
+            s.write(0x1F80_1C04 + v * 16, 0x1000);
+            s.write(0x1F80_1C06 + v * 16, 0x1000 / 8);
+        }
+        s
+    }
+
+    fn envelope(s: &mut Spu, v: u32) -> u16 {
+        s.read(0x1F80_1C0C + v * 16)
+    }
+
+    #[test]
+    fn a_voice_keyed_on_as_the_spu_is_switched_on_is_heard() {
+        // Whichever of two samples the key-on comes in.
+        for early in 1..=2 {
+            let heard = |off: u64| {
+                let mut s = ready();
+                pass(&mut s, 100);
+                assert_eq!(s.read(0x1F80_1D9C) & 1, 0);
+                s.endx = 1;
+                s.write(0x1F80_1DAA, 0x4000);
+                pass(&mut s, early);
+                s.write(0x1F80_1D88, 1);
+                if off > 0 {
+                    pass(&mut s, off);
+                }
+                s.write(0x1F80_1DAA, 0xC000);
+                pass(&mut s, 50);
+                // Either way it was taken.
+                assert_eq!(s.regs[0xC4], 1);
+                (envelope(&mut s, 0) != 0, s.endx & 1)
+            };
+            assert!(heard(0).0, "{early}");
+            assert!(heard(1).0, "{early}");
+            assert!(!heard(4).0, "{early}");
+        }
+    }
+
+    #[test]
+    fn keys_are_looked_at_every_other_sample() {
+        for early in 1..=2 {
+            let after = |writes: &[(u32, u16, u64)]| {
+                let mut s = ready();
+                pass(&mut s, early);
+                for &(reg, v, samples) in writes {
+                    s.write(0x1F80_1D00 + reg, v);
+                    if samples > 0 {
+                        pass(&mut s, samples);
+                    }
+                }
+                [1, 2, 17].map(|v| envelope(&mut s, v) != 0)
+            };
+            const ON: u32 = 0x88;
+            const OFF: u32 = 0x8C;
+            // A second write before the look replaces the first, but not in
+            // the other half, nor after it.
+            assert_eq!(after(&[(ON, 2, 0), (ON, 4, 20)]), [false, true, false]);
+            assert_eq!(after(&[(ON, 2, 0), (ON, 0, 20)]), [false; 3]);
+            assert_eq!(after(&[(ON, 2, 0), (ON + 2, 2, 20)]), [true, false, true]);
+            assert_eq!(after(&[(ON, 2, 3), (ON, 4, 20)]), [true, true, false]);
+            // A key-off with the key-on, either way round, is lost.
+            assert_eq!(after(&[(ON, 2, 0), (OFF, 2, 20)]), [true, false, false]);
+            assert_eq!(after(&[(OFF, 2, 0), (ON, 2, 20)]), [true, false, false]);
+            assert_eq!(after(&[(ON, 2, 20), (OFF, 2, 20)]), [false; 3]);
+        }
+    }
+
+    #[test]
+    fn a_voices_level_stays_0_until_its_attack() {
+        for early in 1..=2 {
+            let mut s = ready();
+            pass(&mut s, early);
+            s.endx = 1;
+            s.write(0x1F80_1D88, 1);
+            let mut taken = 0;
+            while s.endx & 1 != 0 {
+                pass(&mut s, 1);
+                taken += 1;
+            }
+            // The next look, and a sample.
+            assert!((2..=3).contains(&taken), "{taken}");
+            for _ in 0..3 {
+                s.write(0x1F80_1C0C, 0x4000);
+                pass(&mut s, 1);
+                assert_eq!(envelope(&mut s, 0), 0);
+            }
+            pass(&mut s, 1);
+            assert_ne!(envelope(&mut s, 0), 0);
+        }
+    }
+
+    #[test]
+    fn a_decay_takes_a_step_from_the_top_whatever_its_end() {
+        let mut s = ready();
+        // The slowest decay, to the highest sustain level, which then holds.
+        s.write(0x1F80_1C08, 0x00FF);
+        s.write(0x1F80_1C0A, 0x1FC0);
+        s.write(0x1F80_1D88, 1);
+        pass(&mut s, 10);
+        assert_eq!(envelope(&mut s, 0), 0x7FFF);
+        pass(&mut s, 100);
+        assert_eq!(envelope(&mut s, 0), 0x7FF7);
+    }
+
+    #[test]
+    fn samples_decode_as_on_a_console() {
+        let decode = |header: u8, first: u8, old: i32, older: i32| {
+            let mut ram = [0; 16];
+            (ram[0], ram[2]) = (header, first);
+            let mut vo = Voice {
+                old,
+                older,
+                ..Voice::default()
+            };
+            Spu::decode(&ram, &mut vo);
+            vo.buf[0]
+        };
+        // Each term keeps one bit below the result: 60 / 32, and halved.
+        assert_eq!(decode(0x1C, 0, 1, 0), 0);
+        assert_eq!(decode(0x1C, 0, 2, 0), 1);
+        assert_eq!(decode(0x2C, 0, 0, 1), -1);
+        assert_eq!(decode(0x2C, 1, 0x7FFF, -0x8000), 0x7FFF);
+        // Filters there are none of keep nothing.
+        assert_eq!(decode(0x5C, 3, 0x7000, 0x7000), 3);
+        // Nor of shifts: all that is left is the sign.
+        assert_eq!(decode(0x0D, 7, 0, 0), 0);
+        assert_eq!(decode(0x0F, 8, 0, 0), -128);
     }
 
     #[test]
@@ -927,8 +1155,9 @@ mod tests {
             let mut s = watching(0x1000);
             s.ram[BASE..].fill(0x20);
             s.write(0x1F80_1DA2, (BASE / 8) as u16);
-            // Straight from the buffer: vCOMB1, at full output volume.
-            s.write(0x1F80_1DC6, 0x7FFF);
+            // Straight from the buffer: what the second all-pass reads back,
+            // 100h bytes on, at full output volume.
+            s.write(0x1F80_1DC2, 0xFFE0);
             for reg in [0x1F80_1D80, 0x1F80_1D82, 0x1F80_1D84, 0x1F80_1D86] {
                 s.write(reg, 0x3FFF);
             }
@@ -951,7 +1180,7 @@ mod tests {
         let mut s = Spu::new();
         // Voice 0 loops a loud block, and the drive plays at half volume.
         s.ram[0x1000..0x1010].copy_from_slice(&[0x77; 16]);
-        s.ram[0x1001] = 7;
+        s.ram[0x1000..0x1002].copy_from_slice(&[0, 7]);
         for (reg, v) in [
             (0x1D80, 0x3FFF),
             (0x1D82, 0x3FFF),
@@ -989,7 +1218,7 @@ mod tests {
         let mut s = Spu::new();
         // A block that repeats, loud, on voice 1, whose sound is captured.
         s.ram[0x1000..0x1010].copy_from_slice(&[0x77; 16]);
-        s.ram[0x1001] = 7;
+        s.ram[0x1000..0x1002].copy_from_slice(&[0, 7]);
         for (reg, v) in [
             (0x1D80, 0x3FFF),
             (0x1D82, 0x3FFF),
@@ -1037,6 +1266,188 @@ mod tests {
         assert_eq!(after(&mut s, ON, false, 0), (0, 0.0, 0.0));
         let (envelope, _, right) = after(&mut s, ON, true, 0);
         assert!(envelope > 0x7000 && right > 0.1, "{envelope:x} {right}");
+    }
+
+    /// Every value the reverb stores, worked out again from what it read
+    /// (nugget's tests/spu/reverb-core, which consoles pass).
+    #[test]
+    fn the_reverb_rounds_as_consoles_do() {
+        const BASE: usize = 0x70000;
+        const REGION: i32 = 1024;
+        const STEPS: i32 = 400;
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as i16
+        };
+        // In halfwords from the base: each address has a region to itself,
+        // and each store one that nothing else reads.
+        let spot = |region: i32, at: i32| region * REGION + at * 4;
+        let same = [spot(0, 8), spot(1, 8)];
+        let diff = [spot(2, 8), spot(3, 8)];
+        let apf1 = [spot(28, 8), spot(29, 8)];
+        let apf2 = [spot(30, 8), spot(31, 0)];
+        let from_same = [spot(12, 11), spot(13, 11)];
+        let from_diff = [spot(19, 14), spot(18, 14)];
+        let combs = [
+            [spot(8, 9), spot(10, 10), spot(14, 12), spot(16, 13)],
+            [spot(9, 9), spot(11, 10), spot(15, 12), spot(17, 13)],
+        ];
+        let back = [spot(8, 3), spot(12, 5)];
+        const LOW: i16 = -0x8000;
+        // vIIR, vCOMB1 to 4, vWALL, vAPF1, vAPF2, and how quiet the noise is.
+        for ([iir, c1, c2, c3, c4, wall, a1, a2], quiet) in [
+            // The library's Hall, and loud enough to clamp.
+            (
+                [
+                    0x6000, 0x5000, 0x4C00, -0x4800, -0x4400, -0x4000, 0x6000, 0x5C00,
+                ],
+                3,
+            ),
+            (
+                [
+                    0x6000, 0x5000, 0x4C00, -0x4800, -0x4400, -0x4000, 0x6000, 0x5C00,
+                ],
+                0,
+            ),
+            (
+                [
+                    0x1235, 0x2467, -0x1655, 0x1CDF, -0x0EDD, 0x3457, 0x1679, -0x2843,
+                ],
+                2,
+            ),
+            ([0x7FFF, 1, 1, 1, 1, 1, 1, 1], 0),
+            ([LOW; 8], 0),
+        ] {
+            let mut s = Spu::new();
+            for at in s.ram[BASE..].as_chunks_mut::<2>().0 {
+                at.copy_from_slice(&(noise() >> quiet).to_le_bytes());
+            }
+            let mut set = |i: usize, v: i32| s.write(0x1F80_1DC0 + i as u32 * 2, v as u16);
+            set(0, back[0] / 4);
+            set(1, back[1] / 4);
+            for (i, v) in [iir, c1, c2, c3, c4, wall, a1, a2].into_iter().enumerate() {
+                set(2 + i, v as i32);
+            }
+            for side in 0..2 {
+                for (i, at) in [
+                    (10 + side, same[side]),
+                    (12 + side, combs[side][0]),
+                    (14 + side, combs[side][1]),
+                    (16 + side, from_same[side]),
+                    (18 + side, diff[side]),
+                    (20 + side, combs[side][2]),
+                    (22 + side, combs[side][3]),
+                    (25 - side, from_diff[side]),
+                    (26 + side, apf1[side]),
+                    (28 + side, apf2[side]),
+                ] {
+                    set(i, at / 4);
+                }
+            }
+            s.write(0x1F80_1DA2, (BASE / 8) as u16);
+            s.write(0x1F80_1DAA, 0xC080);
+            pass(&mut s, STEPS as u64 * 2);
+            let at = |i: i32| {
+                let a = BASE + i as usize * 2;
+                i16::from_le_bytes([s.ram[a], s.ram[a + 1]]) as i64
+            };
+            let product = |a: i64, b: i64| (a * b) >> 14;
+            let finish = |sum: i64| (sum >> 1).clamp(-0x8000, 0x7FFF);
+            let negated = |v: i16| (-(v as i64)).min(0x7FFF);
+            let [iir, wall, forward] = [iir, wall, a1].map(i64::from);
+            let reflection = |from: i32, to: i32| {
+                let old = at(to - 1);
+                let kept = match (iir, old) {
+                    (-0x8000, -0x8000) => 0,
+                    // 2 doesn't fit, and comes out as -2.
+                    (-0x8000, _) => -4 * old,
+                    _ => product(old, (0x8000 - iir) & !1),
+                };
+                finish(product(finish(product(at(from), wall)), iir) + kept)
+            };
+            for side in 0..2 {
+                // The first ones are made from what was there before.
+                for n in 4..STEPS {
+                    let what = format!("{iir:x} {side} {n}");
+                    let want = reflection(from_same[side] + n, same[side] + n);
+                    assert_eq!(at(same[side] + n), want, "{what}");
+                    let want = reflection(from_diff[side] + n, diff[side] + n);
+                    assert_eq!(at(diff[side] + n), want, "{what}");
+                    let first = at(apf1[side] + n);
+                    let back1 = at(apf1[side] - back[0] + n);
+                    let back2 = at(apf2[side] - back[1] + n);
+                    let mut sum = product(negated(a1), back1);
+                    for (tap, c) in combs[side].into_iter().zip([c1, c2, c3, c4]) {
+                        sum += product(at(tap + n), c as i64);
+                    }
+                    assert_eq!(first, finish(sum), "{what}");
+                    let sum = product(first, forward) + 2 * back1 + product(negated(a2), back2);
+                    assert_eq!(at(apf2[side] + n), finish(sum), "{what}");
+                }
+            }
+        }
+    }
+
+    /// Where the reverb reads the very cell it stores to in the same step, it
+    /// gets what was there before or after, by the address.
+    #[test]
+    fn the_reverb_reads_and_stores_in_the_consoles_order() {
+        const BASE: usize = 0x70000;
+        // All its cells hold 1000h, and one volume is on.
+        let stored = |volume: u32, v: u16, address: u32, to: u16, result: usize| {
+            let mut s = Spu::new();
+            for at in s.ram[BASE..].as_chunks_mut::<2>().0 {
+                at.copy_from_slice(&0x1000u16.to_le_bytes());
+            }
+            let mut set = |i: u32, v: u16| s.write(0x1F80_1DC0 + i * 2, v);
+            for i in 10..30 {
+                set(i, 0x1000);
+            }
+            for (i, at) in [(10, 0x100), (18, 0x200), (26, 0x300), (28, 0x400)] {
+                set(i, at);
+                set(i + 1, at + 0x80);
+            }
+            set(2, 0x7FFF);
+            set(volume, v);
+            set(address, to);
+            s.write(0x1F80_1DA2, (BASE / 8) as u16);
+            s.write(0x1F80_1DAA, 0xC080);
+            pass(&mut s, 200);
+            let a = BASE + result * 8 + 100;
+            i16::from_le_bytes([s.ram[a], s.ram[a + 1]])
+        };
+        // The first comb is read before the second reflection is stored, which
+        // is 0, and the second one after it.
+        assert_eq!(stored(3, 0x7FFF, 12, 0x200, 0x300), 0xFFF);
+        assert_eq!(stored(4, 0x7FFF, 14, 0x200, 0x300), 0);
+        // The second all-pass reads back before the first one is stored:
+        // 1000h without its volume, and half of that with it.
+        assert_eq!(stored(9, 0x4000, 1, 0x100, 0x400), 0x800);
+    }
+
+    #[test]
+    fn the_reverb_takes_its_input_while_it_is_off() {
+        // What it stores from the sample it is switched on in.
+        let stored = |before: u16| {
+            let mut s = Spu::new();
+            s.write(0x1F80_1DA2, 0xE000);
+            // Straight from the input: vIIR, mLSAME and vLIN.
+            for (reg, v) in [(2, 0x7FFF), (10, 0x100), (30, 0x7FFF)] {
+                s.write(0x1F80_1DC0 + reg * 2, v);
+            }
+            s.write(0x1F80_1DAA, 0xC000 | before);
+            for _ in 0..100 {
+                s.reverb([0x4000, 0]);
+            }
+            s.write(0x1F80_1DA2, 0xE000);
+            s.write(0x1F80_1DAA, 0xC080);
+            s.reverb([0x4000, 0]);
+            let a = 0x7_0000 + 0x100 * 8;
+            i16::from_le_bytes([s.ram[a], s.ram[a + 1]])
+        };
+        assert!(stored(0x80) > 0x3FF0);
+        assert_eq!(stored(0), stored(0x80));
     }
 
     #[test]
@@ -1150,8 +1561,8 @@ mod tests {
                 for (k, f) in [hz, 22_050.0 - hz].into_iter().enumerate() {
                     for (sum, out) in sums[k].iter_mut().zip(s.reverb_out) {
                         let (sin, cos) = turn(f, n).sin_cos();
-                        sum.0 += out as f64 * sin / 1e4 / WARM_UP as f64;
-                        sum.1 += out as f64 * cos / 1e4 / WARM_UP as f64;
+                        sum.0 += out as f64 / 2.0 * sin / 1e4 / WARM_UP as f64;
+                        sum.1 += out as f64 / 2.0 * cos / 1e4 / WARM_UP as f64;
                     }
                 }
             }
@@ -1186,6 +1597,7 @@ mod tests {
             s.write(0x1F80_1C04, 0x1000);
             s.write(0x1F80_1C06, start);
             s.write(0x1F80_1D88, 1);
+            pass(&mut s, 3);
             s.write(0x1F80_1C0E, repeat);
             let first = s.voices[0].buf;
             s.run(CYCLES_PER_SAMPLE * 100, &mut VecDeque::new());

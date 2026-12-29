@@ -129,16 +129,20 @@ noise and reverb, which runs at half the rate behind the hardware's resampling
 filter, the CD audio input, capture buffers and the SPU interrupt: for voices,
 the reverb, the capture buffers and transfers, with DMA reads running 40h bytes
 ahead of their data. Envelopes and sweeps step as the hardware's envelope unit
-does, as psx-spx documents it. Switching the SPU off ends every voice, as on a
-console, and leaves the drive's audio and the reverb on. Output is 44.1 kHz.
+does, as psx-spx documents it. Decoding, interpolation, the reverb and the mix
+round as the hardware does, bit for bit. Keys are looked at every other sample,
+and a voice's attack starts four samples after its key-on is taken. Switching
+the SPU off ends every voice, as on a console, leaves the drive's audio and the
+reverb on, and makes its DMA wait. Output is 44.1 kHz.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
 | The SPU interrupt from voices that have gone silent, or again from the block a voice is still in | Not done yet. On a console silent voices go on reading, and a voice in the interrupt address's block interrupts again as soon as it is acknowledged |
-| The reverb's buffer playing on while the reverb is switched off | Left out on purpose: the end of the BIOS's sound would repeat as some games start |
-| Key on and off timing; reading back the hardware's state | Key on and off take effect at once, and some registers read back what was written |
+| The reverb's buffer playing on while the reverb is switched off | Left out on purpose, though a console plays it: the end of the BIOS's sound would repeat as some games start |
+| What a voice keeps of the last note's samples as it is keyed on | Not done yet. It starts from silence, which changes the first samples of a note whose first block has a filter |
+| Reading back the hardware's state | Some registers read back what was written |
 
 ## CD-ROM drive
 

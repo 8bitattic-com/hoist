@@ -369,7 +369,7 @@ impl Machine {
                     } else if (0x1F80_1800..0x1F80_1804).contains(&p) {
                         self.cdrom.read(p) as u32
                     } else if (0x1F80_1C00..0x1F80_2000).contains(&p) {
-                        let h = self.spu.read(p & !1) as u32;
+                        let h = self.spu_read(p & !1) as u32;
                         if size == Size::Byte {
                             (h >> ((p & 1) * 8)) & 0xFF
                         } else {
@@ -426,6 +426,8 @@ impl Machine {
                 if irq {
                     self.raise(irq::SPU);
                 }
+                // Switched on, it asks for the DMA that waited for it.
+                self.spu_dma();
             } else if p & !0xF == 0x1F80_1040 {
                 self.sio.write(self.clock, p, v);
             } else if (0x1F80_2000..0x1F80_3000).contains(&p) {
@@ -437,6 +439,18 @@ impl Machine {
                 self.io_write(p & !3, v << shift);
             }
         }
+    }
+
+    /// A register of the SPU, as it is by now.
+    fn spu_read(&self, p: u32) -> u16 {
+        if !self.cdrom.waiting {
+            return self.spu.read(p);
+        }
+        // The samples since then wait for the drive's sound, which no
+        // register shows: a copy goes on without it. The CPU stops soon.
+        let mut ahead = self.spu.clone();
+        ahead.run(self.clock, &mut Default::default());
+        ahead.read(p)
     }
 
     fn io_read(&mut self, p: u32) -> u32 {
@@ -462,7 +476,7 @@ impl Machine {
             }
             0x1F80_1824 => self.mdec.status(self.clock),
             0x1F80_1C00..=0x1F80_1FFF => {
-                self.spu.read(p) as u32 | (self.spu.read(p + 2) as u32) << 16
+                self.spu_read(p) as u32 | (self.spu_read(p + 2) as u32) << 16
             }
             _ => 0,
         }
@@ -520,6 +534,7 @@ impl Machine {
             (7, 0) => {
                 self.dma.dpcr = v;
                 self.mdec_dma();
+                self.spu_dma();
             }
             (7, 4) => {
                 let keep = self.dma.dicr & (0x7F00_0000 & !(v & 0x7F00_0000) | 1 << 31);
@@ -532,6 +547,10 @@ impl Machine {
             (c @ (0 | 1), 8) => {
                 self.dma.chcr[c] = v;
                 self.mdec_dma();
+            }
+            (4, 8) => {
+                self.dma.chcr[4] = v;
+                self.spu_dma();
             }
             (6, 8) => {
                 // The ordering table clear: only its start, trigger and bit
@@ -672,6 +691,17 @@ impl Machine {
         // The CPU waits while DMA has the bus.
         self.clock += words;
         self.dma_done(ch);
+    }
+
+    /// Run the SPU's DMA channel if it is started and the SPU asks for it,
+    /// which it does only while it is switched on.
+    fn spu_dma(&mut self) {
+        let chcr = self.dma.chcr[4];
+        let started = chcr & (1 << 24) != 0 && self.dma.dpcr & (8 << 16) != 0;
+        // The trigger bit starts a transfer without the device asking.
+        if started && (chcr & (1 << 28) != 0 || self.spu.on()) {
+            self.run_dma(4);
+        }
     }
 
     /// Whether the MDEC asks for its DMA channel `ch` (0 in, 1 out).
@@ -929,6 +959,85 @@ mod tests {
             dma(&mut m, write);
             assert!(!spu_irq(&mut m));
         }
+    }
+
+    #[test]
+    fn a_dma_waits_for_the_spu_to_be_on() {
+        let busy = |m: &mut Machine| {
+            let on = m.read(0x1F80_10C8, Size::Word) & (1 << 24) != 0;
+            (on, m.read(0x1F80_10C4, Size::Word) >> 16)
+        };
+        let start = |spu_on: bool, dma_on: bool| {
+            let mut m = Machine::new(Vec::new(), Discs::new(Vec::new(), &[]), 0);
+            m.ram[0x1_0000..0x1_0010].fill(0x5A);
+            m.write(TSA, Size::Half, 0x2000);
+            m.write(ATTR, Size::Half, (spu_on as u32) << 15 | 0x20);
+            dma(&mut m, true);
+            if !dma_on {
+                // Started while its channel is off.
+                m.write(0x1F80_10F0, Size::Word, 0);
+                m.write(0x1F80_10C4, Size::Word, 1 << 16 | 4);
+                m.write(0x1F80_10C8, Size::Word, 0x0100_0201);
+            }
+            m
+        };
+        let there = |m: &Machine| m.spu.ram[0x1_0000..0x1_0010] == [0x5A; 16];
+        let mut m = start(false, true);
+        m.clock += 100_000;
+        m.sync();
+        assert_eq!(busy(&mut m), (true, 1));
+        assert!(!there(&m));
+        m.write(ATTR, Size::Half, 0x8020);
+        assert_eq!(busy(&mut m), (false, 0));
+        assert!(there(&m));
+        // And one it is on for, for its channel.
+        let mut m = start(true, false);
+        assert_eq!(busy(&mut m), (true, 1));
+        m.write(0x1F80_10F0, Size::Word, 8 << 16);
+        assert_eq!(busy(&mut m), (false, 0));
+        // One that is called off never comes.
+        let mut m = start(false, true);
+        m.write(0x1F80_10C8, Size::Word, 0);
+        m.write(ATTR, Size::Half, 0x8020);
+        assert!(!there(&m));
+    }
+
+    /// While the drive waits for the host, a sound register still shows what
+    /// it does by now, and the sound is the same.
+    #[test]
+    fn a_sound_register_is_current_while_the_drive_waits() {
+        const SECTORS: u32 = 40;
+        let track = vec![0x11; SECTORS as usize * crate::disc::SECTOR];
+        let play = |hosted: bool| {
+            let on_disc: &[u8] = if hosted { &[] } else { &track };
+            let discs = Discs::new(vec![audio_disc(SECTORS)], on_disc);
+            let mut m = Machine::new(Vec::new(), discs, 0);
+            // Voice 0's volume sweeps up, a step in every sample.
+            m.write(0x1F80_1C00, Size::Half, 0x8000 | 11 << 2);
+            m.write(0x1F80_1801, Size::Byte, 3);
+            let (mut seen, mut waits) = (Vec::new(), 0);
+            while m.clock < CLOCK_HZ / 5 {
+                m.clock += 500;
+                // An instruction that finds the drive waiting carries on.
+                seen.push(m.read(0x1F80_1E00, Size::Half));
+                m.clock += 1000;
+                seen.push(m.read(0x1F80_1E00, Size::Half));
+                while m.media_wait() {
+                    waits += 1;
+                    let d = m.disc.as_mut().unwrap();
+                    let (at, count) = d.wanted().unwrap();
+                    let bytes = |sector: u32| sector as usize * crate::disc::SECTOR;
+                    d.supply(at, &track[bytes(at)..bytes(at + count)]);
+                    m.sync();
+                }
+            }
+            (seen, m.spu.take_samples(), waits)
+        };
+        let (want, sound, _) = play(false);
+        let (seen, late, waits) = play(true);
+        assert!(waits > 0);
+        assert_eq!(seen, want);
+        assert!(late == sound);
     }
 
     #[test]
