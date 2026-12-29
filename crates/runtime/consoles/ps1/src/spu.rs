@@ -14,12 +14,14 @@ use std::collections::VecDeque;
 pub const CYCLES_PER_SAMPLE: u64 = 768;
 pub const SAMPLE_RATE: u32 = 44_100;
 const RAM: usize = 512 * 1024;
-/// Keeps the part of an address that picks a 16-byte ADPCM block. Voices'
-/// address registers count 8 bytes, but the hardware ignores the last bit.
-const BLOCK: u32 = !0xF;
-/// Samples from when a key-on is taken to the attack's first step. In the
-/// last of them the voice already reads on.
-const START: u32 = 4;
+/// Samples from when a key-on is seen to the attack's first step. In the
+/// first the old note reads for the last time, already silent, and in the next
+/// three the new one reads its first header.
+const START: u32 = 5;
+/// ADPCM is read a halfword at a time, which is four samples, and a block has
+/// seven of them after its header.
+const GROUP: usize = 4;
+const GROUPS: u32 = 7;
 /// Bytes DMA reads run ahead of the data given: 32 halfwords.
 const READ_AHEAD: u32 = 0x40;
 
@@ -133,19 +135,161 @@ struct Voice {
     level: i32,
     phase: Phase,
     env_counter: u32,
-    addr: u32,
-    counter: u32,
     /// Samples until the attack starts, after a key-on.
     starting: u32,
-    buf: [i16; 28],
-    idx: usize,
-    /// The three samples before `buf[idx]`, oldest first.
-    hist: [i16; 3],
-    old: i32,
-    older: i32,
-    flags: u8,
+    /// The block it is reading, and how many of its groups it has read.
+    block: u32,
+    groups: u32,
+    /// It came into the block in the middle: the halfword there is the header
+    /// for the next group.
+    middle: bool,
+    /// The last samples read. The filters take theirs from here, and a key-on
+    /// starts at its beginning again without clearing it.
+    ring: [i16; 3 * GROUP],
+    /// Where the next group goes, and how many samples before that are still
+    /// to be played.
+    next: usize,
+    left: usize,
+    /// The four samples it plays between, oldest first, and how far.
+    window: [i16; 4],
+    counter: u32,
+    /// What it read in this sample shows in the next: an end block, and the
+    /// interrupt's address.
+    ended: bool,
+    hit: bool,
     /// Output before volume, for pitch modulation of the next voice.
     out: i32,
+}
+
+impl Voice {
+    /// A sample of a key-on, before the attack.
+    fn start(&mut self, ram: &[u8], watched: Option<u32>) {
+        match self.starting {
+            // A new start address still counts in these two.
+            4 | 3 => {
+                if self.starting == 4 {
+                    // The filters go on from the samples at the ring's end,
+                    // whatever they are (nugget's tests/spu/keyon-decode).
+                    self.next = 0;
+                    self.left = 0;
+                    self.counter = 0;
+                    self.phase = Phase::Attack;
+                    self.env_counter = 0;
+                    self.repeat_written = false;
+                    self.ended = false;
+                }
+                self.block = self.start;
+                self.hit |= watched == Some(self.start);
+                self.take_loop_start(ram, self.start);
+            }
+            2 => {
+                self.enter(ram, self.block);
+                self.read(ram, watched);
+                self.read(ram, watched);
+                self.window.copy_from_slice(&self.ring[..GROUP]);
+                self.left -= GROUP;
+            }
+            _ => {
+                self.read(ram, watched);
+            }
+        }
+    }
+
+    /// Go to the block at `at`, or to the middle of one: then it leaves out
+    /// the first half, and the halfword after that is the first header
+    /// (nugget's tests/spu/mid-block).
+    fn enter(&mut self, ram: &[u8], at: u32) {
+        self.take_loop_start(ram, at);
+        self.block = at & !0xF;
+        self.middle = at != self.block;
+        self.groups = if self.middle { 4 } else { 0 };
+    }
+
+    /// Follow the loop-start flag of the header at `at`.
+    fn take_loop_start(&mut self, ram: &[u8], at: u32) {
+        if ram[at as usize + 1] & 4 != 0 && !self.repeat_written {
+            self.repeat = at & !0xF;
+        }
+    }
+
+    /// Read on, once a sample: another group, if no more than one is left to
+    /// play. The header is read in every sample, and followed as it is then
+    /// (nugget's tests/spu/read-ahead). Notes whether it read the `watched`
+    /// address. Returns whether the sample ends here.
+    fn read(&mut self, ram: &[u8], watched: Option<u32>) -> bool {
+        self.take_loop_start(ram, self.block);
+        let mut jumped = false;
+        if self.left <= GROUP {
+            if self.groups == GROUPS {
+                let next = match ram[self.block as usize + 1] & 1 {
+                    0 => (self.block + 16) & (RAM as u32 - 1),
+                    _ => self.repeat,
+                };
+                self.enter(ram, next);
+                jumped = self.middle;
+            }
+            self.decode(ram);
+            self.ended |= self.groups == GROUPS && ram[self.block as usize + 1] & 1 != 0;
+        }
+        if let Some(watched) = watched {
+            // In a sample that jumps to the middle, that is the only header.
+            self.hit |= watched == self.block && !jumped
+                || watched == self.block + 8 && (jumped || self.groups == 4);
+        }
+        self.groups == GROUPS && ram[self.block as usize + 1] & 3 == 1
+    }
+
+    /// Decode the block's next group.
+    fn decode(&mut self, ram: &[u8]) {
+        // The filters from 5 on keep nothing of the samples before.
+        const POS: [i32; 6] = [0, 60, 115, 98, 122, 0];
+        const NEG: [i32; 6] = [0, 0, -52, -55, -60, 0];
+        let block = self.block as usize;
+        let header = ram[block + std::mem::take(&mut self.middle) as usize * 8];
+        let shift = header & 0xF;
+        let filter = (header >> 4).min(5) as usize;
+        let at = block + 2 + self.groups as usize * 2;
+        let group = u16::from_le_bytes([ram[at], ram[at + 1]]);
+        let last = self.ring.len() - 1;
+        let mut old = self.ring[self.next.checked_sub(1).unwrap_or(last)] as i32;
+        let mut older = self.ring[self.next.checked_sub(2).unwrap_or(last - 1)] as i32;
+        for i in 0..GROUP {
+            let raw = match (((group >> (i * 4)) << 12) as i16, shift) {
+                (v, 0..=12) => (v >> shift) as i32,
+                (v, _) => (v >> 15) as i32 * 128,
+            };
+            // Each term keeps one bit below the result.
+            let kept = ((old * POS[filter]) >> 5) + ((older * NEG[filter]) >> 5);
+            let s = clamp16(raw + (kept >> 1));
+            older = old;
+            old = s as i32;
+            self.ring[self.next + i] = s;
+        }
+        self.next = (self.next + GROUP) % self.ring.len();
+        self.left += GROUP;
+        self.groups += 1;
+    }
+
+    /// The sound between the samples in the window.
+    fn interpolate(&self) -> i32 {
+        let i = ((self.counter >> 4) & 0xFF) as usize;
+        let taps = [0xFF - i, 0x1FF - i, 0x100 + i, i];
+        let taps = taps.iter().zip(self.window);
+        let sum: i32 = taps.map(|(&k, s)| product(GAUSS[k] as i32, s as i32)).sum();
+        sum >> 1
+    }
+
+    /// Move on in the samples read.
+    fn play_on(&mut self, step: u32) {
+        self.counter += step;
+        while self.counter >= 0x1000 {
+            self.counter -= 0x1000;
+            let len = self.ring.len();
+            self.window.copy_within(1.., 0);
+            self.window[3] = self.ring[(self.next + len - self.left) % len];
+            self.left -= 1;
+        }
+    }
 }
 
 // Every product keeps one bit below the result. A stage adds them up in full
@@ -245,9 +389,9 @@ pub struct Spu {
     endx: u32,
     /// Voices keyed on and off since the last look at them.
     keys: [u32; 2],
-    /// What the last look saw, in the sample after it.
-    looked: Option<[u32; 2]>,
-    /// The voices the look before that keyed on.
+    /// Whether this sample looks at them.
+    look: bool,
+    /// The voices the last look keyed on.
     keyed: u32,
     noise_level: u16,
     noise_timer: i32,
@@ -281,7 +425,7 @@ impl Spu {
             transfer_addr: 0,
             endx: 0,
             keys: [0; 2],
-            looked: None,
+            look: false,
             keyed: 0,
             noise_level: 1,
             noise_timer: 0,
@@ -341,7 +485,8 @@ impl Spu {
     }
 
     fn sample(&mut self, cd: &mut VecDeque<(i16, i16)>) -> bool {
-        let mut irq = self.look_at_keys();
+        self.look_at_keys();
+        let mut irq = false;
         // Sums of products.
         let mut mix = [0i32; 2];
         let mut rev = [0i32; 2];
@@ -349,27 +494,11 @@ impl Spu {
         let non = self.regs[0xCA] as u32 | (self.regs[0xCB] as u32) << 16;
         let eon = self.regs[0xCC] as u32 | (self.regs[0xCD] as u32) << 16;
         self.step_noise();
-        if !self.on() {
-            // Switched off, the SPU holds every envelope at 0, and what was
-            // playing, or a key-on taken since, doesn't come back with it. All
-            // the rest goes on (nugget's tests/spu/spu-off, which consoles
-            // pass).
-            for vo in &mut self.voices {
-                vo.phase = Phase::Off;
-                vo.level = 0;
-            }
-        }
         for v in 0..24 {
             let prev_out = if v > 0 { self.voices[v - 1].out } else { 0 };
-            let (s, touched) = self.voice(
-                v,
-                pmon & (1 << v) != 0 && v > 0,
-                prev_out,
-                non & (1 << v) != 0,
-            );
-            if let Some(a) = touched {
-                irq |= self.touch(a, 16);
-            }
+            let modulator = (pmon & (1 << v) != 0 && v > 0).then_some(prev_out);
+            let (s, interrupts) = self.voice(v, modulator, non & (1 << v) != 0);
+            irq |= interrupts;
             let vo = &mut self.voices[v];
             let l = product(s, vo.vol[0].level);
             let r = product(s, vo.vol[1].level);
@@ -440,103 +569,53 @@ impl Spu {
         }
     }
 
-    /// One sample of voice `v`, before volume, and a sound RAM address it
-    /// read (for the interrupt).
-    fn voice(
-        &mut self,
-        v: usize,
-        modulate: bool,
-        prev_out: i32,
-        noise: bool,
-    ) -> (i32, Option<u32>) {
-        let mut touched = None;
-        if self.voices[v].phase == Phase::Off {
-            self.voices[v].out = 0;
-            return (0, None);
-        }
-        if self.voices[v].starting > 0 {
-            let vo = &mut self.voices[v];
-            vo.starting -= 1;
-            vo.level = 0;
-            vo.out = 0;
-            if vo.starting == 0 {
-                touched = self.read_on(v, modulate, prev_out);
-            }
-            return (0, touched);
-        }
-        let noise_level = self.noise_level as i16 as i32;
+    /// One sample of voice `v`, before volume, and whether it interrupts.
+    ///
+    /// A voice reads its sample whether it is heard or not, and only a pitch
+    /// of 0 stops it (nugget's tests/spu/silent-pitch and offvoice).
+    fn voice(&mut self, v: usize, modulator: Option<i32>, noise: bool) -> (i32, bool) {
+        // Whether the interrupt is on counts both as the address is read and
+        // now, a sample later.
+        let on = self.cnt & (1 << 15) != 0;
+        let watched = (self.cnt & 0x8040 == 0x8040).then_some(self.regs[0xD2] as u32 * 8);
         let vo = &mut self.voices[v];
-        let raw = if noise {
-            noise_level
-        } else {
-            let i = ((vo.counter >> 4) & 0xFF) as usize;
-            let g = |k: usize, s: i16| product(GAUSS[k] as i32, s as i32);
-            let [oldest, older, old] = vo.hist;
-            let sum = g(0xFF - i, oldest) + g(0x1FF - i, older) + g(0x100 + i, old);
-            (sum + g(i, vo.buf[vo.idx])) >> 1
+        let irq = std::mem::take(&mut vo.hit) && watched.is_some() && !self.stat_irq;
+        self.stat_irq |= irq;
+        if std::mem::take(&mut vo.ended) {
+            self.endx |= 1 << v;
+        }
+        // The level counts as the last sample left it.
+        vo.out = match vo.level {
+            0 => 0,
+            level if noise => (self.noise_level as i16 as i32 * level) >> 15,
+            level => (vo.interpolate() * level) >> 15,
         };
-        let s = (raw * vo.level) >> 15;
-        vo.out = s;
-        touched = self.read_on(v, modulate, prev_out);
-        Self::envelope(&mut self.voices[v]);
-        (s, touched)
-    }
-
-    /// Move voice `v` on by its pitch. Returns a sound RAM address it read.
-    fn read_on(&mut self, v: usize, modulate: bool, prev_out: i32) -> Option<u32> {
-        let mut touched = None;
-        let vo = &mut self.voices[v];
-        vo.counter += step(vo.pitch, modulate.then_some(prev_out));
-        while vo.counter >= 0x1000 {
-            vo.counter -= 0x1000;
-            vo.hist = [vo.hist[1], vo.hist[2], vo.buf[vo.idx]];
-            vo.idx += 1;
-            if vo.idx == 28 {
-                vo.idx = 0;
-                // The block just played: follow its loop flags.
-                if vo.flags & 1 != 0 {
-                    self.endx |= 1 << v;
-                    if vo.flags & 2 != 0 {
-                        vo.addr = vo.repeat & BLOCK;
-                    } else {
-                        vo.phase = Phase::Release;
-                        vo.level = 0;
-                    }
-                } else {
-                    vo.addr = (vo.addr + 16) & (RAM as u32 - 1);
-                }
-                touched = Some(vo.addr);
-                Self::decode(&self.ram, vo);
+        vo.out = clamp16(vo.out) as i32;
+        if vo.starting > 0 {
+            if vo.starting == START - 1 {
+                self.endx &= !(1 << v);
             }
+            vo.start(&self.ram, watched);
+            if !on {
+                vo.phase = Phase::Off;
+            }
+            vo.level = 0;
+            vo.starting -= 1;
+            if vo.starting > 0 {
+                return (vo.out, irq);
+            }
+        } else if vo.read(&self.ram, watched) || !on {
+            // Silent at an end without a repeat. Switched off, the SPU holds
+            // every envelope at 0, and what was playing, or started since,
+            // doesn't come back with it. All the rest goes on (nugget's
+            // tests/spu/spu-off).
+            vo.phase = Phase::Off;
+            vo.level = 0;
+        } else {
+            Self::envelope(vo);
         }
-        touched
-    }
-
-    fn decode(ram: &[u8], vo: &mut Voice) {
-        // The filters from 5 on keep nothing of the samples before.
-        const POS: [i32; 6] = [0, 60, 115, 98, 122, 0];
-        const NEG: [i32; 6] = [0, 0, -52, -55, -60, 0];
-        let a = vo.addr as usize;
-        let block = &ram[a..a + 16];
-        let shift = block[0] & 0xF;
-        let filter = (block[0] >> 4).min(5) as usize;
-        vo.flags = block[1];
-        if vo.flags & 4 != 0 && !vo.repeat_written {
-            vo.repeat = vo.addr;
-        }
-        for i in 0..28 {
-            let nib = (block[2 + i / 2] >> ((i & 1) * 4)) & 0xF;
-            let raw = match ((nib as i16) << 12, shift) {
-                (v, 0..=12) => (v >> shift) as i32,
-                (v, _) => (v >> 15) as i32 * 128,
-            };
-            // Each term keeps one bit below the result.
-            let kept = ((vo.old * POS[filter]) >> 5) + ((vo.older * NEG[filter]) >> 5);
-            let s = (raw + (kept >> 1)).clamp(-32768, 32767);
-            vo.older = vo.old;
-            vo.old = s;
-            vo.buf[i] = s as i16;
-        }
+        vo.play_on(step(vo.pitch, modulator));
+        (vo.out, irq)
     }
 
     fn envelope(vo: &mut Voice) {
@@ -695,48 +774,23 @@ impl Spu {
         hit && self.touch(irq_addr as u32, 2)
     }
 
-    /// Keys are looked at in every other sample, and what is seen is taken
-    /// in the one after it. Returns whether that interrupts.
-    fn look_at_keys(&mut self) -> bool {
-        let Some([on, off]) = self.looked.take() else {
-            self.looked = Some(std::mem::take(&mut self.keys));
-            return false;
-        };
+    /// See which keys were written, in every other sample.
+    fn look_at_keys(&mut self) {
+        self.look = !self.look;
+        if !self.look {
+            return;
+        }
         // A voice doesn't see its keys with its own key-on, nor in the look
         // after it (nugget's tests/spu/key-timing).
+        let [on, off] = std::mem::take(&mut self.keys);
         let on = on & !self.keyed;
-        let off = off & !self.keyed & !on;
+        self.key_off(off & !self.keyed & !on);
         self.keyed = on;
-        self.key_off(off);
-        self.key_on(on)
-    }
-
-    /// Returns whether that interrupts: a voice reads its first block's
-    /// header before it starts.
-    fn key_on(&mut self, bits: u32) -> bool {
-        let mut irq = false;
-        for v in 0..24 {
-            if bits & (1 << v) != 0 {
-                let vo = &mut self.voices[v];
-                vo.addr = vo.start & BLOCK;
-                vo.repeat_written = false;
-                vo.phase = Phase::Attack;
-                vo.level = 0;
-                vo.env_counter = 0;
-                vo.counter = 0;
+        for (v, vo) in self.voices.iter_mut().enumerate() {
+            if on & (1 << v) != 0 {
                 vo.starting = START;
-                vo.old = 0;
-                vo.older = 0;
-                Self::decode(&self.ram, vo);
-                // It interpolates between the first four samples.
-                vo.hist = [vo.buf[0], vo.buf[1], vo.buf[2]];
-                vo.idx = 3;
-                let header = vo.addr;
-                self.endx &= !(1 << v);
-                irq |= self.touch(header, 8);
             }
         }
-        irq
     }
 
     fn key_off(&mut self, bits: u32) {
@@ -752,6 +806,7 @@ impl Spu {
         let i = ((addr - 0x1F80_1C00) / 2) as usize;
         match i {
             0..=0xBF if i & 7 == 6 => self.voices[i / 8].level as u16,
+            0..=0xBF if i & 7 == 7 => (self.voices[i / 8].repeat / 8) as u16,
             0xCE => self.endx as u16,
             0xDC => self.main_vol[0].level as u16,
             0xDD => self.main_vol[1].level as u16,
@@ -790,10 +845,14 @@ impl Spu {
                 3 => vo.start = (v as u32) * 8,
                 4 => vo.adsr = (vo.adsr & 0xFFFF_0000) | v as u32,
                 5 => vo.adsr = (vo.adsr & 0xFFFF) | (v as u32) << 16,
-                6 => vo.level = v as i16 as i32,
+                // One that ended stays silent (nugget's tests/spu/envx-write).
+                6 if vo.phase != Phase::Off => vo.level = v as i16 as i32,
+                6 => {}
                 _ => {
                     vo.repeat = (v as u32) * 8;
-                    vo.repeat_written = true;
+                    // Loop starts leave it, but for those of the first
+                    // header as a note starts (nugget's tests/spu/konlatch).
+                    vo.repeat_written = vo.starting <= 1;
                 }
             }
             return false;
@@ -807,7 +866,9 @@ impl Spu {
                 let shift = (i & 1) * 16;
                 *keys = *keys & !(0xFFFF << shift) | (v as u32) << shift;
             }
-            0xCE | 0xCF => {}
+            // Whatever is written (nugget's tests/spu/endx).
+            0xCE => self.endx &= !0xFFFF,
+            0xCF => self.endx &= 0xFFFF,
             0xD1 => self.reverb_addr = (v as u32) * 8,
             0xD2 => return self.transfer_irq(),
             0xD3 => {
@@ -820,6 +881,9 @@ impl Spu {
                 self.cnt = v;
                 if !self.irq_enabled() {
                     self.stat_irq = false;
+                    for vo in &mut self.voices {
+                        vo.hit = false;
+                    }
                 }
                 let ahead = !was_reading && self.read_ahead();
                 return ahead | self.transfer_irq();
@@ -1121,16 +1185,13 @@ mod tests {
 
     #[test]
     fn samples_decode_as_on_a_console() {
-        let decode = |header: u8, first: u8, old: i32, older: i32| {
+        let decode = |header: u8, first: u8, old: i16, older: i16| {
             let mut ram = [0; 16];
             (ram[0], ram[2]) = (header, first);
-            let mut vo = Voice {
-                old,
-                older,
-                ..Voice::default()
-            };
-            Spu::decode(&ram, &mut vo);
-            vo.buf[0]
+            let mut vo = Voice::default();
+            [vo.ring[10], vo.ring[11]] = [older, old];
+            vo.decode(&ram);
+            vo.ring[0]
         };
         // Each term keeps one bit below the result: 60 / 32, and halved.
         assert_eq!(decode(0x1C, 0, 1, 0), 0);
@@ -1277,7 +1338,11 @@ mod tests {
         let (envelope, _, right) = after(&mut s, ON, false, 0);
         assert!(envelope > 0x7000 && right > 0.1, "{envelope:x} {right}");
         let sweep = s.read(0x1F80_1E08);
-        // Off: only the drive is heard, sweeps go on, and silence is captured.
+        // Off: only the drive is heard, but for the first sample. Sweeps go on,
+        // and silence is captured.
+        s.write(0x1F80_1DAA, OFF);
+        pass(&mut s, 1);
+        s.take_samples();
         let (envelope, left, right) = after(&mut s, OFF, false, 8000);
         assert_eq!((envelope, right), (0, 0.0));
         assert!((left - 4000.0 / 32768.0).abs() < 0.001, "{left}");
@@ -1609,28 +1674,207 @@ mod tests {
         }
     }
 
+    /// An SPU, on, with voice 0 on a sample at 1000h whose blocks have
+    /// these flags, and whose attack takes its first step in the next sample.
+    fn playing(flags: &[u8], pitch: u16) -> Spu {
+        let mut s = Spu::new();
+        for (block, &flags) in s.ram[0x1000..]
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(flags)
+        {
+            *block = [0x77; 16];
+            [block[0], block[1]] = [0, flags];
+        }
+        s.write(0x1F80_1DAA, 0xC000);
+        s.write(0x1F80_1C04, pitch);
+        s.write(0x1F80_1C06, 0x1000 / 8);
+        s.write(0x1F80_1C0E, 0x3000 / 8);
+        s.write(0x1F80_1D88, 1);
+        while envelope(&mut s, 0) == 0 {
+            pass(&mut s, 1);
+        }
+        s
+    }
+
+    /// Samples until `done`.
+    fn until(s: &mut Spu, done: impl Fn(&mut Spu) -> bool) -> u32 {
+        let mut n = 0;
+        while !done(s) {
+            pass(s, 1);
+            n += 1;
+            assert!(n < 100_000, "never");
+        }
+        n
+    }
+
+    /// When a voice reads halfword `n` of its note, in samples from the
+    /// attack's first step.
+    fn read_of(n: u32, pitch: u16) -> u32 {
+        ((4 * n - 8) * 0x1000).div_ceil(pitch as u32) - 1
+    }
+
     #[test]
-    fn a_voice_starts_and_loops_on_a_whole_block() {
-        let start = |start: u16, repeat: u16| {
-            let mut s = Spu::new();
-            // The last block of sound RAM ends a loop.
-            s.ram[RAM - 16..].copy_from_slice(&[0x77; 16]);
-            s.ram[RAM - 15] = 3;
-            s.write(0x1F80_1DAA, 0xC000);
-            s.write(0x1F80_1C04, 0x1000);
-            s.write(0x1F80_1C06, start);
-            s.write(0x1F80_1D88, 1);
-            pass(&mut s, 3);
-            s.write(0x1F80_1C0E, repeat);
-            let first = s.voices[0].buf;
-            s.run(CYCLES_PER_SAMPLE * 100, &mut VecDeque::new());
-            assert_eq!(s.endx & 1, 1);
-            assert_eq!(s.regs[7], repeat);
-            (first, s.voices[0].addr, s.voices[0].buf)
+    fn a_voice_reads_four_samples_at_a_time_ahead() {
+        for pitch in [0x100, 0x400, 0x1000, 0x2000] {
+            // The second block's header is read with its first samples.
+            let mut s = playing(&[0, 4, 0, 3], pitch);
+            let at = until(&mut s, |s| s.read(0x1F80_1C0E) == 0x1010 / 8);
+            assert_eq!(at, read_of(7, pitch), "{pitch:x}");
+            // An end shows a sample after the block's last ones are read, and
+            // without a repeat the voice is silent at once.
+            let mut s = playing(&[0, 4, 0, 3], pitch);
+            let at = until(&mut s, |s| s.endx & 1 != 0);
+            assert_eq!(at, read_of(27, pitch) + 1, "{pitch:x}");
+            assert_ne!(envelope(&mut s, 0), 0);
+            let mut s = playing(&[0, 4, 0, 1], pitch);
+            let at = until(&mut s, |s| envelope(s, 0) == 0);
+            assert_eq!(at, read_of(27, pitch), "{pitch:x}");
+            // The interrupt does too: at a header, and in the middle.
+            for (irq, n) in [(0x1010, 7), (0x1018, 10), (0x1020, 14)] {
+                let mut s = playing(&[0, 4, 0, 3], pitch);
+                s.write(0x1F80_1DA4, irq / 8);
+                s.write(0x1F80_1DAA, 0xC040);
+                let at = until(&mut s, |s| s.stat_irq);
+                assert_eq!(at, read_of(n, pitch) + 1, "{pitch:x} {irq:x}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_interrupt_comes_again_while_the_block_plays() {
+        // How long after the first the interrupt still comes, enabled again.
+        let lasts = |irq: u16| {
+            let mut s = playing(&[0, 0, 0, 3], 0x100);
+            s.write(0x1F80_1DA4, irq / 8);
+            s.write(0x1F80_1DAA, 0xC040);
+            until(&mut s, |s| s.stat_irq);
+            let mut n = 0;
+            loop {
+                s.write(0x1F80_1DAA, 0xC000);
+                s.write(0x1F80_1DAA, 0xC040);
+                pass(&mut s, 1);
+                if !s.voices[0].hit {
+                    return n;
+                }
+                n += 1;
+            }
         };
-        let even = start(0xFFFE, 0xFFFE);
-        assert_eq!(even.1, RAM as u32 - 16);
-        assert_eq!(start(0xFFFF, 0xFFFF), even);
+        // 28 samples and 4 of them, each 16 of the SPU's.
+        assert_eq!([lasts(0x1010), lasts(0x1018)], [446, 62]);
+    }
+
+    #[test]
+    fn a_silent_voice_reads_on() {
+        // Released, or at an end without a repeat.
+        for end in [3, 1] {
+            let mut s = playing(&[4, 0, 0, end], 0x1000);
+            if end == 3 {
+                s.write(0x1F80_1D8C, 1);
+            }
+            until(&mut s, |s| envelope(s, 0) == 0);
+            // Then it goes on where it repeats.
+            s.write(0x1F80_1C0E, 0x1010 / 8);
+            pass(&mut s, 200);
+            let mut lap = |pitch: u16| {
+                s.write(0x1F80_1C04, pitch);
+                s.write(0x1F80_1D9C, 0);
+                until(&mut s, |s| s.endx & 1 != 0);
+                s.write(0x1F80_1D9C, 0);
+                until(&mut s, |s| s.endx & 1 != 0)
+            };
+            assert_eq!([lap(0x1000), lap(0x2000)], [84, 42], "{end}");
+            // Only a pitch of 0 stops it.
+            s.write(0x1F80_1C04, 0);
+            s.write(0x1F80_1D9C, 0);
+            pass(&mut s, 1000);
+            assert_eq!(s.endx & 1, 0);
+        }
+    }
+
+    #[test]
+    fn a_write_clears_the_end_flags() {
+        for v in [0, 0xFFFF] {
+            let mut s = Spu::new();
+            s.endx = 0xAA_5555;
+            s.write(0x1F80_1D9C, v);
+            assert_eq!(s.endx, 0xAA_0000);
+            s.write(0x1F80_1D9E, v);
+            assert_eq!(s.endx, 0);
+        }
+    }
+
+    #[test]
+    fn three_reads_of_the_first_header_set_the_repeat_address() {
+        const REPEAT: u32 = 0x1F80_1C0E;
+        let mut s = playing(&[4, 0, 4, 3], 0x1000);
+        // Written before the key-on, it is replaced, and then again.
+        s.write(REPEAT, 0x600);
+        s.write(0x1F80_1D88, 1);
+        let mut replaced = 0;
+        for _ in 0..10 {
+            pass(&mut s, 1);
+            if s.read(REPEAT) != 0x600 {
+                assert_eq!(s.read(REPEAT), 0x1000 / 8);
+                replaced += 1;
+                s.write(REPEAT, 0x600);
+            }
+        }
+        assert_eq!(replaced, 3);
+        // Then it holds, past the third block too.
+        pass(&mut s, 70);
+        assert_eq!(s.read(REPEAT), 0x600);
+    }
+
+    #[test]
+    fn a_new_note_goes_on_from_what_the_last_one_left() {
+        // A note whose filter repeats the last sample, after one that loops
+        // on a loud block, or after nothing.
+        let first = |before: bool| {
+            let mut s = ready();
+            s.ram[0x2000..0x2010].fill(0);
+            [s.ram[0x2000], s.ram[0x2001]] = [0x1C, 3];
+            s.ram[0x1000] = 0;
+            if before {
+                s.write(0x1F80_1D88, 1);
+                pass(&mut s, 100);
+            }
+            s.write(0x1F80_1C06, 0x2000 / 8);
+            s.write(0x1F80_1D88, 1);
+            pass(&mut s, 5);
+            s.voices[0].ring[0]
+        };
+        assert_eq!(first(false), 0);
+        assert_eq!(first(true), 0x7000 / 64 * 60);
+    }
+
+    #[test]
+    fn a_voice_can_go_to_the_middle_of_a_block() {
+        let mut s = playing(&[0, 3, 0, 0], 0x1000);
+        // Block 2 has louder samples, but for its middle, whose header takes
+        // them from the samples before.
+        s.ram[0x1022..0x1030].fill(0x11);
+        [s.ram[0x1028], s.ram[0x1029]] = [0x1C, 4];
+        s.write(0x1F80_1C0E, 0x1028 / 8);
+        // The last read of block 1, then the jump.
+        until(&mut s, |s| s.voices[0].block == 0x1020);
+        let vo = s.voices[0];
+        assert_eq!((vo.groups, vo.left), (5, 7));
+        let last = |n: usize| vo.ring[(vo.next + 12 - n) % 12] as i32;
+        assert_eq!(last(4), ((last(5) * 60) >> 6) + 1);
+        // Two groups later it goes on with the next block.
+        pass(&mut s, 8);
+        assert_eq!((s.voices[0].block, s.voices[0].groups), (0x1020, 7));
+        pass(&mut s, 4);
+        assert_eq!((s.voices[0].block, s.voices[0].groups), (0x1030, 1));
+        // The address reads back as written.
+        assert_eq!(s.read(0x1F80_1C0E), 0x1028 / 8);
+        // A start there is the same.
+        s.write(0x1F80_1C06, 0x1028 / 8);
+        s.write(0x1F80_1D88, 1);
+        until(&mut s, |s| s.voices[0].starting == 1);
+        assert_eq!((s.voices[0].block, s.voices[0].groups), (0x1020, 6));
     }
 
     #[test]
