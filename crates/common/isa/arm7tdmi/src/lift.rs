@@ -724,7 +724,8 @@ pub fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8) -> Inst {
         if w >> 11 == 0b11110 && thumb_bl(w, half(fetch, at.wrapping_add(2))) {
             let low = half(fetch, at.wrapping_add(2));
             // As two instructions, which only differ from this in between.
-            let to = l.pc().wrapping_add(sext(w & 0x7FF, 11) << 12) + ((low & 0x7FF) << 1);
+            let high = l.pc().wrapping_add(sext(w & 0x7FF, 11) << 12);
+            let to = high.wrapping_add((low & 0x7FF) << 1);
             let next = l.b.konst(l.pc().wrapping_add(2) | THUMB);
             l.b.call(FETCH, &[next]);
             let ret = addr.wrapping_add(4);

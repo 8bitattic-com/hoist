@@ -98,6 +98,11 @@ fn thumb_bl_is_one_instruction() {
     assert_eq!(bl.asm, "bl 0x100");
     // Both halves' cycles.
     assert_eq!(cpu.mem.log, [(FETCH, 5), (FETCH, 7), (REFILL, 0x101)]);
+    // Back from 0x100 to 0x10: the upper half alone goes below 0.
+    let code = [0xF7FFu16, 0xFF86].map(u16::to_le_bytes);
+    let mut cpu = Cpu::new(0x101, [&[0; 0x100], code.as_flattened()].concat());
+    cpu.step();
+    assert_eq!(cpu.pc, 0x11);
     // Its second half alone goes by the link register.
     let mut cpu = Cpu::thumb(&[0xF87E]);
     cpu.regs.set(LR, 0x201);

@@ -279,7 +279,7 @@ impl Machine {
             .iter()
             .find(|&&id| self.code.checked[id as usize] == generation && has(id))
         {
-            self.inside = true;
+            self.variant = Some(id);
             return Some(id);
         }
         let base = pc & !(PAGE - 1);
@@ -291,8 +291,27 @@ impl Machine {
                 && v.next.is_none_or(|h| self.peek16(base + PAGE) == h as u32)
         })?;
         self.code.checked[found as usize] = generation;
-        self.inside = true;
+        self.variant = Some(found);
         Some(found)
+    }
+
+    /// The two halfwords at `pc` in the variant that was running there, if
+    /// RAM may not hold them any more.
+    fn overwritten(&self, pc: u32) -> Option<u32> {
+        let id = self.variant.filter(|_| cpu::is_ram(pc))? as usize;
+        if self.code.checked[id] == self.code.generation[offset(pc) >> PAGE_BITS] {
+            return None;
+        }
+        let v = &self.code.variants[id];
+        let half = |at: u32| match at {
+            0..128 => {
+                let same = |&&(i, _): &&(u8, u16)| i as u32 == at;
+                v.halves.iter().find(same).map_or(0, |h| h.1)
+            }
+            _ => v.next.unwrap_or(0),
+        } as u32;
+        let at = (pc & (PAGE - 1)) >> 1;
+        Some(half(at) | half(at + 1) << 16)
     }
 }
 
@@ -404,11 +423,13 @@ impl Compiled {
         }
     }
 
-    /// Do what `n` instructions from `pc` do, whose fetches a block made.
+    /// Do what `n` instructions from `pc` do, whose fetches a block made. A
+    /// DMA among those may have written over them since.
     fn replay(&mut self, gba: &mut Gba, n: u32) {
         self.to_interpreter(gba);
         for _ in 0..n {
-            self.pc = gba.apply(self.pc, &mut NoBus);
+            let was = gba.machine.overwritten(self.pc);
+            self.pc = gba.apply(self.pc, was, &mut NoBus);
         }
         self.regs[..isa::COUNT].copy_from_slice(gba.regs.values());
     }
@@ -432,7 +453,7 @@ impl Compiled {
                 }
                 m.set_budget();
             }
-            m.inside = false;
+            m.variant = None;
             let before = m.clock;
             let entry = self.pc;
             self.pc = (self.program.run)(m, &mut self.regs, entry);
@@ -440,7 +461,7 @@ impl Compiled {
             if n > 0 {
                 self.replay(gba, n);
             } else if self.pc == entry && m.clock == before {
-                let inside = m.inside || self.known(entry);
+                let inside = m.variant.is_some() || self.known(entry);
                 self.interpret(gba, inside);
             }
             if gba.machine.clock >= gba.machine.budget {
@@ -508,6 +529,49 @@ mod tests {
         assert_eq!(m.cx_variant(0x0300_02FF, &[2]), Some(2));
         write(&mut m, 0x0300_0300, 0xF801);
         assert_eq!(m.cx_variant(0x0300_02FF, &[2]), None);
+    }
+
+    /// A DMA can write over a block while its instructions are fetched. Those
+    /// that had their turn were read before it.
+    #[test]
+    fn a_block_overwritten_in_its_fetches_runs_as_it_was() {
+        static BLOCK: [Variant; 1] = [Variant {
+            page: 0x0300_0100,
+            halves: &[(0, 0x2001), (1, 0x2102), (2, 0x2203), (3, 0x2304)],
+            next: None,
+            starts: &[1],
+        }];
+        let bios = vec![0; BIOS_SIZE];
+        let mut gba = Gba::new(Machine::new(&bios, Cartridge::new(&[0; 0x200])));
+        let none = Program {
+            run: |_, _, pc| pc,
+            known: &[],
+            variants: &BLOCK,
+        };
+        let mut c = Compiled::new(none, &mut gba);
+        c.pc = 0x0300_0101;
+        let m = &mut gba.machine;
+        for &(i, h) in BLOCK[0].halves {
+            m.store(0x0300_0100 + i as u32 * 2, Size::Half, h as u32, false);
+        }
+        // Loads, which a block's instructions never are, go over it.
+        for i in 0..4 {
+            m.store(0x0200_0000 + i * 2, Size::Half, 0x6800, false);
+        }
+        m.store(0x0400_00B0, Size::Word, 0x0200_0000, false);
+        m.store(0x0400_00B4, Size::Word, 0x0300_0100, false);
+        assert_eq!(m.cx_variant(c.pc, &[0]), Some(0));
+        m.store(0x0400_00B8, Size::Word, 0x8400_0002, false);
+        m.budget = u64::MAX;
+        assert!(!m.cx_run_near(c.pc, 4));
+        assert_eq!(m.peek16(0x0300_0100), 0x6800);
+        let n = std::mem::take(&mut m.replay);
+        c.replay(&mut gba, n);
+        assert_eq!(
+            c.regs[..4],
+            [1, 2, 3, 4].map(|v| if v <= n { v } else { 0 })
+        );
+        assert_eq!(c.pc, 0x0300_0101 + 2 * n);
     }
 
     #[test]

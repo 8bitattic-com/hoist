@@ -38,6 +38,8 @@ pub struct Copies {
     of: HashMap<u32, Vec<usize>>,
     /// The page code last ran from, and its copy: most code runs on in it.
     last: Option<(u32, usize)>,
+    /// How often a page's code has changed to another copy.
+    turns: u64,
     /// Most pages kept, and most copies of one.
     limit: usize,
     each: usize,
@@ -50,6 +52,7 @@ impl Copies {
             code: Vec::new(),
             of: HashMap::new(),
             last: None,
+            turns: 0,
             limit,
             each,
         }
@@ -110,6 +113,7 @@ impl Copies {
                     }
                 };
                 copies.push(i);
+                self.turns += 1;
                 i
             }
         };
@@ -153,13 +157,21 @@ impl PageLog {
         &self.copies.pages
     }
 
+    /// How often a page's code has changed to another copy. Until it does
+    /// again, there is no need to note an instruction a second time, if RAM
+    /// holds the same bytes for it.
+    pub fn turns(&self) -> u64 {
+        self.copies.turns
+    }
+
     /// An instruction ran at `pc`, in RAM that `peek` reads without side
     /// effects (wrapping addresses as the console does); `len` of its bytes
     /// decide the code a build compiles from it (all of them, unless a build
     /// reads some as the code runs, such as patched operands). `at`
     /// is what the page's `ran` notes for it: `pc`, or on a console whose
-    /// code decodes by the CPU's mode, the mode above `pc`'s 24 bits.
-    pub fn note(&mut self, pc: u32, at: u32, len: u32, peek: impl Fn(u32) -> u8) {
+    /// code decodes by the CPU's mode, the mode above `pc`'s 24 bits. Returns
+    /// whether it is kept: not if there are too many copies.
+    pub fn note(&mut self, pc: u32, at: u32, len: u32, peek: impl Fn(u32) -> u8) -> bool {
         let base = pc & !(PAGE - 1);
         let off = (pc - base) as usize;
         let page = || CodePage {
@@ -169,7 +181,7 @@ impl PageLog {
         };
         let now = |b: usize| Some(peek(base + b as u32));
         let Some(i) = self.copies.copy(base, off, len as usize, now, page) else {
-            return;
+            return false;
         };
         if i == self.seen.len() {
             self.seen.push(Vec::new());
@@ -187,6 +199,7 @@ impl PageLog {
             self.copies.pages[i].ran.push(at);
             self.changes += 1;
         }
+        true
     }
 }
 
@@ -231,6 +244,7 @@ mod tests {
             }
         }
         assert_eq!(log.pages().len(), 2);
+        assert_eq!(log.turns(), 100);
         assert_eq!(log.pages()[0].ran, [0xC010, 0xC011, 0xC012, 0xC013]);
         assert_eq!(log.pages()[1].bytes[0x10..0x14], [1, 5, 6, 9]);
         assert!(log.pages()[1].ran.contains(&0xC013));

@@ -472,7 +472,7 @@ impl Output {
                 self.sum[i] += d;
                 let out = self.sum[i] - self.held[i];
                 self.held[i] = self.sum[i] - out * 0.996;
-                samples.push(out);
+                samples.push(out.clamp(-1.0, 1.0));
             }
         }
     }
@@ -820,5 +820,20 @@ mod tests {
         assert_eq!(a.timer(0, 4000), 0b11);
         assert_eq!(a.mix(), [0x100, 0x100]);
         assert_eq!(a.timer(1, 5000), 0);
+    }
+
+    #[test]
+    fn the_loudest_sound_stays_in_range() {
+        let mut a = apu();
+        a.write(0x82, 0x0C, 0);
+        a.write(0x83, 0x33, 0);
+        for t in 1..400u64 {
+            // Both at full volume, from one end to the other.
+            let v = if t / 40 % 2 == 0 { 0x7F } else { 0x80 };
+            (0..2).for_each(|i| a.write_fifo(i, &[v; 4]));
+            a.timer(0, t * 1000);
+        }
+        let peak = a.samples.iter().fold(0f32, |p, s| p.max(s.abs()));
+        assert_eq!(peak, 1.0);
     }
 }

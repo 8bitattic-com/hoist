@@ -89,7 +89,7 @@ Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| The output's own rate and depth (`SOUNDBIAS`) | The mix is exact instead: the console's 6 to 9 bits add a little noise |
+| The output's own rate and depth (`SOUNDBIAS`) | The mix is exact instead, up to full scale: the console's 6 to 9 bits add a little noise |
 
 ## Input and other devices
 
@@ -123,6 +123,10 @@ Not compiled until play finds it, so run on the interpreter at first:
 - Code in RAM.
 - Code reached only through jumps the build couldn't work out.
 
+A game that runs mostly from RAM, as some 3D games do, is slow until it has been
+played and [learnt](../guides/playing.md#misses) once: Need for Speed: Most Wanted
+takes several times longer per frame before that.
+
 Never compiled:
 
 - Code that rewrites itself: a module keeps at most 16 copies of a page, and
@@ -153,7 +157,7 @@ Not run: the hardware tests that time the CPU's access to video memory, which
 isn't modelled.
 
 Unit tests cover the save memories, the clock, the timers, the sound channels,
-code discovery, and the check of compiled code against RAM. Random instructions
-are run one at a time and merged into blocks, which must agree. Compiled code is
-compared with the interpreter per game with
+code discovery, the check of compiled code against RAM, and a DMA over code that
+is running. Random instructions are run one at a time and merged into blocks,
+which must agree. Compiled code is compared with the interpreter per game with
 `crates/runtime/module/examples/diff.rs`.

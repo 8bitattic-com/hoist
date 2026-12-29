@@ -117,13 +117,21 @@ pub fn interrupt(regs: &mut impl RegFile, m: &mut Machine, pc: u32) -> Option<u3
     Some(vector::IRQ)
 }
 
+/// An instruction as it was last decoded: from which bytes, and when it was
+/// last noted, as [`Gba::notes`] had it then.
+struct Cached {
+    word: u32,
+    noted: u64,
+    inst: Rc<Inst>,
+}
+
 /// The console with an interpreting CPU.
 pub struct Gba {
     pub machine: Machine,
     pub regs: Registers,
     /// The next instruction, with [`THUMB`] in Thumb state.
     pub pc: u32,
-    cache: HashMap<u32, (u32, Rc<Inst>), LocHash>,
+    cache: HashMap<u32, Cached, LocHash>,
     scratch: Scratch,
     /// Every instruction the interpreter ran, when set.
     pub trace: Option<Trace>,
@@ -150,42 +158,73 @@ impl Gba {
         }
     }
 
-    fn lifted(&mut self, pc: u32) -> Rc<Inst> {
-        let m = &self.machine;
+    /// The two halfwords at `pc`, which hold its instruction.
+    fn word(&self, pc: u32) -> u32 {
         let at = pc & !1;
-        let word = m.peek16(at) | m.peek16(at.wrapping_add(2)) << 16;
-        if let Some((w, inst)) = self.cache.get(&pc)
-            && *w == word
-        {
-            return inst.clone();
-        }
-        let inst = Rc::new(Arm7.lift(pc, &mut |a| m.peek(a)));
-        self.cache.insert(pc, (word, inst.clone()));
-        inst
+        self.machine.peek16(at) | self.machine.peek16(at.wrapping_add(2)) << 16
     }
 
-    /// Do what the instruction at `pc` does, using `bus`. Returns the address
-    /// of the next.
-    pub fn apply(&mut self, pc: u32, bus: &mut impl Bus) -> u32 {
-        let inst = self.lifted(pc);
+    /// The instruction `word` holds at `pc`, and when it was last noted.
+    fn lifted(&mut self, pc: u32, word: u32) -> (Rc<Inst>, u64) {
+        if let Some(c) = self.cache.get(&pc)
+            && c.word == word
+        {
+            return (c.inst.clone(), c.noted);
+        }
+        let byte = |a: u32| word.to_le_bytes()[(a.wrapping_sub(pc & !1) & 3) as usize];
+        let inst = Rc::new(Arm7.lift(pc, &mut |a| byte(a)));
+        let cached = Cached {
+            word,
+            noted: 0,
+            inst: inst.clone(),
+        };
+        self.cache.insert(pc, cached);
+        (inst, 0)
+    }
+
+    /// Changes when an instruction that was noted may have to be again: never
+    /// 0.
+    fn notes(&self) -> u64 {
+        self.page_log.as_ref().map_or(1, |l| 1 + l.turns())
+    }
+
+    /// Note that the interpreter ran the instruction at `pc`.
+    fn note(&mut self, pc: u32, inst: &Inst) {
+        if !is_known(pc, self.machine.cart.rom.len()) {
+            return;
+        }
+        if let Some(t) = &mut self.trace {
+            t.insert(loc(canonical(pc)));
+        }
+        if let Some(log) = &mut self.page_log
+            && is_ram(pc)
+        {
+            let m = &self.machine;
+            let at = canonical(pc);
+            if !log.note(at & !THUMB, at, inst.len, |a| m.peek(a)) {
+                return;
+            }
+        }
+        let now = self.notes();
+        if let Some(c) = self.cache.get_mut(&pc) {
+            c.noted = now;
+        }
+    }
+
+    /// Do what the instruction at `pc` does, using `bus`: the one there now, or
+    /// in the bytes `was`. Returns the address of the next.
+    pub fn apply(&mut self, pc: u32, was: Option<u32>, bus: &mut impl Bus) -> u32 {
+        let word = was.unwrap_or_else(|| self.word(pc));
+        let (inst, _) = self.lifted(pc, word);
         execute(&inst, &mut self.regs, bus, &mut self.scratch).next_pc
     }
 
     /// Run one instruction, and note it when `missed`.
     pub fn step(&mut self, missed: bool) {
         let pc = self.pc;
-        let inst = self.lifted(pc);
-        if missed && is_known(pc, self.machine.cart.rom.len()) {
-            if let Some(t) = &mut self.trace {
-                t.insert(loc(canonical(pc)));
-            }
-            if let Some(log) = &mut self.page_log
-                && is_ram(pc)
-            {
-                let m = &self.machine;
-                let at = canonical(pc);
-                log.note(at & !THUMB, at, inst.len, |a| m.peek(a));
-            }
+        let (inst, noted) = self.lifted(pc, self.word(pc));
+        if missed && noted != self.notes() {
+            self.note(pc, &inst);
         }
         let masked = self.regs.get(isa::I);
         let out = execute(&inst, &mut self.regs, &mut self.machine, &mut self.scratch);

@@ -129,9 +129,9 @@ pub struct Machine {
     /// How many instructions compiled code fetched when the budget ran out
     /// and left to the dispatcher to run.
     pub replay: u32,
-    /// Compiled code has the instruction asked for, though maybe not the
-    /// start of a block.
-    pub inside: bool,
+    /// The version of a page of RAM's code that has the instruction asked
+    /// for, though maybe not as the start of a block.
+    pub variant: Option<u16>,
     /// Costs of accesses that start anew, and of those that follow on.
     first: Costs,
     follow: Costs,
@@ -201,7 +201,7 @@ impl Machine {
             sio: Sio::default(),
             code: CodeWatch::default(),
             replay: 0,
-            inside: false,
+            variant: None,
             first: costs,
             follow: costs,
             prefetch: Prefetch::default(),
