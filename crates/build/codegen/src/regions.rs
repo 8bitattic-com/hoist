@@ -138,6 +138,11 @@ pub trait Space {
     fn next(&self, inst: &Inst) -> u32 {
         inst.next_addr() & self.pc_mask()
     }
+    /// Code before a run of instructions that follow each other, entered at
+    /// any of them: `pc` is the one. It may leave with `break 'run pc`.
+    fn enter(&self, _items: &[Inst]) -> Option<String> {
+        None
+    }
     /// Code before the instruction's ops.
     fn before(&self, _inst: &Inst, _out: &mut String) {}
     /// Code after the instruction's ops.
@@ -263,6 +268,9 @@ impl<S: Space> Emitter<'_, S> {
     fn case(&mut self, inst: &Inst, shadow: bool, shadows: &BTreeSet<u32>) {
         let key = self.key(inst.addr | if shadow { SHADOW_KEY } else { 0 });
         let _ = writeln!(self.out, "            {key:#x} => {{");
+        if let (false, Some(code)) = (shadow, self.space.enter(std::slice::from_ref(inst))) {
+            self.out.push_str(&code);
+        }
         self.body(inst, shadow, shadows, Tail::Dispatch);
         self.out.push_str("            }\n");
     }
@@ -361,6 +369,9 @@ impl<S: Space> Emitter<'_, S> {
             .map(|i| format!("{:#x}", self.key(i.addr)))
             .collect();
         let _ = writeln!(self.out, "            {} => {{", keys.join(" | "));
+        if let Some(code) = self.space.enter(run) {
+            self.out.push_str(&code);
+        }
         let n = run.len();
         for k in (0..n).rev() {
             let _ = writeln!(self.out, "                'b{k}: {{");
