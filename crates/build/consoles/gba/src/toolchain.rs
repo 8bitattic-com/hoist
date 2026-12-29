@@ -22,11 +22,13 @@ use std::path::Path;
 /// Game Boy Advance.
 pub struct GbaConsole;
 
+const NO_BIOS: &str = "a Game Boy Advance game needs the console's BIOS: add --bios <file>";
+
 /// The BIOS and the ROM of an image, both needed.
 fn parts(image: &[u8]) -> Result<(&[u8], &[u8]), String> {
     match pack::read(image) {
         Some((bios, rom)) if pack::has_bios(bios) => Ok((bios, rom)),
-        _ => Err("no BIOS: build with --bios <file>".into()),
+        _ => Err(NO_BIOS.into()),
     }
 }
 
@@ -111,7 +113,7 @@ impl Console for GbaConsole {
             ));
         }
         if !pack::has_bios(bios) {
-            problems.push("no BIOS: give one with --bios <file>".into());
+            problems.push(NO_BIOS.into());
         }
         Inspection { header, problems }
     }
@@ -128,8 +130,8 @@ impl Console for GbaConsole {
             return None;
         }
         Some((|| {
-            let bios = firmware.unwrap_or(&[]);
-            if !bios.is_empty() && bios.len() != BIOS_SIZE {
+            let bios = firmware.ok_or(NO_BIOS)?;
+            if bios.len() != BIOS_SIZE {
                 return Err(format!(
                     "the BIOS is {} bytes, not the Game Boy Advance's {BIOS_SIZE}",
                     bios.len()
@@ -182,5 +184,24 @@ impl Console for GbaConsole {
     fn generate(&self, image: &[u8], plan: &Plan, dir: &Path) -> Result<Generated, String> {
         let (bios, rom) = parts(image)?;
         codegen::generate(bios, rom, &plan.images, &plan.map, dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_game_needs_the_bios() {
+        let path = std::env::temp_dir().join(format!("hoist-gba-{}.gba", std::process::id()));
+        let mut rom = vec![0; 0xC0];
+        rom[4..8].copy_from_slice(&[0x24, 0xFF, 0xAE, 0x51]);
+        rom[0xB2] = 0x96;
+        std::fs::write(&path, rom).unwrap();
+        let without = GbaConsole.load(&path, None);
+        let with = GbaConsole.load(&path, Some(&[0; BIOS_SIZE]));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(without.map(|r| r.err()), Some(Some(NO_BIOS.to_string())));
+        assert!(with.is_some_and(|r| r.is_ok()));
     }
 }
