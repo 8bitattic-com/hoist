@@ -469,16 +469,16 @@ impl Sampler {
         }
     }
 
-    /// The texel copy mode takes at (`s`, `t`) in s10.5, which it neither
-    /// clamps nor filters.
-    pub(super) fn copied(&self, s: i32, t: i32) -> (u32, u32) {
-        let at = |a: &Axis, v: i32| a.wrap((shift(v, a.shift) - a.start) >> 5);
-        (at(&self.s, s), at(&self.t, t))
+    /// Which texel is at `s`, before wrapping, and which line at `t`, for
+    /// copy mode, which neither clamps nor filters.
+    fn copied_from(&self, s: i32, t: i32) -> (i32, u32) {
+        let at = |a: &Axis, v: i32| (shift(v, a.shift) - a.start) >> 5;
+        (at(&self.s, s), self.t.wrap(at(&self.t, t)))
     }
 
     /// The 16 bits of the texel at whole texel coordinates, as a texture of
     /// 16-bit texels or a palette holds them. `None` for other textures.
-    pub(super) fn raw16(&self, tmem: &Tmem, s: u32, t: u32) -> Option<u16> {
+    fn raw16(&self, tmem: &Tmem, s: u32, t: u32) -> Option<u16> {
         let row = self.base + t as usize * self.line;
         let swap = if t & 1 != 0 { 4 } else { 0 };
         let byte = |off: usize| tmem[((row + off) ^ swap) & 0xFFF];
@@ -496,10 +496,10 @@ impl Sampler {
         }
     }
 
-    /// The eight bytes copy mode takes from (`s`, `t`) on, for an 8-bit image.
-    pub(super) fn copied_bytes(&self, tmem: &Tmem, s: i32, t: i32) -> [u8; 8] {
-        let s = (shift(s, self.s.shift) - self.s.start) >> 5;
-        let t = self.t.wrap((shift(t, self.t.shift) - self.t.start) >> 5);
+    /// The eight bytes copy mode takes from (`s`, `t`) in s10.5 on, as four
+    /// 16-bit pixels: `bytes` if they go to an 8-bit image.
+    pub(super) fn copied(&self, tmem: &Tmem, s: i32, t: i32, bytes: bool) -> [u16; 4] {
+        let (s, t) = self.copied_from(s, t);
         let row = self.base + t as usize * self.line;
         let swap = if t & 1 != 0 { 4 } else { 0 };
         // Red and green are in the lower half of 32-bit texels' memory.
@@ -509,20 +509,23 @@ impl Sampler {
             0xFFF
         };
         let byte = |off: usize| tmem[((row + off) ^ swap) & mask];
-        let mut bytes = [0; 8];
-        for i in 0..4 {
-            let s = self.s.wrap(s + i as i32);
-            if let Some(v) = self.raw16(tmem, s, t) {
-                // Four texels fill them. A palette's entry gives its high byte
+        let texels: [u32; 4] = std::array::from_fn(|i| self.s.wrap(s + i as i32));
+        if self.raw16(tmem, 0, 0).is_some() {
+            return texels.map(|s| {
+                let v = self.raw16(tmem, s, t).unwrap_or(0);
+                // To an 8-bit image a palette's entry gives its high byte
                 // twice: PeterLemon's InternalPalette shows that on a console
                 // (emulators copy both of its bytes).
-                let [high, low] = v.to_be_bytes();
-                let low = if self.uses_palette() { high } else { low };
-                bytes[i * 2..][..2].copy_from_slice(&[high, low]);
-                continue;
-            }
-            // Of other texels the first four are one each, and the rest is
-            // the words of memory that the third and fourth are in.
+                if bytes && self.uses_palette() {
+                    v & 0xFF00 | v >> 8
+                } else {
+                    v
+                }
+            });
+        }
+        // Of other texels the first four bytes are one each, and the rest is
+        // the words of memory that the third and fourth are in.
+        let [a, b, c, d] = texels.map(|s| {
             let s = s as usize;
             let (texel, word) = match self.kind {
                 Kind::Ia4 | Kind::I4 => {
@@ -532,12 +535,23 @@ impl Sampler {
                 Kind::Rgba32 => (byte(s * 2), s * 2),
                 _ => (byte(s), s & !1),
             };
-            bytes[i] = texel;
-            if i >= 2 {
-                bytes[i * 2..][..2].copy_from_slice(&[byte(word), byte(word + 1)]);
-            }
-        }
-        bytes
+            (texel, u16::from_be_bytes([byte(word), byte(word + 1)]))
+        });
+        let pair = |a, b| u16::from_be_bytes([a, b]);
+        [pair(a.0, b.0), pair(c.0, d.0), c.1, d.1]
+    }
+
+    /// The colour of the texel `i` after the one at (`s`, `t`), for copy mode.
+    pub(super) fn copied_color(
+        &self,
+        tmem: &Tmem,
+        pal: &Palette,
+        s: i32,
+        t: i32,
+        i: i32,
+    ) -> [u8; 4] {
+        let (s, t) = self.copied_from(s, t);
+        self.whole(tmem, pal, self.s.wrap(s + i), t)
     }
 
     /// The texel at whole texel coordinates, as RGBA.
@@ -875,16 +889,18 @@ mod tests {
             ..Tile::default()
         });
         let s = mirrored.sampler(0);
-        let seen: Vec<u32> = (-2..10).map(|x| s.copied(x * 32, 0).0).collect();
+        let seen: Vec<u32> = (-2..10)
+            .map(|x| s.s.wrap(s.copied_from(x * 32, 0).0))
+            .collect();
         assert_eq!(seen, [1, 0, 0, 1, 2, 3, 4, 5, 6, 7, 7, 6]);
         let plain = tile(Tile::default()).sampler(0);
-        assert_eq!(plain.copied(-32, -64), (7, 6));
+        let (s, t) = plain.copied_from(-32, -64);
+        assert_eq!((plain.s.wrap(s), t), (7, 6));
         // No mask, nor a crash.
         let mut bare = tile(Tile::default());
         (bare.tiles[0].mask_s, bare.tiles[0].mask_t) = (0, 0);
         bare.tiles[0].line = 511;
         let s = bare.sampler(0);
-        let (x, y) = s.copied(-32, -32);
-        assert!(s.raw16(&bare.tmem, x, y).is_some());
+        s.copied(&bare.tmem, -32, -32, false);
     }
 }

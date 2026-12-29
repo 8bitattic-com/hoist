@@ -57,6 +57,17 @@ enum AIn {
     Lod,
 }
 
+/// Pixels copy mode draws on line `y`: `length` of them from `x`, each `way`
+/// further. The first is `off` pixels into the primitive, which the scissor
+/// may cut.
+struct Run {
+    x: i32,
+    y: i32,
+    way: i32,
+    off: i32,
+    length: i32,
+}
+
 /// One cycle of the colour combiner: (A - B) * C + D, for colour and alpha.
 #[derive(Clone, Copy)]
 struct Combiner {
@@ -574,10 +585,8 @@ impl State {
         let bytes = self.color.pixel_bytes();
         let first = y as u32 * self.color.width + x0 as u32;
         let at = ((self.color.addr + first * bytes) & 0x7F_FFFF) as usize;
-        // The fill colour goes over memory again and again, from where the
-        // line's first pixel is in it.
-        let turn = if bytes == 1 { at as u32 } else { x0 as u32 };
-        let fill = self.fill.rotate_left((turn & 3) * bytes * 8);
+        // The fill colour goes over memory again and again, every four bytes.
+        let fill = self.fill_at(at as u32);
         let len = (x1 - x0) as usize * bytes as usize;
         if !rdram.fill(at, len, fill.to_be_bytes()) {
             for x in x0..x1 {
@@ -586,20 +595,21 @@ impl State {
         }
     }
 
+    /// The fill colour's bytes from address `at` on, the first one highest.
+    fn fill_at(&self, at: u32) -> u32 {
+        // Whole pixels are written.
+        let at = at & (4 - self.color.pixel_bytes());
+        self.fill.rotate_left(at * 8)
+    }
+
     pub(super) fn fill_pixel(&self, rdram: Ram<'_>, x: i32, y: i32) {
-        let f = self.fill;
-        match self.color.pixel_bytes() {
-            4 => self.put_raw(rdram, x, y, f.to_be_bytes()),
-            2 => {
-                let v = if x & 1 == 0 { f >> 16 } else { f } as u16;
-                self.put_raw(rdram, x, y, v.to_be_bytes());
-            }
-            _ => self.put_raw(
-                rdram,
-                x,
-                y,
-                [f.to_be_bytes()[self.byte_at(x, y) as usize & 3]],
-            ),
+        let bytes = self.color.pixel_bytes();
+        let pixel = y as u32 * self.color.width + x as u32;
+        let fill = self.fill_at(self.color.addr + pixel * bytes).to_be_bytes();
+        match bytes {
+            4 => self.put_raw(rdram, x, y, fill),
+            2 => self.put_raw(rdram, x, y, [fill[0], fill[1]]),
+            _ => self.put_raw(rdram, x, y, [fill[0]]),
         }
     }
 
@@ -632,23 +642,29 @@ impl State {
         } else {
             (yl + 3) >> 2
         };
-        // Copy mode moves eight bytes at a time, and steps once for them. To
-        // a 16-bit image that is four texels: the step is four times too big.
-        let copies_bytes = cycle == COPY && self.color.pixel_bytes() == 1;
-        let dsdx = if cycle == COPY && !copies_bytes {
-            dsdx >> 2
-        } else {
-            dsdx
-        };
         self.noise = self.noise.wrapping_add(1);
         let mut su = self.setup();
         let (x0, x1) = ((xh >> 2).max(cx0), x1.min(cx1));
         for y in self.lines((yh >> 2).max(cy0), y1.min(cy1)) {
             // s5.10 steps on s10.5 coordinates, from the rectangle's corner.
             let dy = y - (yh >> 2);
-            if cycle != COPY
-                && let Some(row) = self.row(&su, rdram, y, x0, x1 - 1)
-            {
+            // Where `along` steps on the line are in the texture.
+            let place = |along: i32| {
+                let (a, b) = if flip { (dy, along) } else { (along, dy) };
+                (s0 + ((dsdx * a) >> 5), t0 + ((dtdy * b) >> 5))
+            };
+            if cycle == COPY {
+                let run = Run {
+                    x: x0,
+                    y,
+                    way: 1,
+                    off: x0 - (xh >> 2),
+                    length: x1 - x0,
+                };
+                self.copy_run(&su, rdram, tile as usize, run, place);
+                continue;
+            }
+            if let Some(row) = self.row(&su, rdram, y, x0, x1 - 1) {
                 // One steps along the line, and the other down.
                 let along = |start: i32, step: i32| Along {
                     start,
@@ -666,73 +682,70 @@ impl State {
                 continue;
             }
             for x in x0..x1 {
-                let dx = x - (xh >> 2);
-                let byte = dx as u32 & 7;
-                let dx = if copies_bytes { dx >> 3 } else { dx };
-                let (a, b) = if flip { (dy, dx) } else { (dx, dy) };
-                let s = s0 + ((dsdx * a) >> 5);
-                let t = t0 + ((dtdy * b) >> 5);
-                if copies_bytes {
-                    self.copy_byte(&su, rdram, (x, y), tile as usize, (s, t), byte);
-                } else if cycle == COPY {
-                    self.copy_pixel(&su, rdram, x, y, tile as usize, s, t);
-                } else {
-                    let frag = Fragment {
-                        st: Some((s, t)),
-                        z: (self.prim_z as u32) << 3,
-                        cvg: 8,
-                        tile0: tile as usize,
-                        tile1: tile as usize + 1,
-                        // Without mipmapping the fraction reads as all ones.
-                        lod_frac: if su.lod { 0 } else { 255 },
-                        ..Fragment::default()
-                    };
-                    self.pixel(&mut su, rdram, x, y, &frag);
-                }
+                let (s, t) = place(x - (xh >> 2));
+                let frag = Fragment {
+                    st: Some((s, t)),
+                    z: (self.prim_z as u32) << 3,
+                    cvg: 8,
+                    tile0: tile as usize,
+                    tile1: tile as usize + 1,
+                    // Without mipmapping the fraction reads as all ones.
+                    lod_frac: if su.lod { 0 } else { 255 },
+                    ..Fragment::default()
+                };
+                self.pixel(&mut su, rdram, x, y, &frag);
             }
         }
         self.ready = Some(su);
     }
 
-    /// Copy mode to an 8-bit image: one of the eight bytes, `byte`, that
-    /// texture memory gives at (`s`, `t`).
-    fn copy_byte(
+    /// Copy mode, over the pixels of `run`. It moves eight bytes at a time,
+    /// which are side by side in the texture, and steps once for them:
+    /// `place` gives where they start after so many steps.
+    fn copy_run(
         &self,
         su: &Setup,
         rdram: Ram<'_>,
-        (x, y): (i32, i32),
         tile: usize,
-        (s, t): (i32, i32),
-        byte: u32,
+        run: Run,
+        place: impl Fn(i32) -> (i32, i32),
     ) {
         let tile = &su.samplers[tile & 7];
-        let v = tile.copied_bytes(&self.tmem, s, t)[byte as usize];
-        // Alpha compare looks at the byte itself.
-        if !su.alpha_compare || v as i32 >= su.threshold(x, y) {
-            self.put_raw(rdram, x, y, [v]);
-        }
-    }
-
-    /// Copy mode to other images: the texel straight to the framebuffer.
-    #[allow(clippy::too_many_arguments)]
-    fn copy_pixel(&self, su: &Setup, rdram: Ram<'_>, x: i32, y: i32, tile: usize, s: i32, t: i32) {
-        let tile = &su.samplers[tile & 7];
-        let (s, t) = tile.copied(s, t);
-        if self.color.pixel_bytes() == 2
-            && let Some(raw) = tile.raw16(&self.tmem, s, t)
-        {
-            // 16 bits are written as they are. Alpha compare looks at the
-            // last of them, a colour's alpha.
-            if !su.alpha_compare || raw & 1 != 0 {
-                self.put_raw(rdram, x, y, raw.to_be_bytes());
+        let bytes = self.color.pixel_bytes();
+        // A 32-bit image hangs the RDP. It gets four texels' colours here.
+        let each = if bytes == 1 { 8 } else { 4 };
+        let mut moved = None;
+        let mut texels = [0u16; 4];
+        for n in 0..run.length {
+            let (x, y) = (run.x + n * run.way, run.y);
+            let along = run.off + n;
+            let (step, i) = (along.div_euclid(each), along.rem_euclid(each) as usize);
+            if bytes == 4 {
+                let (s, t) = place(step);
+                let texel = tile.copied_color(&self.tmem, &self.palette, s, t, i as i32);
+                if !su.alpha_compare || texel[3] != 0 {
+                    self.put_color(rdram, x, y, texel.map(|v| v as i32));
+                }
+                continue;
             }
-            return;
-        }
-        let texel = tile
-            .whole(&self.tmem, &self.palette, s, t)
-            .map(|v| v as i32);
-        if !su.alpha_compare || texel[3] != 0 {
-            self.put_color(rdram, x, y, texel);
+            if moved != Some(step) {
+                moved = Some(step);
+                let (s, t) = place(step);
+                texels = tile.copied(&self.tmem, s, t, bytes == 1);
+            }
+            if bytes == 2 {
+                // Alpha compare looks at the last bit, a colour's alpha.
+                let v = texels[i];
+                if !su.alpha_compare || v & 1 != 0 {
+                    self.put_raw(rdram, x, y, v.to_be_bytes());
+                }
+            } else {
+                // Alpha compare looks at the byte itself.
+                let v = texels[i / 2].to_be_bytes()[i % 2];
+                if !su.alpha_compare || v as i32 >= su.threshold(x, y) {
+                    self.put_raw(rdram, x, y, [v]);
+                }
+            }
         }
     }
 
@@ -1279,17 +1292,20 @@ impl State {
             (sp.rx - sp.lx, sp.unscrx - sp.rx)
         };
         let mut a = sp.attr;
-        if cycle == COPY && self.color.pixel_bytes() == 1 {
-            // Eight bytes at a time, as a rectangle's.
-            for n in 0..=length {
-                let along = off + n;
+        if cycle == COPY {
+            let run = Run {
+                x: sp.rx,
+                y,
+                way: xinc,
+                off,
+                length: length + 1,
+            };
+            self.copy_run(su, rdram, tile, run, |along| {
                 let [s, t, w] =
-                    [S, T, W].map(|i| a[i].wrapping_add(step[i].wrapping_mul(along >> 3)) >> 16);
+                    [S, T, W].map(|i| a[i].wrapping_add(step[i].wrapping_mul(along)) >> 16);
                 let (s, t) = raster::divide(rcp, persp, s, t, w);
-                let st = (raster::clamp_coord(s), raster::clamp_coord(t));
-                let at = (sp.rx + n * xinc, y);
-                self.copy_byte(su, rdram, at, tile, st, along as u32 & 7);
-            }
+                (raster::clamp_coord(s), raster::clamp_coord(t))
+            });
             return;
         }
         if off != 0 {
@@ -1300,94 +1316,86 @@ impl State {
         }
         let mut x = sp.rx;
         for _ in 0..=length {
-            match cycle {
-                COPY => {
-                    let (s, t) = raster::divide(rcp, persp, a[S] >> 16, a[T] >> 16, a[W] >> 16);
-                    let (s, t) = (raster::clamp_coord(s), raster::clamp_coord(t));
-                    self.copy_pixel(su, rdram, x, y, tile, s, t);
+            'pixel: {
+                let c = cvg[x as usize & 1023];
+                if if antialias { c == 0 } else { c & 0x80 == 0 } {
+                    break 'pixel;
                 }
-                _ => 'pixel: {
-                    let c = cvg[x as usize & 1023];
-                    if if antialias { c == 0 } else { c & 0x80 == 0 } {
-                        break 'pixel;
-                    }
-                    let full = c == 0xFF;
-                    let (ox, oy) = raster::SAMPLE[c as usize];
-                    let (ox, oy) = (ox as i32, oy as i32);
-                    let z = (a[Z] >> 10) & 0x3F_FFFF;
-                    let z = if full {
-                        z >> 3
-                    } else {
-                        ((z << 2) + ox * zdx + oy * zdy) >> 5
-                    };
-                    let z = match (z >> 17) & 3 {
-                        2 => 0x3_FFFF,
-                        3 => 0,
-                        _ => z & 0x3_FFFF,
-                    } as u32;
-                    let Some(depth) = self.depth(su, rdram, x, y, z, full) else {
-                        break 'pixel;
-                    };
-                    let mut frag = Fragment {
-                        z,
-                        cvg: c.count_ones() as i32,
-                        tile0: tile,
-                        tile1: tile_next,
-                        ..Fragment::default()
-                    };
-                    if shaded && su.shade {
-                        for i in 0..4 {
-                            // Bits 8 and 7 clamp: over 255, or under 0.
-                            let v = if full {
-                                a[i] >> 16
-                            } else {
-                                ((a[i] >> 14 << 2) + ox * sample_dx[i] + oy * sample_dy[i]) >> 4
-                            };
-                            let v = v & 0x1FF;
-                            frag.shade[i] = match v >> 7 {
-                                2 => 0xFF,
-                                3 => 0,
-                                _ => v & 0xFF,
-                            };
-                        }
-                    }
-                    if textured {
-                        let div = |s: i32, t: i32, w: i32| {
-                            raster::divide(rcp, persp, s >> 16, t >> 16, w >> 16)
+                let full = c == 0xFF;
+                let (ox, oy) = raster::SAMPLE[c as usize];
+                let (ox, oy) = (ox as i32, oy as i32);
+                let z = (a[Z] >> 10) & 0x3F_FFFF;
+                let z = if full {
+                    z >> 3
+                } else {
+                    ((z << 2) + ox * zdx + oy * zdy) >> 5
+                };
+                let z = match (z >> 17) & 3 {
+                    2 => 0x3_FFFF,
+                    3 => 0,
+                    _ => z & 0x3_FFFF,
+                } as u32;
+                let Some(depth) = self.depth(su, rdram, x, y, z, full) else {
+                    break 'pixel;
+                };
+                let mut frag = Fragment {
+                    z,
+                    cvg: c.count_ones() as i32,
+                    tile0: tile,
+                    tile1: tile_next,
+                    ..Fragment::default()
+                };
+                if shaded && su.shade {
+                    for i in 0..4 {
+                        // Bits 8 and 7 clamp: over 255, or under 0.
+                        let v = if full {
+                            a[i] >> 16
+                        } else {
+                            ((a[i] >> 14 << 2) + ox * sample_dx[i] + oy * sample_dy[i]) >> 4
                         };
-                        let (s, t) = div(a[S], a[T], a[W]);
-                        frag.st = Some((raster::clamp_coord(s), raster::clamp_coord(t)));
-                        if su.dolod {
-                            // The level of detail: how far the
-                            // coordinates move to the next pixel
-                            // and the next line.
-                            let (ns, nt) = div(
-                                a[S].wrapping_add(step[S]),
-                                a[T].wrapping_add(step[T]),
-                                a[W].wrapping_add(step[W]),
-                            );
-                            let (ys, yt) = div(
-                                a[S].wrapping_add(down[0]),
-                                a[T].wrapping_add(down[1]),
-                                a[W].wrapping_add(down[2]),
-                            );
-                            let clamped = [s, t, ns, nt, ys, yt].iter().any(|v| v & 0x6_0000 != 0);
-                            let lod = if clamped {
-                                0
-                            } else {
-                                let lod = raster::lod_between(s, t, ns, nt, 0);
-                                raster::lod_between(s, t, ys, yt, lod)
-                            };
-                            let l =
-                                raster::level(lod, clamped, p.levels, min_level, sharpen, detail);
-                            frag.lod_frac = l.frac;
-                            if su.lod {
-                                [frag.tile0, frag.tile1] = l.tiles(tile, p.levels, sharpen, detail);
-                            }
+                        let v = v & 0x1FF;
+                        frag.shade[i] = match v >> 7 {
+                            2 => 0xFF,
+                            3 => 0,
+                            _ => v & 0xFF,
+                        };
+                    }
+                }
+                if textured {
+                    let div = |s: i32, t: i32, w: i32| {
+                        raster::divide(rcp, persp, s >> 16, t >> 16, w >> 16)
+                    };
+                    let (s, t) = div(a[S], a[T], a[W]);
+                    frag.st = Some((raster::clamp_coord(s), raster::clamp_coord(t)));
+                    if su.dolod {
+                        // The level of detail: how far the
+                        // coordinates move to the next pixel
+                        // and the next line.
+                        let (ns, nt) = div(
+                            a[S].wrapping_add(step[S]),
+                            a[T].wrapping_add(step[T]),
+                            a[W].wrapping_add(step[W]),
+                        );
+                        let (ys, yt) = div(
+                            a[S].wrapping_add(down[0]),
+                            a[T].wrapping_add(down[1]),
+                            a[W].wrapping_add(down[2]),
+                        );
+                        let clamped = [s, t, ns, nt, ys, yt].iter().any(|v| v & 0x6_0000 != 0);
+                        let lod = if clamped {
+                            0
+                        } else {
+                            let lod = raster::lod_between(s, t, ns, nt, 0);
+                            raster::lod_between(s, t, ys, yt, lod)
+                        };
+                        let l = raster::level(lod, clamped, p.levels, min_level, sharpen, detail);
+                        frag.lod_frac = l.frac;
+                        if su.lod {
+                            [frag.tile0, frag.tile1] = l.tiles(tile, p.levels, sharpen, detail);
                         }
                     }
-                    self.color(su, rdram, x, y, &frag, depth);
                 }
+                self.color(su, rdram, x, y, &frag, depth);
             }
             for (v, d) in a.iter_mut().zip(step) {
                 *v = v.wrapping_add(d);
@@ -1650,6 +1658,114 @@ mod tests {
             [0, 0, 1, 2, 3, 4, 0x80, 0x7F, 0x7F, 0xFF, 0, 0, 0, 0, 0, 0],
         );
         assert_eq!(drawn[..8], [0x55, 0x55, 0x55, 0x55, 0x80, 0x55, 0x55, 0xFF]);
+    }
+
+    /// Copies to a 16-bit image, 16 pixels wide, from a texture whose texels
+    /// are ten times their line and their place on it.
+    fn copies_texels(draw: impl FnOnce(&mut State, Ram<'_>)) -> Vec<u16> {
+        let mut st = State {
+            modes: (COPY as u64) << 52,
+            scissor: [0, 0, 64, 16],
+            color: crate::rdp::Image {
+                size: 2,
+                width: 16,
+                ..Default::default()
+            },
+            ..State::default()
+        };
+        st.tiles[0].size = 2;
+        st.tiles[0].line = 4;
+        for t in 0..8usize {
+            for s in 0..16usize {
+                // Odd lines have their words swapped.
+                let at = (t * 32 + s * 2) ^ ((t & 1) * 4);
+                let texel = (t * 100 + s) as u16;
+                st.tmem[at..][..2].copy_from_slice(&texel.to_be_bytes());
+            }
+        }
+        let mut rdram = [0xFF; 128];
+        draw(&mut st, Ram::new(&mut rdram));
+        let (pixels, _) = rdram.as_chunks();
+        pixels.iter().map(|&p| u16::from_be_bytes(p)).collect()
+    }
+
+    /// Four pixels at a time, side by side in the texture, whatever a step is.
+    #[test]
+    fn copy_mode_moves_four_pixels_to_a_16_bit_image() {
+        // 8 pixels by 2 lines from (1, 0).
+        let copy = |flip: bool, dsdx: u64, dtdy: u64| {
+            let words = [(7 * 4) << 44 | (7 << 32), 32 << 48 | dsdx << 16 | dtdy];
+            let got = copies_texels(|st, ram| st.texture_rectangle(&words, flip, ram));
+            [got[..8].to_vec(), got[16..24].to_vec()]
+        };
+        let one = 1 << 10;
+        assert_eq!(
+            copy(false, 4 * one, one),
+            [
+                [1, 2, 3, 4, 5, 6, 7, 8],
+                [101, 102, 103, 104, 105, 106, 107, 108]
+            ]
+        );
+        // Half as wide.
+        assert_eq!(copy(false, 2 * one, one)[0], [1, 2, 3, 4, 3, 4, 5, 6]);
+        // Flipped, s goes down the lines and t along them.
+        assert_eq!(
+            copy(true, 2 * one, one),
+            [
+                [1, 2, 3, 4, 101, 102, 103, 104],
+                [3, 4, 5, 6, 103, 104, 105, 106]
+            ]
+        );
+    }
+
+    #[test]
+    fn copy_mode_triangles_step_every_four_pixels() {
+        // From x = 0 to 12 on lines 0 and 1; s steps by 4, t by 1.
+        let quarter = |v: u64| v << 48;
+        let words = [
+            0x0A << 56 | 1 << 55 | 8 << 32 | 8 << 16,
+            quarter(11),
+            0,
+            quarter(11),
+            32 << 48,
+            (4 * 32) << 48 | 32 << 32,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let got = copies_texels(|st, ram| st.triangle(&words, ram));
+        assert_eq!(
+            got[..12],
+            [1, 2, 3, 4, 105, 106, 107, 108, 209, 210, 211, 212]
+        );
+    }
+
+    /// Which half of the fill colour a 16-bit pixel takes goes by its address.
+    #[test]
+    fn a_16_bit_image_is_filled_by_address() {
+        for addr in [0, 2] {
+            let mut rdram = [0; 16];
+            let st = State {
+                color: crate::rdp::Image {
+                    size: 2,
+                    width: 3,
+                    addr,
+                    ..Default::default()
+                },
+                fill: 0x1111_2222,
+                ..State::default()
+            };
+            st.fill_row(Ram::new(&mut rdram), 0, 0, 3);
+            st.fill_row(Ram::new(&mut rdram), 1, 0, 3);
+            let mut want = [0; 16];
+            for at in addr as usize..addr as usize + 12 {
+                want[at] = [0x11, 0x22][at >> 1 & 1];
+            }
+            assert_eq!(rdram, want);
+        }
     }
 
     /// The blender's result goes to an 8-bit image as red or green, by the

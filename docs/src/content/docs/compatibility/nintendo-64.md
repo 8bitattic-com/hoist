@@ -97,13 +97,14 @@ bits and clamps only its end result, so the first of two cycles can leave the
 range a colour has. The blender weighs by the top five bits of its alphas, as
 the RDP's does.
 
-89 of PeterLemon's 127 RDP tests match their screenshots. 31 more differ in
+90 of PeterLemon's 127 RDP tests match their screenshots. 30 more differ in
 under 6% of their pixels, at edges and in how textures filter. The rest use YUV
 textures or the chroma key, except one, whose screenshot is stretched: the
 colours it draws to an 8-bit framebuffer match, but not where their edges are.
 
 An 8-bit framebuffer takes a pixel's red at an even address and its green at an
-odd one. Copy mode moves eight bytes to it at a time.
+odd one. Copy mode moves eight bytes at a time, which are side by side in the
+texture, and steps once for them.
 
 How a primitive's pixels go through the pipeline (the texture format and
 filter, the combiner's inputs, the blender) is worked out once for the

@@ -526,10 +526,6 @@ fn rdp() {
                 "1187 pixels differ, 1.6%",
             ),
             (
-                "16BPP/Triangle/TextureTriangle/TLUT/CopyTextureTriangleTLUTRGBA4B320x240/CopyTextureTriangle16BPPTLUTRGBA4B320X240.N64",
-                "2295 pixels differ, 3.0%",
-            ),
-            (
                 "16BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTIA4B320x240/Cycle1TextureTriangle16BPPTLUTIA4B320X240.N64",
                 "4170 pixels differ, 5.5%",
             ),
