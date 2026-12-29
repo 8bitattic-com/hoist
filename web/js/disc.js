@@ -1,85 +1,127 @@
-// A game's discs: the files of each disc's image, which the module names
-// in hoist_info's "media", read a chunk at a time as the game asks, with
-// the next chunk read ahead so that streaming (video, music) seldom waits.
+// A game's discs, read a chunk at a time as the game asks, with the next
+// chunks read ahead so that streaming (video, music) seldom waits. They are
+// opened from the files of each disc's image, which the module names in
+// hoist_info's "media", or from the game packed by `hoist pack`.
 
-// Sectors read at once (about 600 KB), and chunks kept.
-const DISC_CHUNK = 256;
-const DISC_CHUNKS_KEPT = 8;
+// Sectors read ahead and kept (a sector is about 2 KB), and to a chunk of
+// an image's files.
+const DISC_AHEAD = 256;
+const DISC_KEPT = 2048;
+const DISC_CHUNK = 64;
 
 // The files of each of a module's discs: "media.discs", or "media.files"
 // from modules made before games could have several discs.
 const mediaDiscs = (media) => (media.discs ?? [{ files: media.files }]).map((d) => d.files);
 
 class Disc {
-  // Each of the module's discs whose files are all among `files` (the File
-  // objects the player opened), at their sizes; null for the others.
-  static open(media, files) {
+  // Each of the discs of the module `info` is from whose files are all
+  // among `files` (the File objects the player opened); null for the
+  // others. Throws if a packed game is another one.
+  static async open(info, files) {
     const byName = new Map([...files].map((f) => [f.name, f]));
-    return mediaDiscs(media).map((wanted) =>
-      wanted.every(({ name, size }) => byName.get(name)?.size === size)
-        ? new Disc(media.sector_size, wanted.map(({ name }) => byName.get(name)))
-        : null);
+    const there = ({ name, size }) => byName.get(name)?.size === size;
+    const discs = mediaDiscs(info.media).map((wanted) =>
+      wanted.every(there) ? Disc.image(info.media.sector_size, wanted.map(({ name }) => byName.get(name))) : null);
+    for (const file of files) {
+      if (!file.name.endsWith(".index")) continue;
+      const index = readPackedIndex(await file.arrayBuffer());
+      if (index.sha1 !== info.sha1) throw new Error(`${file.name} is another game's, or another version's`);
+      index.discs.forEach((disc, n) => {
+        // A disc can have chunks in another's file.
+        const wanted = new Set(disc.chunks.map((c) => c.file));
+        if ([...wanted].every((f) => there(index.files[f]))) {
+          discs[n] ??= Disc.packed(disc, index.files.map(({ name }) => byName.get(name)));
+        }
+      });
+    }
+    return discs;
   }
 
-  // `files` are the disc's files, in order.
-  constructor(sectorSize, files) {
-    this.sectorSize = sectorSize;
-    this.parts = [];
-    let start = 0;
+  // A disc whose image is `files`, end to end.
+  static image(sectorSize, files) {
+    const parts = [];
+    let end = 0;
     for (const file of files) {
-      this.parts.push({ file, start, size: file.size });
-      start += file.size;
+      parts.push({ file, start: end });
+      end += file.size;
     }
-    this.sectors = Math.floor(start / this.sectorSize);
-    // Chunk number to { bytes (once read), promise }, oldest first.
-    this.chunks = new Map();
+    const sectors = Math.floor(end / sectorSize);
+    const chunks = Array.from({ length: Math.ceil(sectors / DISC_CHUNK) }, (_, i) =>
+      ({ first: i * DISC_CHUNK, count: Math.min(DISC_CHUNK, sectors - i * DISC_CHUNK) }));
+    return new Disc(sectorSize, chunks, async ({ first, count }) => {
+      const begin = first * sectorSize, stop = begin + count * sectorSize;
+      const slices = parts.filter(({ file, start }) => start < stop && start + file.size > begin)
+        .map(({ file, start }) => file.slice(Math.max(0, begin - start), stop - start));
+      return new Uint8Array(await new Blob(slices).arrayBuffer());
+    });
+  }
+
+  // A disc of a packed game, whose data files are `files`.
+  static packed({ sector_size, chunks }, files) {
+    return new Disc(sector_size, chunks, (chunk) =>
+      unpackChunk(files[chunk.file].slice(chunk.offset, chunk.offset + chunk.length), chunk, sector_size));
+  }
+
+  // `chunks` are the disc's, in order, each with the number of its `first`
+  // sector and the `count` it has; `read` gives a chunk's sectors.
+  constructor(sectorSize, chunks, read) {
+    this.sectorSize = sectorSize;
+    this.chunks = chunks;
+    this.read = read;
+    // Chunks read or being read, by number, as { bytes (once read),
+    // promise }, oldest first, and how many sectors they have.
+    this.kept = new Map();
+    this.sectorsKept = 0;
+  }
+
+  // The number of the chunk that has sector `lba`.
+  chunkOf(lba) {
+    let low = 0, high = this.chunks.length - 1;
+    while (low < high) {
+      const middle = (low + high + 1) >> 1;
+      if (this.chunks[middle].first <= lba) low = middle;
+      else high = middle - 1;
+    }
+    return low;
   }
 
   // Up to `count` sectors from `lba`, as many as are in its chunk, if that
-  // has been read, or null; reads it if not, and the next chunk either way.
+  // has been read, or null; reads it if not, and the next chunks either way.
   take(lba, count) {
-    const i = Math.floor(lba / DISC_CHUNK);
-    const chunk = this.chunk(i);
-    this.chunk(i + 1);
-    const at = (lba - i * DISC_CHUNK) * this.sectorSize;
-    return chunk?.bytes?.slice(at, at + count * this.sectorSize) ?? null;
+    const i = this.chunkOf(lba);
+    const { first } = this.chunks[i];
+    const { bytes } = this.chunk(i);
+    for (let n = i + 1; n < this.chunks.length && this.chunks[n].first <= lba + DISC_AHEAD; n++) this.chunk(n);
+    const at = (lba - first) * this.sectorSize;
+    return bytes?.slice(at, at + count * this.sectorSize) ?? null;
   }
 
-  // Resolves once the chunk holding sector `lba` is read.
+  // Resolves once the chunk with sector `lba` is read.
   ready(lba) {
-    return this.chunk(Math.floor(lba / DISC_CHUNK))?.promise ?? Promise.resolve();
+    return this.chunk(this.chunkOf(lba)).promise;
   }
 
   chunk(i) {
-    const first = i * DISC_CHUNK;
-    if (first >= this.sectors) return null;
-    let chunk = this.chunks.get(i);
+    let chunk = this.kept.get(i);
     if (chunk) {
-      this.chunks.delete(i); // Most recently used goes last.
+      this.kept.delete(i); // Most recently used goes last.
     } else {
       chunk = { bytes: null };
-      chunk.promise = this.read(first, DISC_CHUNK).then((bytes) => { chunk.bytes = bytes; });
+      chunk.promise = this.read(this.chunks[i]).then((bytes) => { chunk.bytes = bytes; });
       // A failed read is retried next time it is wanted.
-      chunk.promise.catch(() => this.chunks.delete(i));
+      chunk.promise.catch(() => this.drop(i, chunk));
+      this.sectorsKept += this.chunks[i].count;
     }
-    this.chunks.set(i, chunk);
-    while (this.chunks.size > DISC_CHUNKS_KEPT) this.chunks.delete(this.chunks.keys().next().value);
+    this.kept.set(i, chunk);
+    // A few always, however large: the one asked for and those after it.
+    while (this.sectorsKept > DISC_KEPT && this.kept.size > 4) this.drop(this.kept.keys().next().value);
     return chunk;
   }
 
-  // Whole sectors from `first`, as many of `count` as the disc has.
-  async read(first, count) {
-    const begin = first * this.sectorSize;
-    const end = begin + count * this.sectorSize;
-    const out = new Uint8Array(end - begin);
-    let filled = 0;
-    for (const { file, start, size } of this.parts) {
-      const a = Math.max(begin, start), b = Math.min(end, start + size);
-      if (a >= b) continue;
-      const bytes = new Uint8Array(await file.slice(a - start, b - start).arrayBuffer());
-      out.set(bytes, a - begin);
-      filled = Math.max(filled, b - begin);
-    }
-    return out.subarray(0, filled - (filled % this.sectorSize));
+  // Lets go of chunk `i`, if it is still `chunk` (or whatever it is).
+  drop(i, chunk = this.kept.get(i)) {
+    if (this.kept.get(i) !== chunk) return;
+    this.kept.delete(i);
+    this.sectorsKept -= this.chunks[i].count;
   }
 }

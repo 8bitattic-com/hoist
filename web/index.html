@@ -16,8 +16,8 @@
           Open game module (.wasm)
         </label>
         <label class="button" id="discButton" hidden>
-          <input type="file" id="disc" accept=".bin" multiple>
-          Open disc (.bin)
+          <input type="file" id="disc" accept=".bin,.index,.disc1,.disc2,.disc3,.disc4,.disc5,.disc6" multiple>
+          Open disc
         </label>
       </div>
     </header>
@@ -63,7 +63,7 @@
         <dt>Tab (hold)</dt><dd>Run at the fastest speed. Sound is muted above 1x.</dd>
       </dl>
       <p>A PlayStation game is on a disc: after opening its module, open the disc's .bin files (all of them, for a disc with
-         several). They are read as the game asks, and never copied. For a game on several discs, open the first disc's
+         several), or all the files <code>hoist pack</code> made of the game. They are read as the game asks, and never copied. For a game on several discs, open the first disc's
          files, and the others' at the same time or later. <em>Disc</em> changes discs whenever you like: the lid opens
          for a few seconds, then closes on the disc you picked. <em>Lid open</em> leaves it open.</p>
       <p>Modules keep the pages of RAM that code the build did not compile ran from, in the
@@ -73,6 +73,7 @@
   </main>
   <!-- Classic scripts, not modules: the workers are made from their functions' source. -->
   <script src="js/module.js"></script>
+  <script src="js/packed.js"></script>
   <script src="js/disc.js"></script>
   <script src="js/audio.js"></script>
   <script src="js/input.js"></script>

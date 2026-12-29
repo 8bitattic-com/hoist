@@ -1,0 +1,13 @@
+[package]
+name = "hoist-disc"
+description = "hoist's disc format: a disc's sectors in chunks compressed one by one, so a player can load them in pieces."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+hoist-util.workspace = true
+# Already in the workspace, through `png`.
+flate2 = "1.1"

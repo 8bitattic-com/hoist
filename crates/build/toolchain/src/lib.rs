@@ -65,6 +65,12 @@ pub trait Console: Sync {
     fn load(&self, _path: &Path, _firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
         None
     }
+    /// The discs of the game at `path`, a form [`Console::load`] reads, to
+    /// pack in hoist's disc format. It needs no firmware. `None` when `path`
+    /// is not a game on discs.
+    fn discs(&self, _path: &Path) -> Option<Result<Vec<hoist_disc::Disc>, String>> {
+        None
+    }
     /// What a module embeds in place of the image, when not all of it
     /// (a disc's sectors come from the host).
     fn embedded(&self, _rom: &[u8]) -> Option<Vec<u8>> {

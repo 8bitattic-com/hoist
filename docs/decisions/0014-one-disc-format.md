@@ -1,6 +1,7 @@
 # 14. One disc format of our own, loaded in pieces
 
-Status: Accepted, 2026-12-27. Not built yet: hoist reads bin/cue discs
+Status: Accepted, 2026-12-27. Packing PlayStation discs is built; loading paths
+are not yet
 
 ## Context
 

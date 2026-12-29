@@ -19,7 +19,7 @@ say why, and what was turned down.
 | [11](0011-nintendo-64-rdp-in-software.md) | Keep the Nintendo 64's RDP in software | Accepted |
 | [12](0012-libraries-outside-the-repository.md) | Keep games' libraries out of the repository | Accepted |
 | [13](0013-build-without-running-the-game.md) | Never run the game to build it | Accepted |
-| [14](0014-one-disc-format.md) | One disc format of our own, loaded in pieces | Accepted, not built |
+| [14](0014-one-disc-format.md) | One disc format of our own, loaded in pieces | Accepted, partly built |
 | [15](0015-same-tests-everywhere.md) | Run the same tests locally and in CI | Accepted |
 | [16](0016-generate-rust.md) | Generate Rust, not WASM | Accepted |
 | [17](0017-image-with-the-rust-compiler.md) | Release an image with the whole Rust toolchain, and call rustc directly | Accepted |

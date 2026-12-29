@@ -155,6 +155,7 @@ name = "hoist-cli"
 version = "0.1.0"
 dependencies = [
  "hoist-core",
+ "hoist-disc",
  "hoist-discovery",
  "hoist-gb-build",
  "hoist-gba-build",
@@ -208,6 +209,14 @@ dependencies = [
 name = "hoist-core"
 version = "0.1.0"
 dependencies = [
+ "hoist-util",
+]
+
+[[package]]
+name = "hoist-disc"
+version = "0.1.0"
+dependencies = [
+ "flate2",
  "hoist-util",
 ]
 
@@ -472,12 +481,14 @@ version = "0.1.0"
 dependencies = [
  "hoist-codegen",
  "hoist-core",
+ "hoist-disc",
  "hoist-discovery",
  "hoist-interp",
  "hoist-ir",
  "hoist-isa-r3000",
  "hoist-ps1",
  "hoist-toolchain",
+ "hoist-util",
 ]
 
 [[package]]
@@ -554,6 +565,7 @@ version = "0.1.0"
 dependencies = [
  "hoist-codegen",
  "hoist-core",
+ "hoist-disc",
  "hoist-discovery",
  "hoist-ir",
 ]

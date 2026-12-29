@@ -1,0 +1,109 @@
+---
+title: Disc format
+description: How hoist pack stores a game's discs, for writing a player that loads them.
+sidebar:
+  order: 3
+---
+
+`hoist pack` stores a game's discs so that a player loads only the pieces the
+game reads. It is one format for every console with discs, though only the
+PlayStation has any so far. Dumps, such as a cue sheet and its `.bin` files, are
+what it is made from.
+
+| File | Holds |
+| --- | --- |
+| `game.index` | What the discs are, and where each chunk is |
+| `game.disc1`, `game.disc2`... | A disc's chunks, one after the other |
+
+A chunk is a run of the disc's sectors, compressed separately. A player reads
+the index first, then only the byte ranges of the chunks it needs.
+`web/js/packed.js` is a reader in JavaScript.
+
+Serve the data files as they are, with no `Content-Encoding`: the index has
+positions in the files as they were written.
+
+## The index
+
+Numbers are little-endian.
+
+| Bytes | |
+| --- | --- |
+| 13 | `hoist-disc-1` and a line feed. Another version has another number |
+| 4 | The length of the JSON |
+| | JSON, described next |
+| 16 for each chunk | Every chunk of the first disc in order, then the second's, and so on |
+
+The JSON:
+
+| Field | |
+| --- | --- |
+| `console` | As in `hoist_info`, such as `ps1` |
+| `sha1` | The game's SHA-1, as in `hoist_info`: of every disc's image, end to end. The index goes with modules that have the same |
+| `files` | The data files: `name`, and `size` in bytes |
+| `discs` | The game's discs, in the module's order |
+
+Each disc:
+
+| Field | |
+| --- | --- |
+| `sector_size` | Bytes in a sector |
+| `sectors` | How many it has, numbered as the module asks for them |
+| `chunks` | How many chunks it has |
+| `files` | The dump's files, `name` and `size`, which the disc's sectors are end to end |
+| `about` | What else the console says of it: a PlayStation disc's `tracks`, `gaps` and `licence`. A player doesn't need it |
+
+Each chunk:
+
+| Bytes | |
+| --- | --- |
+| 8 | Where it starts in its data file |
+| 4 | Its length there |
+| 2 | How many sectors it has |
+| 1 | Its data file, from 0 |
+| 1 | How it is stored |
+
+A chunk's first sector is the one after the last chunk's. Chunks can be any
+length, in any order in the data files, and in another disc's file: sectors that
+several chunks have in common are stored once. So don't work any of these out
+from the chunk size `hoist pack` uses, which is 64 sectors on the PlayStation.
+
+## How a chunk is stored
+
+| Number | |
+| --- | --- |
+| 0 | Its sectors, as they are |
+| 1 | Its sectors, compressed with zlib, which browsers unpack with `DecompressionStream("deflate")` |
+| 2 | Its sectors without what can be worked out again, below, compressed with zlib |
+
+A player should refuse a number it doesn't know: there may be more.
+
+## CD sectors
+
+Of a CD's 2,352-byte sector, up to 304 bytes follow from the rest: the sync
+pattern, the sector's position, and its error codes. A chunk stored by method 2
+unpacks to a byte for each of its sectors, saying what is kept of it, then what
+is kept of each in turn:
+
+| Byte | Kept | The sector |
+| --- | --- | --- |
+| 0 | 2,352 bytes | As it is: CD audio, or a sector none of the others gives exactly |
+| 1 | 2,048 | Mode 1: its data |
+| 2 | 2,052 | Mode 2, form 1: the subheader's 4 bytes, and the data |
+| 3 | 2,328 | Mode 2, form 2: the subheader's 4 bytes, and the data |
+| 4 | 2,328 | As 3, with zeros for its error detection code |
+
+To make a sector again:
+
+| Mode 1 | Mode 2 form 1 | Mode 2 form 2 | |
+| --- | --- | --- | --- |
+| 0–11 | 0–11 | 0–11 | Sync: a zero, ten bytes of `FF`, a zero |
+| 12–14 | 12–14 | 12–14 | Position: the sector's number plus 150 as minutes, seconds and 75ths, in BCD |
+| 15 | 15 | 15 | The mode, 1 or 2 |
+| | 16–23 | 16–23 | The subheader, twice |
+| 16–2063 | 24–2071 | 24–2347 | The data |
+| 2064–2067 | 2072–2075 | 2348–2351 | Error detection code (EDC): of bytes 0–2063 in mode 1, and from 16 up to the code in mode 2 |
+| 2068–2075 | | | Zeros |
+| 2076–2351 | 2076–2351 | | Error correction codes (ECC), P then Q, as ECMA-130 has them. In mode 2 they are made with bytes 12–15 as zeros |
+
+`hoist pack` makes every chunk's sectors again and compares them with the
+dump's, and `hoist unpack` writes the dump's files back.

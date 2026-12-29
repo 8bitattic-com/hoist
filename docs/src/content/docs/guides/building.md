@@ -75,6 +75,8 @@ memory.
 | `hoist learn <rom> <misses folder>` | Merge the game's [misses files](./playing.md#misses) into its library |
 | `hoist add --labels <file> <rom>` | Merge a [labels file](../reference/labels.md), such as a converted disassembly, into its library |
 | `hoist info <rom>` | Identify a ROM |
+| `hoist pack <game.cue>` | [Pack a game's discs](#packing-discs) |
+| `hoist unpack <game.index>` | Write a packed game's `.bin` files back |
 | `hoist serve <folder>` | Serve the [player](./playing.md) |
 | `hoist bundle <folder>` | Make a folder with hoist and all it needs, which runs without Rust, on Linux on the same kind of processor. The [Docker image](./docker.md) holds one |
 | `hoist --version` | The version, which each module carries too |
@@ -112,6 +114,25 @@ cargo run --release -p hoist-cli -- build --bios SCPH-7502.BIN game.m3u
 
 The game's files have the playlist's name, so this one's module is
 `game.wasm`.
+
+### Packing discs
+
+`hoist pack` stores a game's discs in hoist's own [format](../reference/disc-format.md),
+which a player can load a piece at a time:
+
+```sh
+cargo run --release -p hoist-cli -- pack game.m3u
+```
+
+It writes `game.index`, and `game.disc1`, `game.disc2` and so on, beside the cue
+sheet or playlist, or in a folder given with `-o`. It needs no BIOS, takes about
+6 seconds a disc on eight CPUs, and makes discs about half their size: between
+a quarter and four fifths, as CD audio compresses least. Open all the files
+together in the [player](./playing.md).
+
+Every chunk is unpacked and compared with the disc as it is made. `hoist unpack
+game.index` writes the `.bin` files back exactly, but not their cue sheets, which
+builds need: keep those.
 
 ## Nintendo 64
 

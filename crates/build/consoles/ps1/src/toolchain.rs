@@ -7,17 +7,23 @@
 
 use crate::{codegen, disc, discovery};
 use hoist_core::files::CodePage;
+use hoist_disc::Disc;
 use hoist_discovery::play::{Play, RamImage};
 use hoist_discovery::{CodeMap, Loc, RAM_SPACE};
 use hoist_ir::Inst;
-use hoist_ps1::disc::{BootPack, DiscInfo, image_start};
+use hoist_ps1::disc::{BootPack, DiscInfo, SECTOR, image_start};
 use hoist_ps1::machine::RAM_SIZE;
 use hoist_toolchain::{Console, Generated, HeaderField, Inspection, Loaded, Plan};
+use hoist_util::json::Value;
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// PlayStation.
 pub struct Ps1Console;
+
+/// Sectors to a chunk of a packed disc: at the drive's double speed, under
+/// half a second.
+const CHUNK: u16 = 64;
 
 const NO_BIOS: &str = "a PlayStation game needs the console's BIOS: add --bios <file>";
 
@@ -170,6 +176,25 @@ impl Console for Ps1Console {
             let start = pack.len() - size;
             Ok((pack, start..start + size))
         })())
+    }
+
+    fn discs(&self, path: &Path) -> Option<Result<Vec<Disc>, String>> {
+        let packed = |cue: &PathBuf| {
+            let (info, image) = disc::read_cue(cue)?;
+            let json = info.to_json();
+            let about = ["tracks", "gaps", "licence"]
+                .into_iter()
+                .filter_map(|k| Some((k, json.get(k)?.clone())));
+            Ok(Disc {
+                sector_size: SECTOR,
+                about: Value::object(about),
+                files: info.files.into_iter().map(|f| (f.name, f.size)).collect(),
+                image,
+                chunk: CHUNK,
+            })
+        };
+        let cues = disc::cue_sheets(path)?;
+        Some(cues.and_then(|cues| cues.iter().map(packed).collect()))
     }
 
     fn embedded(&self, rom: &[u8]) -> Option<Vec<u8>> {

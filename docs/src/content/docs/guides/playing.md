@@ -14,7 +14,8 @@ cargo run --release -p hoist-cli -- serve web
 
 then open http://localhost:8064/ (`--port` picks another) and open a module.
 For a PlayStation game, then open the disc's `.bin` files, all of them if it
-has several. They are read as the game asks, never copied.
+has several, or all the files [`hoist pack`](./building.md#packing-discs) made of
+the game. They are read as the game asks, never copied.
 
 *Speed* runs the game up to 16 times faster, or as fast as the computer can;
 sound is off above normal speed.

@@ -122,7 +122,8 @@ impl DiscInfo {
         }
     }
 
-    fn to_json(&self) -> Value {
+    /// All of it, as a pack has it.
+    pub fn to_json(&self) -> Value {
         Value::object([
             ("sectors", self.sectors.into()),
             (

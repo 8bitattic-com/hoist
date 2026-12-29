@@ -15,4 +15,6 @@ hoist-interp.workspace = true
 hoist-isa-r3000.workspace = true
 hoist-discovery.workspace = true
 hoist-codegen.workspace = true
+hoist-disc.workspace = true
+hoist-util.workspace = true
 hoist-toolchain.workspace = true

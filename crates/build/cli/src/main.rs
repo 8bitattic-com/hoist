@@ -4,6 +4,7 @@ mod labels;
 mod learn;
 mod library;
 mod lock;
+mod pack;
 mod rom;
 mod serve;
 
@@ -33,6 +34,13 @@ usage:
       library.
   hoist info [--bios <file>] <rom>
       Identify a ROM.
+  hoist pack [-o <dir>] [--json] <game.cue or .m3u>
+      Pack a game's discs in hoist's own format, which players load in
+      pieces: Game.index, and Game.disc1 and on, beside the cue sheet or
+      in a folder.
+  hoist unpack [-o <dir>] <game.index>
+      Write the files of a packed game's discs back, exactly as they were.
+      Their cue sheets are not in it.
   hoist serve [--port <n>] <dir>
       Serve the player in a folder (this repository's web/) at
       http://localhost:8064/, with the headers that let modules run on
@@ -66,6 +74,8 @@ fn main() -> ExitCode {
         Some("learn") => learn::learn,
         Some("add") => add_cmd,
         Some("info") => info,
+        Some("pack") => pack::pack,
+        Some("unpack") => pack::unpack,
         Some("serve") => serve::serve,
         Some("bundle") => compile::bundle,
         Some("--version") => version,

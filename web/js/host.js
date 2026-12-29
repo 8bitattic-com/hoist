@@ -311,8 +311,14 @@ class Session {
   }
 
   // The player opened more disc files: keeps the discs they make up.
-  addDiscFiles(files) {
-    const opened = Disc.open(this.game.info.media, files);
+  async addDiscFiles(files) {
+    let opened;
+    try {
+      opened = await Disc.open(this.game.info, files);
+    } catch (err) {
+      showStatus(`Cannot open the disc: ${err.message}.`);
+      return;
+    }
     const added = opened.flatMap((disc, i) => (disc && !this.discs[i] ? [i] : []));
     if (!added.length) {
       showStatus("Those are not the files of a disc that isn't open yet.");
@@ -466,8 +472,8 @@ picked("file", async (file) => {
       waitingForDisc = game;
       $("discButton").hidden = false;
       const count = mediaDiscs(media).length;
-      const which = count > 1 ? `${count} discs: open the first's files (${discFiles(media, 0)}), and the others' if you have them`
-        : `a disc: open its files (${discFiles(media, 0)})`;
+      const which = count > 1 ? `${count} discs: open the first's files (${discFiles(media, 0)}), and the others' if you have them, or all that hoist pack made of them`
+        : `a disc: open its files (${discFiles(media, 0)}), or all that hoist pack made of it`;
       showStatus(`${game.info.title} is on ${which}.`);
       return;
     }
@@ -488,7 +494,15 @@ $("disc").addEventListener("change", async (e) => {
   }
   const game = waitingForDisc;
   if (!game) return;
-  const discs = Disc.open(game.info.media, files);
+  let discs;
+  try {
+    discs = await Disc.open(game.info, files);
+  } catch (err) {
+    showStatus(`Cannot open the disc: ${err.message}.`);
+    return;
+  }
+  // Another game, or this one's files again, was opened meanwhile.
+  if (waitingForDisc !== game) return;
   if (!discs[0]) {
     showStatus(`Cannot start without the first disc's files: ${discFiles(game.info.media, 0)}.`);
     return;

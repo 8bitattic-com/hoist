@@ -7,6 +7,11 @@ pub fn hex_digest(data: &[u8]) -> String {
 
 /// The SHA-1 digest of `data`.
 pub fn digest(data: &[u8]) -> [u8; 20] {
+    digest_parts([data])
+}
+
+/// The SHA-1 digest of `parts`, end to end.
+pub fn digest_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> [u8; 20] {
     let mut h: [u32; 5] = [
         0x6745_2301,
         0xEFCD_AB89,
@@ -14,17 +19,32 @@ pub fn digest(data: &[u8]) -> [u8; 20] {
         0x1032_5476,
         0xC3D2_E1F0,
     ];
-    let (blocks, tail) = data.as_chunks::<64>();
-    for block in blocks {
-        compress(&mut h, block);
+    // The bytes of a block not yet whole, and how many there have been.
+    let mut last = [0u8; 128];
+    let (mut held, mut total) = (0, 0u64);
+    for mut part in parts {
+        total += part.len() as u64;
+        if held > 0 {
+            let n = part.len().min(64 - held);
+            last[held..held + n].copy_from_slice(&part[..n]);
+            (held, part) = (held + n, &part[n..]);
+            if held < 64 {
+                continue;
+            }
+            compress(&mut h, last.first_chunk().expect("64 bytes"));
+        }
+        let (blocks, tail) = part.as_chunks::<64>();
+        for block in blocks {
+            compress(&mut h, block);
+        }
+        last[..tail.len()].copy_from_slice(tail);
+        held = tail.len();
     }
     // The tail, a 1 bit, zeros, and the length in bits: one or two blocks.
-    let mut last = [0u8; 128];
-    last[..tail.len()].copy_from_slice(tail);
-    last[tail.len()] = 0x80;
-    let len = if tail.len() < 56 { 64 } else { 128 };
-    let bits = (data.len() as u64).wrapping_mul(8);
-    last[len - 8..len].copy_from_slice(&bits.to_be_bytes());
+    last[held..].fill(0);
+    last[held] = 0x80;
+    let len = if held < 56 { 64 } else { 128 };
+    last[len - 8..len].copy_from_slice(&total.wrapping_mul(8).to_be_bytes());
     for block in last[..len].as_chunks::<64>().0 {
         compress(&mut h, block);
     }
@@ -70,7 +90,7 @@ fn compress(h: &mut [u32; 5], block: &[u8; 64]) {
 
 #[cfg(test)]
 mod tests {
-    use super::hex_digest;
+    use super::{digest, digest_parts, hex_digest};
 
     #[test]
     fn known_digests() {
@@ -88,5 +108,15 @@ mod tests {
             hex_digest(&vec![b'a'; 1_000_000]),
             "34aa973cd4c4daa4f61eeb2bdbad27316534016f"
         );
+    }
+
+    #[test]
+    fn parts_are_the_same_as_the_whole() {
+        let data: Vec<u8> = (0..700u32).map(|i| (i * 7) as u8).collect();
+        for size in [1, 3, 63, 64, 65, 200, 700] {
+            assert_eq!(digest_parts(data.chunks(size)), digest(&data), "{size}");
+        }
+        assert_eq!(digest_parts([]), digest(b""));
+        assert_eq!(digest_parts([&data[..], &[], &[]]), digest(&data));
     }
 }

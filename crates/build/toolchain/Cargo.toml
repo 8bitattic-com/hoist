@@ -12,3 +12,4 @@ hoist-core.workspace = true
 hoist-ir.workspace = true
 hoist-discovery.workspace = true
 hoist-codegen.workspace = true
+hoist-disc.workspace = true
