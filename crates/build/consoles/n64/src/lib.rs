@@ -21,6 +21,7 @@ use hoist_discovery::{CodeMap, Loc, RAM_SPACE};
 use hoist_ir::{Inst, Isa};
 use hoist_isa_vr4300::Vr4300;
 use hoist_n64::cart::{Cic, Header, Order, Region, normalize};
+use hoist_n64::save::SaveKind;
 use hoist_toolchain::{Console, Generated, HeaderField, Inspection, Loaded, Plan};
 use std::path::Path;
 
@@ -65,6 +66,15 @@ impl Console for N64Console {
                 },
             ));
             header.push(HeaderField::new("Entry", format!("{:#010x}", h.entry)));
+            header.push(HeaderField::new(
+                "Save",
+                match SaveKind::of(&rom) {
+                    None => "none in the cart".into(),
+                    Some(SaveKind::Eeprom(n)) => format!("{n} bytes, serial EEPROM"),
+                    Some(SaveKind::Sram(n)) => format!("{} KiB, battery", n / 1024),
+                    Some(k @ SaveKind::Flash(_)) => format!("{} KiB, flash", k.size() / 1024),
+                },
+            ));
         }
         match Cic::detect(&rom) {
             Some(c) => header.push(HeaderField::new("Boot chip", c.name())),

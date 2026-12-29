@@ -8,7 +8,7 @@ use crate::rec::{Compiled, Program};
 use crate::si::{AXES, BUTTONS, PORTS};
 use crate::vi;
 use hoist_core::files::CodePage;
-use hoist_core::game::{AudioInfo, GameInfo, PortInfo, VideoInfo};
+use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
 use hoist_core::loc::Trace;
 use hoist_core::ram_code::PageLog;
 use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime, gpu, to_bytes};
@@ -73,7 +73,16 @@ impl GameCore for N64Core {
                     axes: AXES.to_vec(),
                 })
                 .collect(),
-            saves: Vec::new(),
+            saves: m
+                .save
+                .iter()
+                .map(|s| SaveInfo {
+                    slot: 0,
+                    kind: s.kind.name(),
+                    size: s.data.len() as u32,
+                    battery: true,
+                })
+                .collect(),
             media: None,
         }
     }
@@ -84,8 +93,13 @@ impl GameCore for N64Core {
         // The host reads the GPU ring where it is: it outlives the console.
         let gpu = self.n64.machine.vi.gpu.take();
         if let Ok(mut m) = Machine::new(self.rom) {
-            // The controllers stay as they are.
+            // The controllers stay as they are, and the save memory where
+            // the host knows it to be.
             m.si.pads = std::mem::take(&mut self.n64.machine.si.pads);
+            m.save = self.n64.machine.save.take();
+            if let Some(s) = &mut m.save {
+                s.power_cycle();
+            }
             self.n64 = N64::new(m);
         }
         self.n64.trace = trace;
@@ -137,12 +151,14 @@ impl GameCore for N64Core {
         }
     }
 
-    fn save_mut(&mut self, _slot: u32) -> Option<&mut [u8]> {
-        None
+    fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
+        let save = self.n64.machine.save.as_mut().filter(|_| slot == 0)?;
+        Some(&mut save.data)
     }
 
-    fn take_save_dirty(&mut self, _slot: u32) -> bool {
-        false
+    fn take_save_dirty(&mut self, slot: u32) -> bool {
+        let save = self.n64.machine.save.as_mut().filter(|_| slot == 0);
+        save.is_some_and(|s| std::mem::take(&mut s.dirty))
     }
 
     fn set_time(&mut self, _unix_seconds: f64) {}
@@ -262,5 +278,27 @@ mod tests {
         assert_eq!((pads[0].buttons, pads[0].axes), (0x81, [0, -5000]));
         let connected: Vec<bool> = pads.iter().map(|p| p.connected).collect();
         assert_eq!(connected, [true, true, true, false]);
+    }
+
+    #[test]
+    fn a_save_outlives_a_reset_where_it_is() {
+        let mut rom = vec![0u8; 0x1000];
+        rom[0x3B..0x3F].copy_from_slice(b"NSME");
+        let mut core = N64Core::new(rom.leak(), None).unwrap();
+        let info = core.info();
+        let [save] = &info.saves[..] else {
+            panic!("{} saves", info.saves.len());
+        };
+        assert_eq!((save.kind, save.size), ("eeprom", 512));
+        let at = core.save_mut(0).unwrap();
+        at[3] = 7;
+        let at = at.as_ptr();
+        core.n64.machine.save.as_mut().unwrap().dirty = true;
+        core.reset();
+        let after = core.save_mut(0).unwrap();
+        assert_eq!((after[3], after.as_ptr()), (7, at));
+        assert!(core.take_save_dirty(0));
+        assert!(!core.take_save_dirty(0));
+        assert!(core.save_mut(1).is_none());
     }
 }

@@ -2,6 +2,8 @@
 //! reaches by DMA, the joybus commands in them (controllers, and the
 //! cart's EEPROM), and the boot chip's challenge.
 
+use crate::save::Save;
+
 /// Controller ports.
 pub const PORTS: usize = 4;
 
@@ -44,20 +46,12 @@ impl Pad {
     }
 }
 
-/// The cart's EEPROM, if it has one.
-#[derive(Debug, Clone)]
-pub struct Eeprom {
-    pub data: Vec<u8>,
-    pub dirty: bool,
-}
-
 pub struct Si {
     pub ram: [u8; 64],
     /// Where in `ram` each channel's exchange starts, as the last joybus
     /// frame written has them.
     exchanges: [Option<u8>; CHANNELS],
     pub pads: [Pad; PORTS],
-    pub eeprom: Option<Eeprom>,
     pub dram_addr: u32,
     /// The clock the DMA in progress ends at.
     pub busy_until: Option<u64>,
@@ -78,7 +72,6 @@ impl Si {
             ram: [0; 64],
             exchanges: [None; CHANNELS],
             pads,
-            eeprom: None,
             dram_addr: 0,
             busy_until: None,
             x105,
@@ -165,7 +158,7 @@ impl Si {
     /// Run the exchanges of the last joybus frame written, leaving the
     /// replies in PIF RAM. The PIF does so before each read DMA, so a game
     /// can write a frame once and poll the controllers by reading alone.
-    pub fn exchange(&mut self) {
+    pub fn exchange(&mut self, mut save: Option<&mut Save>, clock: u64) {
         for channel in (0..CHANNELS).rev() {
             let Some(at) = self.exchanges[channel] else {
                 continue;
@@ -185,7 +178,7 @@ impl Si {
                 continue;
             }
             let command = self.ram[at + 2..reply_at].to_vec();
-            match self.device(channel, &command) {
+            match self.device(channel, &command, save.as_deref_mut(), clock) {
                 Some(r) => {
                     let n = rx.min(r.len());
                     self.ram[reply_at..reply_at + n].copy_from_slice(&r[..n]);
@@ -197,7 +190,13 @@ impl Si {
     }
 
     /// What device `channel` answers to `command`.
-    fn device(&mut self, channel: usize, command: &[u8]) -> Option<Vec<u8>> {
+    fn device(
+        &self,
+        channel: usize,
+        command: &[u8],
+        save: Option<&mut Save>,
+        clock: u64,
+    ) -> Option<Vec<u8>> {
         let op = *command.first()?;
         if channel < PORTS {
             let pad = &self.pads[channel];
@@ -215,23 +214,7 @@ impl Si {
                 _ => None,
             };
         }
-        let eeprom = self.eeprom.as_mut()?;
-        let big = eeprom.data.len() > 512;
-        match op {
-            0x00 | 0xFF => Some(vec![0x00, if big { 0xC0 } else { 0x80 }, 0x00]),
-            0x04 => {
-                let block = *command.get(1)? as usize * 8 % eeprom.data.len();
-                Some(eeprom.data[block..block + 8].to_vec())
-            }
-            0x05 => {
-                let block = *command.get(1)? as usize * 8 % eeprom.data.len();
-                let data = command.get(2..10)?;
-                eeprom.data[block..block + 8].copy_from_slice(data);
-                eeprom.dirty = true;
-                Some(vec![0x00])
-            }
-            _ => None,
-        }
+        save?.joybus(command, clock)
     }
 }
 
@@ -267,6 +250,8 @@ fn cic_6105(challenge: &[u8; 30]) -> [u8; 30] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::machine::CPU_HZ;
+    use crate::save::SaveKind;
 
     #[test]
     fn reads_a_controller() {
@@ -278,7 +263,7 @@ mod tests {
         si.pads[0].buttons = 1 | 1 << 3 | 1 << 8; // A, Start, L
         si.pads[0].axes = [32767, -32767];
         si.written();
-        si.exchange();
+        si.exchange(None, 0);
         // Right, and up (the host's -32767).
         assert_eq!(si.ram[3..7], [0x90, 0x20, 85, 85]);
         assert_eq!(si.ram[63], 0);
@@ -295,18 +280,18 @@ mod tests {
         si.ram[63] = 1;
         si.written();
         assert_eq!(si.ram[..frame.len()], frame, "writing runs nothing");
-        si.exchange();
+        si.exchange(None, 0);
         assert_eq!(si.ram[4..8], [0, 0, 0, 0]);
         si.pads[1].buttons = 1 << 3; // Start
-        si.exchange();
+        si.exchange(None, 0);
         assert_eq!(si.ram[4..8], [0x10, 0, 0, 0]);
         // Unplugged, then plugged back in.
         si.pads[1].connected = false;
-        si.exchange();
+        si.exchange(None, 0);
         assert_eq!(si.ram[2], 0x84);
         si.pads[1].connected = true;
         si.pads[1].buttons = 1;
-        si.exchange();
+        si.exchange(None, 0);
         assert_eq!(si.ram[2..8], [0x04, 0x01, 0x80, 0, 0, 0]);
         assert_eq!(si.ram[11..15], [9, 9, 9, 9]);
     }
@@ -320,17 +305,14 @@ mod tests {
         si.ram[6] = 0xFE;
         si.ram[63] = 1;
         si.written();
-        si.exchange();
+        si.exchange(None, 0);
         assert_eq!(si.ram[2], 0x83);
     }
 
     #[test]
     fn eeprom() {
         let mut si = Si::new(false);
-        si.eeprom = Some(Eeprom {
-            data: vec![0; 512],
-            dirty: false,
-        });
+        let mut save = Save::new(SaveKind::Eeprom(512));
         // Channels 0-3 skipped; write block 2, then read it in a second frame.
         let mut frame = vec![0, 0, 0, 0, 10, 1, 0x05, 2];
         frame.extend(1..=8u8);
@@ -338,15 +320,15 @@ mod tests {
         si.ram[..frame.len()].copy_from_slice(&frame);
         si.ram[63] = 1;
         si.written();
-        si.exchange();
-        assert!(si.eeprom.as_ref().unwrap().dirty);
+        si.exchange(Some(&mut save), 0);
+        assert!(save.dirty);
         let frame = [0, 0, 0, 0, 2, 8, 0x04, 2];
         si.ram = [0; 64];
         si.ram[..8].copy_from_slice(&frame);
         si.ram[16] = 0xFE;
         si.ram[63] = 1;
         si.written();
-        si.exchange();
+        si.exchange(Some(&mut save), CPU_HZ);
         assert_eq!(si.ram[8..16], [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 }

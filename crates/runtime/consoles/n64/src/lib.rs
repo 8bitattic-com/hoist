@@ -3,6 +3,7 @@
 //! cart's region.
 //!
 //! - [`cart`]: the image's byte order, its header and its boot chip.
+//! - [`save`]: the memory the cart saves in.
 //! - [`machine`]: the memory map, the MI's interrupts, lazy catch-up of the
 //!   devices ([`vi`], [`ai`], [`pi`], [`si`] with the PIF, [`rsp`] with its
 //!   vector unit [`vu`] and its [`lanes`], and [`rdp`]), and the boot.
@@ -27,6 +28,7 @@ pub mod rdp;
 pub mod rec;
 pub mod rsp;
 pub mod rsp_rec;
+pub mod save;
 pub mod si;
 pub mod vi;
 pub mod vu;

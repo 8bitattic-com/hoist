@@ -4,7 +4,9 @@
 //! With `HOIST_HASH` set, it also prints a hash of every frame shown and
 //! of RDRAM at the end: what to compare when a change must not alter what
 //! the console does. `HOIST_THREADS=n` runs parallel work on `n` threads
-//! (1 by default); what is drawn must not change with it.
+//! (1 by default); what is drawn must not change with it. `HOIST_SAVE=file`
+//! starts with the cart's save memory from that file, if it is there, and
+//! writes it back when the game changed it.
 
 use hoist_n64::N64;
 use hoist_n64::cart::{Cic, Header, normalize};
@@ -32,6 +34,13 @@ fn main() -> Result<(), String> {
         .unwrap_or(1);
     hoist_core::jobs::set_threads(threads);
     let mut n64 = N64::new(Machine::new(rom)?);
+    let save = std::env::var_os("HOIST_SAVE");
+    if let (Some(f), Some(s)) = (&save, &mut n64.machine.save)
+        && let Ok(bytes) = std::fs::read(f)
+    {
+        let n = bytes.len().min(s.data.len());
+        s.data[..n].copy_from_slice(&bytes[..n]);
+    }
     let start = std::time::Instant::now();
     let hashing = std::env::var_os("HOIST_HASH").is_some();
     let mix = |h: u64, bytes: &[u8]| {
@@ -78,6 +87,12 @@ fn main() -> Result<(), String> {
                 &vi.pixels,
             )?;
         }
+    }
+    if let (Some(f), Some(s)) = (&save, &n64.machine.save)
+        && s.dirty
+    {
+        std::fs::write(f, &s.data).map_err(|e| e.to_string())?;
+        eprintln!("the game saved: {:?}", s.kind);
     }
     if hashing {
         let rdram = mix(0xcbf2_9ce4_8422_2325, &n64.machine.rdram[..]);

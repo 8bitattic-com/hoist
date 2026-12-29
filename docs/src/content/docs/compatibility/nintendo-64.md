@@ -159,14 +159,24 @@ resampled to 48 kHz.
 ## Controllers and saves
 
 Implemented: a standard controller in each of the four ports, over the
-joybus.
+joybus, and the cart's save memory:
+
+- EEPROM of 512 bytes or 2 KiB, on the joybus
+- SRAM of 32 KiB, or in banks (Dezaemon 3D has three)
+- FlashRAM of 128 KiB, as a Macronix MX29L1100 or MX29L1101
+
+EEPROM and FlashRAM are busy for a console's time while they write. An image
+doesn't say what its game saves in, so hoist has a list of games by their
+code. Homebrew says in its header, as the EverDrive and libdragon have it.
+`hoist info` shows which a game has.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Saves (EEPROM, SRAM, FlashRAM) | Not done yet. The save type isn't in the header, so a game gets none |
-| Controller Pak, Rumble Pak, Transfer Pak | Not done yet |
+| Controller Pak, Rumble Pak, Transfer Pak | Not done yet: a game that saves on a Controller Pak finds none |
+| The clock in Animal Forest's cart | Not done yet |
+| The first read of a Macronix chip's status giving half of what was read before | No game is known to need it |
 
 ## Compiled code
 

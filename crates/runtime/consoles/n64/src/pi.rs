@@ -2,7 +2,8 @@
 //! cart's timing registers.
 //!
 //! A transfer moves its bytes at once, and reports done (busy, then the
-//! interrupt) after the time the cart's domain 1 timing gives it.
+//! interrupt) after the time its domain's timing gives it: domain 1 is the
+//! ROM's, and domain 2 the save memory's.
 
 pub struct Pi {
     pub dram_addr: u32,
@@ -40,14 +41,18 @@ impl Pi {
         busy | (self.error as u32) << 2
     }
 
-    /// CPU cycles moving `len` bytes takes, by domain 1's timing: each
-    /// page costs the latency, and each 16-bit word a pulse and a release,
-    /// in RCP cycles (two thirds of the CPU's).
-    pub fn cycles(&self, len: u32) -> u64 {
-        let lat = self.bsd[0] as u64 + 1;
-        let pwd = self.bsd[1] as u64 + 1;
-        let page = 1u64 << (self.bsd[2] + 2);
-        let rls = self.bsd[3] as u64 + 1;
+    /// CPU cycles moving `len` bytes from or to `cart` takes, by the timing
+    /// of the domain it is in: each page costs the latency, and each 16-bit
+    /// word a pulse and a release, in RCP cycles (two thirds of the CPU's).
+    pub fn cycles(&self, cart: u32, len: u32) -> u64 {
+        let domain = match cart {
+            0x0500_0000..=0x05FF_FFFF | 0x0800_0000..=0x0FFF_FFFF => &self.bsd[4..],
+            _ => &self.bsd[..4],
+        };
+        let lat = domain[0] as u64 + 1;
+        let pwd = domain[1] as u64 + 1;
+        let page = 1u64 << (domain[2] + 2);
+        let rls = domain[3] as u64 + 1;
         let len = len as u64;
         let pages = len.div_ceil(page);
         let rcp = pages * lat + len.div_ceil(2) * (pwd + rls);

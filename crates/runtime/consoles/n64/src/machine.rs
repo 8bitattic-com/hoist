@@ -14,6 +14,7 @@ use crate::fpu::Fpu;
 use crate::pi::Pi;
 use crate::rdp::Dp;
 use crate::rsp::{Events, Irq, RspCore, Sp, status as sp_status};
+use crate::save::{Save, SaveKind};
 use crate::si::{self, Si};
 use crate::vi::{self, Vi};
 use hoist_core::ram_code::PageLog;
@@ -28,6 +29,10 @@ const RSP_SLICE: u64 = 1500;
 
 /// RDRAM, with the Expansion Pak.
 pub const RDRAM_SIZE: usize = 8 * 1024 * 1024;
+
+/// The cart's save memory, on the PI's domain 2.
+const DOMAIN_2: u32 = 0x0800_0000;
+const DOMAIN_2_END: u32 = 0x0FFF_FFFF;
 
 /// The MI's interrupt bits.
 pub mod mi {
@@ -55,6 +60,8 @@ pub struct Machine {
     pub clock: u64,
     pub rdram: Box<[u8; RDRAM_SIZE]>,
     pub rom: &'static [u8],
+    /// The memory the cart saves in, if it has any.
+    pub save: Option<Save>,
     pub region: Region,
     pub cic: Cic,
     /// Where the game starts.
@@ -109,6 +116,7 @@ impl Machine {
             clock: 0,
             rdram: zeros(),
             rom,
+            save: SaveKind::of(rom).map(Save::new),
             region,
             cic,
             entry,
@@ -510,7 +518,7 @@ impl Machine {
     }
 
     /// A PI DMA of `len + 1` bytes: from the cart to RDRAM, or (`to_cart`)
-    /// the other way (to save memory, once there is any).
+    /// the other way (to save memory: nothing else in it can be written).
     ///
     /// A transfer to RDRAM goes in blocks of up to 128 bytes that stay in
     /// a 2 KiB RDRAM page, as n64brew describes the hardware: the first
@@ -520,8 +528,9 @@ impl Machine {
     /// byte more, as the bus moves 16 bits at a time.
     fn pi_dma(&mut self, len: u32, to_cart: bool) {
         let total = len + 1;
+        let start = self.pi.cart_addr;
         let mut dram = self.pi.dram_addr;
-        let mut cart = self.pi.cart_addr;
+        let mut cart = start;
         let misalign = dram & 7;
         let mut left = total;
         let mut first = true;
@@ -534,9 +543,18 @@ impl Machine {
             } else {
                 block + (block & 1)
             };
-            if !to_cart {
+            if to_cart {
+                let from = (dram as usize).min(RDRAM_SIZE);
+                let to = (from + (block + (block & 1)) as usize).min(RDRAM_SIZE);
+                if let Some(save) = &mut self.save
+                    && let DOMAIN_2..=DOMAIN_2_END = cart
+                {
+                    save.write(cart - DOMAIN_2, &self.rdram[from..to], self.clock);
+                }
+            } else {
+                let at = cart.wrapping_sub(start);
                 for i in 0..written {
-                    let b = self.cart_byte(cart.wrapping_add(i));
+                    let b = self.cart_byte(start, at.wrapping_add(i));
                     if let Some(d) = self.rdram.get_mut((dram + i) as usize) {
                         *d = b;
                     }
@@ -555,11 +573,25 @@ impl Machine {
         self.pi.cart_addr = cart & 0xFFFF_FFFE;
         // Short transfers' length reads back less the misalignment.
         self.pi.len_read = if total < 8 { 0x7F - misalign } else { 0x7F };
-        self.pi.busy_until = Some(self.clock + self.pi.cycles(total));
+        self.pi.busy_until = Some(self.clock + self.pi.cycles(start, total));
     }
 
-    /// A byte of the cart's address space (domain 1's ROM).
-    fn cart_byte(&self, p: u32) -> u8 {
+    /// Byte `i` of a read from the cart that starts at `start`: of its ROM,
+    /// or of its save memory.
+    fn cart_byte(&self, start: u32, i: u32) -> u8 {
+        let p = start.wrapping_add(i);
+        match start {
+            DOMAIN_2..=DOMAIN_2_END => {
+                let save = self.save.as_ref();
+                save.and_then(|s| s.read(start - DOMAIN_2, i, self.clock))
+                    // With nothing there, the bus still holds the address.
+                    .unwrap_or(((start & 0xFFFE) >> (8 * (1 - (p & 1)))) as u8)
+            }
+            _ => self.rom_byte(p),
+        }
+    }
+
+    fn rom_byte(&self, p: u32) -> u8 {
         match p {
             0x1000_0000..=0x1FBF_FFFF => match self.rom.get((p - 0x1000_0000) as usize) {
                 Some(&b) => b,
@@ -581,7 +613,7 @@ impl Machine {
             }
             self.si.written();
         } else {
-            self.si.exchange();
+            self.si.exchange(self.save.as_mut(), self.clock);
             for (i, &b) in self.si.ram.iter().enumerate() {
                 if let Some(d) = self.rdram.get_mut(a + i) {
                     *d = b;
@@ -615,8 +647,8 @@ impl Machine {
                 be(mem, a)
             }
             0x1000_0000..=0x1FBF_FFFF if self.in_isv(p) => be(&self.isv, (p - ISV_BASE) as usize),
-            0x1000_0000..=0x1FBF_FFFF => {
-                let word = |a: u32| (0..4).fold(0, |v, i| v << 8 | self.cart_byte(a + i) as u32);
+            DOMAIN_2..=0x1FBF_FFFF => {
+                let word = |a: u32| (0..4).fold(0, |v, i| v << 8 | self.cart_byte(a, i) as u32);
                 match n {
                     4 => word(p & !3),
                     // The bus reads only words: a narrower read gets the top
@@ -684,6 +716,11 @@ impl Machine {
                         let text = self.isv[0x20..0x20 + len].to_vec();
                         self.tty.extend_from_slice(&text);
                     }
+                }
+            }
+            DOMAIN_2..=DOMAIN_2_END => {
+                if let Some(save) = &mut self.save {
+                    save.write((p & !3) - DOMAIN_2, &word.to_be_bytes(), self.clock);
                 }
             }
             0x1FC0_07C0..=0x1FC0_07FF => {
@@ -864,6 +901,88 @@ mod tests {
             m.write(0xB3FF_0014, Size::Word, 2);
             assert_eq!(m.tty.is_empty(), there);
         }
+    }
+
+    /// A console whose cart is `code`'s, by the header.
+    fn cart(code: &[u8; 4]) -> Machine {
+        let mut rom = vec![0; 0x1000];
+        rom[0x3B..0x3F].copy_from_slice(code);
+        Machine::new(rom.leak()).unwrap()
+    }
+
+    /// A PI DMA of `len` bytes between RDRAM and domain 2, waited for.
+    fn dma(m: &mut Machine, dram: u32, at: u32, len: u32, to_cart: bool) {
+        m.write_phys(0x0460_0000, Size::Word, dram);
+        m.write_phys(0x0460_0004, Size::Word, DOMAIN_2 + at);
+        let start = if to_cart { 0x0460_0008 } else { 0x0460_000C };
+        m.write_phys(start, Size::Word, len - 1);
+        m.clock = m.pi.busy_until.unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn dma_saves_to_sram_and_loads_from_it() {
+        let mut m = cart(b"CZLE");
+        let data: Vec<u8> = (0..0x1000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        m.rdram[0x1000..0x2000].copy_from_slice(&data);
+        dma(&mut m, 0x1000, 0x20, 0x1000, true);
+        let save = m.save.as_mut().unwrap();
+        assert_eq!(save.data[0x20..0x1020], data);
+        assert!(save.dirty && save.data[..0x20].iter().all(|&b| b == 0xFF));
+        dma(&mut m, 0x4000, 0x20, 0x1000, false);
+        assert_eq!(m.rdram[0x4000..0x5000], data);
+        // A word at a time, as the CPU does it.
+        m.write(0xA800_0100, Size::Word, 0x1234_5678);
+        assert_eq!(m.read(0xA800_0100, Size::Word), 0x1234_5678);
+        // Past the end of RDRAM there is nothing to save.
+        dma(&mut m, RDRAM_SIZE as u32 - 8, 0, 0x100, true);
+        assert_eq!(m.save.as_ref().unwrap().data[0x20..0x28], data[..8]);
+        // A transfer takes its domain's time.
+        let quick = m.pi.cycles(DOMAIN_2, 0x1000);
+        m.write_phys(0x0460_0028, Size::Word, 0xFF);
+        assert!(m.pi.cycles(DOMAIN_2, 0x1000) > quick);
+        assert_eq!(m.pi.cycles(0x1000_0000, 0x1000), quick);
+    }
+
+    #[test]
+    fn dma_saves_to_flash_as_games_do() {
+        const COMMAND: u32 = 0xA801_0000;
+        let mut m = cart(b"NMQE");
+        m.save.as_mut().unwrap().data.fill(0);
+        let done = |m: &mut Machine| {
+            while m.read(0xA800_0000, Size::Word) & 3 != 0 {
+                m.clock += CPU_HZ / 1000;
+            }
+        };
+        m.write(COMMAND, Size::Word, 0xE100_0000);
+        dma(&mut m, 0x3000, 0, 8, false);
+        assert_eq!(
+            m.rdram[0x3000..0x3008],
+            [0x11, 0x11, 0x80, 1, 0, 0xC2, 0, 0x1D]
+        );
+        m.write(COMMAND, Size::Word, 0x4B00_0080);
+        m.write(COMMAND, Size::Word, 0x7800_0000);
+        done(&mut m);
+        let data: Vec<u8> = (0..0x100u32).map(|i| (i * 3) as u8).collect();
+        m.rdram[0x1000..0x1100].copy_from_slice(&data);
+        for page in 0..2 {
+            m.write(COMMAND, Size::Word, 0xB400_0000);
+            dma(&mut m, 0x1000 + page * 128, 0, 128, true);
+            m.write(COMMAND, Size::Word, 0xA500_0080 + page);
+            done(&mut m);
+        }
+        m.write(COMMAND, Size::Word, 0xF000_0000);
+        dma(&mut m, 0x2000, 0x80 * 128, 0x100, false);
+        assert_eq!(m.rdram[0x2000..0x2100], data);
+        assert_eq!(m.save.unwrap().data[..0x4000], [0; 0x4000]);
+    }
+
+    #[test]
+    fn a_cart_without_save_memory_leaves_the_address_on_the_bus() {
+        let mut m = cart(b"NHOE");
+        assert!(m.save.is_none());
+        m.write(0xA800_1234, Size::Word, 1);
+        assert_eq!(m.read(0xA800_1234, Size::Word), 0x1234_1234);
     }
 
     #[test]
