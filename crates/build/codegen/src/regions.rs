@@ -114,6 +114,17 @@ pub trait Space {
     }
     /// The cycle counter compiled code adds to, such as `cx.cyc`.
     fn cycles(&self) -> &'static str;
+    /// What the cycle counter is at when a region must return to the
+    /// dispatcher.
+    fn budget(&self) -> &'static str {
+        "cx.budget"
+    }
+    /// Whether every instruction is on a multiple of 4 bytes. A region's
+    /// `match` then takes `pc` in words, whose jump table is a quarter as
+    /// long.
+    fn in_words(&self) -> bool {
+        false
+    }
     /// Whether an instruction's cycles are counted before its ops (true) or after.
     fn cycles_first(&self) -> bool;
     /// The bits of `pc` that are the address: 16, unless the CPU's
@@ -229,9 +240,28 @@ impl<S: Space> Emitter<'_, S> {
         self.ram.is_some() && stores(&inst.ops) && self.ram_target(inst).is_none()
     }
 
+    /// What a region's `match` looks at.
+    fn at(&self) -> &'static str {
+        if self.space.in_words() {
+            // Not a shift, which would run code for an address between two.
+            "pc.rotate_right(2)"
+        } else {
+            "pc"
+        }
+    }
+
+    /// What [`Emitter::at`] is for the entry `key`.
+    fn key(&self, key: u32) -> u32 {
+        if self.space.in_words() {
+            key.rotate_right(2)
+        } else {
+            key
+        }
+    }
+
     /// The `match` arm for one instruction.
     fn case(&mut self, inst: &Inst, shadow: bool, shadows: &BTreeSet<u32>) {
-        let key = inst.addr | if shadow { SHADOW_KEY } else { 0 };
+        let key = self.key(inst.addr | if shadow { SHADOW_KEY } else { 0 });
         let _ = writeln!(self.out, "            {key:#x} => {{");
         self.body(inst, shadow, shadows, Tail::Dispatch);
         self.out.push_str("            }\n");
@@ -240,7 +270,7 @@ impl<S: Space> Emitter<'_, S> {
     /// One instruction's code (without the arm around it).
     fn body(&mut self, inst: &Inst, shadow: bool, shadows: &BTreeSet<u32>, tail: Tail) {
         let space = self.space;
-        let cyc = space.cycles();
+        let (cyc, budget) = (space.cycles(), space.budget());
         let checks_again = self.checks_again(inst);
         let target = self.ram_target(inst).unwrap_or_else(|| space.target(inst));
         let out = &mut *self.out;
@@ -260,7 +290,7 @@ impl<S: Space> Emitter<'_, S> {
         if tail == Tail::Fall {
             let _ = writeln!(
                 out,
-                "                if {cyc} >= cx.budget {{ break 'run {next:#x}; }}"
+                "                if {cyc} >= {budget} {{ break 'run {next:#x}; }}"
             );
             return;
         }
@@ -313,7 +343,7 @@ impl<S: Space> Emitter<'_, S> {
         }
         let _ = writeln!(
             out,
-            "                if {cyc} >= cx.budget {{ break 'run pc; }}"
+            "                if {cyc} >= {budget} {{ break 'run pc; }}"
         );
         if let Some(code) = space.after_budget(inst, next, shadows) {
             out.push_str(&code);
@@ -326,18 +356,21 @@ impl<S: Space> Emitter<'_, S> {
     /// going back to the `match`. Each instruction's code follows the end of
     /// a labelled block, so entering at instruction `k` is `break 'bk`.
     fn run(&mut self, run: &[Inst], shadows: &BTreeSet<u32>) {
-        let keys: Vec<String> = run.iter().map(|i| format!("{:#x}", i.addr)).collect();
+        let keys: Vec<String> = run
+            .iter()
+            .map(|i| format!("{:#x}", self.key(i.addr)))
+            .collect();
         let _ = writeln!(self.out, "            {} => {{", keys.join(" | "));
         let n = run.len();
         for k in (0..n).rev() {
             let _ = writeln!(self.out, "                'b{k}: {{");
         }
-        self.out.push_str("                match pc {\n");
+        let _ = writeln!(self.out, "                match {} {{", self.at());
         for (k, inst) in run.iter().enumerate().take(n - 1) {
             let _ = writeln!(
                 self.out,
                 "                    {:#x} => break 'b{k},",
-                inst.addr
+                self.key(inst.addr)
             );
         }
         let _ = writeln!(
@@ -378,8 +411,11 @@ impl<S: Space> Emitter<'_, S> {
             let cast = if narrow(i) { " as u32" } else { "" };
             let _ = writeln!(self.out, "    let mut r{i} = r[{i}]{cast};");
         }
-        self.out
-            .push_str("    let pc = 'run: loop {\n        match pc {\n");
+        let _ = writeln!(
+            self.out,
+            "    let pc = 'run: loop {{\n        match {} {{",
+            self.at()
+        );
         // Group straight-line code into runs that fall through.
         let mut i = 0;
         while i < items.len() {
