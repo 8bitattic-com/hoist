@@ -123,11 +123,12 @@ Not implemented:
 
 ## Sound
 
-Implemented: 24 voices with ADPCM, the hardware's 4-point interpolation
-table, loops, ADSR envelopes, volume sweeps (with negative phase), pitch
-modulation, noise and reverb, the CD audio input, capture buffers and the
-SPU interrupt: for voices, the reverb, the capture buffers and transfers,
-with DMA reads running 40h bytes ahead of their data. Envelopes and sweeps step as the hardware's envelope unit
+Implemented: 24 voices with ADPCM, the hardware's 4-point interpolation table,
+loops, ADSR envelopes, volume sweeps (with negative phase), pitch modulation,
+noise and reverb, which runs at half the rate behind the hardware's resampling
+filter, the CD audio input, capture buffers and the SPU interrupt: for voices,
+the reverb, the capture buffers and transfers, with DMA reads running 40h bytes
+ahead of their data. Envelopes and sweeps step as the hardware's envelope unit
 does, as psx-spx documents it. Switching the SPU off ends every voice, as on a
 console, and leaves the drive's audio and the reverb on. Output is 44.1 kHz.
 
@@ -136,7 +137,6 @@ Not implemented:
 | Gap | Why not |
 | --- | --- |
 | The SPU interrupt from voices that have gone silent, or again from the block a voice is still in | Not done yet. On a console silent voices go on reading, and a voice in the interrupt address's block interrupts again as soon as it is acknowledged |
-| Reverb's resampling filter | Not done yet. Its tail sounds slightly different |
 | The reverb's buffer playing on while the reverb is switched off | Left out on purpose: the end of the BIOS's sound would repeat as some games start |
 | Key on and off timing; reading back the hardware's state | Key on and off take effect at once, and some registers read back what was written |
 

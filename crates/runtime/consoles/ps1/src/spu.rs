@@ -143,6 +143,71 @@ struct Voice {
     out: i32,
 }
 
+/// The reverb runs at 22.05 kHz, half the SPU's rate. A 39-tap filter takes
+/// its input down to that and its output back up (psx-spx, "Reverb Buffer
+/// Resampling"). These are every other tap; between them all are 0 but the
+/// middle one, 4000h.
+const TAPS: [i16; 20] = [
+    -0x0001, 0x0002, -0x000A, 0x0023, -0x0067, 0x010A, -0x0268, 0x0534, -0x0B90, 0x2806, 0x2806,
+    -0x0B90, 0x0534, -0x0268, 0x010A, -0x0067, 0x0023, -0x000A, 0x0002, -0x0001,
+];
+
+/// The filters of one side of the reverb. It works on the left side in one
+/// sample and on the right in the next, so each side has its turn in every
+/// other sample.
+///
+/// Every product keeps one bit below the result, and only their sum is
+/// halved and clamped, as consoles do (nugget's tests/spu/reverb-core).
+#[derive(Clone, Copy, Default)]
+struct Resampler {
+    /// The input in this side's turns, newest first.
+    turns: [i16; 20],
+    /// The input in the samples between them.
+    between: [i16; 10],
+    /// What the reverb made in each turn, newest first.
+    made: [i16; 20],
+}
+
+/// Put `v` before the rest of `list`, whose last falls out.
+fn push<const N: usize>(list: &mut [i16; N], v: i16) {
+    list.copy_within(..N - 1, 1);
+    list[0] = v;
+}
+
+fn clamp16(v: i32) -> i16 {
+    v.clamp(-0x8000, 0x7FFF) as i16
+}
+
+impl Resampler {
+    /// Take the next sample of input.
+    fn take(&mut self, turn: bool, v: i16) {
+        if turn {
+            push(&mut self.turns, v);
+        } else {
+            push(&mut self.between, v);
+        }
+    }
+
+    /// The reverb's input, in this side's turn.
+    fn input(&self) -> i32 {
+        let taps = TAPS.iter().zip(&self.turns);
+        let sum: i32 = taps.map(|(&k, &v)| (k as i32 * v as i32) >> 14).sum();
+        // The middle tap, 19 samples back.
+        clamp16((sum + self.between[9] as i32) >> 1) as i32
+    }
+
+    /// The next sample of output. In this side's turn that is once the reverb
+    /// has made its own; in the others only the middle tap meets one.
+    fn output(&self, turn: bool) -> i32 {
+        if !turn {
+            return self.made[9] as i32;
+        }
+        let taps = TAPS.iter().zip(&self.made);
+        let sum: i32 = taps.map(|(&k, &v)| (k as i32 * v as i32) >> 13).sum();
+        clamp16(sum >> 1) as i32
+    }
+}
+
 pub struct Spu {
     pub ram: Vec<u8>,
     regs: [u16; 0x200],
@@ -156,7 +221,9 @@ pub struct Spu {
     noise_timer: i32,
     reverb_addr: u32,
     reverb_out: [i32; 2],
-    reverb_odd: bool,
+    /// Whose turn it is: the left side's (0) or the right's.
+    reverb_side: usize,
+    resamplers: [Resampler; 2],
     capture: u32,
     /// The clock of the next sample.
     next_sample: u64,
@@ -184,7 +251,8 @@ impl Spu {
             noise_timer: 0,
             reverb_addr: 0,
             reverb_out: [0; 2],
-            reverb_odd: false,
+            reverb_side: 0,
+            resamplers: [Resampler::default(); 2],
             capture: 0,
             next_sample: CYCLES_PER_SAMPLE,
             samples: Vec::new(),
@@ -295,10 +363,7 @@ impl Spu {
                 rev[1] += cdr;
             }
         }
-        self.reverb_odd = !self.reverb_odd;
-        if self.reverb_odd {
-            irq |= self.reverb(rev);
-        }
+        irq |= self.reverb(rev);
         let mut out = [0f32; 2];
         for c in 0..2 {
             let v =
@@ -464,7 +529,8 @@ impl Spu {
         }
     }
 
-    /// One step of the reverb. Returns whether that interrupts.
+    /// The reverb's part of a sample: a step of one side, from `input`, and
+    /// the next output of both. Returns whether that interrupts.
     ///
     /// While it is switched off its buffer isn't written, and here it isn't
     /// heard either. psx-spx has the buffer still play, but a game that
@@ -472,18 +538,28 @@ impl Spu {
     /// second of that until it sets the SPU up. Other emulators do; on a
     /// console it isn't known to be heard.
     fn reverb(&mut self, input: [i32; 2]) -> bool {
+        let side = self.reverb_side;
+        self.reverb_side = 1 - side;
         let on = self.cnt & (1 << 7) != 0;
         let base = (self.regs[0xD1] as u32) * 8;
-        let next = ((self.reverb_addr + 2) & 0x7FFFE).max(base);
-        if !on && !self.irq_enabled() {
-            self.reverb_out = [0; 2];
-            self.reverb_addr = next;
-            return false;
+        let at = self.reverb_addr;
+        if side == 1 {
+            self.reverb_addr = ((at + 2) & 0x7FFFE).max(base);
         }
-        let r = |i: usize| self.regs[0xE0 + i];
-        let addr = |s: &Self, off: u32| -> usize {
+        if on {
+            for (c, filter) in self.resamplers.iter_mut().enumerate() {
+                filter.take(c == side, clamp16(input[c]));
+            }
+        } else {
+            self.resamplers = [Resampler::default(); 2];
+            self.reverb_out = [0; 2];
+            if !self.irq_enabled() {
+                return false;
+            }
+        }
+        let addr = |off: u32| -> usize {
             // The offset is taken as 19 bits, and wraps once, at the top.
-            let mut a = s.reverb_addr + (off & 0x7FFFF);
+            let mut a = at + (off & 0x7FFFF);
             if a > 0x7FFFF {
                 a = a - 0x80000 + base;
             }
@@ -492,72 +568,58 @@ impl Spu {
         // Every address read or written is compared with the interrupt's.
         let irq_addr = self.irq_addr() as usize;
         let hit = std::cell::Cell::new(false);
-        let rd = |s: &Self, off: u32| -> i32 {
-            let a = addr(s, off);
+        let rd = |off: u32| -> i32 {
+            let a = addr(off);
             hit.set(hit.get() | (a == irq_addr));
-            i16::from_le_bytes([s.ram[a], s.ram[a + 1]]) as i32
+            i16::from_le_bytes([self.ram[a], self.ram[a + 1]]) as i32
         };
         let mul = |a: i32, b: u16| (a * b as i16 as i32) >> 15;
         let sat = |v: i32| v.clamp(-32768, 32767);
-        let m = |i: usize| (r(i) as u32) * 8;
+        // The registers, by number: a volume, and an address. Most come in
+        // pairs, left and right.
+        let vol = |i: usize| self.regs[0xE0 + i];
+        let m = |i: usize| (vol(i) as u32) * 8;
         let (d_apf1, d_apf2) = (m(0), m(1));
-        let (v_iir, v_wall, v_apf1, v_apf2) = (r(2), r(7), r(8), r(9));
-        let v_comb = [r(3), r(4), r(5), r(6)];
-        let (m_lsame, m_rsame) = (m(10), m(11));
-        let m_comb = [
-            [m(12), m(13)],
-            [m(14), m(15)],
-            [m(20), m(21)],
-            [m(22), m(23)],
-        ];
-        let (d_lsame, d_rsame) = (m(16), m(17));
-        let (m_ldiff, m_rdiff) = (m(18), m(19));
-        let (d_ldiff, d_rdiff) = (m(24), m(25));
-        let (m_apf1, m_apf2) = ([m(26), m(27)], [m(28), m(29)]);
-        let (v_lin, v_rin) = (r(30), r(31));
-        let lin = mul(sat(input[0]), v_lin);
-        let rin = mul(sat(input[1]), v_rin);
-        let mut writes: Vec<(u32, i32)> = Vec::with_capacity(8);
-        let reflect = |s: &Self, inp: i32, m_at: u32, d_at: u32| {
-            let was = rd(s, m_at.wrapping_sub(2));
+        let (v_iir, v_wall, v_apf1, v_apf2) = (vol(2), vol(7), vol(8), vol(9));
+        let lin = mul(self.resamplers[side].input(), vol(30 + side));
+        let reflect = |m_at: u32, d_at: u32| {
+            let was = rd(m_at.wrapping_sub(2));
             // 17 bits by 16: any more would overflow.
-            let step = sat(inp + mul(rd(s, d_at), v_wall)) - was;
+            let step = sat(lin + mul(rd(d_at), v_wall)) - was;
             sat(mul(step, v_iir) + was)
         };
-        writes.push((m_lsame, reflect(self, lin, m_lsame, d_lsame)));
-        writes.push((m_rsame, reflect(self, rin, m_rsame, d_rsame)));
-        writes.push((m_ldiff, reflect(self, lin, m_ldiff, d_rdiff)));
-        writes.push((m_rdiff, reflect(self, rin, m_rdiff, d_ldiff)));
-        let mut out = [0i32; 2];
-        for (c, o) in out.iter_mut().enumerate() {
-            let mut v = 0;
-            for k in 0..4 {
-                v += mul(rd(self, m_comb[k][c]), v_comb[k]);
-            }
-            let a1 = rd(self, m_apf1[c].wrapping_sub(d_apf1));
-            v = sat(v - mul(a1, v_apf1));
-            writes.push((m_apf1[c], v));
-            v = sat(mul(v, v_apf1) + a1);
-            let a2 = rd(self, m_apf2[c].wrapping_sub(d_apf2));
-            v = sat(v - mul(a2, v_apf2));
-            writes.push((m_apf2[c], v));
-            v = sat(mul(v, v_apf2) + a2);
-            *o = v;
-        }
-        for (off, v) in writes {
-            let a = addr(self, off);
+        let (m_same, m_diff) = (m(10 + side), m(18 + side));
+        let (m_apf1, m_apf2) = (m(26 + side), m(28 + side));
+        let same = reflect(m_same, m(16 + side));
+        // From the other side.
+        let diff = reflect(m_diff, m(25 - side));
+        let combs = [(12, 3), (14, 4), (20, 5), (22, 6)];
+        let comb = combs.map(|(at, v)| mul(rd(m(at + side)), vol(v)));
+        let a1 = rd(m_apf1.wrapping_sub(d_apf1));
+        let apf1 = sat(comb.iter().sum::<i32>() - mul(a1, v_apf1));
+        let out = sat(mul(apf1, v_apf1) + a1);
+        let a2 = rd(m_apf2.wrapping_sub(d_apf2));
+        let apf2 = sat(out - mul(a2, v_apf2));
+        let out = sat(mul(apf2, v_apf2) + a2);
+        for (off, v) in [
+            (m_same, same),
+            (m_diff, diff),
+            (m_apf1, apf1),
+            (m_apf2, apf2),
+        ] {
+            let a = addr(off);
             hit.set(hit.get() | (a == irq_addr));
             if on {
                 self.ram[a..a + 2].copy_from_slice(&(v as i16).to_le_bytes());
             }
         }
-        let irq = hit.get() && self.touch(irq_addr as u32, 2);
-        self.reverb_out = match on {
-            true => [mul(out[0], self.regs[0xC2]), mul(out[1], self.regs[0xC3])],
-            false => [0; 2],
-        };
-        self.reverb_addr = next;
-        irq
+        if on {
+            push(&mut self.resamplers[side].made, out as i16);
+            for (c, filter) in self.resamplers.iter().enumerate() {
+                self.reverb_out[c] = mul(filter.output(c == side), self.regs[0xC2 + c]);
+            }
+        }
+        hit.get() && self.touch(irq_addr as u32, 2)
     }
 
     /// Returns whether that interrupts: a voice reads its first block's
@@ -841,8 +903,8 @@ mod tests {
                 s.write(0x1F80_1DC0 + i * 2, 0x100 + i as u16 * 0x10);
             }
             s.write(0x1F80_1DA2, 0xF000);
-            // One step of the reverb.
-            s.run(CYCLES_PER_SAMPLE, &mut VecDeque::new())
+            // One step of the reverb, the left side and the right.
+            s.run(CYCLES_PER_SAMPLE * 2, &mut VecDeque::new())
         };
         const BASE: u32 = 0x78000;
         let at = |reg: u32| BASE + 0x800 + reg * 0x80;
@@ -988,6 +1050,11 @@ mod tests {
         set(10, 0x10); // mLSAME
         set(16, 0x20); // dLSAME
         set(30, 0x7FFF); // vLIN
+        // Until the filter is full of the input.
+        for _ in 0..40 {
+            s.reverb([0x7FFF, 0]);
+        }
+        s.write(0x1F80_1DA2, 0x1000);
         // The wall as loud as the input, and the last sample its opposite.
         let mut put = |a: usize, v: i16| s.ram[a..a + 2].copy_from_slice(&v.to_le_bytes());
         put(0x8000 + 0x20 * 8, 0x7FFF);
@@ -996,6 +1063,116 @@ mod tests {
         let a = 0x8000 + 0x10 * 8;
         let v = i16::from_le_bytes([s.ram[a], s.ram[a + 1]]);
         assert!(v > 0x7FF0, "{v}");
+    }
+
+    /// Each side's filters are psx-spx's 39 taps, over every sample of the
+    /// input, and over the output with a 0 between one turn and the next.
+    #[test]
+    fn the_reverbs_filters_are_the_consoles() {
+        let mut taps = [0; 39];
+        for (i, k) in TAPS.into_iter().enumerate() {
+            taps[i * 2] = k as i32;
+        }
+        taps[19] = 0x4000;
+        // Without the bit each product loses, they pass what doesn't change.
+        assert_eq!(taps.iter().sum::<i32>(), 0x7FFE);
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as i16
+        };
+        for side in 0..2 {
+            let mut filter = Resampler::default();
+            let (mut taken, mut made) = ([0; 39], [0; 39]);
+            for n in 0..1000 {
+                let turn = n % 2 == side;
+                let v = noise();
+                taken.copy_within(..38, 1);
+                taken[0] = v as i32;
+                let sum: i32 = (0..39).map(|i| (taps[i] * taken[i]) >> 14).sum();
+                filter.take(turn, v);
+                if turn {
+                    assert_eq!(filter.input(), clamp16(sum >> 1) as i32, "{n}");
+                }
+                made.copy_within(..38, 1);
+                made[0] = 0;
+                if turn {
+                    let v = noise();
+                    push(&mut filter.made, v);
+                    made[0] = v as i32;
+                }
+                let sum: i32 = (0..39).map(|i| (taps[i] * made[i]) >> 13).sum();
+                assert_eq!(filter.output(turn), clamp16(sum >> 1) as i32, "{n}");
+            }
+        }
+    }
+
+    /// The reverb passes what its rate can hold, and none of what it can't:
+    /// neither the input's highest tones, folded down, nor its output's,
+    /// folded up.
+    #[test]
+    fn the_reverb_adds_no_tones() {
+        // How loud a tone of `hz` leaves a reverb that is one plain echo, and
+        // its mirror image about 11 kHz.
+        let through = |hz: f64| {
+            let mut s = Spu::new();
+            s.write(0x1F80_1DAA, 0xC080);
+            s.write(0x1F80_1DA2, 0xE000);
+            for (reg, v) in [
+                (0, 0x10),    // dAPF1
+                (1, 0x10),    // dAPF2
+                (2, 0x7FFF),  // vIIR
+                (3, 0x7FFF),  // vCOMB1
+                (10, 0x100),  // mLSAME
+                (11, 0x200),  // mRSAME
+                (12, 0x0F0),  // mLCOMB1
+                (13, 0x1F0),  // mRCOMB1
+                (26, 0x300),  // mLAPF1
+                (27, 0x400),  // mRAPF1
+                (28, 0x500),  // mLAPF2
+                (29, 0x600),  // mRAPF2
+                (30, 0x7FFF), // vLIN
+                (31, 0x7FFF), // vRIN
+            ] {
+                s.write(0x1F80_1DC0 + reg * 2, v);
+            }
+            s.write(0x1F80_1D84, 0x7FFF);
+            s.write(0x1F80_1D86, 0x7FFF);
+            let turn = |hz: f64, n: usize| n as f64 * hz / 44_100.0 * std::f64::consts::TAU;
+            const WARM_UP: usize = 4_410;
+            let mut sums = [[(0.0, 0.0); 2]; 2];
+            for n in 0..WARM_UP * 3 {
+                let v = (turn(hz, n).sin() * 10_000.0) as i32;
+                s.reverb([v, v]);
+                if n < WARM_UP {
+                    continue;
+                }
+                for (k, f) in [hz, 22_050.0 - hz].into_iter().enumerate() {
+                    for (sum, out) in sums[k].iter_mut().zip(s.reverb_out) {
+                        let (sin, cos) = turn(f, n).sin_cos();
+                        sum.0 += out as f64 * sin / 1e4 / WARM_UP as f64;
+                        sum.1 += out as f64 * cos / 1e4 / WARM_UP as f64;
+                    }
+                }
+            }
+            sums.map(|sides| sides.map(|(a, b): (f64, f64)| a.hypot(b)))
+        };
+        for (hz, passes) in [
+            (1_000.0, true),
+            (5_000.0, true),
+            (8_000.0, true),
+            (14_000.0, false),
+            (17_000.0, false),
+            (21_000.0, false),
+        ] {
+            let [tone, image] = through(hz);
+            for side in 0..2 {
+                let (tone, image) = (tone[side], image[side]);
+                assert!(image < 0.02, "{hz}: {image} of its image");
+                let right = if passes { tone > 0.95 } else { tone < 0.02 };
+                assert!(right, "{hz}: {tone}");
+            }
+        }
     }
 
     #[test]
