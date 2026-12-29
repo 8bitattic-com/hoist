@@ -138,6 +138,11 @@ registers one after the other, and then the reverb does. Switching
 the SPU off ends every voice, as on a console, leaves the drive's audio and the
 reverb on, and makes its DMA wait. Output is 44.1 kHz.
 
+Transfers to and from sound RAM go through a FIFO of 32 halfwords, 24 of them a
+sample, and DMA waits for it, as on a console: an upload of 64 KiB takes about 31
+milliseconds. As there, what is written by hand waits for a write to SPUCNT, and
+leaving the transfer mode as soon as the DMA is over loses the upload's end.
+
 Switching the reverb off stops it writing its buffer, and it plays what is there
 on. Some games do so while the end of the BIOS's sound is in it, which then
 repeats quietly until they set the sound chip up. Consoles do this too; how loud
@@ -179,7 +184,7 @@ Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| DMA chopping, priorities and waiting for the device | Not done yet, except that the MDEC's channels wait for it and move a block at a time. Every other transfer completes at once, stalling the CPU for a cycle a word |
+| DMA chopping, priorities and waiting for the device | Not done yet, except that the MDEC's and the SPU's channels wait for it and move a block at a time. Every other transfer completes at once, stalling the CPU for a cycle a word |
 | The hblank's exact position | Timer 0's hblank is fixed to outside the line's active part (clocks 488 to 3288, or 3300 on PAL), not where the display range puts it |
 | Timer 0 counting dot clocks across a resolution change | Not done yet. It jumps |
 
@@ -236,7 +241,7 @@ of a real console that comes with them, with the cases known to fail listed:
 GTE commands (all 1150 pass), the mask bit, DMA priorities and the ordering
 table clear, the GPU's texture page register, coprocessor access, code in I/O
 regions and SPU transfers. The known failures are the coprocessor-unusable
-exception, the timing of SPU transfers, and code run from the scratchpad and
+exception, and code run from the scratchpad and
 I/O regions. Nine drawing tests (triangles, quads, rectangles, clipping,
 texture overflow, UV interpolation, VRAM copies, texture flipping and
 semi-transparency) are compared with the console's VRAM, and match it pixel for
@@ -247,10 +252,9 @@ unknown), the timer and drive tests (timing that varies, or a modified console
 or a particular disc), and those of the pad, benchmarks, memory access time and
 width, DMA chopping, and the GPU's bandwidth and version.
 
-nugget's sound tests hold what its author measured on consoles. 31 of the 32 run
-pass, on decoding, envelopes, sweeps, keys, interrupts, capture buffers, the
-reverb and register writes within a sample. The one known to fail is about the
-timing of transfers.
+nugget's sound tests hold what its author measured on consoles. All 32 run pass:
+decoding, envelopes, sweeps, keys, interrupts, capture buffers, the reverb,
+register writes within a sample and transfers.
 Not run: the longest (`spu`, a minute and a half, whose 53 cases pass too), and those
 that need a console's recording to compare with.
 

@@ -165,12 +165,7 @@ fn gpu_mask_bit() {
 
 #[test]
 fn spu_memory_transfer() {
-    // DMA is instant.
-    pass_fail(
-        "spu/memory-transfer",
-        600,
-        &["testDMAWriteTiming", "testDMAReadTiming"],
-    );
+    pass_fail("spu/memory-transfer", 600, &[]);
 }
 
 /// Run drawing test `rel` for `frames`, then compare VRAM with the
@@ -266,8 +261,6 @@ fn sound_test(name: &str) -> (bool, String) {
 /// The sound chip against what nugget's author measured on consoles.
 #[test]
 fn spu_as_a_console_does() {
-    // Transfers are instant.
-    const KNOWN_FAILURES: [&str; 1] = ["transfer"];
     // The longest first, so that none is left to run alone.
     let tests = [
         "sweep-steps",
@@ -313,13 +306,10 @@ fn spu_as_a_console_does() {
                     tests.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                 {
                     let (passed, tty) = sound_test(name);
-                    let known = KNOWN_FAILURES.contains(&name);
-                    let what = match (passed, known) {
-                        (false, false) => format!("{name} fails:\n{tty}"),
-                        (true, true) => format!("{name} now passes (not a known failure)"),
-                        _ => continue,
-                    };
-                    wrong.lock().expect("no test panics").push(what);
+                    if !passed {
+                        let what = format!("{name} fails:\n{tty}");
+                        wrong.lock().expect("no test panics").push(what);
+                    }
                 }
             });
         }

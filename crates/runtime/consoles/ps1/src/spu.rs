@@ -48,8 +48,8 @@ const GROUPS: u32 = 7;
 /// buffers' position changes each time a console is switched on; this is as
 /// one was (nugget's tests/spu/spu).
 const CLOCK: u32 = 78;
-/// Bytes DMA reads run ahead of the data given: 32 halfwords.
-const READ_AHEAD: u32 = 0x40;
+/// Halfwords the transfer FIFO holds.
+const FIFO: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum Phase {
@@ -446,6 +446,50 @@ impl Resampler {
     }
 }
 
+/// What goes between the data port or DMA and sound RAM waits here. One
+/// halfword moves in each voice's turn (nugget's tests/spu/transfer).
+#[derive(Clone, Default)]
+struct Fifo {
+    data: [u16; FIFO],
+    first: usize,
+    len: usize,
+    /// It moves: into sound RAM until it is empty, or for a DMA read from there
+    /// until it is full.
+    moves: bool,
+    /// A DMA read's, once it was found full.
+    full: bool,
+    /// What it gave last, and gives again once it is empty.
+    last: u16,
+}
+
+impl Fifo {
+    /// One more is lost when it is full.
+    fn push(&mut self, v: u16) {
+        if self.len < FIFO {
+            self.data[(self.first + self.len) % FIFO] = v;
+            self.len += 1;
+        }
+    }
+
+    fn pop(&mut self) -> u16 {
+        if self.len > 0 {
+            self.last = self.data[self.first];
+            self.first = (self.first + 1) % FIFO;
+            self.len -= 1;
+        }
+        self.last
+    }
+
+    fn clear(&mut self) {
+        (self.len, self.moves, self.full) = (0, false, false);
+    }
+}
+
+/// SPUCNT's transfer modes.
+const BY_HAND: u16 = 1;
+const DMA_WRITE: u16 = 2;
+const DMA_READ: u16 = 3;
+
 #[derive(Clone)]
 pub struct Spu {
     pub ram: Vec<u8>,
@@ -454,7 +498,11 @@ pub struct Spu {
     main_vol: [Volume; 2],
     cnt: u16,
     stat_irq: bool,
+    /// SPUSTAT but for its interrupt and capture bits, put together as each
+    /// sample starts.
+    status: u16,
     transfer_addr: u32,
+    fifo: Fifo,
     endx: u32,
     /// Voices keyed on and off since the last look at them.
     keys: [u32; 2],
@@ -503,7 +551,9 @@ impl Spu {
             main_vol: [Volume::default(); 2],
             cnt: 0,
             stat_irq: false,
+            status: 0,
             transfer_addr: 0,
+            fifo: Fifo::default(),
             endx: 0,
             keys: [0; 2],
             keyed: 0,
@@ -589,6 +639,7 @@ impl Spu {
         if due(0) {
             self.clock = self.clock.wrapping_add(1);
             self.capture = (self.capture + 1) & 0x1FF;
+            self.status = self.put_status();
             self.drive = cd.pop_front().unwrap_or((0, 0));
             self.mix = [0; 2];
             self.send = [0; 2];
@@ -634,6 +685,9 @@ impl Spu {
         let (modulated, noise, reverb) = (bits(0xC8), bits(0xCA), bits(0xCC));
         let (mut mix, mut send) = (self.mix, self.send);
         for v in voices {
+            if self.fifo.moves {
+                self.transfer();
+            }
             let set = |bits: u32| bits & (1 << v) != 0;
             let modulator = (set(modulated) && v > 0).then(|| self.voices[v - 1].out);
             let (s, irq) = self.voice(v, modulator, set(noise));
@@ -886,11 +940,10 @@ impl Spu {
             0xCF => (self.endx >> 16) as u16,
             0xD5 => self.cnt,
             0xD7 => {
-                let mut s = self.cnt & 0x3F;
+                let mut s = self.status;
                 if self.stat_irq {
                     s |= 1 << 6;
                 }
-                s |= ((self.cnt >> 5) & 1) << 7;
                 if self.capture >= 0x100 {
                     s |= 1 << 11;
                 }
@@ -945,62 +998,138 @@ impl Spu {
             0xD2 => return self.transfer_irq(),
             0xD3 => {
                 self.transfer_addr = (v as u32) * 8;
-                return self.read_ahead() | self.transfer_irq();
+                if self.mode() == DMA_READ {
+                    self.fifo.clear();
+                    self.fifo.moves = true;
+                }
+                return self.transfer_irq();
             }
-            0xD4 => return self.write_ram(v),
+            // They wait for a write to SPUCNT. In the DMA modes they are lost.
+            0xD4 if self.mode() <= BY_HAND => self.fifo.push(v),
             0xD5 => {
-                let was_reading = self.dma_reads();
+                let was = self.mode();
                 self.cnt = v;
+                self.set_mode(was);
                 if !self.irq_enabled() {
                     self.stat_irq = false;
                     for vo in &mut self.voices {
                         vo.hit = false;
                     }
                 }
-                let ahead = !was_reading && self.read_ahead();
                 // One acknowledged before the sample's end is raised by now.
-                return std::mem::take(&mut self.raised) | ahead | self.transfer_irq();
+                return std::mem::take(&mut self.raised) | self.transfer_irq();
             }
             _ => {}
         }
         false
     }
 
-    /// Whether the transfer mode is DMA read.
-    fn dma_reads(&self) -> bool {
-        self.cnt & 0x30 == 0x30
+    fn mode(&self) -> u16 {
+        (self.cnt >> 4) & 3
+    }
+
+    /// SPUCNT was written, and the transfer mode before that is `was`.
+    fn set_mode(&mut self, was: u16) {
+        let mode = self.mode();
+        // To a DMA mode and from one, what is in the FIFO is lost: also the
+        // end of a DMA write that isn't waited for.
+        if mode != was && (mode | was) & 2 != 0 {
+            self.fifo.clear();
+        }
+        match mode {
+            // Each write starts what is there by now, and no other mode but
+            // the DMA's stops it.
+            BY_HAND => self.fifo.moves = self.fifo.len > 0,
+            DMA_READ if was != DMA_READ => self.fifo.moves = true,
+            _ => {}
+        }
+    }
+
+    fn put_status(&self) -> u16 {
+        let mut s = self.cnt & 0x3F;
+        if self.asks() {
+            let reads = self.mode() == DMA_READ;
+            s |= 1 << 7 | if reads { 1 << 8 } else { 1 << 9 };
+        }
+        if self.fifo.moves && self.mode() != DMA_READ {
+            s |= 1 << 10;
+        }
+        s
     }
 
     /// Whether the transfer address interrupts. The SPU compares it with the
-    /// interrupt address all the time, not only as data moves. In DMA read
-    /// mode it is ahead of the data.
+    /// interrupt address all the time, not only as data moves.
     fn transfer_irq(&mut self) -> bool {
-        let ahead = if self.dma_reads() { READ_AHEAD } else { 0 };
-        self.touch((self.transfer_addr + ahead) & (RAM as u32 - 1), 2)
+        self.touch(self.transfer_addr, 2)
     }
 
-    /// In DMA read mode, the first data read before any DMA starts. Returns
-    /// whether that interrupts.
-    fn read_ahead(&mut self) -> bool {
-        self.dma_reads() && self.touch(self.transfer_addr, READ_AHEAD)
-    }
-
-    /// The data port, and DMA: write a halfword at the transfer address.
-    /// Returns whether that interrupts.
-    pub fn write_ram(&mut self, v: u16) -> bool {
+    /// Move a halfword between the FIFO and sound RAM.
+    // Seldom, so kept out of the loop over the voices.
+    #[inline(never)]
+    fn transfer(&mut self) {
         let a = self.transfer_addr as usize & (RAM - 2);
-        self.ram[a..a + 2].copy_from_slice(&v.to_le_bytes());
+        if self.mode() == DMA_READ {
+            if self.fifo.len == FIFO {
+                // Seen in the turn after the one that filled it.
+                (self.fifo.moves, self.fifo.full) = (false, true);
+                return;
+            }
+            self.fifo
+                .push(u16::from_le_bytes([self.ram[a], self.ram[a + 1]]));
+        } else {
+            let v = self.fifo.pop();
+            self.ram[a..a + 2].copy_from_slice(&v.to_le_bytes());
+            self.fifo.moves = self.fifo.len > 0;
+        }
         self.transfer_addr = (self.transfer_addr + 2) & (RAM as u32 - 1);
-        self.transfer_irq()
+        let irq = self.transfer_irq();
+        self.raised |= irq;
     }
 
-    /// DMA: read a halfword at the transfer address. Returns it, and whether
-    /// that interrupts.
-    pub fn read_ram(&mut self) -> (u16, bool) {
-        let a = self.transfer_addr as usize & (RAM - 2);
-        self.transfer_addr = (self.transfer_addr + 2) & (RAM as u32 - 1);
-        let v = u16::from_le_bytes([self.ram[a], self.ram[a + 1]]);
-        (v, self.transfer_irq())
+    /// Whether the FIFO is ready for a block of DMA.
+    fn asks(&self) -> bool {
+        match self.mode() {
+            DMA_WRITE => self.fifo.len == 0,
+            DMA_READ => self.fifo.full,
+            _ => false,
+        }
+    }
+
+    /// Whether it asks for its DMA, which it does only while switched on.
+    pub fn dma_request(&self) -> bool {
+        self.on() && self.asks()
+    }
+
+    /// When it will ask for its DMA, if it doesn't yet.
+    pub fn next_request(&self) -> Option<u64> {
+        if !self.on() || !self.fifo.moves {
+            return None;
+        }
+        let turns = match self.mode() {
+            DMA_WRITE => self.fifo.len,
+            DMA_READ => FIFO - self.fifo.len + 1,
+            _ => return None,
+        };
+        let turn = self.turn.min(VOICES) + turns - 1;
+        let sample = self.next_sample + (turn / VOICES) as u64 * CYCLES_PER_SAMPLE;
+        Some(sample + (turn % VOICES) as u64 * TURN)
+    }
+
+    /// DMA gives a halfword, which is lost in any other mode.
+    pub fn dma_write(&mut self, v: u16) {
+        if self.mode() == DMA_WRITE {
+            self.fifo.push(v);
+            self.fifo.moves = true;
+        }
+    }
+
+    /// DMA takes a halfword.
+    pub fn dma_read(&mut self) -> u16 {
+        if self.mode() != DMA_READ {
+            return 0xFFFF;
+        }
+        (self.fifo.moves, self.fifo.full) = (true, false);
+        self.fifo.pop()
     }
 
     pub fn take_samples(&mut self) -> Vec<f32> {

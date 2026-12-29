@@ -231,6 +231,7 @@ impl Machine {
         if self.mdec_waiting().is_some_and(|at| c >= at) {
             self.mdec_dma();
         }
+        self.spu_dma();
     }
 
     /// Run the drive and the SPU up to `c` in turns, so each sample is made
@@ -272,10 +273,19 @@ impl Machine {
         }
     }
 
+    /// Whether DMA channel `ch` is started, and enabled in DPCR.
+    fn dma_on(&self, ch: usize) -> bool {
+        self.dma.chcr[ch] & (1 << 24) != 0 && self.dma.dpcr & (8 << (ch * 4)) != 0
+    }
+
     /// When the macroblock DMA channel 1 waits for is decoded, if it waits.
     fn mdec_waiting(&self) -> Option<u64> {
-        let on = self.dma.chcr[1] & (1 << 24) != 0 && self.dma.dpcr & (8 << 4) != 0;
-        on.then(|| self.mdec.out_pending()).flatten()
+        self.dma_on(1).then(|| self.mdec.out_pending()).flatten()
+    }
+
+    /// When the SPU will ask for the next block of its DMA, if that waits.
+    fn spu_waiting(&self) -> Option<u64> {
+        self.dma_on(4).then(|| self.spu.next_request()).flatten()
     }
 
     /// The next clock at which a device needs a look.
@@ -286,6 +296,7 @@ impl Machine {
             .min(self.timers.next_event())
             .min(self.cdrom.next_event())
             .min(self.spu.next_event())
+            .min(self.spu_waiting().unwrap_or(u64::MAX))
             .min(self.sio.next_event());
         let mdec = self.mdec_waiting().unwrap_or(u64::MAX);
         self.quiet_until = at.min(mdec);
@@ -530,6 +541,11 @@ impl Machine {
 
     fn dma_write(&mut self, p: u32, v: u32) {
         let ch = ((p >> 4) & 7) as usize;
+        // The other bits of CHCR are never set (nugget's tests/spu/transfer).
+        let v = match (ch, p & 0xF) {
+            (0..6, 8) => v & 0x7177_0703,
+            _ => v,
+        };
         match (ch, p & 0xF) {
             (7, 0) => {
                 self.dma.dpcr = v;
@@ -611,10 +627,8 @@ impl Machine {
                 0 => self.mdec.write(self.clock, w),
                 2 => self.gp0(w),
                 4 => {
-                    let lo = self.spu.write_ram(w as u16);
-                    if self.spu.write_ram((w >> 16) as u16) | lo {
-                        self.raise(irq::SPU);
-                    }
+                    self.spu.dma_write(w as u16);
+                    self.spu.dma_write((w >> 16) as u16);
                 }
                 _ => {}
             }
@@ -624,12 +638,8 @@ impl Machine {
                 2 => self.gpu.read(),
                 3 => self.cdrom.read_data_word(),
                 4 => {
-                    let (lo, a) = self.spu.read_ram();
-                    let (hi, b) = self.spu.read_ram();
-                    if a | b {
-                        self.raise(irq::SPU);
-                    }
-                    lo as u32 | (hi as u32) << 16
+                    let lo = self.spu.dma_read() as u32;
+                    lo | (self.spu.dma_read() as u32) << 16
                 }
                 _ => 0,
             };
@@ -693,23 +703,20 @@ impl Machine {
         self.dma_done(ch);
     }
 
-    /// Run the SPU's DMA channel if it is started and the SPU asks for it,
-    /// which it does only while it is switched on.
+    /// Run the SPU's DMA channel as far as the SPU asks for it.
     fn spu_dma(&mut self) {
-        let chcr = self.dma.chcr[4];
-        let started = chcr & (1 << 24) != 0 && self.dma.dpcr & (8 << 16) != 0;
-        // The trigger bit starts a transfer without the device asking.
-        if started && (chcr & (1 << 28) != 0 || self.spu.on()) {
-            self.run_dma(4);
+        if self.dma_on(4) {
+            self.paced_channel(4);
         }
     }
 
-    /// Whether the MDEC asks for its DMA channel `ch` (0 in, 1 out).
-    fn mdec_wants(&self, ch: usize) -> bool {
-        if ch == 0 {
-            self.mdec.dma_in_request()
-        } else {
-            self.mdec.dma_out_request(self.clock)
+    /// Whether its device asks for DMA channel `ch`: the MDEC's in (0) and out
+    /// (1), or the SPU's (4).
+    fn device_asks(&self, ch: usize) -> bool {
+        match ch {
+            0 => self.mdec.dma_in_request(),
+            1 => self.mdec.dma_out_request(self.clock),
+            _ => self.spu.dma_request(),
         }
     }
 
@@ -717,50 +724,81 @@ impl Machine {
     /// it data makes output to receive, and receiving that makes room for
     /// the next macroblock.
     fn mdec_dma(&mut self) {
-        while self.mdec_channel(0) | self.mdec_channel(1) {}
+        while self.paced_channel(0) | self.paced_channel(1) {}
     }
 
-    /// Run MDEC channel `ch` while the MDEC asks for it, a block at a time:
-    /// a sliced transfer (sync mode 1) waits part way when the MDEC stops
+    /// Run channel `ch` while its device asks for it, a block at a time:
+    /// a sliced transfer (sync mode 1) waits part way when the device stops
     /// asking, with its progress in MADR and BCR; any other moves its words
     /// as one block. Returns whether it moved anything.
-    fn mdec_channel(&mut self, ch: usize) -> bool {
-        let chcr = self.dma.chcr[ch];
-        if chcr & (1 << 24) == 0 || self.dma.dpcr & (8 << (ch * 4)) == 0 {
+    fn paced_channel(&mut self, ch: usize) -> bool {
+        if !self.dma_on(ch) {
             return false;
         }
+        let chcr = self.dma.chcr[ch];
         // The trigger bit starts a transfer without the device asking.
         let mut forced = chcr & (1 << 28) != 0;
-        if !forced && !self.mdec_wants(ch) {
+        if !forced && !self.device_asks(ch) {
             return false;
         }
         self.dma_log(ch);
         self.dma.chcr[ch] &= !(1 << 28);
         let sliced = (chcr >> 9) & 3 == 1;
+        let chopped = chcr & (1 << 8) != 0;
+        let from_ram = if ch == 4 { chcr & 1 != 0 } else { ch == 0 };
         let bcr = self.dma.bcr[ch];
         let size = whole(bcr & 0xFFFF);
         let mut left = if sliced { whole(bcr >> 16) } else { 1 };
         let step = dma_step(chcr);
         let mut addr = self.dma.madr[ch] & 0x1F_FFFC;
-        let mut words = 0u64;
-        while left > 0 && (forced || self.mdec_wants(ch)) {
+        let mut words = 0;
+        while left > 0 && (forced || self.device_asks(ch)) {
             forced = false;
-            for _ in 0..size {
-                self.dma_word(ch, ch == 0, addr);
-                addr = addr.wrapping_add(step) & 0x1F_FFFC;
+            if ch == 4 {
+                self.spu_block(from_ram, addr, step, size);
+            } else {
+                for i in 0..size {
+                    let at = addr.wrapping_add(step.wrapping_mul(i)) & 0x1F_FFFC;
+                    self.dma_word(ch, from_ram, at);
+                }
+                words += size as u64;
             }
-            words += size as u64;
+            addr = addr.wrapping_add(step.wrapping_mul(size)) & 0x1F_FFFC;
             left -= 1;
         }
         if sliced {
             self.dma.madr[ch] = addr;
             self.dma.bcr[ch] = (bcr & 0xFFFF) | (left & 0xFFFF) << 16;
+        } else if chopped {
+            (self.dma.madr[ch], self.dma.bcr[ch]) = (addr, 0);
         }
+        // The CPU waits while DMA has the bus.
         self.clock += words;
         if left == 0 {
             self.dma_done(ch);
         }
         true
+    }
+
+    /// A block of the SPU's DMA, of `size` words. It takes four cycles a word
+    /// and a little more, while the CPU waits, and the SPU's FIFO moves on
+    /// after them.
+    fn spu_block(&mut self, from_ram: bool, addr: u32, step: u32, size: u32) {
+        self.clock += size as u64 * 33 / 8;
+        self.sync_sound(self.clock);
+        // A read strobe of one cycle is too short: each halfword comes when
+        // the next one should, and the first is all ones.
+        let short = !from_ram && self.memctrl[5] & 0x2F00_0000 == 0x2000_0000;
+        let mut held = 0xFFFF;
+        for i in 0..size {
+            let at = addr.wrapping_add(step.wrapping_mul(i)) & 0x1F_FFFC;
+            self.dma_word(4, from_ram, at);
+            if short {
+                let w = self.ram_word(at);
+                self.dma_ram_write(at, w << 16 | held);
+                held = w >> 16;
+            }
+        }
     }
 
     /// A transfer is over: the channel stops, and interrupts if enabled.
@@ -848,6 +886,16 @@ mod tests {
         m.write(0x1F80_10C0, Size::Word, 0x1_0000);
         m.write(0x1F80_10C4, Size::Word, 1 << 16 | 4);
         m.write(0x1F80_10C8, Size::Word, 0x0100_0200 | write as u32);
+        samples(m, 4);
+    }
+
+    /// Let `count` samples pass, with a look at every event.
+    fn samples(m: &mut Machine, count: u64) {
+        let end = m.clock + count * crate::spu::CYCLES_PER_SAMPLE;
+        while m.clock < end {
+            m.clock = m.due().clamp(m.clock + 1, end);
+            m.sync();
+        }
     }
 
     /// RAM four times over in each segment, the scratchpad and the BIOS, at
@@ -943,6 +991,7 @@ mod tests {
             m.write(ATTR, Size::Half, if write { 0x20 } else { 0x30 });
             m.write(IRQA, Size::Half, 0x2001 + ahead);
             m.write(TSA, Size::Half, 0x2000);
+            samples(&mut m, 4);
             enable(&mut m);
             assert!(!spu_irq(&mut m), "not there yet");
             dma(&mut m, write);
@@ -950,12 +999,13 @@ mod tests {
             // Acknowledged, the next one comes too.
             enable(&mut m);
             m.write(TSA, Size::Half, 0x2000);
+            samples(&mut m, 4);
             assert!(!spu_irq(&mut m));
             dma(&mut m, write);
             assert!(spu_irq(&mut m), "write: {write}, again");
             // One that stays clear of the address doesn't.
             enable(&mut m);
-            m.write(TSA, Size::Half, 0x2002 + ahead);
+            m.write(TSA, Size::Half, 0x3000 + ahead);
             dma(&mut m, write);
             assert!(!spu_irq(&mut m));
         }
@@ -989,6 +1039,7 @@ mod tests {
         assert!(!there(&m));
         m.write(ATTR, Size::Half, 0x8020);
         assert_eq!(busy(&mut m), (false, 0));
+        samples(&mut m, 1);
         assert!(there(&m));
         // And one it is on for, for its channel.
         let mut m = start(true, false);
@@ -999,7 +1050,39 @@ mod tests {
         let mut m = start(false, true);
         m.write(0x1F80_10C8, Size::Word, 0);
         m.write(ATTR, Size::Half, 0x8020);
+        samples(&mut m, 4);
         assert!(!there(&m));
+    }
+
+    #[test]
+    fn a_transfer_takes_its_time() {
+        // Four blocks of 40h bytes, to sound RAM and back.
+        let mut m = Machine::new(Vec::new(), Discs::new(Vec::new(), &[]), 0);
+        for (i, b) in m.ram[0x1_0000..0x1_0100].iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        m.write(TSA, Size::Half, 0x2000);
+        for (mode, chcr, madr) in [(0x20, 0x201, 0x1_0000), (0x30, 0x200, 0x2_0000)] {
+            m.write(ATTR, Size::Half, 0x8000);
+            m.write(TSA, Size::Half, 0x2000);
+            m.write(ATTR, Size::Half, 0x8000 | mode);
+            samples(&mut m, 4);
+            m.write(0x1F80_10F0, Size::Word, 8 << 16);
+            m.write(0x1F80_10C0, Size::Word, madr);
+            m.write(0x1F80_10C4, Size::Word, 4 << 16 | 16);
+            let from = m.clock;
+            m.write(0x1F80_10C8, Size::Word, 0x0100_0000 | chcr);
+            // The first is taken at once, the rest wait for the FIFO.
+            assert_eq!(m.dma.bcr[4], 3 << 16 | 16);
+            while m.dma.chcr[4] & (1 << 24) != 0 {
+                samples(&mut m, 1);
+            }
+            let took = m.clock - from;
+            assert!((3 * 1024..5 * 1024).contains(&took), "{mode:x}: {took}");
+            samples(&mut m, 4);
+        }
+        assert!(m.spu.ram[0x1_0000..0x1_0100] == m.ram[0x1_0000..0x1_0100]);
+        assert!(m.ram[0x2_0000..0x2_0100] == m.ram[0x1_0000..0x1_0100]);
     }
 
     /// While the drive waits for the host, a sound register still shows what
@@ -1053,8 +1136,10 @@ mod tests {
             m.write(IRQA, Size::Half, irq);
             m.write(TSA, Size::Half, 0xF000);
             m.write(ATTR, Size::Half, 0x8070);
+            samples(&mut m, 4);
             assert!(!spu_irq(&mut m));
             m.write(TSA, Size::Half, 0x2000);
+            samples(&mut m, 4);
             assert_eq!(spu_irq(&mut m), comes, "{irq:x}");
             // It rests at the end, so only there does it come back.
             enable(&mut m);
@@ -1067,6 +1152,7 @@ mod tests {
         let mut m = Machine::new(Vec::new(), Discs::new(Vec::new(), &[]), 0);
         m.write(IRQA, Size::Half, 0x2002);
         m.write(TSA, Size::Half, 0x2000);
+        m.write(ATTR, Size::Half, 0x8020);
         enable(&mut m);
         // Right after the data.
         dma(&mut m, true);
@@ -1271,7 +1357,7 @@ mod tests {
                 continue;
             }
             let mut write = |reg, size, v| p.access(v as u64 % 4, io + reg, size, Some(v));
-            match random(14) {
+            match random(15) {
                 0 => write(0x104 + random(3) * 0x10, word, random(0x400)),
                 1 => write(0x108 + random(3) * 0x10, word, random(20)),
                 2 => write(0x100 + random(2) * 8, word, random(0x1_0000)),
@@ -1306,9 +1392,22 @@ mod tests {
                 }
                 11 => write(0x814, word, 0x0800_0000 | random(0x80)),
                 12 => write(0x070, word, random(0x800)),
+                13 => {
+                    // Sound RAM, by hand and by DMA either way.
+                    let mode = 1 + random(3);
+                    write(0xDA6, half, random(0x1_0000));
+                    for _ in 0..random(40) {
+                        write(0xDA8, half, random(0x1_0000));
+                    }
+                    write(0xDAA, half, 0xC081 | mode << 4 | random(2) << 6);
+                    write(0x0F0, word, 8 << 4 | 8 << 16);
+                    write(0x0C0, word, random(0x1_0000) * 4);
+                    write(0x0C4, word, (1 + random(16)) << 16 | 1 << random(5));
+                    write(0x0C8, word, 0x0100_0200 | (mode == 2) as u32)
+                }
                 _ => {
                     // One-colour macroblocks, a word each, that DMA fetches.
-                    write(0x0F0, word, 8 << 4);
+                    write(0x0F0, word, 8 << 4 | 8 << 16);
                     write(0x824, word, 3 << 29);
                     write(0x820, word, 1 << 29 | 8);
                     for _ in 0..8 {
