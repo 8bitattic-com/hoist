@@ -4,6 +4,9 @@
 //!
 //! Samples are made lazily, when the SPU is touched or a frame ends. Only
 //! while its interrupt is enabled does it need a look at every sample.
+//! Within a sample the voices have their turns one after the other, then the
+//! reverb, and each takes its registers then, so a sample can be left half
+//! made (nugget's tests/spu/voice-turns, reverb-turns and pitch-write).
 //! Voices interpolate between their last four samples with the hardware's
 //! table, and ADSR envelopes and volume sweeps step as the hardware's
 //! envelope unit does (psx-spx).
@@ -13,6 +16,25 @@ use std::collections::VecDeque;
 /// CPU cycles per sample.
 pub const CYCLES_PER_SAMPLE: u64 = 768;
 pub const SAMPLE_RATE: u32 = 44_100;
+/// CPU cycles per voice's turn, which the rest of a sample is counted in too.
+const TURN: u64 = 24;
+const VOICES: usize = 24;
+/// The turn after the last voice's: mute, and the drive's audio.
+const MIX: usize = VOICES;
+/// When the reverb takes each of its registers. Its work is done in the last
+/// of these turns. Measured for half of them, the rest go with those.
+#[rustfmt::skip]
+const REVERB_TURNS: [usize; 32] = [
+    // dAPF1, dAPF2, vIIR, vCOMB1 to 4, vWALL, vAPF1, vAPF2.
+    28, 29, 26, 27, 27, 28, 28, 26, 29, 29,
+    // mSAME, mCOMB1, mCOMB2, dSAME and mDIFF, each left and right.
+    26, 26, 27, 27, 27, 27, 25, 25, 27, 27,
+    // mCOMB3, mCOMB4, dDIFF, mAPF1, mAPF2, and the input's volumes.
+    28, 28, 28, 28, 26, 26, 29, 29, 29, 29, 26, 26,
+];
+const REVERB: usize = 29;
+/// The last turn: main volume. An interrupt from any turn is raised in it.
+const OUTPUT: usize = 30;
 const RAM: usize = 512 * 1024;
 /// Samples from when a key-on is seen to the attack's first step. In the
 /// first the old note reads for the last time, already silent, and in the next
@@ -100,8 +122,9 @@ struct Volume {
 }
 
 impl Volume {
-    /// The level for the next sample. A fixed one is taken then too, so a
-    /// sweep written right after it starts from the one before.
+    /// The level for the next sample, once this one has been played. A fixed
+    /// one is taken then too, so a sweep written right after it starts from
+    /// the one before.
     fn tick(&mut self, clock: u32) {
         let v = self.reg;
         if v & 0x8000 == 0 {
@@ -442,14 +465,25 @@ pub struct Spu {
     reverb_addr: u32,
     /// Its output, with a bit below the result.
     reverb_out: [i32; 2],
-    /// Whose turn it is: the left side's (0) or the right's, in the samples
-    /// that look at the keys (nugget's tests/spu/mute).
+    /// Whose turn was last: the left side's (0) or the right's, which is in
+    /// the samples that look at the keys (nugget's tests/spu/mute).
     reverb_side: usize,
     resamplers: [Resampler; 2],
+    /// The registers it has taken in this step.
+    reverb_regs: [u16; 32],
+    /// Where the next sample goes in the capture buffers.
     capture: u32,
+    /// The sample being made: its next turn, the sums of the voices' products
+    /// and of what goes to the reverb, and the drive's audio.
+    turn: usize,
+    mix: [i32; 2],
+    send: [i32; 2],
+    drive: (i16, i16),
+    /// It interrupts, which is still to be raised.
+    raised: bool,
     /// Counts samples. Envelopes and volume sweeps all step by it.
     clock: u32,
-    /// The clock of the next sample.
+    /// The clock the sample being made started at, or else the next one's.
     next_sample: u64,
     pub samples: Vec<f32>,
 }
@@ -477,9 +511,15 @@ impl Spu {
             noise_timer: 0,
             reverb_addr: 0,
             reverb_out: [0; 2],
-            reverb_side: 1,
+            reverb_side: 0,
             resamplers: [Resampler::default(); 2],
+            reverb_regs: [0; 32],
             capture: 0,
+            turn: 0,
+            mix: [0; 2],
+            send: [0; 2],
+            drive: (0, 0),
+            raised: false,
             clock: CLOCK,
             next_sample: CYCLES_PER_SAMPLE,
             samples: Vec::new(),
@@ -513,93 +553,136 @@ impl Spu {
     }
 
     pub fn next_event(&self) -> u64 {
-        if self.irq_enabled() && !self.stat_irq {
-            self.next_sample
+        if self.raised || self.irq_enabled() && !self.stat_irq {
+            self.next_sample + OUTPUT as u64 * TURN
         } else {
             u64::MAX
         }
     }
 
-    /// Make samples up to `clock`, taking drive audio from `cd`. Returns
-    /// whether the SPU interrupts.
+    /// Go on to `clock`, taking drive audio from `cd`. Returns whether the
+    /// SPU interrupts.
     pub fn run(&mut self, clock: u64, cd: &mut VecDeque<(i16, i16)>) -> bool {
         let mut irq = false;
         while self.next_sample <= clock {
+            let turns = (clock - self.next_sample) / TURN + 1;
+            if turns <= OUTPUT as u64 {
+                self.turns(turns as usize, cd);
+                break;
+            }
+            self.turns(OUTPUT + 1, cd);
+            irq |= std::mem::take(&mut self.raised);
+            self.turn = 0;
             self.next_sample += CYCLES_PER_SAMPLE;
-            irq |= self.sample(cd);
         }
         irq
     }
 
-    fn sample(&mut self, cd: &mut VecDeque<(i16, i16)>) -> bool {
-        self.clock = self.clock.wrapping_add(1);
-        self.look_at_keys();
-        let mut irq = false;
-        // Sums of products.
-        let mut mix = [0i32; 2];
-        let mut rev = [0i32; 2];
-        let pmon = self.regs[0xC8] as u32 | (self.regs[0xC9] as u32) << 16;
-        let non = self.regs[0xCA] as u32 | (self.regs[0xCB] as u32) << 16;
-        let eon = self.regs[0xCC] as u32 | (self.regs[0xCD] as u32) << 16;
-        self.step_noise();
-        for v in 0..24 {
-            let prev_out = if v > 0 { self.voices[v - 1].out } else { 0 };
-            let modulator = (pmon & (1 << v) != 0 && v > 0).then_some(prev_out);
-            let (s, interrupts) = self.voice(v, modulator, non & (1 << v) != 0);
-            irq |= interrupts;
-            let vo = &mut self.voices[v];
-            vo.vol[0].tick(self.clock);
-            vo.vol[1].tick(self.clock);
-            let l = product(s, vo.vol[0].level);
-            let r = product(s, vo.vol[1].level);
-            mix[0] += l;
-            mix[1] += r;
-            if eon & (1 << v) != 0 {
-                rev[0] += l;
-                rev[1] += r;
-            }
-            if v == 1 || v == 3 {
-                let base = if v == 1 { 0x800 } else { 0xC00 };
-                irq |= self.write_capture(base, s);
+    /// The turns of a sample before turn `to` that are still to come.
+    fn turns(&mut self, to: usize, cd: &mut VecDeque<(i16, i16)>) {
+        let from = self.turn;
+        if to <= from {
+            return;
+        }
+        self.turn = to;
+        let due = |turn: usize| from <= turn && turn < to;
+        if due(0) {
+            self.clock = self.clock.wrapping_add(1);
+            self.capture = (self.capture + 1) & 0x1FF;
+            self.drive = cd.pop_front().unwrap_or((0, 0));
+            self.mix = [0; 2];
+            self.send = [0; 2];
+            self.reverb_goes_on();
+            self.look_at_keys();
+            self.step_noise();
+        }
+        if from < VOICES {
+            self.voice_turns(from..to.min(VOICES));
+        }
+        if due(MIX) {
+            self.mix_drive();
+        }
+        if from <= MIX && to > REVERB {
+            self.reverb_regs.copy_from_slice(&self.regs[0xE0..0x100]);
+        } else if to > MIX {
+            for (i, turn) in REVERB_TURNS.into_iter().enumerate() {
+                if due(turn) {
+                    self.reverb_regs[i] = self.regs[0xE0 + i];
+                }
             }
         }
+        if due(REVERB) {
+            let hit = self.reverb(self.send.map(finish));
+            self.raised |= hit;
+        }
+        if due(OUTPUT) {
+            let mut out = [0f32; 2];
+            for c in 0..2 {
+                let sum = finish(self.mix[c] + self.reverb_out[c]);
+                let v = (sum * self.main_vol[c].level) >> 15;
+                self.main_vol[c].tick(self.clock);
+                out[c] = clamp16(v) as f32 / 32768.0;
+            }
+            self.samples.extend_from_slice(&out);
+        }
+    }
+
+    /// The turns of `voices`: a sample of each, to the output and the reverb.
+    fn voice_turns(&mut self, voices: std::ops::Range<usize>) {
+        // Registers of a bit to a voice come in pairs.
+        let bits = |i: usize| self.regs[i] as u32 | (self.regs[i + 1] as u32) << 16;
+        let (modulated, noise, reverb) = (bits(0xC8), bits(0xCA), bits(0xCC));
+        let (mut mix, mut send) = (self.mix, self.send);
+        for v in voices {
+            let set = |bits: u32| bits & (1 << v) != 0;
+            let modulator = (set(modulated) && v > 0).then(|| self.voices[v - 1].out);
+            let (s, irq) = self.voice(v, modulator, set(noise));
+            self.raised |= irq;
+            for c in 0..2 {
+                // A volume written now is heard from the next sample on.
+                let vol = &mut self.voices[v].vol[c];
+                let p = product(s, vol.level);
+                vol.tick(self.clock);
+                mix[c] += p;
+                if set(reverb) {
+                    send[c] += p;
+                }
+            }
+            if v == 1 || v == 3 {
+                self.write_capture(if v == 1 { 0x800 } else { 0xC00 }, s);
+            }
+        }
+        (self.mix, self.send) = (mix, send);
+    }
+
+    /// After the voices: mute, and the drive's audio.
+    fn mix_drive(&mut self) {
         // Mute silences the voices, and what they send to the reverb, but
         // not the drive's audio.
         if self.cnt & (1 << 14) == 0 {
-            mix = [0; 2];
-            rev = [0; 2];
+            self.mix = [0; 2];
+            self.send = [0; 2];
         }
-        let (cl, cr) = cd.pop_front().unwrap_or((0, 0));
-        irq |= self.write_capture(0, cl as i32);
-        irq |= self.write_capture(0x400, cr as i32);
-        self.capture = (self.capture + 1) & 0x1FF;
-        if self.cnt & 1 != 0 {
-            let cdl = product(cl as i32, self.regs[0xD8] as i16 as i32);
-            let cdr = product(cr as i32, self.regs[0xD9] as i16 as i32);
-            mix[0] += cdl;
-            mix[1] += cdr;
-            if self.cnt & 4 != 0 {
-                rev[0] += cdl;
-                rev[1] += cdr;
+        let (l, r) = self.drive;
+        for (c, v) in [l as i32, r as i32].into_iter().enumerate() {
+            self.write_capture(c as u32 * 0x400, v);
+            if self.cnt & 1 != 0 {
+                let p = product(v, self.regs[0xD8 + c] as i16 as i32);
+                self.mix[c] += p;
+                if self.cnt & 4 != 0 {
+                    self.send[c] += p;
+                }
             }
         }
-        irq |= self.reverb(rev.map(finish));
-        let mut out = [0f32; 2];
-        for c in 0..2 {
-            let sum = finish(mix[c] + self.reverb_out[c]);
-            self.main_vol[c].tick(self.clock);
-            let v = (sum * self.main_vol[c].level) >> 15;
-            out[c] = clamp16(v) as f32 / 32768.0;
-        }
-        self.samples.extend_from_slice(&out);
-        irq
     }
 
-    fn write_capture(&mut self, base: u32, v: i32) -> bool {
-        let a = base + self.capture * 2;
+    fn write_capture(&mut self, base: u32, v: i32) {
+        // The position went on as the sample started.
+        let a = base + (self.capture.wrapping_sub(1) & 0x1FF) * 2;
         let b = (v.clamp(-32768, 32767) as i16).to_le_bytes();
         self.ram[a as usize..a as usize + 2].copy_from_slice(&b);
-        self.touch(a, 2)
+        let irq = self.touch(a, 2);
+        self.raised |= irq;
     }
 
     fn step_noise(&mut self) {
@@ -674,14 +757,11 @@ impl Spu {
     /// reverb off as the BIOS's sound fades repeats the end of that until it
     /// sets the SPU up, on a console too.
     fn reverb(&mut self, input: [i32; 2]) -> bool {
-        let side = self.reverb_side;
-        self.reverb_side = 1 - side;
+        let side = 1 - self.reverb_side;
+        self.reverb_side = side;
         let on = self.cnt & (1 << 7) != 0;
         let base = (self.regs[0xD1] as u32) * 8;
         let at = self.reverb_addr;
-        if side == 1 {
-            self.reverb_addr = ((at + 2) & 0x7FFFE).max(base);
-        }
         for (c, filter) in self.resamplers.iter_mut().enumerate() {
             filter.take(c == side, clamp16(input[c]));
         }
@@ -703,8 +783,8 @@ impl Spu {
         };
         // The registers, by number: a volume, and an address. Most come in
         // pairs, left and right.
-        let vol = |i: usize| self.regs[0xE0 + i] as i16 as i32;
-        let m = |i: usize| (self.regs[0xE0 + i] as u32) * 8;
+        let vol = |i: usize| self.reverb_regs[i] as i16 as i32;
+        let m = |i: usize| (self.reverb_regs[i] as u32) * 8;
         // -(-8000h) doesn't fit.
         let negated = |v: i32| (-v).min(0x7FFF);
         let (d_apf1, d_apf2) = (m(0), m(1));
@@ -757,6 +837,15 @@ impl Spu {
             self.reverb_out[c] = product(filter.output(c == side), volume);
         }
         hit && self.touch(irq_addr as u32, 2)
+    }
+
+    /// The reverb's address goes on as the sample after the right side's
+    /// starts.
+    fn reverb_goes_on(&mut self) {
+        if self.reverb_side == 1 {
+            let base = (self.regs[0xD1] as u32) * 8;
+            self.reverb_addr = ((self.reverb_addr + 2) & 0x7FFFE).max(base);
+        }
     }
 
     /// See which keys were written, in every other sample.
@@ -869,7 +958,8 @@ impl Spu {
                     }
                 }
                 let ahead = !was_reading && self.read_ahead();
-                return ahead | self.transfer_irq();
+                // One acknowledged before the sample's end is raised by now.
+                return std::mem::take(&mut self.raised) | ahead | self.transfer_irq();
             }
             _ => {}
         }
@@ -1008,7 +1098,7 @@ mod tests {
         s.write(0x1F80_1C0A, 0x0000);
         s.write(0x1F80_1D88, 1);
         let mut cd = VecDeque::new();
-        s.run(CYCLES_PER_SAMPLE * 100, &mut cd);
+        s.run(end(&s, 100), &mut cd);
         let out = s.take_samples();
         assert_eq!(out.len(), 200);
         assert!(out[150] > 0.1, "{}", out[150]);
@@ -1036,8 +1126,20 @@ mod tests {
 
     /// Let `count` samples pass. Returns whether the SPU interrupts.
     fn pass(s: &mut Spu, count: u64) -> bool {
-        let last = s.next_sample + (count - 1) * CYCLES_PER_SAMPLE;
-        s.run(last, &mut VecDeque::new())
+        assert_eq!(s.turn, 0);
+        s.run(end(s, count), &mut VecDeque::new())
+    }
+
+    /// The last clock of the next `count` samples.
+    fn end(s: &Spu, count: u64) -> u64 {
+        s.next_sample + count * CYCLES_PER_SAMPLE - 1
+    }
+
+    /// The reverb's part of a sample, from `input`.
+    fn reverb(s: &mut Spu, input: [i32; 2]) {
+        s.reverb_regs.copy_from_slice(&s.regs[0xE0..0x100]);
+        s.reverb(input);
+        s.reverb_goes_on();
     }
 
     /// An SPU, on, whose voices are ready for a note on a block that repeats.
@@ -1081,6 +1183,50 @@ mod tests {
             assert!(heard(0).0, "{early}");
             assert!(heard(1).0, "{early}");
             assert!(!heard(4).0, "{early}");
+        }
+    }
+
+    #[test]
+    fn a_sample_made_in_parts_is_the_same() {
+        const END: u64 = 300 * CYCLES_PER_SAMPLE;
+        let play = |step: u64| {
+            let mut s = ready();
+            for (reg, v) in [
+                (0x1C00, 0x3FFF),
+                (0x1C08, 0x000F),
+                (0x1C12, 0x8040),
+                (0x1D80, 0x3FFF),
+                (0x1D82, 0x3FFF),
+                (0x1D84, 0x3FFF),
+                (0x1D98, 3),
+                (0x1D88, 3),
+                (0x1DA2, 0xF000),
+                (0x1DC4, 0x7FFF),
+                (0x1DD4, 0x0100),
+                (0x1DFC, 0x7FFF),
+                // Reached by voice 1's capture.
+                (0x1DA4, 0x880 / 8),
+                (0x1DAA, 0xC0C0),
+            ] {
+                s.write(0x1F80_0000 + reg, v);
+            }
+            let mut cd = VecDeque::from([(100, 200); 300]);
+            let (mut now, mut raised) = (0, None);
+            while now < END {
+                // As the machine: it stops for the event, if not before.
+                now = (now + step).min(s.next_event()).min(END);
+                if s.run(now, &mut cd) {
+                    raised = Some(now);
+                }
+            }
+            (s.take_samples(), raised, s.ram)
+        };
+        let (samples, raised, ram) = play(END);
+        assert!(raised.is_some() && samples.iter().any(|&v| v != 0.0));
+        for step in [1, 100, 768, 1000] {
+            let part = play(step);
+            assert!(part.0 == samples && part.2 == ram, "{step}");
+            assert_eq!(part.1, raised, "{step}");
         }
     }
 
@@ -1197,10 +1343,11 @@ mod tests {
             for i in 0..32 {
                 s.write(0x1F80_1DC0 + i * 2, 0x100 + i as u16 * 0x10);
             }
-            s.write(0x1F80_1DA2, 0xF000);
             // One step of the reverb, the left side and the right.
-            s.reverb_side = 0;
-            s.run(CYCLES_PER_SAMPLE * 2, &mut VecDeque::new())
+            s.reverb_side = 1;
+            s.run(s.next_sample, &mut VecDeque::new());
+            s.write(0x1F80_1DA2, 0xF000);
+            s.run(end(&s, 2), &mut VecDeque::new())
         };
         const BASE: u32 = 0x78000;
         let at = |reg: u32| BASE + 0x800 + reg * 0x80;
@@ -1232,8 +1379,7 @@ mod tests {
             let mut heard = |cnt: u16| {
                 s.write(0x1F80_1DAA, 0xC000 | irq | cnt);
                 s.take_samples();
-                let at = s.next_sample;
-                s.run(at + CYCLES_PER_SAMPLE * 9, &mut VecDeque::new());
+                pass(&mut s, 10);
                 // The first is from before the change.
                 s.take_samples()[4..].iter().any(|&v| v != 0.0)
             };
@@ -1264,9 +1410,7 @@ mod tests {
         }
         let mut hear = |cnt: u16, cd: i16| {
             s.write(0x1F80_1DAA, cnt);
-            s.run(s.next_sample + 98 * CYCLES_PER_SAMPLE, &mut {
-                VecDeque::from([(cd, cd); 100])
-            });
+            s.run(end(&s, 99), &mut { VecDeque::from([(cd, cd); 100]) });
             s.take_samples()[150]
         };
         let voice = hear(0xC001, 0);
@@ -1309,9 +1453,7 @@ mod tests {
             if key_on {
                 s.write(0x1F80_1D88, 2);
             }
-            s.run(s.next_sample + 599 * CYCLES_PER_SAMPLE, &mut {
-                VecDeque::from([(cd, 0); 600])
-            });
+            s.run(end(s, 600), &mut { VecDeque::from([(cd, 0); 600]) });
             let out = s.take_samples();
             let loudest = |side: usize| {
                 let side = out.iter().skip(side).step_by(2);
@@ -1503,7 +1645,7 @@ mod tests {
         // What it stores from the sample it is switched on in.
         let stored = |before: u16| {
             let mut s = Spu::new();
-            s.reverb_side = 0;
+            s.reverb_side = 1;
             s.write(0x1F80_1DA2, 0xE000);
             // Straight from the input: vIIR, mLSAME and vLIN.
             for (reg, v) in [(2, 0x7FFF), (10, 0x100), (30, 0x7FFF)] {
@@ -1511,11 +1653,11 @@ mod tests {
             }
             s.write(0x1F80_1DAA, 0xC000 | before);
             for _ in 0..100 {
-                s.reverb([0x4000, 0]);
+                reverb(&mut s, [0x4000, 0]);
             }
             s.write(0x1F80_1DA2, 0xE000);
             s.write(0x1F80_1DAA, 0xC080);
-            s.reverb([0x4000, 0]);
+            reverb(&mut s, [0x4000, 0]);
             let a = 0x7_0000 + 0x100 * 8;
             i16::from_le_bytes([s.ram[a], s.ram[a + 1]])
         };
@@ -1526,7 +1668,7 @@ mod tests {
     #[test]
     fn loud_reverb_does_not_overflow() {
         let mut s = Spu::new();
-        s.reverb_side = 0;
+        s.reverb_side = 1;
         s.write(0x1F80_1DAA, 0xC080);
         s.write(0x1F80_1DA2, 0x1000); // work area at 8000h
         let mut set = |i: u32, v: u16| s.write(0x1F80_1DC0 + i * 2, v);
@@ -1537,14 +1679,14 @@ mod tests {
         set(30, 0x7FFF); // vLIN
         // Until the filter is full of the input.
         for _ in 0..40 {
-            s.reverb([0x7FFF, 0]);
+            reverb(&mut s, [0x7FFF, 0]);
         }
         s.write(0x1F80_1DA2, 0x1000);
         // The wall as loud as the input, and the last sample its opposite.
         let mut put = |a: usize, v: i16| s.ram[a..a + 2].copy_from_slice(&v.to_le_bytes());
         put(0x8000 + 0x20 * 8, 0x7FFF);
         put(0x8000 + 0x10 * 8 - 2, -0x8000);
-        s.reverb([0x7FFF, 0]);
+        reverb(&mut s, [0x7FFF, 0]);
         let a = 0x8000 + 0x10 * 8;
         let v = i16::from_le_bytes([s.ram[a], s.ram[a + 1]]);
         assert!(v > 0x7FF0, "{v}");
@@ -1628,7 +1770,7 @@ mod tests {
             let mut sums = [[(0.0, 0.0); 2]; 2];
             for n in 0..WARM_UP * 3 {
                 let v = (turn(hz, n).sin() * 10_000.0) as i32;
-                s.reverb([v, v]);
+                reverb(&mut s, [v, v]);
                 if n < WARM_UP {
                     continue;
                 }

@@ -133,7 +133,8 @@ through the same levels as a console's. Decoding, interpolation, the reverb and 
 round as the hardware does, bit for bit. Keys are looked at every other sample,
 and a voice's attack starts four samples after its key-on is taken. Voices read
 four samples at a time, ahead of what is heard, and read on when they are
-silent, so those can interrupt too. Switching
+silent, so those can interrupt too. Within a sample the voices take their
+registers one after the other, and then the reverb does. Switching
 the SPU off ends every voice, as on a console, leaves the drive's audio and the
 reverb on, and makes its DMA wait. Output is 44.1 kHz.
 
@@ -246,10 +247,10 @@ unknown), the timer and drive tests (timing that varies, or a modified console
 or a particular disc), and those of the pad, benchmarks, memory access time and
 width, DMA chopping, and the GPU's bandwidth and version.
 
-nugget's sound tests hold what its author measured on consoles. 28 of the 32 run
-pass, on decoding, envelopes, sweeps, keys, interrupts, capture buffers and the
-reverb. The four known to fail are about register writes within a sample, which a
-console's voices see in turn and these all at once, and the timing of transfers.
+nugget's sound tests hold what its author measured on consoles. 31 of the 32 run
+pass, on decoding, envelopes, sweeps, keys, interrupts, capture buffers, the
+reverb and register writes within a sample. The one known to fail is about the
+timing of transfers.
 Not run: the longest (`spu`, a minute and a half, whose 53 cases pass too), and those
 that need a console's recording to compare with.
 

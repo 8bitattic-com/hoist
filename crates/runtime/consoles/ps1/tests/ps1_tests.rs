@@ -266,9 +266,8 @@ fn sound_test(name: &str) -> (bool, String) {
 /// The sound chip against what nugget's author measured on consoles.
 #[test]
 fn spu_as_a_console_does() {
-    // Registers count for every voice at once, where on a console each voice
-    // reads them in its turn within a sample; and transfers are instant.
-    const KNOWN_FAILURES: [&str; 4] = ["pitch-write", "reverb-turns", "transfer", "voice-turns"];
+    // Transfers are instant.
+    const KNOWN_FAILURES: [&str; 1] = ["transfer"];
     // The longest first, so that none is left to run alone.
     let tests = [
         "sweep-steps",
