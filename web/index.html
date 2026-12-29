@@ -11,6 +11,7 @@
     <header>
       <h1 id="title">hoist test host</h1>
       <div class="toolbar">
+        <select id="games" hidden><option value="">Games…</option></select>
         <label class="button">
           <input type="file" id="file" accept=".wasm">
           Open game module (.wasm)
@@ -63,7 +64,8 @@
         <dt>Tab (hold)</dt><dd>Run at the fastest speed. Sound is muted above 1x.</dd>
       </dl>
       <p>A PlayStation game is on a disc: after opening its module, open the disc's .bin files (all of them, for a disc with
-         several), or all the files <code>hoist pack</code> made of the game. They are read as the game asks, and never copied. For a game on several discs, open the first disc's
+         several), or all the files <code>hoist pack</code> made of the game. They are read as the game asks, and never copied. Games picked from <em>Games</em>, which <code>hoist serve --games</code>
+         lists, need no files opened if they are packed. For a game on several discs, open the first disc's
          files, and the others' at the same time or later. <em>Disc</em> changes discs whenever you like: the lid opens
          for a few seconds, then closes on the disc you picked. <em>Lid open</em> leaves it open.</p>
       <p>Modules keep the pages of RAM that code the build did not compile ran from, in the
@@ -74,6 +76,7 @@
   <!-- Classic scripts, not modules: the workers are made from their functions' source. -->
   <script src="js/module.js"></script>
   <script src="js/packed.js"></script>
+  <script src="js/remote.js"></script>
   <script src="js/disc.js"></script>
   <script src="js/audio.js"></script>
   <script src="js/input.js"></script>

@@ -1,7 +1,8 @@
 // A game's discs, read a chunk at a time as the game asks, with the next
 // chunks read ahead so that streaming (video, music) seldom waits. They are
 // opened from the files of each disc's image, which the module names in
-// hoist_info's "media", or from the game packed by `hoist pack`.
+// hoist_info's "media", or from the game packed by `hoist pack`: its files,
+// or their address.
 
 // Sectors read ahead and kept (a sector is about 2 KB), and to a chunk of
 // an image's files.
@@ -24,8 +25,7 @@ class Disc {
       wanted.every(there) ? Disc.image(info.media.sector_size, wanted.map(({ name }) => byName.get(name))) : null);
     for (const file of files) {
       if (!file.name.endsWith(".index")) continue;
-      const index = readPackedIndex(await file.arrayBuffer());
-      if (index.sha1 !== info.sha1) throw new Error(`${file.name} is another game's, or another version's`);
+      const index = Disc.index(info, file.name, await file.arrayBuffer());
       index.discs.forEach((disc, n) => {
         // A disc can have chunks in another's file.
         const wanted = new Set(disc.chunks.map((c) => c.file));
@@ -35,6 +35,28 @@ class Disc {
       });
     }
     return discs;
+  }
+
+  // All the discs of the module `info` is from, packed, whose index is at
+  // the URL `url` with the data files beside it; null if there is none.
+  static async fetch(info, url) {
+    const response = await fetch(url);
+    if (response.status === 404) return null;
+    if (!response.ok) throw new Error(`its server answered ${response.status}`);
+    const index = Disc.index(info, "the index", await response.arrayBuffer());
+    // One for all the discs, so that a change of disc gives up the last's.
+    const files = new RemoteFiles(index.files.map(({ name }) => new URL(encodeURIComponent(name), url)));
+    return index.discs.map(({ sector_size, chunks }) => {
+      const read = async (chunk) => unpackChunk(new Blob([await files.read(chunk)]), chunk, sector_size);
+      return new Disc(sector_size, chunks, read, (wanted) => files.only(wanted));
+    });
+  }
+
+  // The index in `buffer`, which must be of the game `info` is from.
+  static index(info, name, buffer) {
+    const index = readPackedIndex(buffer);
+    if (index.sha1 !== info.sha1) throw new Error(`${name} is another game's, or another version's`);
+    return index;
   }
 
   // A disc whose image is `files`, end to end.
@@ -63,11 +85,13 @@ class Disc {
   }
 
   // `chunks` are the disc's, in order, each with the number of its `first`
-  // sector and the `count` it has; `read` gives a chunk's sectors.
-  constructor(sectorSize, chunks, read) {
+  // sector and the `count` it has; `read` gives a chunk's sectors. `only`
+  // gives up reading all chunks but some, whose reads then fail.
+  constructor(sectorSize, chunks, read, only = () => {}) {
     this.sectorSize = sectorSize;
     this.chunks = chunks;
     this.read = read;
+    this.only = only;
     // Chunks read or being read, by number, as { bytes (once read),
     // promise }, oldest first, and how many sectors they have.
     this.kept = new Map();
@@ -91,7 +115,11 @@ class Disc {
     const i = this.chunkOf(lba);
     const { first } = this.chunks[i];
     const { bytes } = this.chunk(i);
-    for (let n = i + 1; n < this.chunks.length && this.chunks[n].first <= lba + DISC_AHEAD; n++) this.chunk(n);
+    let end = i + 1;
+    while (end < this.chunks.length && this.chunks[end].first <= lba + DISC_AHEAD) end++;
+    // The game waits: nothing else it asked for before should hold this up.
+    if (!bytes) this.only(this.chunks.slice(i, end));
+    for (let n = i + 1; n < end; n++) this.chunk(n);
     const at = (lba - first) * this.sectorSize;
     return bytes?.slice(at, at + count * this.sectorSize) ?? null;
   }

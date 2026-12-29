@@ -17,10 +17,13 @@ what it is made from.
 
 A chunk is a run of the disc's sectors, compressed separately. A player reads
 the index first, then only the byte ranges of the chunks it needs.
-`web/js/packed.js` is a reader in JavaScript.
+`web/js/packed.js` is a reader in JavaScript, and `web/js/remote.js` loads chunks
+over HTTP.
 
 Serve the data files as they are, with no `Content-Encoding`: the index has
-positions in the files as they were written.
+positions in the files as they were written. The server must answer range
+requests (`Range: bytes=...`). Chunks next to each other in a file can be asked for
+in one, and used as each arrives.
 
 ## The index
 

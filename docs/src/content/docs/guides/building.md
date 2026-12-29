@@ -77,7 +77,7 @@ memory.
 | `hoist info <rom>` | Identify a ROM |
 | `hoist pack <game.cue>` | [Pack a game's discs](#packing-discs) |
 | `hoist unpack <game.index>` | Write a packed game's `.bin` files back |
-| `hoist serve <folder>` | Serve the [player](./playing.md) |
+| `hoist serve <folder>` | Serve the [player](./playing.md), and [a folder of games](./playing.md#a-folder-of-games) with `--games` |
 | `hoist bundle <folder>` | Make a folder with hoist and all it needs, which runs without Rust, on Linux on the same kind of processor. The [Docker image](./docker.md) holds one |
 | `hoist --version` | The version, which each module carries too |
 

@@ -17,6 +17,29 @@ For a PlayStation game, then open the disc's `.bin` files, all of them if it
 has several, or all the files [`hoist pack`](./building.md#packing-discs) made of
 the game. They are read as the game asks, never copied.
 
+## A folder of games
+
+```sh
+cargo run --release -p hoist-cli -- serve --games ~/roms web
+```
+
+*Games* then lists every module in the folder and the folders in it. A
+PlayStation game's disc is loaded in pieces as the game asks, if it is
+[packed](./building.md#packing-discs), with its `.index` beside the module and
+named like it. Otherwise open its files as above. The server gives out only
+modules and packed discs, never ROMs or BIOSes, and only to this computer.
+
+To try a slower connection, `--delay 80 --speed 10` has each request for a disc
+wait 80 ms, and everything it loads come at 10 Mbit/s. The status line counts the
+waits long enough to hear. The game stands still in each, so a slow connection
+can't make it go wrong. If the connection is lost it waits until it is back.
+
+`?game=games/psx/game.wasm` after the page's address opens a module at once. It
+can be on another server that allows it (CORS), which must answer range requests
+for discs.
+
+## Running a game
+
 *Speed* runs the game up to 16 times faster, or as fast as the computer can;
 sound is off above normal speed.
 

@@ -41,10 +41,13 @@ usage:
   hoist unpack [-o <dir>] <game.index>
       Write the files of a packed game's discs back, exactly as they were.
       Their cue sheets are not in it.
-  hoist serve [--port <n>] <dir>
+  hoist serve [--port <n>] [--games <dir>] [--delay <ms>] [--speed <Mbit/s>]
+              <dir>
       Serve the player in a folder (this repository's web/) at
       http://localhost:8064/, with the headers that let modules run on
-      several threads.
+      several threads. --games lists the modules in a folder, and the
+      folders in it, in the player, which loads their packed discs in
+      pieces. --delay and --speed load discs as a slower connection would.
   hoist bundle <dir>
       Make a folder with hoist (bin/hoist) and all it needs, for computers
       without Rust. Only from hoist's repository.

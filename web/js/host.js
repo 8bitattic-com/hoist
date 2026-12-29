@@ -43,6 +43,10 @@ class Session {
     this.loading = false;
     this.discOpened = null;
     this.supplied = -1;
+    // When the wait for the disc began, if the worker waits for a read.
+    this.waitingSince = null;
+    // The waits long enough to be heard.
+    this.waited = { count: 0, ms: 0, longest: 0 };
     // The disc in the drive, as the worker last said, and a disc change
     // the player asked for, made before the next frame.
     this.disc = 0;
@@ -121,6 +125,7 @@ class Session {
   stop() {
     this.running = false;
     this.store();
+    for (const disc of this.discs ?? []) disc?.only([]);
     this.audio.close();
     this.game.onmessage = null;
     this.game.terminate();
@@ -270,19 +275,31 @@ class Session {
       }
       // Asked again for what was just supplied: give the read a turn first.
       let bytes = first === this.supplied ? null : disc.take(first, count);
+      this.waitingSince = performance.now();
       while (!bytes) {
         await disc.ready(first);
         bytes = disc.take(first, count);
       }
+      this.noteWait(performance.now() - this.waitingSince);
       this.supplied = first;
       this.reads.note(tag, n, first, bytes.length / disc.sectorSize);
       if (this.running) this.game.post({ type: "sectors", first, bytes }, [bytes.buffer]);
     } catch (err) {
+      if (!this.running) return;
       this.running = false;
       showStatus(`Cannot read the disc: ${err.message}.`);
     } finally {
+      this.waitingSince = null;
       this.loading = false;
     }
+  }
+
+  // Notes a wait for the disc, if the sound queued doesn't cover it.
+  noteWait(ms) {
+    if (ms <= AUDIO_TARGET * 1000) return;
+    this.waited.count++;
+    this.waited.ms += ms;
+    this.waited.longest = Math.max(this.waited.longest, ms);
   }
 
   // Lists the game's discs to put in, when it has several, showing which
@@ -336,10 +353,15 @@ class Session {
     const dry = this.audio.ring.dry();
     const gaps = dry - (this.dry ?? dry);
     this.dry = dry;
-    if (!this.paused) {
+    if (this.waitingSince !== null && now - this.waitingSince > 1000) {
+      showStatus("Waiting for the disc: the game carries on once the connection is back.");
+    } else if (!this.paused && !this.discOpened) {
       const gapText = gaps > 0 ? ` Sound gaps: ${gaps}.` : "";
       const lost = screen.lost ? " The graphics device was lost: waiting for it to come back." : "";
-      showStatus(`Running at ${this.frames} fps${speed === 1 ? "" : ` (${speedLabel(speed)})`}.${gapText}${lost}`);
+      const { count, ms, longest } = this.waited;
+      const seconds = (ms) => `${(ms / 1000).toFixed(1)} s`;
+      const waitText = count ? ` Waits for the disc: ${count}, ${seconds(ms)} in all, the longest ${seconds(longest)}.` : "";
+      showStatus(`Running at ${this.frames} fps${speed === 1 ? "" : ` (${speedLabel(speed)})`}.${gapText}${waitText}${lost}`);
     }
     this.showDiscs();
     this.frames = 0;
@@ -449,7 +471,9 @@ const picked = (id, handle) => $(id).addEventListener("change", (e) => {
 // A module whose game is on a disc waits here until its files are opened.
 let waitingForDisc = null;
 
-picked("file", async (file) => {
+// Opens the module `name`, whose bytes `load` gives. If its game is on a
+// disc, `fetchDiscs` gives its discs, if they are where the module came from.
+async function openModule(name, load, fetchDiscs = async () => null) {
   if (!screen) return;
   if (session && !session.store() && !confirm("Browser storage is full, so this game's latest save is not stored. Open another game and lose it?")) return;
   const n = ++opened;
@@ -460,15 +484,17 @@ picked("file", async (file) => {
   $("discButton").hidden = true;
   $("discPick").hidden = true;
   $("readsDownload").hidden = true;
-  showStatus(`Loading ${file.name}…`);
+  showStatus(`Loading ${name}…`);
+  let game = null;
   try {
-    const game = await RemoteGame.load(await file.arrayBuffer());
+    game = await RemoteGame.load(await load());
+    const { media } = game.info;
+    const discs = media && n === opened ? await fetchDiscs(game.info) : null;
     if (n !== opened) {
       game.terminate();
       return;
     }
-    const { media } = game.info;
-    if (media) {
+    if (media && !discs) {
       waitingForDisc = game;
       $("discButton").hidden = false;
       const count = mediaDiscs(media).length;
@@ -477,11 +503,54 @@ picked("file", async (file) => {
       showStatus(`${game.info.title} is on ${which}.`);
       return;
     }
-    await start(game, null, n);
+    await start(game, discs, n);
   } catch (err) {
-    if (n === opened) showStatus(`Cannot start ${file.name}: ${err.message}.`);
+    game?.terminate();
+    if (n === opened) showStatus(`Cannot start ${name}: ${err.message}.`);
   }
+}
+
+picked("file", (file) => openModule(file.name, () => file.arrayBuffer()));
+
+// Opens the module at the URL `url`, with its packed discs beside it.
+function openUrl(url) {
+  const name = decodeURIComponent(url.pathname.split("/").pop());
+  const load = async () => {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`its server answered ${response.status}`);
+    return response.arrayBuffer();
+  };
+  const index = new URL(url);
+  index.pathname = index.pathname.replace(/\.wasm$/, "") + ".index";
+  openModule(name, load, (info) => Disc.fetch(info, index));
+}
+
+// Lists the modules in the folder given to `hoist serve --games`, if one
+// was, by the folder in it they are in.
+async function listGames() {
+  const response = await fetch("games/").catch(() => null);
+  if (!response?.ok) return;
+  const groups = new Map();
+  for (const path of await response.json()) {
+    const folder = path.includes("/") ? path.split("/")[0] : "";
+    if (!groups.has(folder)) groups.set(folder, document.createElement("optgroup"));
+    const group = groups.get(folder);
+    group.label = folder;
+    group.append(new Option(path.split("/").pop().replace(/\.wasm$/, ""), path));
+  }
+  $("games").append(...groups.values());
+  $("games").hidden = false;
+}
+$("games").addEventListener("change", (e) => {
+  const path = e.target.value;
+  // Keys are the game's from here, and the same game can be picked again.
+  e.target.value = "";
+  e.target.blur();
+  if (path) openUrl(new URL(`games/${path.split("/").map(encodeURIComponent).join("/")}`, location));
 });
+listGames();
+// `?game=<address of a module>` opens it at once.
+if (params.has("game")) openUrl(new URL(params.get("game"), location));
 
 $("disc").addEventListener("change", async (e) => {
   // Copied first: clearing the input empties its live FileList.
