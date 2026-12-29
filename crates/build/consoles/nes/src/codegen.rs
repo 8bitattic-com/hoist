@@ -161,15 +161,10 @@ pub fn lift_ram(r: &RamRoutine) -> Vec<Inst> {
     r.lift(0x02, |a, fetch| cpu::lift_live(a, fetch))
 }
 
-fn root_rs(
-    prg_offset: usize,
-    fixed: [Option<u16>; 4],
-    banks: &[u16],
-    dir: &Path,
-    g: &mut Generated,
-) -> String {
-    let fixed: Vec<String> = fixed
-        .iter()
+fn root_rs(cart: &Cartridge, banks: &[u16], dir: &Path, g: &mut Generated) -> String {
+    let prg_offset = cart.header.prg_offset();
+    let fixed: Vec<String> = (0..4)
+        .map(|w| cart.never_switched(w))
         .map(|f| f.map_or("usize::MAX".to_string(), |b| b.to_string()))
         .collect();
     let mut s = String::new();
@@ -212,6 +207,9 @@ fn rd<const B: usize, const W: usize>(cx: &mut Ctx, a: u32) -> u32 {
     for b in banks {
         let _ = writeln!(s, "            {b} => b{b:03x}::run(cx, r, pc),");
     }
+    if cart.can_map_ram(0x8000) {
+        s.push_str("            hoist_nes::rec::RAM_SPACE => ram::run(cx, r, pc),\n");
+    }
     s.push_str("            _ => pc,\n        };\n    }\n    ram::run(cx, r, pc)\n}\n");
     s
 }
@@ -248,12 +246,6 @@ pub fn generate(
     )
     .map_err(io)?;
     regions::write_ram(&dir, &Bank { bank: 0, ram: true }, &ram, &mut g).map_err(io)?;
-    let prg_offset = cart.header.prg_offset();
-    let fixed = std::array::from_fn(|w| cart.never_switched(w));
-    std::fs::write(
-        dir.join("root.rs"),
-        root_rs(prg_offset, fixed, &banks, &dir, &mut g),
-    )
-    .map_err(io)?;
+    std::fs::write(dir.join("root.rs"), root_rs(&cart, &banks, &dir, &mut g)).map_err(io)?;
     Ok(g)
 }

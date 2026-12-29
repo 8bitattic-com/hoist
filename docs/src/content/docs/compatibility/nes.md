@@ -5,7 +5,7 @@ sidebar:
   order: 2
 ---
 
-Runs NTSC games on NROM, UxROM, MMC1, MMC2, MMC3 and MMC4 boards.
+Runs NTSC games on NROM, UxROM, MMC1, MMC2, MMC3, MMC4 and MMC5 boards.
 
 Each section below lists what is implemented, then what isn't and why.
 
@@ -17,14 +17,16 @@ Each section below lists what is implemented, then what isn't and why.
 | UxROM (2) | Supported |
 | MMC1 (1) | Supported, including SUROM's 512 KiB; not SOROM or SXROM save RAM banking |
 | MMC3 (4) | Supported, as MMC3B/C; not MMC3A's IRQ behaviour, and MMC6 is treated as MMC3 |
+| MMC5 (5) | Supported, with its sound, but for the gaps below |
 | MMC2 (9) | Supported |
 | MMC4 (10) | Supported, but tried with no game: only unit tests cover it |
 | Every other mapper | Refused: the build stops with an error |
 
 iNES and NES 2.0 headers are read, with horizontal, vertical,
 single-screen and four-screen mirroring. Boards get 8 KiB of save RAM at
-`$6000`, saved when the header says it has a battery, and 8 KiB of CHR RAM
-when they have no CHR ROM. A ROM shorter than its header says is refused.
+`$6000` (MMC5 boards 64 KiB, in banks), saved when the header says it has a
+battery, and 8 KiB of CHR RAM when they have no CHR ROM. A ROM shorter than its
+header says is refused.
 
 The mappers that aren't supported rule out, among others:
 
@@ -32,7 +34,6 @@ The mappers that aren't supported rule out, among others:
 | --- | --- |
 | CNROM (3) | Gradius, Arkanoid, Paperboy, Solomon's Key |
 | AxROM (7) | Battletoads, Marble Madness, Wizards & Warriors, R.C. Pro-Am, Solstice |
-| MMC5 (5) | Castlevania III, Uncharted Waters, Just Breed |
 | GxROM (66) | Super Mario Bros. / Duck Hunt |
 | Camerica (71) | Micro Machines, Fire Hawk |
 | BNROM (34) | Deadly Towers |
@@ -50,6 +51,10 @@ Not implemented:
 | SOROM and SXROM save RAM banking | Not done yet. Koei games such as Nobunaga's Ambition get 8 KiB of save RAM instead of 16 or 32 KiB |
 | MMC3's IRQ counter clocked by real fetches | It is clocked from the pattern table settings, which is right for the usual layouts. Unusual ones can get a wrong or extra IRQ |
 | NES 2.0's submapper, RAM sizes, region and exponent sizes | Not done yet. ROMs using the exponent size notation fail to load |
+| The size of an MMC5 board's RAM | Dumps don't say it reliably. A game sees 64 KiB, the most the chip can bank, so one that reads a bank its board lacks finds RAM rather than open bus |
+| The MMC5's sound port in read mode (`$5010` bit 0) | No game is known to use it. The level then stays as it is |
+| The MMC5A's timer and pins (`$5207`–`$520A`) and `$5800` | No game is known to need them: Just Breed writes `$5800`, which has nothing on it. They read as open bus |
+| How the MMC5 watches the CPU's bus | It is taken to see `$2000` and `$2001` through their mirrors too, and to restart its line counter when the CPU takes an NMI, but not when a game reads `$FFFA` or `$FFFB` itself |
 | Trainers | Skipped rather than loaded at `$7000`, so old hacked dumps that need them fail |
 | Boards without save RAM | Every board gets 8 KiB, even NROM and UxROM. A mislabelled dump without the battery bit loses its saves |
 
@@ -80,6 +85,8 @@ the right dots. Sprite 0 hit is at the exact dot. The 8-sprite limit, 8×16
 sprites, left-edge clipping and the sprite priority quirk are all modelled.
 On MMC2 and MMC4 boards, whose pattern banks switch after particular tiles, a
 line makes every fetch the console does, in its order, whether it shows or not.
+MMC5 boards have their extended attributes, fill mode, vertical split and
+separate banks for 8×16 sprites.
 The palette is generated from the NTSC signal levels.
 
 Not implemented:
@@ -98,14 +105,15 @@ Not implemented:
 ## Audio
 
 Implemented: both pulse channels with sweep, the triangle, noise and DMC,
-the frame counter in both modes with its IRQ, and the non-linear mixer.
-Output is 48 kHz mono.
+the frame counter in both modes with its IRQ, and the non-linear mixer. The
+MMC5's two pulse channels and its 8-bit level are mixed in. Output is 48 kHz
+mono.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Expansion audio (FDS, VRC6, VRC7, MMC5, Namco 163, Sunsoft 5B) | Their boards aren't supported |
+| Expansion audio (FDS, VRC6, VRC7, Namco 163, Sunsoft 5B) | Their boards aren't supported |
 | PAL rates | NTSC only, so PAL games play at the wrong pitch and tempo |
 | The output low-pass | Not done yet. The sound is brighter than hardware |
 | DMC start delay after a `$4015` write; the frame counter's power-on state | DMC starts at once, and the frame counter starts at 0 |
@@ -151,10 +159,11 @@ Never compiled:
   one place, the build compiles only the instructions they agree on.
 - Code in games that set the fixed windows up unusually. MMC1 is assumed to
   keep the last bank at `$C000` (of the code's own half, on 512 KiB boards), and
-  MMC3 to be in PRG mode 0.
+  MMC3 to be in PRG mode 0. The MMC5 is assumed to have the ROM's last bank at
+  `$E000`.
 - An instruction whose operand runs past the end of an 8 KiB window into one
-  that switches separately, whose bytes can change: at `$BFFF` on MMC1, and at
-  `$9FFF` and `$BFFF` on MMC3.
+  that switches separately, whose bytes can change: at `$BFFF` on MMC1, at
+  `$9FFF` and `$BFFF` on MMC3, and at `$9FFF`, `$BFFF` and `$DFFF` on MMC5.
 
 Also: MMC1 code never reads other windows straight from the ROM, which costs
 speed only.
@@ -171,9 +180,9 @@ speed only.
 | Blargg `cpu_timing_test6`, `ppu_vbl_nmi`, `oam_read`, `sprite_hit_tests_2005`, `apu_test` 1–8, `mmc3_test_2` 1–5 (6 is for the MMC3A) | All |
 
 Unit tests cover headers and banks (SUROM's too), MMC2's and MMC4's switches as
-a line is drawn, instructions that cross banks,
-the generated palette, an unplugged controller, and the interpreter's timing
-inside a compiled game.
+a line is drawn, the MMC5's banks, RAM, line counter, tiles, split and sound,
+instructions that cross banks, the generated palette, an unplugged controller,
+and the interpreter's timing inside a compiled game.
 
 Not tested: unofficial opcodes, `cpu_interrupts_v2`, dummy reads, sprite
 overflow, PPU open bus, mid-frame palette changes and emphasis, mid-line

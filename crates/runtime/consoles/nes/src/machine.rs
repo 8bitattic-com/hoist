@@ -41,10 +41,13 @@ impl Machine {
         let mut ppu = Ppu::new();
         ppu.clock_scanlines = cart.counts_scanlines();
         ppu.watched = cart.watches_fetches();
+        ppu.tells_lines = cart.mmc5().is_some();
+        let mut apu = Apu::new();
+        apu.mmc5 = cart.mmc5().map(|_| Default::default());
         Machine {
             cart,
             ppu,
-            apu: Apu::new(),
+            apu,
             ram: [0; 0x800],
             pads: [0; 2],
             connected: [true; 2],
@@ -183,7 +186,41 @@ impl Machine {
         }
         let lo = self.read8(vector as u32) as u16;
         let hi = self.read8(vector as u32 + 1) as u16;
+        if vector == cpu::NMI_VECTOR {
+            self.cart.restarts_lines();
+        }
         lo | hi << 8
+    }
+
+    /// Read one of the MMC5's registers, or its RAM.
+    #[inline(never)]
+    fn read_mmc5(&mut self, addr: u16) -> u8 {
+        let v = match addr {
+            0x5010 | 0x5015 => {
+                self.sync_apu();
+                self.apu.mmc5.as_mut().map(|s| s.read(addr))
+            }
+            0x5204 => {
+                self.sync();
+                Some(self.cart.mmc5_status())
+            }
+            _ => self.cart.cpu_read(addr),
+        };
+        v.unwrap_or((addr >> 8) as u8)
+    }
+
+    #[inline(never)]
+    fn write_mmc5(&mut self, addr: u16, v: u8) {
+        if addr < 0x5100 {
+            self.sync_apu();
+            let cycles = self.apu.cycles;
+            if let Some(sound) = &mut self.apu.mmc5 {
+                sound.write(addr, v, cycles);
+            }
+        } else {
+            self.sync();
+            self.cart.cpu_write(addr, v, self.cycles);
+        }
     }
 
     fn oam_dma(&mut self, page: u8) {
@@ -194,6 +231,7 @@ impl Machine {
             let v = self.read8((base + i) as u32);
             self.ppu.write_oam(v);
         }
+        self.cart.restarts_lines();
         self.cycles += stall;
     }
 }
@@ -216,6 +254,7 @@ impl Bus for Machine {
             }
             // Open bus: the high byte of the address is what the bus last held.
             0x4000..=0x401F => (addr >> 8) as u8,
+            0x5000..=0x5FFF if self.cart.mmc5().is_some() => self.read_mmc5(addr),
             _ => self.cart.cpu_read(addr).unwrap_or((addr >> 8) as u8),
         }
     }
@@ -240,6 +279,7 @@ impl Bus for Machine {
                 self.apu.write(addr, v, &self.cart);
             }
             0x4018..=0x401F => {}
+            0x5000..=0x5FFF if self.cart.mmc5().is_some() => self.write_mmc5(addr, v),
             0x8000.. => {
                 // Mapper registers can switch CHR banks or change the scanline
                 // IRQ: the picture chip must be up to date first.
@@ -354,11 +394,8 @@ impl Nes {
         let in_bank = (self.pc ^ self.pc.wrapping_add(2)) & 0xE000 == 0;
         let inst = match key {
             Some(key) if in_bank => {
-                if !self.cache.contains_key(&key) {
-                    let inst = lift_at(&self.machine, self.pc);
-                    self.cache.insert(key, inst);
-                }
-                &self.cache[&key]
+                let lift = || lift_at(&self.machine, self.pc);
+                self.cache.entry(key).or_insert_with(lift)
             }
             _ => {
                 let pc = self.pc as u32;
@@ -490,7 +527,7 @@ mod tests {
     fn nothing_is_due_while_nothing_can_interrupt() {
         let mut rom = b"NES\x1a\x01\x01".to_vec();
         rom.resize(16 + 0x4000 + 0x2000, 0);
-        for mapper in [0, 4] {
+        for mapper in [0, 4, 5] {
             rom[6] = mapper << 4;
             let mut m = Nes::new(&rom).unwrap().machine;
             m.write8(0x4017, 0x40); // no frame IRQ

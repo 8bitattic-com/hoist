@@ -83,6 +83,8 @@ fn count_down(timer: &mut u64, n: u64, period: u64) -> u64 {
 #[derive(Default)]
 struct Pulse {
     second: bool,
+    /// An MMC5's, which has no sweep to silence it.
+    mmc5: bool,
     enabled: bool,
     duty: u8,
     step: u8,
@@ -117,7 +119,7 @@ impl Pulse {
     }
 
     fn silent(&self) -> bool {
-        self.length == 0 || self.muted() || self.env.volume() == 0
+        self.length == 0 || self.env.volume() == 0 || !self.mmc5 && self.muted()
     }
 
     /// The duty cycle from the current step on, from the top bit down.
@@ -300,7 +302,119 @@ impl Dmc {
     }
 }
 
+/// The MMC5's own channels ($5000-$5015): two more pulses, and a level the
+/// CPU sets. From NESdev's wiki, <https://www.nesdev.org/wiki/MMC5_audio>.
+pub struct Mmc5Sound {
+    pulses: [Pulse; 2],
+    /// CPU cycles until the envelopes and lengths are clocked.
+    timer: u64,
+    level: u8,
+    /// The level is set by what the CPU reads instead, which isn't done.
+    read_mode: bool,
+    irq_enabled: bool,
+    /// When a level of 0 was written (CPU cycle), until $5010 is read.
+    irq: Option<u64>,
+}
+
+impl Default for Mmc5Sound {
+    fn default() -> Self {
+        let pulse = || Pulse {
+            mmc5: true,
+            ..Pulse::default()
+        };
+        Mmc5Sound {
+            pulses: [pulse(), pulse()],
+            timer: Self::FRAME,
+            level: 0,
+            read_mode: false,
+            irq_enabled: false,
+            irq: None,
+        }
+    }
+}
+
+impl Mmc5Sound {
+    /// CPU cycles between clocks of the envelopes and lengths, about 241 a
+    /// second, whatever $4017 has the console's own do.
+    const FRAME: u64 = 7424;
+
+    pub fn read(&mut self, addr: u16) -> u8 {
+        if addr == 0x5015 {
+            let on = |p: &Pulse| (p.length > 0) as u8;
+            on(&self.pulses[0]) | on(&self.pulses[1]) << 1
+        } else {
+            let irq = self.irq.take().is_some();
+            ((irq && self.irq_enabled) as u8) << 7
+        }
+    }
+
+    /// CPU write at $5000-$5015, on CPU cycle `cycle`.
+    pub fn write(&mut self, addr: u16, v: u8, cycle: u64) {
+        match addr {
+            0x5001 | 0x5005 => {}
+            0x5000..=0x5007 => self.pulses[addr as usize >> 2 & 1].write(addr, v),
+            0x5010 => {
+                self.read_mode = v & 1 != 0;
+                self.irq_enabled = v & 0x80 != 0;
+                self.irq = self.irq.map(|_| cycle);
+            }
+            0x5011 if self.read_mode => {}
+            // The level stays as it is.
+            0x5011 if v == 0 => self.irq = self.irq.or(Some(cycle)),
+            0x5011 => {
+                self.level = v;
+                self.irq = None;
+            }
+            0x5015 => {
+                for (i, p) in self.pulses.iter_mut().enumerate() {
+                    p.enabled = v >> i & 1 != 0;
+                    if !p.enabled {
+                        p.length = 0;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn irq_at(&self) -> Option<u64> {
+        self.irq.filter(|_| self.irq_enabled)
+    }
+
+    /// As [`Pulse::holds`].
+    fn holds(&self) -> u64 {
+        let [a, b] = &self.pulses;
+        self.timer.min(a.holds()).min(b.holds())
+    }
+
+    fn advance(&mut self, n: u64) {
+        for p in &mut self.pulses {
+            p.advance(n);
+        }
+        self.timer -= n;
+        if self.timer == 0 {
+            self.timer = Self::FRAME;
+            for p in &mut self.pulses {
+                p.env.clock();
+                if p.length > 0 && !p.env.loop_ {
+                    p.length -= 1;
+                }
+            }
+        }
+    }
+
+    /// Its channels are as loud as the console's, the wrong way up. The level
+    /// is as loud as the DMC's at the DMC's loudest, and goes on to twice that.
+    fn output(&self, pulse_table: &[f32; 31], tnd_table: &[f32]) -> f32 {
+        let [a, b] = &self.pulses;
+        let level = self.level as f32 * (tnd_table[127] / 127.0);
+        -(pulse_table[(a.output() + b.output()) as usize] + level)
+    }
+}
+
 pub struct Apu {
+    /// The cartridge's own channels, on an MMC5.
+    pub mmc5: Option<Box<Mmc5Sound>>,
     p1: Pulse,
     p2: Pulse,
     tri: Triangle,
@@ -356,6 +470,7 @@ impl Apu {
             })
             .collect();
         Apu {
+            mmc5: None,
             p1: Pulse::default(),
             p2: Pulse {
                 second: true,
@@ -436,11 +551,17 @@ impl Apu {
         t
     }
 
-    /// When the APU's IRQ output went high (CPU cycle), if it is high.
+    /// When the APU's IRQ output went high (CPU cycle), if it is high, or
+    /// that of the MMC5's sound.
     pub fn irq_at(&self) -> Option<u64> {
-        match (self.frame_irq, self.dmc_irq) {
+        let first = |a: Option<u64>, b: Option<u64>| match (a, b) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
+        };
+        let own = first(self.frame_irq, self.dmc_irq);
+        match &self.mmc5 {
+            Some(s) => first(own, s.irq_at()),
+            None => own,
         }
     }
 
@@ -659,7 +780,11 @@ impl Apu {
         let tnd = 3 * self.tri.output() as usize
             + 2 * self.noise.output() as usize
             + self.dmc.level as usize;
-        self.pulse_table[p] + self.tnd_table[tnd]
+        let own = self.pulse_table[p] + self.tnd_table[tnd];
+        match &self.mmc5 {
+            Some(s) => own + s.output(&self.pulse_table, &self.tnd_table),
+            None => own,
+        }
     }
 
     /// Catch up to CPU cycle `to`.
@@ -687,6 +812,9 @@ impl Apu {
                 n = n.min(self.tri.timer.max(1));
             }
             n = n.min(self.noise.holds()).min(self.dmc.timer.max(1));
+            if let Some(s) = &self.mmc5 {
+                n = n.min(s.holds());
+            }
 
             self.put_out(n);
             self.cycles += n;
@@ -707,6 +835,9 @@ impl Apu {
                 self.tri.timer -= n;
             }
             self.noise.advance(n);
+            if let Some(s) = &mut self.mmc5 {
+                s.advance(n);
+            }
             if self.dmc.timer <= n {
                 self.dmc.timer = self.dmc.rate as u64;
                 self.dmc_clock(cart);
@@ -831,6 +962,57 @@ mod tests {
         }
     }
 
+    /// Its pulses are the console's, the wrong way up: together, silence.
+    #[test]
+    fn the_mmc5s_pulses_cancel_the_consoles() {
+        let mut rom = b"NES\x1a\x01\x01".to_vec();
+        rom.resize(16 + 0x4000 + 0x2000, 0);
+        let cart = Cartridge::new(&rom).unwrap();
+        let play = |console: bool, mmc5: bool, period: u16| {
+            let mut apu = Apu::new();
+            apu.mmc5 = Some(Default::default());
+            // The triangle's steady level dies away first.
+            apu.run_to(200_000, &cart);
+            apu.take_samples();
+            let writes = [
+                (0x15, 1),
+                (0, 0xBF),
+                (2, period as u8),
+                (3, 0x08 | (period >> 8) as u8),
+            ];
+            for (reg, v) in writes {
+                if console {
+                    apu.write(0x4000 + reg, v, &cart);
+                }
+                if mmc5 {
+                    apu.mmc5.as_mut().unwrap().write(0x5000 + reg, v, 0);
+                }
+            }
+            apu.run_to(400_000, &cart);
+            let loudest = apu.take_samples().iter().fold(0f32, |a, s| a.max(s.abs()));
+            (loudest * 1000.0) as u32
+        };
+        assert!(play(true, false, 0x155) > 50);
+        assert_eq!(play(false, true, 0x155), play(true, false, 0x155));
+        assert_eq!(play(true, true, 0x155), play(false, false, 0));
+        // With no sweep, a low note isn't silenced.
+        assert!(play(false, true, 0x7FF) > 50);
+    }
+
+    #[test]
+    fn the_mmc5s_level_interrupts_at_a_zero() {
+        let mut s = Mmc5Sound::default();
+        s.write(0x5011, 0x80, 5);
+        s.write(0x5011, 0, 10);
+        assert_eq!((s.level, s.irq_at()), (0x80, None));
+        s.write(0x5010, 0x80, 20);
+        assert_eq!(s.irq_at(), Some(20));
+        assert_eq!(
+            (s.read(0x5010), s.irq_at(), s.read(0x5010)),
+            (0x80, None, 0)
+        );
+    }
+
     /// The same, for whatever a game may write.
     #[test]
     fn no_change_is_missed() {
@@ -840,6 +1022,7 @@ mod tests {
         let cart = Cartridge::new(&rom).unwrap();
         let run = |step: u64| {
             let mut apu = Apu::new();
+            apu.mmc5 = Some(Default::default());
             let mut seed = 0x2545_F491u32;
             let mut at = 0;
             let mut seen = Vec::new();
@@ -860,6 +1043,13 @@ mod tests {
                     _ => (0x4015, v | 0x0F),
                 };
                 apu.write(addr, v, &cart);
+                // The MMC5's the same way, a little less often.
+                let sound = apu.mmc5.as_mut().unwrap();
+                match r >> 12 & 0x1F {
+                    a @ 0..=7 => sound.write(0x5000 + a as u16, v, 0),
+                    8 => sound.write(0x5011, v, 0),
+                    _ => sound.write(0x5015, v | 3, 0),
+                }
                 seen.push((apu.p1.step, apu.p1.timer, apu.noise.lfsr, apu.noise.timer));
             }
             (apu.take_samples(), seen)

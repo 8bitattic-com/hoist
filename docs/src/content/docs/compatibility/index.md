@@ -10,7 +10,7 @@ sidebar:
 | Console | CPU | State | Games complete |
 | --- | --- | --- | --- |
 | [Game Boy Color](./game-boy-color.md) | SM83 | Also runs Game Boy games; all common cartridges, including the tilt sensor | [0 of 8](./games/game-boy-color.md) |
-| [NES](./nes.md) | 6502 | NROM, UxROM, MMC1, MMC2, MMC3 and MMC4 cartridges | [0 of 5](./games/nes.md) |
+| [NES](./nes.md) | 6502 | NROM, UxROM, MMC1, MMC2, MMC3, MMC4 and MMC5 cartridges | [0 of 5](./games/nes.md) |
 | [Super NES](./super-nes.md) | 65816, SPC700 | LoROM and HiROM cartridges without coprocessors | [0 of 2](./games/super-nes.md) |
 | [PlayStation](./playstation.md) | R3000 | Full-motion video, CD and XA audio, games on several discs | [0 of 7](./games/playstation.md) |
 | [Nintendo 64](./nintendo-64.md) | VR4300, RSP | Runs games' own graphics and audio microcode, and draws in software; no saves yet | [0 of 4](./games/nintendo-64.md) |

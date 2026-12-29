@@ -12,6 +12,7 @@
 //! it happens on, so games that wait for it see it on time.
 
 use crate::cart::Cartridge;
+use crate::mmc5::TileFetch;
 
 pub const WIDTH: u32 = 256;
 pub const HEIGHT: u32 = 240;
@@ -23,6 +24,12 @@ const VBLANK_LINE: u16 = 241;
 /// landing at the end of the CPU instruction, this is the dot that matches
 /// blargg's even_odd_timing test.
 const SKIP_CHECK_DOT: u16 = 338;
+/// Where an MMC5 sees that a line has started: at its first attribute fetch,
+/// which follows the same nametable byte fetched three times in a row.
+const LINE_STARTS: u16 = 4;
+/// Where on line 240 it sees that there are no more, after three CPU cycles
+/// without a fetch.
+const FRAME_ENDS: u16 = 9;
 
 pub struct Ppu {
     pub ctrl: u8,
@@ -62,8 +69,11 @@ pub struct Ppu {
     skip_dot: bool,
     /// Whether the cartridge counts scanlines (MMC3).
     pub clock_scanlines: bool,
-    /// Whether the cartridge goes by every fetch ([`Cartridge::fetched`]).
+    /// Whether the cartridge has a hand in the fetches
+    /// ([`Cartridge::watches_fetches`]).
     pub watched: bool,
+    /// Whether it is told where the lines start and end (MMC5).
+    pub tells_lines: bool,
     rgb: [[u8; 3]; 64],
 }
 
@@ -117,6 +127,7 @@ impl Ppu {
             skip_dot: false,
             clock_scanlines: false,
             watched: false,
+            tells_lines: false,
             rgb: crate::palette::ntsc(),
         }
     }
@@ -147,8 +158,19 @@ impl Ppu {
     }
 
     /// No MMC3 scanline clock can bring the counter to its IRQ before this
-    /// PPU time, when `n` more clocks are needed (a lower bound).
+    /// PPU time, when `n` more clocks are needed (a lower bound), nor can an
+    /// MMC5's lines, when `n` more must start.
     pub fn scanline_clock_bound(&self, n: u32) -> u64 {
+        if self.tells_lines {
+            let next = (LINE_STARTS + DOTS_PER_LINE as u16 - self.dot) as u64;
+            let next = if self.dot < LINE_STARTS {
+                next - DOTS_PER_LINE
+            } else {
+                next
+            };
+            // The line odd frames cut short may be on the way.
+            return self.dots + next + n.saturating_sub(1) as u64 * DOTS_PER_LINE - 1;
+        }
         if !self.clock_scanlines {
             return u64::MAX;
         }
@@ -192,9 +214,6 @@ impl Ppu {
         if self.line == VBLANK_LINE || self.line == PRERENDER || visible {
             events[0] = 1;
         }
-        if self.watched && self.line == 240 {
-            events[0] = 1;
-        }
         if visible || self.line == PRERENDER {
             events[1] = 256;
             events[2] = 257;
@@ -213,6 +232,12 @@ impl Ppu {
                 .filter(|&e| e > d)
                 .min()
                 .unwrap_or(341);
+        }
+        if self.watched && self.line <= 240 {
+            events[0] = 1;
+            if self.tells_lines {
+                events[6] = if visible { LINE_STARTS } else { FRAME_ENDS };
+            }
         }
         events.into_iter().filter(|&e| e > d).min().unwrap_or(341)
     }
@@ -248,6 +273,13 @@ impl Ppu {
             cart.ppu_bus(0, self.dots.saturating_sub(9));
             cart.ppu_bus(0x1000, self.dots);
             cart.ppu_bus(0, self.dots + 8);
+        }
+        if self.tells_lines {
+            match (self.line, self.dot) {
+                (0..240, LINE_STARTS) if rendering => cart.line_starts(self.dots),
+                (240, FRAME_ENDS) => cart.frame_ends(),
+                _ => {}
+            }
         }
         match (self.line, self.dot) {
             (_, 341) => {
@@ -349,20 +381,24 @@ impl Ppu {
 
     // ---- memory ----
 
+    /// Whether sprites are 8x16.
+    fn tall(&self) -> bool {
+        self.ctrl & 0x20 != 0
+    }
+
     fn read_mem(&self, addr: u16, cart: &Cartridge) -> u8 {
         let a = addr & 0x3FFF;
         match a {
-            0..=0x1FFF => cart.chr_read(a),
-            0x2000..=0x3EFF => self.vram[cart.nametable_index(a)],
+            0..=0x3EFF => cart.ppu_read(&self.vram[..], a, self.tall()),
             _ => self.palette[palette_index(a)],
         }
     }
 
     fn write_mem(&mut self, addr: u16, v: u8, cart: &mut Cartridge) {
         let a = addr & 0x3FFF;
+        let tall = self.tall();
         match a {
-            0..=0x1FFF => cart.chr_write(a, v),
-            0x2000..=0x3EFF => self.vram[cart.nametable_index(a)] = v,
+            0..=0x3EFF => cart.ppu_write(&mut self.vram[..], a, v, tall),
             _ => self.palette[palette_index(a)] = v & 0x3F,
         }
     }
@@ -422,7 +458,12 @@ impl Ppu {
                 self.nmi_changed(before);
                 self.t = (self.t & !0x0C00) | ((v as u16 & 3) << 10);
             }
-            1 => self.mask = v,
+            1 => {
+                self.mask = v;
+                if self.tells_lines && !self.rendering() {
+                    cart.frame_ends();
+                }
+            }
             3 => self.oam_addr = v,
             4 => self.write_oam(v),
             5 => {
@@ -465,6 +506,12 @@ impl Ppu {
     /// The console's nametable memory, for tests and tools.
     pub fn vram(&self) -> &[u8] {
         &self.vram[..]
+    }
+
+    /// The palette index of every pixel drawn so far.
+    #[cfg(test)]
+    pub(crate) fn indices(&self) -> &[u8] {
+        &self.indices[..]
     }
 
     /// OAM DMA writes go through $2004.
@@ -529,12 +576,22 @@ impl Ppu {
             (false, _) => 33,
         };
         for column in 0..columns {
-            let tile = self.vram[cart.nametable_index(v)] as u16;
-            let at_addr = 0x23C0 | (v & 0x0C00) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07);
-            let at = self.vram[cart.nametable_index(at_addr)];
-            let shift = ((v >> 4) & 4) | (v & 2);
-            let pal = (at >> shift) & 3;
-            let (lo, hi) = self.pattern::<WATCHED>(table + tile * 16 + fine_y, cart);
+            let given = WATCHED.then(|| TileFetch {
+                column,
+                line: self.line,
+                v,
+                table,
+                tall: self.tall(),
+            });
+            let given = given.and_then(|f| cart.mmc5_tile(&self.vram[..], &f));
+            let (pal, lo, hi) = given.unwrap_or_else(|| {
+                let tile = self.vram[cart.nametable_index(v)] as u16;
+                let at_addr = 0x23C0 | (v & 0x0C00) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07);
+                let at = self.vram[cart.nametable_index(at_addr)];
+                let shift = ((v >> 4) & 4) | (v & 2);
+                let (lo, hi) = self.pattern::<WATCHED>(table + tile * 16 + fine_y, cart);
+                ((at >> shift) & 3, lo, hi)
+            });
             let at = Row::START - self.fine_x as usize + column as usize * 8;
             let shows = lo | hi != 0;
             if let Some(pixels) = row.0.get_mut(at..at + 8).filter(|_| shows) {
@@ -556,7 +613,7 @@ impl Ppu {
     /// The places in OAM of the first eight sprites on line `y`, how many
     /// there are, and whether there are more.
     fn sprites_on(&self, y: usize) -> ([usize; 8], usize, bool) {
-        let h = if self.ctrl & 0x20 != 0 { 16 } else { 8 };
+        let h = if self.tall() { 16 } else { 8 };
         // Sprites are evaluated on the line before, so OAM Y is one line early.
         let mut found = [0usize; 8];
         let mut count = 0;
@@ -576,7 +633,7 @@ impl Ppu {
     /// Where the pattern of row `r` of a sprite is.
     fn sprite_pattern(&self, tile: u8, attr: u8, mut r: u16) -> u16 {
         let tile = tile as u16;
-        let tall = self.ctrl & 0x20 != 0;
+        let tall = self.tall();
         if attr & 0x80 != 0 {
             r = if tall { 15 } else { 7 } - r;
         }
@@ -599,7 +656,7 @@ impl Ppu {
                 self.sprite_pattern(o[1], o[2], (y - (o[0] as usize + 1)) as u16)
             } else {
                 // What an empty place holds: a sprite whose bytes are all $FF.
-                let h = if self.ctrl & 0x20 != 0 { 16 } else { 8 };
+                let h = if self.tall() { 16 } else { 8 };
                 self.sprite_pattern(0xFF, 0xFF, y as u16 % h)
             };
             self.pattern::<true>(addr, cart)

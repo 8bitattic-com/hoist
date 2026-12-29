@@ -20,6 +20,7 @@ use hoist_interp::Bus;
 use hoist_ir::Reg;
 use hoist_isa_6502 as cpu;
 
+pub use hoist_core::RAM_SPACE;
 pub use hoist_core::routine::Routine;
 
 /// Output flags.
@@ -69,7 +70,7 @@ impl Ctx<'_> {
             return;
         }
         self.m.write8(a as u32, v as u8);
-        if !(0x4020..0x8000).contains(&a) {
+        if !(0x6000..0x8000).contains(&a) {
             self.budget = 0;
         }
     }
@@ -86,8 +87,13 @@ impl Ctx<'_> {
             (a & 0x7FF..0x2000)
                 .step_by(0x800)
                 .any(|a| code.has(a.wrapping_sub(code.addr)))
-        } else {
+        } else if a < 0x6000 {
             code.has(a.wrapping_sub(code.addr))
+        } else {
+            // An MMC5 can have a page of the cartridge's RAM in several windows.
+            (0x6000 | a & 0x1FFF..0xE000)
+                .step_by(0x2000)
+                .any(|a| code.has(a.wrapping_sub(code.addr)))
         };
         if hit {
             self.budget = 0;
@@ -103,10 +109,11 @@ impl Ctx<'_> {
         }
     }
 
-    /// The PRG bank mapped at `addr`, which picks the compiled code to run.
+    /// The PRG bank mapped at `addr`, which picks the compiled code to run,
+    /// or [`RAM_SPACE`] for RAM there.
     #[inline]
     pub fn bank(&self, addr: u16) -> u16 {
-        self.m.cart.code_bank(addr).unwrap_or(0)
+        self.m.cart.code_bank(addr).unwrap_or(RAM_SPACE)
     }
 }
 

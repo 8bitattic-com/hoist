@@ -59,7 +59,7 @@ impl Console for NesConsole {
     fn runs_at<'a>(&self, rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> bool + 'a>, String> {
         let cart = Cartridge::new(rom).map_err(|e| e.to_string())?;
         Ok(Box::new(move |loc| match (loc.space, loc.addr) {
-            (RAM_SPACE, addr) => addr < 0x8000,
+            (RAM_SPACE, addr) => addr < 0x10000 && cart.can_map_ram(addr as u16),
             (bank, 0x8000..=0xFFFF) => cart.can_map(bank, (loc.addr as usize - 0x8000) >> 13),
             _ => false,
         }))

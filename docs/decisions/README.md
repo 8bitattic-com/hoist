@@ -24,6 +24,7 @@ say why, and what was turned down.
 | [16](0016-generate-rust.md) | Generate Rust, not WASM | Accepted |
 | [17](0017-image-with-the-rust-compiler.md) | Release an image with the whole Rust toolchain, and call rustc directly | Accepted |
 | [18](0018-a-game-as-many-crates.md) | Compile a game as many small crates | Accepted |
+| [19](0019-64-kib-for-every-mmc5-game.md) | Give every MMC5 game 64 KiB of RAM | Accepted |
 
 ## Adding one
 

@@ -170,14 +170,18 @@ impl GameCore for NesCore {
     fn memories(&self) -> Vec<Memory<'_>> {
         let m = &self.nes.machine;
         let (vram, palette) = m.ppu.memory();
-        vec![
+        let mut all = vec![
             ("RAM", m.ram[..].into()),
             ("PRG RAM", m.cart.prg_ram[..].into()),
             ("CHR", m.cart.chr()[..].into()),
             ("VRAM", vram.into()),
             ("palette", palette.into()),
             ("OAM", m.ppu.oam[..].into()),
-        ]
+        ];
+        if let Some(m) = m.cart.mmc5() {
+            all.push(("expansion RAM", m.ram[..].into()));
+        }
+        all
     }
 }
 

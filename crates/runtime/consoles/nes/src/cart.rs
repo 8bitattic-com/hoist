@@ -1,5 +1,7 @@
 //! iNES cartridges: the header, PRG and CHR memory, and the mapper.
 
+use crate::mmc5::{Mmc5, Prg, TileFetch};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mirroring {
     Horizontal,
@@ -79,8 +81,7 @@ impl Header {
 }
 
 /// Mapper state. Only the cartridge types in use are listed.
-#[derive(Debug)]
-pub enum Mapper {
+enum Mapper {
     /// Mapper 0: no banking.
     Nrom,
     /// Mapper 1 (Nintendo MMC1): a serial shift register feeds four registers.
@@ -119,6 +120,8 @@ pub enum Mapper {
         irq_reload: bool,
         irq_enabled: bool,
     },
+    /// Mapper 5 (Nintendo MMC5).
+    Mmc5(Box<Mmc5>),
 }
 
 pub struct Cartridge {
@@ -127,15 +130,22 @@ pub struct Cartridge {
     /// CHR ROM, or 8 KiB of CHR RAM when the cartridge has none.
     chr: Vec<u8>,
     chr_ram: bool,
-    /// PRG RAM at $6000-$7FFF (battery-backed when the header says so).
+    /// PRG RAM (battery-backed when the header says so): 8 KiB, or an MMC5's 64.
     pub prg_ram: Vec<u8>,
     pub prg_ram_dirty: bool,
     mapper: Mapper,
     mirroring: Mirroring,
     /// Offsets into PRG of the four 8 KiB windows at $8000, $A000, $C000, $E000.
+    /// One from past its end is into the RAM, which an MMC5 can have there.
     prg_map: [usize; 4],
+    /// The ROM bank in each, or `None` for RAM.
+    prg_banks: [Option<u16>; 4],
+    /// Offset into the RAM of the window at $6000.
+    ram_map: usize,
     /// Offsets into CHR of the eight 1 KiB windows at $0000-$1FFF.
     chr_map: [usize; 8],
+    /// The same for the background beside 8x16 sprites, on an MMC5.
+    background_map: [usize; 8],
     /// When the cartridge raised its IRQ line (in PPU dots), until acknowledged.
     pub irq_at: Option<u64>,
     /// PPU address line A12 as last driven, and since when it has been low.
@@ -179,6 +189,7 @@ impl Cartridge {
                 irq_reload: false,
                 irq_enabled: false,
             },
+            5 => Mapper::Mmc5(Box::default()),
             m @ (9 | 10) => Mapper::Mmc2 {
                 mmc4: m == 10,
                 prg: 0,
@@ -196,13 +207,20 @@ impl Cartridge {
                 rom[prg_end..chr_end].to_vec()
             },
             chr_ram,
-            prg_ram: vec![0; 0x2000],
+            prg_ram: match &mapper {
+                // No game minds more than it has: nothing says how much that is.
+                Mapper::Mmc5(_) => vec![0; 0x10000],
+                _ => vec![0; 0x2000],
+            },
             prg_ram_dirty: false,
             mirroring: header.mirroring,
             header,
             mapper,
             prg_map: [0; 4],
+            prg_banks: [None; 4],
+            ram_map: 0,
             chr_map: [0; 8],
+            background_map: [0; 8],
             irq_at: None,
             a12: false,
             a12_low_since: 0,
@@ -279,6 +297,15 @@ impl Cartridge {
                     _ => Mirroring::Horizontal,
                 };
             }
+            Mapper::Mmc5(m) => {
+                self.prg_map = std::array::from_fn(|w| match m.window(w) {
+                    Prg::Rom(bank) => p8(bank),
+                    Prg::Ram(bank) => prg_len + bank * 0x2000,
+                });
+                self.ram_map = m.ram_bank() * 0x2000;
+                self.chr_map = m.chr_banks(false).map(c1);
+                self.background_map = m.chr_banks(true).map(c1);
+            }
             Mapper::Mmc2 {
                 mmc4,
                 prg,
@@ -318,6 +345,9 @@ impl Cartridge {
                 };
             }
         }
+        self.prg_banks = self
+            .prg_map
+            .map(|at| (at < prg_len).then_some((at / 0x2000) as u16));
     }
 
     fn prg_ram_enabled(&self) -> bool {
@@ -328,23 +358,52 @@ impl Cartridge {
         }
     }
 
-    /// CPU read at $4020-$FFFF. `None` is open bus.
+    /// CPU read at $4020-$FFFF, without what reading some of the MMC5's
+    /// registers does ([`Cartridge::mmc5_status`]). `None` is open bus.
+    #[inline(always)]
     pub fn cpu_read(&self, addr: u16) -> Option<u8> {
         match addr {
-            0x6000..=0x7FFF if self.prg_ram_enabled() => Some(self.prg_ram[addr as usize & 0x1FFF]),
+            0x6000..=0x7FFF if self.prg_ram_enabled() => {
+                Some(self.prg_ram[self.ram_map + (addr as usize & 0x1FFF)])
+            }
             0x8000.. => {
                 let w = (addr as usize - 0x8000) >> 13;
-                Some(self.prg[self.prg_map[w] + (addr as usize & 0x1FFF)])
+                let at = self.prg_map[w] + (addr as usize & 0x1FFF);
+                Some(match self.prg.get(at) {
+                    Some(&b) => b,
+                    None => self.banked_ram(at),
+                })
             }
-            _ => None,
+            _ => self.expansion_read(addr),
         }
     }
 
-    /// The cartridge's RAM from `addr` to its end, if that is mapped there.
+    /// The byte at `at` in [`Cartridge::prg_map`]'s terms, past the ROM. Both
+    /// this and the next are apart to keep other boards' reads small.
+    #[cold]
+    #[inline(never)]
+    fn banked_ram(&self, at: usize) -> u8 {
+        self.prg_ram[at - self.prg.len()]
+    }
+
+    /// CPU read at $4020-$5FFF, or of RAM that is off.
+    #[cold]
+    #[inline(never)]
+    fn expansion_read(&self, addr: u16) -> Option<u8> {
+        self.mmc5()?.read(addr)
+    }
+
+    /// The cartridge's RAM from `addr` to its window's end, if it is there.
     pub(crate) fn ram_at(&self, addr: u16) -> Option<&[u8]> {
         match addr {
             0x6000..=0x7FFF if self.prg_ram_enabled() => {
-                self.prg_ram.get(addr as usize & 0x1FFF..0x2000)
+                let window = self.prg_ram.get(self.ram_map..self.ram_map + 0x2000)?;
+                window.get(addr as usize & 0x1FFF..)
+            }
+            0x8000.. => {
+                let at = self.prg_map[(addr as usize - 0x8000) >> 13];
+                let at = at.checked_sub(self.prg.len())?;
+                self.prg_ram.get(at + (addr as usize & 0x1FFF)..at + 0x2000)
             }
             _ => None,
         }
@@ -356,13 +415,25 @@ impl Cartridge {
             0x6000..=0x7FFF => {
                 let writable = match &self.mapper {
                     Mapper::Mmc3 { ram_writable, .. } => *ram_writable,
+                    Mapper::Mmc5(m) => m.ram_writable(),
                     _ => true,
                 };
                 if self.prg_ram_enabled() && writable {
-                    let i = addr as usize & 0x1FFF;
-                    if self.prg_ram[i] != v {
-                        self.prg_ram[i] = v;
-                        self.prg_ram_dirty = true;
+                    self.ram_write(self.ram_map + (addr as usize & 0x1FFF), v);
+                }
+            }
+            _ if let Mapper::Mmc5(m) = &mut self.mapper => {
+                if addr < 0x6000 {
+                    m.write(addr, v, cycle * 3);
+                    self.irq_at = m.irq_at();
+                    // Its RAM and its line counter move no banks.
+                    if addr < 0x5200 {
+                        self.update_banks();
+                    }
+                } else if m.ram_writable() {
+                    let at = self.prg_map[(addr as usize - 0x8000) >> 13];
+                    if let Some(at) = at.checked_sub(self.prg.len()) {
+                        self.ram_write(at + (addr as usize & 0x1FFF), v);
                     }
                 }
             }
@@ -374,9 +445,17 @@ impl Cartridge {
         }
     }
 
+    fn ram_write(&mut self, at: usize, v: u8) {
+        if self.prg_ram[at] != v {
+            self.prg_ram[at] = v;
+            self.prg_ram_dirty = true;
+        }
+    }
+
     fn mapper_write(&mut self, addr: u16, v: u8, cycle: u64) {
         match &mut self.mapper {
-            Mapper::Nrom => {}
+            // The MMC5's are lower down.
+            Mapper::Nrom | Mapper::Mmc5(_) => {}
             Mapper::Uxrom { bank } => *bank = v,
             Mapper::Mmc1 {
                 shift,
@@ -470,7 +549,7 @@ impl Cartridge {
     /// and the decode cache can tell banks apart. `None` for RAM.
     pub fn code_bank(&self, addr: u16) -> Option<u16> {
         match addr {
-            0x8000.. => Some((self.prg_map[(addr as usize - 0x8000) >> 13] / 0x2000) as u16),
+            0x8000.. => self.prg_banks[(addr as usize - 0x8000) >> 13],
             _ => None,
         }
     }
@@ -480,17 +559,98 @@ impl Cartridge {
         self.chr[self.chr_map[a >> 10] + (a & 0x3FF)]
     }
 
-    pub fn chr_write(&mut self, addr: u16, v: u8) {
-        if self.chr_ram {
-            let a = addr as usize & 0x1FFF;
-            self.chr[self.chr_map[a >> 10] + (a & 0x3FF)] = v;
+    /// Where $2007 reads and writes pattern address `addr`, beside sprites
+    /// that are 8x16 if `tall`.
+    fn chr_at(&self, addr: u16, tall: bool) -> usize {
+        let a = addr as usize & 0x1FFF;
+        let map = match self.mmc5() {
+            Some(m) if m.reads_background(tall) => &self.background_map,
+            _ => &self.chr_map,
+        };
+        map[a >> 10] + (a & 0x3FF)
+    }
+
+    /// $2007 reads the pictures or the nametables, of which `vram` are the
+    /// console's own.
+    pub fn ppu_read(&self, vram: &[u8], addr: u16, tall: bool) -> u8 {
+        match (addr, self.mmc5()) {
+            (0..=0x1FFF, _) => self.chr[self.chr_at(addr, tall)],
+            (_, Some(m)) => m.nametable_read(vram, addr),
+            _ => vram[self.nametable_index(addr)],
         }
     }
 
-    /// Whether what the picture chip fetches changes what the cartridge
-    /// gives it (MMC2 and MMC4), so every fetch counts, seen or not.
+    /// $2007 writes them.
+    pub fn ppu_write(&mut self, vram: &mut [u8], addr: u16, v: u8, tall: bool) {
+        match &mut self.mapper {
+            _ if addr < 0x2000 => {
+                if self.chr_ram {
+                    let at = self.chr_at(addr, tall);
+                    self.chr[at] = v;
+                }
+            }
+            Mapper::Mmc5(m) => m.nametable_write(vram, addr, v),
+            _ => vram[self.nametable_index(addr)] = v,
+        }
+    }
+
+    /// Whether what the cartridge gives the picture chip depends on more than
+    /// the address: on what it fetched before (MMC2 and MMC4), when every
+    /// fetch counts, seen or not, or on what it fetches it for (MMC5).
     pub fn watches_fetches(&self) -> bool {
-        matches!(self.mapper, Mapper::Mmc2 { .. })
+        matches!(self.mapper, Mapper::Mmc2 { .. } | Mapper::Mmc5(_))
+    }
+
+    /// The MMC5, if that is the board.
+    pub(crate) fn mmc5(&self) -> Option<&Mmc5> {
+        match &self.mapper {
+            Mapper::Mmc5(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Have the MMC5, if that is the board, do something that may raise or
+    /// acknowledge its IRQ.
+    fn with_mmc5<T>(&mut self, act: impl FnOnce(&mut Mmc5) -> T) -> Option<T> {
+        let Mapper::Mmc5(m) = &mut self.mapper else {
+            return None;
+        };
+        let done = act(m);
+        self.irq_at = m.irq_at();
+        Some(done)
+    }
+
+    /// CPU read of the MMC5's $5204.
+    pub fn mmc5_status(&mut self) -> u8 {
+        self.with_mmc5(Mmc5::read_status).unwrap_or(0)
+    }
+
+    /// The picture chip starts the fetches of a line that shows.
+    pub fn line_starts(&mut self, dots: u64) {
+        self.with_mmc5(|m| m.line_starts(dots));
+    }
+
+    /// The picture chip stops fetching: the lines are over, or rendering is off.
+    pub fn frame_ends(&mut self) {
+        self.with_mmc5(Mmc5::frame_ends);
+    }
+
+    /// The CPU takes the NMI or copies sprites, which the MMC5 sees.
+    pub fn restarts_lines(&mut self) {
+        self.with_mmc5(Mmc5::restarts);
+    }
+
+    /// The palette and the row of pixels an MMC5 gives for a background tile,
+    /// if that is the board.
+    pub fn mmc5_tile(&self, vram: &[u8], f: &TileFetch) -> Option<(u8, u8, u8)> {
+        let banks = if f.tall {
+            &self.background_map
+        } else {
+            &self.chr_map
+        };
+        let (palette, at) = self.mmc5()?.tile(vram, f, banks);
+        let chr = |at: usize| self.chr[at % self.chr.len()];
+        Some((palette, chr(at), chr(at + 8)))
     }
 
     /// The picture chip fetched the second byte of a tile's row, at `addr`.
@@ -533,8 +693,8 @@ impl Cartridge {
         self.a12 = high;
     }
 
-    /// How many more scanline clocks until the MMC3 raises its IRQ, if it
-    /// is enabled.
+    /// How many more scanline clocks, or lines, until the MMC3 or the MMC5
+    /// raises its IRQ, if it is enabled.
     pub fn clocks_to_irq(&self) -> Option<u32> {
         match &self.mapper {
             Mapper::Mmc3 {
@@ -548,6 +708,7 @@ impl Cartridge {
             } else {
                 *irq_counter as u32
             }),
+            Mapper::Mmc5(m) => m.lines_to_irq(),
             _ => None,
         }
     }
@@ -569,6 +730,8 @@ impl Cartridge {
             // MMC1 boards power on with the last 16 KiB at $C000, and most games keep it there.
             (Mapper::Mmc1 { .. }, 2) => Some(half_last - 1),
             (Mapper::Mmc1 { .. }, 3) => Some(half_last),
+            // Every MMC5 game's vectors and reset code are in the last bank.
+            (Mapper::Mmc5(_), 3) => Some(last),
             // MMC3: $E000 is always the last bank; $C000 is the second-last in the usual mode.
             (Mapper::Mmc3 { .. }, 2) => Some(last - 1),
             (Mapper::Mmc3 { .. }, 3) => Some(last),
@@ -626,6 +789,15 @@ impl Cartridge {
                 None => !mmc4 || bank as usize % 2 == window,
             },
             Mapper::Mmc3 { .. } => window < 3 || bank == last,
+            Mapper::Mmc5(_) => true,
+        }
+    }
+
+    /// Whether the board can put RAM at `addr`, for code to run from.
+    pub fn can_map_ram(&self, addr: u16) -> bool {
+        match self.mmc5() {
+            Some(_) => addr < 0xE000,
+            None => addr < 0x8000,
         }
     }
 
@@ -780,10 +952,10 @@ mod tests {
 
     #[test]
     fn rejects_unknown_mapper() {
-        let r = rom(0x50, 1, 1); // mapper 5
+        let r = rom(0x30, 1, 1); // mapper 3
         assert_eq!(
             Cartridge::new(&r).err(),
-            Some(CartError::UnsupportedMapper(5))
+            Some(CartError::UnsupportedMapper(3))
         );
     }
 }
