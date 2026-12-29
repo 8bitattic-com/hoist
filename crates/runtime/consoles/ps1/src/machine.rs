@@ -16,6 +16,7 @@ use crate::mdec::Mdec;
 use crate::sio::Sio;
 use crate::spu::Spu;
 use crate::timers::Timers;
+use hoist_core::ram_code::Variants;
 use hoist_interp::Bus;
 use hoist_ir::Size;
 use hoist_isa_r3000 as isa;
@@ -29,7 +30,7 @@ pub const BIOS_SIZE: usize = 512 * 1024;
 pub type CodeWatch = hoist_core::ram_code::CodeWatch<RAM_SIZE>;
 
 /// Extra cycles a load costs, by where it reads.
-const RAM_LOAD: u64 = 4;
+pub(crate) const RAM_LOAD: u64 = 4;
 const BIOS_LOAD: u64 = 12;
 const IO_LOAD: u64 = 2;
 
@@ -66,20 +67,20 @@ fn whole(n: u32) -> u32 {
 /// Whether the CPU's address `addr` is RAM, which shows four times over at
 /// the bottom of each segment.
 #[inline(always)]
-fn is_ram(addr: u32) -> bool {
+pub(crate) fn is_ram(addr: u32) -> bool {
     addr & 0x1F80_0000 == 0
 }
 
 /// Whether it is the scratchpad.
 #[inline(always)]
-fn is_scratch(addr: u32) -> bool {
+pub(crate) fn is_scratch(addr: u32) -> bool {
     addr & 0x1FFF_FC00 == 0x1F80_0000
 }
 
 /// Read `mem`, a power of two bytes that repeat. An address is rounded down
 /// to a whole halfword or word.
 #[inline(always)]
-fn load<const LEN: usize>(mem: &[u8; LEN], addr: u32, size: Size) -> u32 {
+pub(crate) fn load<const LEN: usize>(mem: &[u8; LEN], addr: u32, size: Size) -> u32 {
     const { assert!(LEN.is_power_of_two()) };
     let a = addr as usize & (LEN - size.bytes() as usize);
     match size {
@@ -92,7 +93,7 @@ fn load<const LEN: usize>(mem: &[u8; LEN], addr: u32, size: Size) -> u32 {
 
 /// Write `mem`, as [`load`] reads it.
 #[inline(always)]
-fn store<const LEN: usize>(mem: &mut [u8; LEN], addr: u32, size: Size, v: u32) {
+pub(crate) fn store<const LEN: usize>(mem: &mut [u8; LEN], addr: u32, size: Size, v: u32) {
     const { assert!(LEN.is_power_of_two()) };
     let n = size.bytes() as usize;
     let a = addr as usize & (LEN - n);
@@ -108,11 +109,21 @@ fn dma_step(chcr: u32) -> u32 {
     }
 }
 
+/// What compiled code reaches itself comes first: a game's module has these
+/// fields' places in it for every instruction, and near ones are shorter.
+#[repr(C)]
 pub struct Machine {
+    /// The cycles compiled code has gone over its budget ([`crate::rec`]).
+    pub over: i32,
+    pub ram: Box<[u8; RAM_SIZE]>,
+    pub code: CodeWatch,
     /// CPU cycles since power-on.
     pub clock: u64,
-    pub ram: Box<[u8; RAM_SIZE]>,
-    scratch: Box<[u8; SCRATCH_SIZE]>,
+    /// Compiled code returns to the dispatcher once the clock is here.
+    pub(crate) budget: u64,
+    /// The program's versions of the code in RAM.
+    pub(crate) variants: Variants,
+    pub(crate) scratch: Box<[u8; SCRATCH_SIZE]>,
     pub bios: Box<[u8; BIOS_SIZE]>,
     /// The status register's cache isolation: stores go to the cache only.
     pub isolated: bool,
@@ -138,7 +149,6 @@ pub struct Machine {
     /// Something changed when the hardware next needs a look, or an
     /// interrupt may now be due: compiled code returns to the dispatcher.
     pub replan: bool,
-    pub code: CodeWatch,
     /// No device does anything by itself before this clock.
     quiet_until: u64,
     /// Text the game printed (the BIOS's console output), for tests.
@@ -160,8 +170,12 @@ impl Machine {
             _ => video::NTSC,
         };
         Machine {
-            clock: 0,
+            over: 0,
             ram: vec![0; RAM_SIZE].try_into().expect("RAM's size"),
+            code: CodeWatch::for_checked(),
+            clock: 0,
+            budget: 0,
+            variants: Variants::new(&[]),
             scratch: vec![0; SCRATCH_SIZE].try_into().expect("its size"),
             bios: b.try_into().expect("the BIOS's size"),
             isolated: false,
@@ -182,7 +196,6 @@ impl Machine {
             cache_control: 0,
             frame_done: false,
             replan: false,
-            code: CodeWatch::for_checked(),
             quiet_until: 0,
             tty: Vec::new(),
         }
@@ -314,37 +327,6 @@ impl Machine {
         load(&self.ram, phys, Size::Word)
     }
 
-    /// A load from RAM or the scratchpad, at its cost; `None` anywhere else.
-    #[inline(always)]
-    pub fn near_load(&mut self, addr: u32, size: Size) -> Option<u32> {
-        if is_ram(addr) {
-            self.clock += RAM_LOAD;
-            Some(load(&self.ram, addr, size))
-        } else if is_scratch(addr) {
-            Some(load(&self.scratch, addr, size))
-        } else {
-            None
-        }
-    }
-
-    /// A store to RAM or the scratchpad. Returns whether it hit compiled
-    /// code; `None`, with nothing stored, anywhere else, and where the cache
-    /// takes it.
-    #[inline(always)]
-    pub fn near_store(&mut self, addr: u32, size: Size, v: u32) -> Option<bool> {
-        if self.isolated {
-            None
-        } else if is_ram(addr) {
-            store(&mut self.ram, addr, size, v);
-            Some(self.code.written(addr))
-        } else if is_scratch(addr) {
-            store(&mut self.scratch, addr, size, v);
-            Some(false)
-        } else {
-            None
-        }
-    }
-
     /// Read without side effects or cost (for lifting code).
     pub fn peek(&self, addr: u32) -> u8 {
         let p = addr & 0x1FFF_FFFF;
@@ -358,8 +340,12 @@ impl Machine {
     }
 
     pub fn read(&mut self, addr: u32, size: Size) -> u32 {
-        if let Some(v) = self.near_load(addr, size) {
-            return v;
+        if is_ram(addr) {
+            self.clock += RAM_LOAD;
+            return load(&self.ram, addr, size);
+        }
+        if is_scratch(addr) {
+            return load(&self.scratch, addr, size);
         }
         if addr >= 0xFFFE_0000 {
             return self.cache_control;
@@ -407,7 +393,16 @@ impl Machine {
     }
 
     pub fn write(&mut self, addr: u32, size: Size, v: u32) {
-        if self.isolated || self.near_store(addr, size, v).is_some() {
+        if self.isolated {
+            return;
+        }
+        if is_ram(addr) {
+            store(&mut self.ram, addr, size, v);
+            self.code.written(addr);
+            return;
+        }
+        if is_scratch(addr) {
+            store(&mut self.scratch, addr, size, v);
             return;
         }
         if addr >= 0xFFFE_0000 {

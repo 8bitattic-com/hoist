@@ -39,7 +39,7 @@ pub struct CodeWatch<const RAM: usize> {
 
 impl<const RAM: usize> Default for CodeWatch<RAM> {
     fn default() -> Self {
-        const { assert!(RAM.is_power_of_two()) };
+        const { assert!(RAM.is_power_of_two() && RAM >= PAGE as usize) };
         CodeWatch {
             bits: vec![0; RAM / 4 / 64],
             only_checked: false,
@@ -77,17 +77,25 @@ impl<const RAM: usize> CodeWatch<RAM> {
         self.bits[w >> 6] |= 1 << (w & 63);
     }
 
+    /// Whether the word at `phys` is watched.
+    #[inline(always)]
+    pub fn watches(&self, phys: u32) -> bool {
+        let w = (phys as usize % RAM) >> 2;
+        // SAFETY: `w` is under `RAM / 4`, and `bits` has 64 of those to each
+        // of its `RAM / 4 / 64` numbers from the start and for good. A game's
+        // code has a copy of this for every store: checked, its module is 4%
+        // larger.
+        let bits = unsafe { *self.bits.get_unchecked(w >> 6) };
+        bits >> (w & 63) & 1 != 0
+    }
+
     /// The byte at `phys` was written. Returns whether that hit compiled
     /// code.
     #[inline]
     pub fn written(&mut self, phys: u32) -> bool {
-        let w = (phys as usize % RAM) >> 2;
-        // Every word has its bit. This only keeps what would panic out of
-        // the game's code, which has a copy of it for every store.
-        let bits = self.bits.get(w >> 6).copied().unwrap_or(0);
-        let hit = bits >> (w & 63) & 1 != 0;
+        let hit = self.watches(phys);
         if hit {
-            self.changed(w);
+            self.changed((phys as usize % RAM) >> 2);
         }
         hit
     }

@@ -79,7 +79,13 @@ impl Space for Code {
         SLOTS
     }
     fn cycles(&self) -> &'static str {
-        "cx.m.clock"
+        "cx.over"
+    }
+    fn budget(&self) -> &'static str {
+        "0"
+    }
+    fn in_words(&self) -> bool {
+        true
     }
     fn cycles_first(&self) -> bool {
         true
@@ -92,7 +98,7 @@ impl Space for Code {
     }
     fn leave(&self, inst: &Inst) -> Option<String> {
         changes_mode(inst)
-            .then(|| "                cx.budget = 0;\n                break 'run pc;\n".to_string())
+            .then(|| "                cx.stop();\n                break 'run pc;\n".to_string())
     }
     fn may_fall(&self, inst: &Inst) -> bool {
         !changes_mode(inst)
