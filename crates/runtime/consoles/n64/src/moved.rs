@@ -34,6 +34,8 @@ pub const KEY_WORDS: usize = 4;
 const RETRY: u16 = 1024;
 /// How many such addresses are kept.
 const UNFOUND: usize = 1 << 14;
+/// How many addresses blocks were found at lately are kept.
+const RECENT: usize = 1 << 14;
 
 /// A moved block's code: `fn(cx, regs, block, pc) -> pc`, with `pc` and
 /// the result where the block was compiled.
@@ -103,6 +105,14 @@ struct Instance {
     pages: Vec<(usize, u32)>,
 }
 
+impl Instance {
+    /// Whether nothing was written to its pages since it was checked.
+    #[inline]
+    fn unwritten(&self, watch: &CodeWatch) -> bool {
+        self.pages.iter().all(|&(p, g)| watch.generation[p] == g)
+    }
+}
+
 /// An address no block was found at.
 #[derive(Clone, Copy, Default)]
 struct Unfound {
@@ -110,6 +120,15 @@ struct Unfound {
     words: [u32; KEY_WORDS],
     /// How many more times it isn't looked up.
     skip: u16,
+}
+
+/// An address a block was found at.
+#[derive(Clone, Copy, Default)]
+struct Recent {
+    pc: u32,
+    /// Which of `Found::instances`, while `Found::removed` is this.
+    id: u32,
+    removed: u32,
 }
 
 /// The blocks found in RDRAM so far.
@@ -122,6 +141,11 @@ pub struct Found {
     by_page: HashMap<u32, Vec<usize>>,
     /// Slots of `instances` no longer used.
     free: Vec<usize>,
+    /// How many instances were removed, from 1: what `recent` holds is of no
+    /// use after another one.
+    removed: u32,
+    /// Where blocks were found, by the low bits of the address.
+    recent: Vec<Recent>,
     /// Where no block was found, by the low bits of the address.
     unfound: Vec<Unfound>,
 }
@@ -160,6 +184,8 @@ impl Found {
             instances: Vec::new(),
             by_page: HashMap::new(),
             free: Vec::new(),
+            removed: 1,
+            recent: vec![Recent::default(); RECENT],
             unfound: vec![Unfound::default(); UNFOUND],
         }
     }
@@ -175,6 +201,14 @@ impl Found {
     ) -> Option<(u16, u32)> {
         if code.blocks.is_empty() {
             return None;
+        }
+        // Most code is where it was found the last time.
+        let last = self.recent[(pc >> 2) as usize % RECENT];
+        if last.pc == pc && last.removed == self.removed {
+            let inst = &self.instances[last.id as usize];
+            if inst.unwritten(watch) {
+                return Some((inst.block, inst.delta));
+            }
         }
         let mut words = [0u32; KEY_WORDS];
         let mut n = 0;
@@ -228,7 +262,12 @@ impl Found {
             let id = ids.iter().copied().find(|&i| self.enters(i, pc))?;
             let inst = &self.instances[id];
             let (block, delta) = (inst.block, inst.delta);
-            if inst.pages.iter().all(|&(p, g)| watch.generation[p] == g) {
+            if inst.unwritten(watch) {
+                self.recent[(pc >> 2) as usize % RECENT] = Recent {
+                    pc,
+                    id: id as u32,
+                    removed: self.removed,
+                };
                 return Some((block, delta));
             }
             if holds(&code.blocks[block as usize], delta, rdram) {
@@ -302,6 +341,7 @@ impl Found {
             }
         }
         self.free.push(id);
+        self.removed += 1;
     }
 }
 
@@ -382,6 +422,33 @@ mod tests {
         // Not relocated as the block says: not the block.
         put(&mut rdram, at + 4, &[0x2508_0100]);
         assert_eq!(found.at(&code, &rdram, &mut watch, at), None);
+    }
+
+    #[test]
+    fn a_block_gone_is_not_taken_for_the_one_kept_in_its_place() {
+        const A: [u32; 2] = [0x2408_0001, 0x2408_0002];
+        const B: [u32; 2] = [0x2408_0003, 0x2408_0004];
+        let code = code(&[
+            (&[(0, A[0], 0, 0), (1, A[1], 0, 0)], &[0, 1]),
+            (&[(0, B[0], 0, 0), (1, B[1], 0, 0)], &[0, 1]),
+        ]);
+        let mut rdram = vec![0u8; RDRAM_SIZE];
+        let mut watch = CodeWatch::default();
+        let mut found = Found::new(&code);
+        let (a, b) = (0x8011_0000, 0x8012_0000);
+        put(&mut rdram, a, &A);
+        for _ in 0..3 {
+            let at = found.at(&code, &rdram, &mut watch, a);
+            assert_eq!(at, Some((0, 0x1_0000)));
+        }
+        // Only its first word is left, which was looked up.
+        put(&mut rdram, a + 4, &[0]);
+        watch.written(phys(a + 4).unwrap() as u32);
+        assert_eq!(found.at(&code, &rdram, &mut watch, a + 4), None);
+        put(&mut rdram, b, &B);
+        let at = found.at(&code, &rdram, &mut watch, b);
+        assert_eq!(at, Some((1, 0x2_0000)));
+        assert_eq!(found.at(&code, &rdram, &mut watch, a), None);
     }
 
     #[test]
