@@ -1251,7 +1251,7 @@ mod tests {
         ] {
             p.access(1, io + reg, half, Some(v));
         }
-        for _ in 0..60_000 {
+        for _ in 0..120_000 {
             let wait = [20, 200, 200, 3000][random(4) as usize];
             let wait = random(wait) as u64 * (random(4) != 0) as u64;
             if random(4) != 0 {
@@ -1285,12 +1285,13 @@ mod tests {
                 7 => write(0x04A, half, [0x1003, 0x1013, 0x1003, 0][random(4) as usize]),
                 8 => write(0x040, byte, [1, 0x42, 0, 0][random(4) as usize]),
                 // Seldom, for a sector to come before the next.
-                9 if random(20) == 0 => {
+                9 if random(40) == 0 => {
                     write(0x800, byte, 0);
                     let command = [3, 3, 9, 2, 0xE, 1][random(6) as usize];
                     let params: &[u32] = match command {
                         2 => &[0, 2, 0],
-                        0xE => &[[0x00, 0x80, 0x84][random(3) as usize]],
+                        // One speed: a change would take half of the test.
+                        0xE => &[random(2) << 2],
                         _ => &[],
                     };
                     for &v in params {

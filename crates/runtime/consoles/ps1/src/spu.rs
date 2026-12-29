@@ -671,9 +671,11 @@ impl Spu {
     ///
     /// While it is switched off it still takes its input, but its buffer isn't
     /// written, and here it isn't heard either. A console plays the buffer on
-    /// (nugget's tests/spu/revread), but a game that switches the reverb off
-    /// as the BIOS's sound fades would then repeat the last second of that
-    /// until it sets the SPU up. Why that isn't heard on a console isn't known.
+    /// (nugget's tests/spu/revread), and a game that switches the reverb off
+    /// as the BIOS's sound fades repeats the last second of that until it sets
+    /// the SPU up. A console's drive takes about three seconds longer to start
+    /// a game than ours, so there the sound has faded, and here it would be
+    /// loud.
     fn reverb(&mut self, input: [i32; 2]) -> bool {
         let side = self.reverb_side;
         self.reverb_side = 1 - side;

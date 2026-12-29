@@ -5,8 +5,10 @@
 //! Responses come as interrupts, one at a time: a new one waits until the
 //! CPU has acknowledged the last. Only the newest sector waits: a CPU that
 //! falls behind misses the ones before it. Timing is approximate: a fixed delay
-//! before each command's first response, seeks by distance, and sectors at
-//! the drive's speed.
+//! before each command's first response, and the drive's own times (seeks by
+//! distance, changes of speed, stopping) close to those measured on consoles.
+//! Games feel these: a drive that is too quick starts a game while the sound
+//! of the BIOS still rings.
 //!
 //! The lid opens to change discs ([`Cdrom::insert`]). Opening it stops the
 //! drive and tells the game with an error; the status's lid bit stays up
@@ -27,8 +29,20 @@ const AUDIO_MAX: usize = 44_100 / 4;
 /// a while (Metal Gear Solid checks for its next disc only after some
 /// time), as DuckStation found.
 pub const SWAP_TIME: u64 = CLOCK_HZ * 5 / 2;
-/// Cycles a disc takes to spin up once the lid closes on it.
-const SPIN_UP: u64 = CLOCK_HZ;
+/// Cycles a stopped disc takes to spin up (1.5 to 4 seconds on consoles).
+const SPIN_UP: u64 = 2 * CLOCK_HZ;
+/// Cycles a spinning disc takes to reach double speed, and to come back.
+const SPEED_UP: u64 = CLOCK_HZ * 55 / 100;
+const SLOW_DOWN: u64 = CLOCK_HZ * 83 / 100;
+/// Sectors on a full disc.
+const DISC: u64 = 74 * 60 * 75;
+/// Cycles the head takes to settle on a sector, wherever it came from.
+const SETTLE: u64 = CLOCK_HZ * 15 / 1000;
+/// Cycles to stop the disc, from single and from double speed.
+const STOP: [u64; 2] = [0xD3_8ACA, 0x18A_6076];
+/// Cycles for a command to find it has nothing to do: pausing an idle
+/// drive, or stopping a stopped one.
+const NOTHING_TO_DO: u64 = 7_600;
 
 /// Error codes, after a status with its error bit.
 const LID_OPENED: u8 = 0x08;
@@ -99,6 +113,8 @@ pub struct Cdrom {
     motor: bool,
     /// When the motor is up to speed, while a disc spins up.
     spin_up: Option<u64>,
+    /// When the disc is at the speed last asked for.
+    speed_at: u64,
     pub lid: Lid,
     /// The status's lid bit: up from when the lid opens until a Getstat
     /// with it closed.
@@ -153,6 +169,7 @@ impl Cdrom {
             drive_at: u64::MAX,
             motor: true,
             spin_up: None,
+            speed_at: 0,
             lid: Lid::Closed,
             lid_bit: false,
             error: false,
@@ -284,9 +301,36 @@ impl Cdrom {
         self.last_header = [0; 8];
     }
 
-    /// When the disc can be read: now, or once it has spun up.
+    /// When the disc can be read: now, or once it is up to speed.
     fn ready_at(&self, now: u64) -> u64 {
-        self.spin_up.map_or(now, |at| at.max(now))
+        now.max(self.spin_up.unwrap_or(0)).max(self.speed_at)
+    }
+
+    /// Start the disc if it is stopped.
+    fn start_motor(&mut self, now: u64) {
+        if !self.motor && self.spin_up.is_none() {
+            self.spin_up = Some(now + SPIN_UP);
+            self.speed_at = 0;
+        }
+    }
+
+    /// Set the mode. A spinning disc takes a while to change speed, which
+    /// holds up the sectors.
+    fn set_mode(&mut self, now: u64, mode: u8) {
+        let changed = (self.mode ^ mode) & 0x80 != 0;
+        self.mode = mode;
+        if !changed || !self.motor {
+            return;
+        }
+        self.speed_at = now
+            + if mode & 0x80 != 0 {
+                SPEED_UP
+            } else {
+                SLOW_DOWN
+            };
+        if self.drive != Drive::Idle {
+            self.drive_at = self.drive_at.max(self.speed_at + self.sector_time());
+        }
     }
 
     /// Queue an interrupt. Returns whether it interrupts now. A sector (or
@@ -361,14 +405,19 @@ impl Cdrom {
 
     /// Move the head, starting the disc if it was stopped.
     fn start_seek(&mut self, now: u64, after: After) {
-        if !self.motor && self.spin_up.is_none() {
-            self.spin_up = Some(now + SPIN_UP);
-        }
+        self.start_motor(now);
         let target = self.setloc.take().unwrap_or(self.pos);
-        let distance = target.abs_diff(self.pos) as u64;
+        let travel = self.travel(target);
         self.pos = target;
         self.drive = Drive::Seeking(after);
-        self.drive_at = self.ready_at(now) + (20_000 + distance * 40).min(CLOCK_HZ / 3);
+        self.drive_at = self.ready_at(now) + SETTLE + travel;
+    }
+
+    /// Cycles the head takes to get to `target`: it speeds up and brakes, so
+    /// by the square root of the distance, and a second across the disc.
+    fn travel(&self, target: u32) -> u64 {
+        let distance = target.abs_diff(self.pos) as u64;
+        CLOCK_HZ * (distance * 1_000_000 / DISC).isqrt() / 1000
     }
 
     /// The drive's next event. `None` when it waits for a sector.
@@ -615,7 +664,7 @@ impl Cdrom {
                     0x0B => self.muted = true,
                     0x0C => self.muted = false,
                     0x0D => self.filter = (param(0), param(1)),
-                    0x0E => self.mode = param(0),
+                    0x0E => self.set_mode(now, param(0)),
                     _ => {}
                 }
                 ack(self, vec![stat])
@@ -628,7 +677,7 @@ impl Cdrom {
                 r
             }
             0x07 => {
-                self.motor |= self.spin_up.is_none();
+                self.start_motor(now);
                 let r = ack(self, vec![stat]);
                 let delay = self.ready_at(now) - now + 50_000;
                 later(self, delay, 2, vec![self.stat() | 2]);
@@ -641,7 +690,11 @@ impl Cdrom {
                 self.motor = false;
                 later(
                     self,
-                    if was { CLOCK_HZ / 10 } else { 7_000 },
+                    if was {
+                        STOP[(self.mode >> 7) as usize]
+                    } else {
+                        NOTHING_TO_DO
+                    },
                     2,
                     vec![self.stat()],
                 );
@@ -652,21 +705,22 @@ impl Cdrom {
                 let r = ack(self, vec![stat]);
                 self.drive = Drive::Idle;
                 let delay = if was_active {
-                    self.sector_time()
+                    5 * self.sector_time()
                 } else {
-                    7_000
+                    NOTHING_TO_DO
                 };
                 later(self, delay, 2, vec![self.stat()]);
                 r
             }
             0x0A => {
-                self.mode = 0x20;
                 self.drive = Drive::Idle;
-                self.motor = disc.is_some() && self.spin_up.is_none();
+                self.set_mode(now, 0x20);
                 self.muted = false;
                 let r = ack(self, vec![stat]);
                 if disc.is_some() {
-                    later(self, 80_000, 2, vec![self.stat()]);
+                    self.start_motor(now);
+                    let delay = self.spin_up.unwrap_or(now) - now + 80_000;
+                    later(self, delay, 2, vec![self.stat() | 2]);
                 } else {
                     later(self, 80_000, 5, vec![self.stat() | 1, LID_OPENED]);
                 }
@@ -751,7 +805,7 @@ impl Cdrom {
                             .chain(std::iter::repeat(b' '))
                             .take(4),
                     );
-                    let delay = self.ready_at(now) - now + 30_000;
+                    let delay = self.ready_at(now) - now + 0x4A00;
                     later(self, delay, 2, resp);
                 }
                 r
@@ -1020,14 +1074,24 @@ mod tests {
         let got = ask(&mut cd, at, 0x06, at + SPIN_UP, d, ds);
         assert_eq!(kinds(got), [3]);
         assert!(!cd.motor);
-        let got = answers(&mut cd, at + SPIN_UP + SECTOR_TIME * 2, d, ds);
+        let got = answers(&mut cd, at + SPIN_UP + SECTOR_TIME * 3, d, ds);
         assert_eq!(got.first(), Some(&(1, vec![0x22])));
         // Stopping it as it starts leaves it stopped.
-        ask(&mut cd, at * 3, 0x08, at * 4, d, ds);
-        ask(&mut cd, at * 4, 0x06, at * 4 + SPIN_UP / 2, d, ds);
-        let got = ask(&mut cd, at * 4 + SPIN_UP / 2, 0x08, at * 7, d, ds);
+        ask(&mut cd, at * 4, 0x08, at * 5, d, ds);
+        ask(&mut cd, at * 5, 0x06, at * 5 + SPIN_UP / 2, d, ds);
+        let got = ask(&mut cd, at * 5 + SPIN_UP / 2, 0x08, at * 9, d, ds);
         assert_eq!(kinds(got), [3, 2]);
         assert!(!cd.motor);
+        // Init and Standby start it too, and answer once it is up.
+        for cmd in [0x0A, 0x07] {
+            ask(&mut cd, at * 9, 0x08, at * 10, d, ds);
+            assert_eq!(
+                kinds(ask(&mut cd, at * 10, cmd, at * 10 + SPIN_UP, d, ds)),
+                [3]
+            );
+            let got = answers(&mut cd, at * 11 + SPIN_UP, d, ds);
+            assert_eq!(got, [(2, vec![2])]);
+        }
     }
 
     #[test]
@@ -1081,6 +1145,59 @@ mod tests {
     }
 
     #[test]
+    fn the_drive_takes_its_time() {
+        let discs = two_discs();
+        let (d, ds) = (&mut discs.disc(0), &discs);
+        d.as_mut().unwrap().supply(0, &[0; 100 * SECTOR]);
+        let ms = |t: u64| t * 1000 / CLOCK_HZ;
+        // When a command's answer of kind `kind` comes.
+        let mut cd = Cdrom::new();
+        cd.irq_enable = 0x1F;
+        let mut now = 0;
+        let mut time = |cd: &mut Cdrom, params: &[u8], cmd: u8, kind: u8| {
+            cd.index = 0;
+            for &p in params {
+                cd.write(now, 2, p);
+            }
+            cd.write(now, 1, cmd);
+            let start = now;
+            loop {
+                now = cd.next_event();
+                cd.run(now, d, ds);
+                let got = cd.irq_flags & 7;
+                cd.index = 1;
+                cd.write(now, 3, 0x1F);
+                if got == kind {
+                    return ms(now - start);
+                }
+            }
+        };
+        // Single speed: the head settles, and a sector passes.
+        assert_eq!(time(&mut cd, &[], 0x06, 1), 29);
+        // A pause takes five sectors, or nothing when paused.
+        assert_eq!(time(&mut cd, &[], 0x09, 2), 67);
+        assert_eq!(time(&mut cd, &[], 0x09, 2), 0);
+        // The disc speeds up once.
+        time(&mut cd, &[0x80], 0x0E, 3);
+        assert_eq!(time(&mut cd, &[], 0x06, 1), 571);
+        assert_eq!(time(&mut cd, &[], 0x09, 2), 34);
+        time(&mut cd, &[0x80], 0x0E, 3);
+        assert_eq!(time(&mut cd, &[], 0x06, 1), 22);
+        // It stops sooner from single speed, which it slows down to.
+        assert_eq!(time(&mut cd, &[], 0x08, 2), 763);
+        time(&mut cd, &[], 0x07, 2);
+        time(&mut cd, &[0], 0x0E, 3);
+        assert_eq!(time(&mut cd, &[], 0x06, 1), 858);
+        assert_eq!(time(&mut cd, &[], 0x08, 2), 410);
+        // The head, by distance either way.
+        cd.pos = 1000;
+        let travel = |to| ms(cd.travel(to));
+        assert_eq!(travel(1000), 0);
+        assert_eq!((travel(1150), travel(850)), (20, 20));
+        assert_eq!(travel(75 * 60 * 74), 997);
+    }
+
+    #[test]
     fn unread_sectors_are_missed() {
         let mut info = two_discs().disc(0).unwrap().info;
         info.sectors = 100;
@@ -1098,7 +1215,7 @@ mod tests {
         cd.run(ACK_DELAY, d, ds);
         ack(&mut cd);
         // The first sector interrupts, and is left for twenty more.
-        let first = ACK_DELAY + 20_000 + SECTOR_TIME;
+        let first = ACK_DELAY + SETTLE + SECTOR_TIME;
         cd.run(first + 20 * SECTOR_TIME, d, ds);
         assert_eq!((cd.irq_flags & 7, cd.sector[100]), (1, 0));
         // Then comes the newest, and nothing after it.

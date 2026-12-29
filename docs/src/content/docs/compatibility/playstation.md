@@ -141,7 +141,7 @@ Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| The reverb's buffer playing on while the reverb is switched off | Left out on purpose, though a console plays it: the end of the BIOS's sound would repeat as some games start |
+| The reverb's buffer playing on while the reverb is switched off | Left out on purpose. A console plays it, so some games repeat the end of the BIOS's sound as they start, but its drive takes about three seconds longer to start them, and by then the sound has faded. Here it would be loud |
 | Reading back the hardware's state | Some registers read back what was written |
 
 ## CD-ROM drive
@@ -157,7 +157,7 @@ Not implemented:
 | Gap | Why not |
 | --- | --- |
 | `Sync`, `SetClock`, `GetClock`, `GetQ`, `VideoCD` | Not done yet. They return a drive error. Fast-forward, rewind and multisession do nothing |
-| Exact drive timing | A fixed acknowledgement delay and a simple seek time. Games sensitive to drive timing may desync streaming or loading |
+| Exact drive timing | Pauses, stops, changes of speed and spinning up take the times measured on consoles, but a command's acknowledgement is a fixed delay, and a seek takes a time by its distance where a console's varies. Games sensitive to drive timing may desync streaming or loading |
 | XA audio's resampling filter, and a deeper drive audio buffer | XA audio is resampled linearly, and at most a quarter second of drive audio is held, so audio can drop out if the drive gets ahead |
 
 ## DMA, timers and interrupts
