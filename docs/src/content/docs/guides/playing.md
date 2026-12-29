@@ -123,6 +123,13 @@ deleted. The exit code is 0, or 1 if any file was refused.
 Until they are learned from, misses files hold the only copy of the RAM code
 they found. After that the library does, so back it up.
 
+## Disc reads
+
+For a game on a disc, *Download disc reads* saves which sectors the game has
+read since it started, in order and with the frame it asked in, to study how
+games load. It is kept only while the game is open. Sectors a game reads again
+soon after aren't in it, as the module still has them.
+
 ## Saves
 
 Saves stay in the browser's local storage, with the misses not yet cleared,

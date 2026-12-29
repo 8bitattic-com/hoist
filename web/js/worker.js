@@ -50,7 +50,7 @@ function hoistWorker() {
   const ran = (done) => {
     if (!done) {
       waiting = true;
-      postMessage({ type: "media", disc: game.mediaDisc(), ...game.mediaWanted() });
+      postMessage({ type: "media", tag: current.tag, disc: game.mediaDisc(), ...game.mediaWanted() });
       return;
     }
     const req = current;

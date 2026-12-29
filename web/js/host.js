@@ -70,6 +70,8 @@ class Session {
     // The number of the next frame to run, from power-on.
     this.next = 0;
     this.issues = new Issues(info);
+    this.reads = new Reads(info);
+    $("readsDownload").hidden = !info.media;
     // Whether local storage had room for the saves and for the issues.
     this.stored = { saves: true, issues: true };
     // This session's misses (and pages, by pageKey) that were already
@@ -255,7 +257,8 @@ class Session {
 
   // Hands the worker the disc sectors its frame waits for: from the chunk
   // read already, or once it is read, or once the disc's files are open.
-  async supply({ disc: n, first }) {
+  // Only those it asks for, so that `reads` has all it reads.
+  async supply({ tag, disc: n, first, count }) {
     this.loading = true;
     try {
       let disc = this.discs?.[n];
@@ -266,13 +269,14 @@ class Session {
         disc = this.discs[n];
       }
       // Asked again for what was just supplied: give the read a turn first.
-      let chunk = first === this.supplied ? null : disc.take(first);
-      while (!chunk) {
+      let bytes = first === this.supplied ? null : disc.take(first, count);
+      while (!bytes) {
         await disc.ready(first);
-        chunk = disc.take(first);
+        bytes = disc.take(first, count);
       }
       this.supplied = first;
-      if (this.running) this.game.post({ type: "sectors", first: chunk.first, bytes: chunk.bytes });
+      this.reads.note(tag, n, first, bytes.length / disc.sectorSize);
+      if (this.running) this.game.post({ type: "sectors", first, bytes }, [bytes.buffer]);
     } catch (err) {
       this.running = false;
       showStatus(`Cannot read the disc: ${err.message}.`);
@@ -449,6 +453,7 @@ picked("file", async (file) => {
   waitingForDisc = null;
   $("discButton").hidden = true;
   $("discPick").hidden = true;
+  $("readsDownload").hidden = true;
   showStatus(`Loading ${file.name}…`);
   try {
     const game = await RemoteGame.load(await file.arrayBuffer());
@@ -500,6 +505,7 @@ $("issuesDownload").addEventListener("click", () => {
   session.issues.download();
   showStatus("Downloading. Clear the list once you have the file.");
 });
+$("readsDownload").addEventListener("click", () => session?.reads.download(session.next));
 $("issuesClear").addEventListener("click", () => session?.handOver());
 
 const onSpeed = () => { $("speedValue").textContent = speedLabel(sliderSpeed()); };

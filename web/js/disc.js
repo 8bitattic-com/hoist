@@ -35,13 +35,14 @@ class Disc {
     this.chunks = new Map();
   }
 
-  // The chunk holding sector `lba` as { first, bytes }, if it has been read,
-  // or null; reads it if not, and the next chunk either way.
-  take(lba) {
+  // Up to `count` sectors from `lba`, as many as are in its chunk, if that
+  // has been read, or null; reads it if not, and the next chunk either way.
+  take(lba, count) {
     const i = Math.floor(lba / DISC_CHUNK);
     const chunk = this.chunk(i);
     this.chunk(i + 1);
-    return chunk?.bytes ? { first: i * DISC_CHUNK, bytes: chunk.bytes } : null;
+    const at = (lba - i * DISC_CHUNK) * this.sectorSize;
+    return chunk?.bytes?.slice(at, at + count * this.sectorSize) ?? null;
   }
 
   // Resolves once the chunk holding sector `lba` is read.
