@@ -493,7 +493,8 @@ impl State {
                 };
                 [c(11), c(6), c(1), if v & 1 != 0 { 255 } else { 0 }]
             }
-            _ => [b(0), b(0), b(0), 255],
+            // All three are the byte, and the coverage always reads as whole.
+            _ => [b(0), b(0), b(0), 0xE0],
         }
     }
 
@@ -505,8 +506,15 @@ impl State {
                 let v = (c[0] >> 3) << 11 | (c[1] >> 3) << 6 | (c[2] >> 3) << 1 | 1;
                 self.put_raw(rdram, x, y, (v as u16).to_be_bytes());
             }
-            _ => self.put_raw(rdram, x, y, [c[0] as u8]),
+            // Memory takes 16 bits at a time, of red and green: a pixel at
+            // an odd address is green.
+            _ => self.put_raw(rdram, x, y, [c[self.byte_at(x, y) as usize & 1] as u8]),
         }
+    }
+
+    /// The address of a pixel of an 8-bit image.
+    fn byte_at(&self, x: i32, y: i32) -> u32 {
+        self.color.addr + y as u32 * self.color.width + x as u32
     }
 
     pub(super) fn z_at(&self, x: i32, y: i32) -> usize {
@@ -568,7 +576,8 @@ impl State {
         let at = ((self.color.addr + first * bytes) & 0x7F_FFFF) as usize;
         // The fill colour goes over memory again and again, from where the
         // line's first pixel is in it.
-        let fill = self.fill.rotate_left((x0 as u32 & 3) * bytes * 8);
+        let turn = if bytes == 1 { at as u32 } else { x0 as u32 };
+        let fill = self.fill.rotate_left((turn & 3) * bytes * 8);
         let len = (x1 - x0) as usize * bytes as usize;
         if !rdram.fill(at, len, fill.to_be_bytes()) {
             for x in x0..x1 {
@@ -585,7 +594,12 @@ impl State {
                 let v = if x & 1 == 0 { f >> 16 } else { f } as u16;
                 self.put_raw(rdram, x, y, v.to_be_bytes());
             }
-            _ => self.put_raw(rdram, x, y, [(f >> (8 * (3 - (x & 3)))) as u8]),
+            _ => self.put_raw(
+                rdram,
+                x,
+                y,
+                [f.to_be_bytes()[self.byte_at(x, y) as usize & 3]],
+            ),
         }
     }
 
@@ -618,8 +632,14 @@ impl State {
         } else {
             (yl + 3) >> 2
         };
-        // Copy mode moves four texels a pixel's time: its step is four times too big.
-        let dsdx = if cycle == COPY { dsdx >> 2 } else { dsdx };
+        // Copy mode moves eight bytes at a time, and steps once for them. To
+        // a 16-bit image that is four texels: the step is four times too big.
+        let copies_bytes = cycle == COPY && self.color.pixel_bytes() == 1;
+        let dsdx = if cycle == COPY && !copies_bytes {
+            dsdx >> 2
+        } else {
+            dsdx
+        };
         self.noise = self.noise.wrapping_add(1);
         let mut su = self.setup();
         let (x0, x1) = ((xh >> 2).max(cx0), x1.min(cx1));
@@ -647,10 +667,14 @@ impl State {
             }
             for x in x0..x1 {
                 let dx = x - (xh >> 2);
+                let byte = dx as u32 & 7;
+                let dx = if copies_bytes { dx >> 3 } else { dx };
                 let (a, b) = if flip { (dy, dx) } else { (dx, dy) };
                 let s = s0 + ((dsdx * a) >> 5);
                 let t = t0 + ((dtdy * b) >> 5);
-                if cycle == COPY {
+                if copies_bytes {
+                    self.copy_byte(&su, rdram, (x, y), tile as usize, (s, t), byte);
+                } else if cycle == COPY {
                     self.copy_pixel(&su, rdram, x, y, tile as usize, s, t);
                 } else {
                     let frag = Fragment {
@@ -670,13 +694,31 @@ impl State {
         self.ready = Some(su);
     }
 
-    /// Copy mode: the texel straight to the framebuffer.
+    /// Copy mode to an 8-bit image: one of the eight bytes, `byte`, that
+    /// texture memory gives at (`s`, `t`).
+    fn copy_byte(
+        &self,
+        su: &Setup,
+        rdram: Ram<'_>,
+        (x, y): (i32, i32),
+        tile: usize,
+        (s, t): (i32, i32),
+        byte: u32,
+    ) {
+        let tile = &su.samplers[tile & 7];
+        let v = tile.copied_bytes(&self.tmem, s, t)[byte as usize];
+        // Alpha compare looks at the byte itself.
+        if !su.alpha_compare || v as i32 >= su.threshold(x, y) {
+            self.put_raw(rdram, x, y, [v]);
+        }
+    }
+
+    /// Copy mode to other images: the texel straight to the framebuffer.
     #[allow(clippy::too_many_arguments)]
     fn copy_pixel(&self, su: &Setup, rdram: Ram<'_>, x: i32, y: i32, tile: usize, s: i32, t: i32) {
         let tile = &su.samplers[tile & 7];
         let (s, t) = tile.copied(s, t);
-        let bytes = self.color.pixel_bytes();
-        if bytes == 2
+        if self.color.pixel_bytes() == 2
             && let Some(raw) = tile.raw16(&self.tmem, s, t)
         {
             // 16 bits are written as they are. Alpha compare looks at the
@@ -689,12 +731,7 @@ impl State {
         let texel = tile
             .whole(&self.tmem, &self.palette, s, t)
             .map(|v| v as i32);
-        let drawn = match bytes {
-            // 8 bits are compared themselves.
-            1 => texel[0] >= su.threshold(x, y),
-            _ => texel[3] != 0,
-        };
-        if !su.alpha_compare || drawn {
+        if !su.alpha_compare || texel[3] != 0 {
             self.put_color(rdram, x, y, texel);
         }
     }
@@ -1242,6 +1279,19 @@ impl State {
             (sp.rx - sp.lx, sp.unscrx - sp.rx)
         };
         let mut a = sp.attr;
+        if cycle == COPY && self.color.pixel_bytes() == 1 {
+            // Eight bytes at a time, as a rectangle's.
+            for n in 0..=length {
+                let along = off + n;
+                let [s, t, w] =
+                    [S, T, W].map(|i| a[i].wrapping_add(step[i].wrapping_mul(along >> 3)) >> 16);
+                let (s, t) = raster::divide(rcp, persp, s, t, w);
+                let st = (raster::clamp_coord(s), raster::clamp_coord(t));
+                let at = (sp.rx + n * xinc, y);
+                self.copy_byte(su, rdram, at, tile, st, along as u32 & 7);
+            }
+            return;
+        }
         if off != 0 {
             let n = off & 0xFFF;
             for (v, d) in a.iter_mut().zip(step) {
@@ -1541,6 +1591,95 @@ mod tests {
         );
         let got = u16::from_be_bytes([rdram[0], rdram[1]]);
         (got != 0x5555).then_some(got)
+    }
+
+    /// What copying a rectangle from `(s, t)` = (1, 0) of an 8 by 1 texture
+    /// to 16 pixels of an 8-bit image leaves there, 0x55 where nothing is.
+    fn copies_bytes(size: u32, modes: u64, texture: [u8; 16]) -> [u8; 16] {
+        let mut st = State {
+            modes: (COPY as u64) << 52 | modes,
+            blend: [0, 0, 0, 0x80],
+            scissor: [0, 0, 64, 4],
+            color: crate::rdp::Image {
+                size: 1,
+                width: 16,
+                ..Default::default()
+            },
+            ..State::default()
+        };
+        st.tiles[0].size = size;
+        st.tiles[0].line = 2;
+        st.tmem[..16].copy_from_slice(&texture);
+        // Entry n of the palette is n in its high byte, and !n in its low.
+        for (i, entry) in st.tmem[0x800..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            *entry = [(i / 4) as u8, !(i / 4) as u8];
+        }
+        let mut rdram = [0x55; 16];
+        // Four texels each eight bytes.
+        let rectangle = [
+            0x24 << 56 | (15 * 4) << 44,
+            32 << 48 | (4 << 10) << 16 | 1 << 10,
+        ];
+        st.texture_rectangle(&rectangle, false, Ram::new(&mut rdram));
+        rdram
+    }
+
+    #[test]
+    fn copy_mode_moves_eight_bytes_to_an_8_bit_image() {
+        let texture = std::array::from_fn(|i| i as u8 * 0x11);
+        // A palette's entries: the high byte, twice.
+        const TLUT: u64 = 1 << 47;
+        let entries = |n: [u8; 8]| std::array::from_fn(|i| n[i / 2]);
+        let all = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        assert_eq!(copies_bytes(1, TLUT, texture), entries(all));
+        // 16-bit texels.
+        let texels: [u8; 16] = std::array::from_fn(|i| texture.get(i + 2).copied().unwrap_or(0));
+        assert_eq!(copies_bytes(2, 0, texture)[..14], texels[..14]);
+        // 8-bit ones: four, then the words that the third and fourth are in.
+        let bytes = [0x11, 0x22, 0x33, 0x44, 0x22, 0x33, 0x44, 0x55];
+        assert_eq!(copies_bytes(1, 0, texture)[..8], bytes);
+        // Alpha compare draws bytes of 80h and up.
+        let drawn = copies_bytes(
+            2,
+            1,
+            [0, 0, 1, 2, 3, 4, 0x80, 0x7F, 0x7F, 0xFF, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(drawn[..8], [0x55, 0x55, 0x55, 0x55, 0x80, 0x55, 0x55, 0xFF]);
+    }
+
+    /// The blender's result goes to an 8-bit image as red or green, by the
+    /// address, and memory reads back as grey.
+    #[test]
+    fn an_8_bit_image_takes_red_and_green() {
+        for addr in 0..4 {
+            let mut rdram = [0; 16];
+            let st = State {
+                color: crate::rdp::Image {
+                    size: 1,
+                    width: 3,
+                    addr,
+                    ..Default::default()
+                },
+                fill: 0x1122_3344,
+                ..State::default()
+            };
+            let ram = Ram::new(&mut rdram);
+            for (x, y) in [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)] {
+                st.put_color(ram, x, y, [1, 2, 3, 4]);
+                let v = 1 + (addr as i32 + y * 3 + x) % 2;
+                assert_eq!(st.get_color(ram, x, y), [v, v, v, 0xE0]);
+            }
+            // Filled by the address too.
+            st.fill_row(ram, 1, 0, 3);
+            let at = addr as usize + 3;
+            let want: Vec<u8> = (at..at + 3).map(|a| (a % 4 + 1) as u8 * 0x11).collect();
+            assert_eq!(rdram[at..at + 3], want);
+        }
     }
 
     #[test]

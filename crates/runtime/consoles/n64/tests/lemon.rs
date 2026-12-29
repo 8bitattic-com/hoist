@@ -569,9 +569,12 @@ fn rdp() {
                 "32BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTRGBA4B320x240/Cycle1TextureTriangle32BPPTLUTRGBA4B320X240.N64",
                 "772 pixels differ, 1.0%",
             ),
+            // The screenshot is stretched, so its blocks' edges are elsewhere.
+            // Their colours match, but for the first: it is 0, which a console
+            // left out, comparing it with a blend colour the test never sets.
             (
                 "8BPP/Rectangle/TextureRectangle/TLUT/InternalPalette/InternalPalette.N64",
-                "11404 pixels differ, 30.1%",
+                "8143 pixels differ, 21.5%",
             ),
             (
                 "TEXRECT_Palette/TEXRECT_Palette.N64",

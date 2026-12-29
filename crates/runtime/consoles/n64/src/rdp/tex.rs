@@ -496,6 +496,50 @@ impl Sampler {
         }
     }
 
+    /// The eight bytes copy mode takes from (`s`, `t`) on, for an 8-bit image.
+    pub(super) fn copied_bytes(&self, tmem: &Tmem, s: i32, t: i32) -> [u8; 8] {
+        let s = (shift(s, self.s.shift) - self.s.start) >> 5;
+        let t = self.t.wrap((shift(t, self.t.shift) - self.t.start) >> 5);
+        let row = self.base + t as usize * self.line;
+        let swap = if t & 1 != 0 { 4 } else { 0 };
+        // Red and green are in the lower half of 32-bit texels' memory.
+        let mask = if self.kind == Kind::Rgba32 {
+            0x7FF
+        } else {
+            0xFFF
+        };
+        let byte = |off: usize| tmem[((row + off) ^ swap) & mask];
+        let mut bytes = [0; 8];
+        for i in 0..4 {
+            let s = self.s.wrap(s + i as i32);
+            if let Some(v) = self.raw16(tmem, s, t) {
+                // Four texels fill them. A palette's entry gives its high byte
+                // twice: PeterLemon's InternalPalette shows that on a console
+                // (emulators copy both of its bytes).
+                let [high, low] = v.to_be_bytes();
+                let low = if self.uses_palette() { high } else { low };
+                bytes[i * 2..][..2].copy_from_slice(&[high, low]);
+                continue;
+            }
+            // Of other texels the first four are one each, and the rest is
+            // the words of memory that the third and fourth are in.
+            let s = s as usize;
+            let (texel, word) = match self.kind {
+                Kind::Ia4 | Kind::I4 => {
+                    let n = byte(s / 2) >> if s & 1 == 0 { 4 } else { 0 };
+                    ((n & 15) * 0x11, s / 4 * 2)
+                }
+                Kind::Rgba32 => (byte(s * 2), s * 2),
+                _ => (byte(s), s & !1),
+            };
+            bytes[i] = texel;
+            if i >= 2 {
+                bytes[i * 2..][..2].copy_from_slice(&[byte(word), byte(word + 1)]);
+            }
+        }
+        bytes
+    }
+
     /// The texel at whole texel coordinates, as RGBA.
     pub(super) fn whole(&self, tmem: &Tmem, pal: &Palette, s: u32, t: u32) -> [u8; 4] {
         match self.kind {

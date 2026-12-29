@@ -99,7 +99,11 @@ the RDP's does.
 
 89 of PeterLemon's 127 RDP tests match their screenshots. 31 more differ in
 under 6% of their pixels, at edges and in how textures filter. The rest use YUV
-textures or the chroma key, or draw to an 8-bit framebuffer.
+textures or the chroma key, except one, whose screenshot is stretched: the
+colours it draws to an 8-bit framebuffer match, but not where their edges are.
+
+An 8-bit framebuffer takes a pixel's red at an even address and its green at an
+odd one. Copy mode moves eight bytes to it at a time.
 
 How a primitive's pixels go through the pipeline (the texture format and
 filter, the combiner's inputs, the blender) is worked out once for the
@@ -123,7 +127,6 @@ Not implemented:
 | Rectangles on the edge walker | Rectangles are still drawn pixel by pixel from their corner, so a filtered texture can sit a pixel apart at their edges |
 | Coverage in the framebuffer, anti-aliased edges and dither | Coverage decides which pixels are drawn, but isn't stored or blended into edges, and there is no dither |
 | YUV textures, noise and chroma key | Not done yet. The combiner reads noise and the key as 0 |
-| 8-bit framebuffers | Not right yet, by PeterLemon's tests |
 | Drawing taking time | The RDP reports a list done as soon as the game sends it, or ends a freeze |
 
 ## Video
