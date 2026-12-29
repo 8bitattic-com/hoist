@@ -11,8 +11,8 @@ a module built for it doesn't start without it.
 ## Decision
 
 Modules are built for `wasm32-wasip1-threads` alone, and hosts must supply shared
-memory. A console asks `hoist_core::jobs` to run jobs and never knows how many
-threads there are. The host chooses the number.
+memory. A console asks `hoist_core::jobs` to run jobs. The host chooses how many
+threads there are, and a console asks only to split its work well.
 
 ## Alternatives
 
@@ -23,9 +23,10 @@ threads there are. The host chooses the number.
 ## Consequences
 
 - Ocarina of Time's file select went from 54 to 123 frames a second on 4 threads.
-- Browsers need to be Chrome or Edge 92, Firefox 79, Safari 15.2 or newer, and the
-  page has to be cross-origin isolated by two headers. Opening the player from
-  disk no longer works, hence `hoist serve`.
+- Browsers need to be Chrome or Edge 92, Firefox 89, Safari 16.4 or newer (the last
+  two for SIMD, which modules use as well), and the page has to be cross-origin
+  isolated by two headers. Opening the player from disk no longer works, hence
+  `hoist serve`.
 - A game must do the same on any number of threads, so jobs write only what is
   theirs.
 - Memory's maximum is fixed when it is made: 512 MiB, as some devices refuse more.
