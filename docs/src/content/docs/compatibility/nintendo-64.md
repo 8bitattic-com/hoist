@@ -13,9 +13,9 @@ some triangles, and GoldenEye's Nintendo logo is ragged.
 
 A game is slow until its code has been
 [learned from play](../guides/playing.md#misses): on one thread of a desktop PC
-(Core i7-9700K), Super Mario 64's opening goes from about 12 frames a second to
-90, and Ocarina of Time's title from 24 to 110. The scenes after Ocarina of
-Time's title run at about 58, without help from other threads.
+(Core i7-9700K), Super Mario 64's opening goes from about 9 frames a second to
+110, and Ocarina of Time's title from 16 to 155. The scenes after Ocarina of
+Time's title average about 145.
 
 Each section below lists what is implemented, then what isn't and why.
 
@@ -105,8 +105,8 @@ How a primitive's pixels go through the pipeline (the texture format and
 filter, the combiner's inputs, the blender) is worked out once for the
 primitive, not for each pixel, and a palette is decoded once when it is loaded.
 A combiner or blender cycle that passes its input on unchanged is skipped. The
-depth test comes first, so a hidden pixel's texels and colour aren't worked
-out.
+pixels then go through eight at a time. The depth test comes first, so where all
+eight are hidden their texels and colours aren't worked out.
 
 The RDP draws on all the module's threads. Commands are queued, and
 drawn at a full sync, when a field is shown, or before a command that
@@ -114,7 +114,7 @@ would touch the queue's memory out of order: a texture load from what it
 draws to, or a draw over a texture it loads or over its lines at another
 offset. Each thread then runs the whole queue on its own copy of the
 RDP's state and draws every nth line, so the picture is the same on any
-number of threads.
+number of threads. It skips a triangle's other lines, rather than walk them.
 
 Not implemented:
 
@@ -216,8 +216,9 @@ Never compiled:
   versions of such code were on a page, the build compiles only the
   instructions they agree on.
 
-Once a game is learned, most of a frame's time is the RDP, drawing in software:
-about two thirds, on one thread, in Ocarina of Time's opening.
+Once a game is learned, the RDP, drawing in software, is the largest part of a
+frame's time: about 30%, on one thread, in Ocarina of Time's opening. The CPU's
+compiled code takes about as long.
 
 ## Testing
 

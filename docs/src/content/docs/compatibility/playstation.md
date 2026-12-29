@@ -238,6 +238,8 @@ Unit tests cover the R3000 instructions, including delay slots, unaligned
 access and exceptions, plus some for the GTE, GPU, disc and cue sheets,
 drive, timers and their sync modes, controllers, SPU and MDEC.
 
-Not tested: the memory map, interrupt entry, the compiled-code dispatcher, and
-the build beyond reading discs. Compiled code is compared with the interpreter
-per game with `crates/runtime/module/examples/diff.rs`.
+Compiled code is compared with the interpreter on OpenBIOS and on a made up game
+of random instructions, some of which rewrite the code that runs: see
+[Testing](../guides/tests.md#comparing-compiled-code-with-the-interpreter).
+
+Not tested: the build beyond reading discs.

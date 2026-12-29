@@ -84,6 +84,12 @@ full colour math, brightness, forced blank, and sprites in every size with the
 32-per-line and 34-tile limits. Changes between lines, from HDMA or IRQs, take
 effect.
 
+Lines are drawn eight pixels at a time, on all the module's threads. With more
+than one, lines wait to be drawn many at once, each from the registers, palette
+and sprites as they were on it, so the picture is the same on any number of
+threads. A test draws random pictures this way and with a plain renderer that
+works out one pixel at a time, and compares the two.
+
 Not implemented:
 
 | Gap | Why not |
