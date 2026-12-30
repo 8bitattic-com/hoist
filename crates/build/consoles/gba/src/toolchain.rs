@@ -6,6 +6,7 @@
 use crate::discovery::{IMAGE_SIZE, aligned, ram_offset};
 use crate::{codegen, discovery};
 use hoist_core::files::CodePage;
+use hoist_core::pages::PAGE;
 use hoist_discovery::play::{Play, RamImage};
 use hoist_discovery::{CodeMap, Loc, RAM_SPACE};
 use hoist_gba::cart::SaveKind;
@@ -14,8 +15,7 @@ use hoist_gba::machine::BIOS_SIZE;
 use hoist_gba::pack;
 use hoist_ir::{Inst, Isa};
 use hoist_isa_arm7tdmi::Arm7;
-use hoist_toolchain::{Console, Generated, HeaderField, Inspection, Loaded, Plan};
-use std::collections::HashSet;
+use hoist_toolchain::{Console, Generated, HeaderField, Inspection, Loaded, Plan, pack_pages};
 use std::io::Read;
 use std::path::Path;
 
@@ -30,43 +30,6 @@ fn parts(image: &[u8]) -> Result<(&[u8], &[u8]), String> {
         Some((bios, rom)) if pack::has_bios(bios) => Ok((bios, rom)),
         _ => Err(NO_BIOS.into()),
     }
-}
-
-/// Snapshots of RAM holding the pages modules ran code from: as few as hold
-/// them all, each page in the first snapshot where its place is free. Pages
-/// that were in RAM at different times can share a snapshot: what is
-/// compiled from them only runs where RAM holds it.
-fn page_images(pages: &[CodePage]) -> Vec<RamImage> {
-    let mut images: Vec<(RamImage, HashSet<usize>)> = Vec::new();
-    for page in pages.iter().filter(|p| loc(p.addr).space == RAM_SPACE) {
-        let at = ram_offset(page.addr);
-        // Not the bytes past its end, which the next page has.
-        let n = page.bytes.len().min(hoist_core::pages::PAGE as usize);
-        let i = match images.iter().position(|(_, used)| !used.contains(&at)) {
-            Some(i) => i,
-            None => {
-                let image = RamImage {
-                    base: 0,
-                    bytes: vec![0; IMAGE_SIZE],
-                    ran: Vec::new(),
-                };
-                images.push((image, HashSet::new()));
-                images.len() - 1
-            }
-        };
-        let (image, used) = &mut images[i];
-        image.bytes[at..at + n].copy_from_slice(&page.bytes[..n]);
-        image.ran.extend(&page.ran);
-        used.insert(at);
-    }
-    images
-        .into_iter()
-        .map(|(mut image, _)| {
-            image.ran.sort_unstable();
-            image.ran.dedup();
-            image
-        })
-        .collect()
 }
 
 impl Console for GbaConsole {
@@ -157,7 +120,13 @@ impl Console for GbaConsole {
     }
 
     fn page_images(&self, pages: &[CodePage]) -> Vec<RamImage> {
-        page_images(pages)
+        let in_ram = pages.iter().filter(|p| loc(p.addr).space == RAM_SPACE);
+        let pages = in_ram.map(|p| {
+            // Not the bytes past its end, which the next page has.
+            let n = p.bytes.len().min(PAGE as usize);
+            (ram_offset(p.addr), &p.bytes[..n], &p.ran[..])
+        });
+        pack_pages(IMAGE_SIZE, false, pages)
     }
 
     fn runs_at<'a>(&self, image: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> bool + 'a>, String> {

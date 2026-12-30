@@ -2,8 +2,7 @@
 
 use crate::codegen;
 use crate::discovery::{self, RomView};
-use hoist_core::files::CodePage;
-use hoist_discovery::play::{Play, RamImage, RamRoutine};
+use hoist_discovery::play::{Play, RamRoutine};
 use hoist_discovery::{CodeMap, Loc, RAM_SPACE};
 use hoist_ir::Inst;
 use hoist_sms::header::{self, Header, Mapper, Model, Region, Standard};
@@ -37,10 +36,7 @@ impl Console for SmsConsole {
                 header: fields(&h, rom.len()),
                 problems: Vec::new(),
             },
-            Err(e) => Inspection {
-                header: Vec::new(),
-                problems: vec![e.to_string()],
-            },
+            Err(e) => Inspection::unreadable(e),
         }
     }
 
@@ -72,14 +68,9 @@ impl Console for SmsConsole {
         Ok(Box::new(move |loc| view.lift_timed(loc).inst))
     }
 
-    fn page_images(&self, pages: &[CodePage]) -> Vec<RamImage> {
-        pages.iter().map(hoist_toolchain::page_image).collect()
-    }
-
     fn generate(&self, rom: &[u8], plan: &Plan, dir: &Path) -> Result<Generated, String> {
         let ram = RamRoutine::found(&plan.images, 4, codegen::lift_ram);
         codegen::generate(&view(rom)?, rom.len(), &plan.map, &ram, dir)
-            .map_err(|e| format!("{}: {e}", dir.display()))
     }
 }
 

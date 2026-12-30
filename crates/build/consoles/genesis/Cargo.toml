@@ -8,10 +8,12 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-hoist-core.workspace = true
 hoist-genesis.workspace = true
 hoist-ir.workspace = true
 hoist-isa-68000.workspace = true
 hoist-discovery.workspace = true
 hoist-codegen.workspace = true
 hoist-toolchain.workspace = true
+
+[dev-dependencies]
+hoist-core.workspace = true

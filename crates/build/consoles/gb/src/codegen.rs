@@ -13,7 +13,7 @@
 //! because a write to the mapper always returns to the dispatcher.
 
 use crate::discovery;
-use hoist_codegen::regions::{self, Generated, Space};
+use hoist_codegen::regions::{self, Generated, Program, Space};
 use hoist_codegen::{Target, Val, reg_name};
 use hoist_discovery::play::RamRoutine;
 use hoist_discovery::{CodeMap, RAM_SPACE};
@@ -23,7 +23,6 @@ use hoist_isa_sm83::{self as sm83, Sm83};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io;
 use std::path::Path;
 
 // Generated code marks an instruction's shadow entry (run right after `EI`)
@@ -157,13 +156,7 @@ pub fn lift_ram(r: &RamRoutine) -> Vec<Inst> {
     r.lift(0, |a, fetch| Sm83.lift(a, fetch))
 }
 
-fn root_rs(
-    rom_len: usize,
-    low_fixed: bool,
-    banks: &[u16],
-    dir: &Path,
-    g: &mut Generated,
-) -> String {
+fn root_rs(rom_len: usize, low_fixed: bool, banks: &[u16], out: &mut Program) -> String {
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -192,7 +185,7 @@ fn rd<const B: usize>(cx: &mut Ctx, a: u32, at: u32) -> u32 {
 "#,
     );
     let banked = banks.iter().map(|b| format!("b{b:02x}"));
-    let mut s = g.declare(dir, &s, banked.chain(["ram".into()]));
+    let mut s = out.declare(&s, banked.chain(["ram".into()]));
     s.push_str(
         "pub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {\n    let a = pc & 0xFFFF;\n",
     );
@@ -218,9 +211,8 @@ pub fn generate(
     map: &CodeMap,
     ram: &[RamRoutine],
     dir: &Path,
-) -> io::Result<Generated> {
-    std::fs::create_dir_all(dir)?;
-    let dir = std::fs::canonicalize(dir)?;
+) -> Result<Generated, String> {
+    let mut out = Program::create(dir)?;
     let mut by_bank: BTreeMap<u16, Vec<Inst>> = BTreeMap::new();
     for loc in map.insts.keys() {
         if loc.space == RAM_SPACE {
@@ -231,24 +223,13 @@ pub fn generate(
             .or_default()
             .push(discovery::lift_rom(rom, *loc));
     }
-    let ram: Vec<(RamRoutine, Vec<Inst>)> = ram.iter().map(|r| (r.clone(), lift_ram(r))).collect();
     let banks: Vec<Bank> = (0..=by_bank.keys().max().copied().unwrap_or(0))
         .map(|b| Bank::new(b as usize))
         .collect();
-    let in_ram = Bank::new(0);
-    let mut g = Generated::default();
-    let written = regions::write_program(
-        &dir,
-        by_bank,
-        |b| format!("b{b:02x}.rs"),
-        |b| &banks[b as usize],
-        &mut g,
-    )?;
-    regions::write_ram(&dir, &&in_ram, &ram, &mut g)?;
+    let module = |b| format!("b{b:02x}");
+    let written = out.spaces(by_bank, module, |b| &banks[b as usize])?;
+    out.ram(&&Bank::new(0), ram, lift_ram)?;
     let low_fixed = !matches!(header.cartridge.mapper, Mapper::Mbc1 | Mapper::Mbc1M);
-    std::fs::write(
-        dir.join("root.rs"),
-        root_rs(rom.len(), low_fixed, &written, &dir, &mut g),
-    )?;
-    Ok(g)
+    let root = root_rs(rom.len(), low_fixed, &written, &mut out);
+    out.finish(&root)
 }

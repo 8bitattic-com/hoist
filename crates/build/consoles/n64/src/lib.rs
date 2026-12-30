@@ -15,8 +15,7 @@ pub mod codegen;
 pub mod discovery;
 pub mod moved;
 
-use hoist_core::files::CodePage;
-use hoist_discovery::play::{Play, RamImage};
+use hoist_discovery::play::Play;
 use hoist_discovery::{CodeMap, Loc, RAM_SPACE};
 use hoist_ir::{Inst, Isa};
 use hoist_isa_vr4300::Vr4300;
@@ -48,12 +47,11 @@ impl Console for N64Console {
     }
 
     fn inspect(&self, rom: &[u8]) -> Inspection {
+        let Some(rom) = normalize(rom) else {
+            return Inspection::unreadable("not a Nintendo 64 image");
+        };
         let mut header = Vec::new();
         let mut problems = Vec::new();
-        let Some(rom) = normalize(rom) else {
-            problems.push("not a Nintendo 64 image".into());
-            return Inspection { header, problems };
-        };
         if let Some(h) = Header::parse(&rom) {
             header.push(HeaderField::new("Title", h.title.clone()));
             header.push(HeaderField::new("Game code", h.code.clone()));
@@ -121,10 +119,6 @@ impl Console for N64Console {
         start(rom)?;
         let seeds: Vec<Loc> = symbols.iter().chain(learned).copied().collect();
         Ok(discovery::discover(&play.images, &seeds))
-    }
-
-    fn page_images(&self, pages: &[CodePage]) -> Vec<RamImage> {
-        pages.iter().map(hoist_toolchain::page_image).collect()
     }
 
     fn runs_at<'a>(&self, _rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> bool + 'a>, String> {

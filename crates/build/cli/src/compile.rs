@@ -461,6 +461,7 @@ pub fn bundle(args: &[String]) -> Result<ExitCode, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hoist_toolchain::Program;
 
     #[test]
     fn modules_are_compiled_as_the_runtimes() {
@@ -475,7 +476,7 @@ mod tests {
     #[test]
     fn code_is_compiled_as_small_crates() {
         let dir = std::env::temp_dir().join(format!("hoist-parts-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let mut program = Program::create(&dir).unwrap();
         let sizes = [("a", 40), ("b", 50), ("c", 30), ("big", 200), ("d", 10)];
         for (name, size) in sizes {
             std::fs::write(dir.join(format!("{name}.rs")), " ".repeat(size)).unwrap();
@@ -483,16 +484,16 @@ mod tests {
         let names =
             |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
         // As the Nintendo 64's: a second group in a module, and an empty one.
-        let mut g = Generated::default();
-        let mut root = g.declare(&dir, "use x::Ctx;\n", names(&["a", "b", "c", "big"]));
+        let mut root = program.declare("use x::Ctx;\n", names(&["a", "b", "c", "big"]));
         root += "fn run() {}\nmod rsp {\n";
-        root += &g.declare(&dir, "use x::RspCtx as Ctx;\n", names(&["d"]));
+        root += &program.declare("use x::RspCtx as Ctx;\n", names(&["d"]));
         root += "}\nmod moved {\n";
-        root += &g.declare(&dir, "use x::Block;\n", names(&[]));
+        root += &program.declare("use x::Block;\n", names(&[]));
         root += "}\n";
 
-        let parts = parts(&g.files, 100).unwrap();
-        let files: Vec<(&str, Vec<&str>)> = parts
+        let files = &program.stats.files;
+        let parts = parts(files, 100).unwrap();
+        let split: Vec<(&str, Vec<&str>)> = parts
             .iter()
             .map(|p| {
                 (
@@ -502,7 +503,7 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            files,
+            split,
             [
                 ("hoist_part_0", vec!["a", "b"]),
                 ("hoist_part_1", vec!["c"]),
@@ -514,7 +515,7 @@ mod tests {
         assert!(source.contains("use x::RspCtx as Ctx;\n"), "{source}");
         assert!(source.contains("pub mod d;\n"), "{source}");
         assert_eq!(
-            linked(&root, &g.files, &parts),
+            linked(&root, files, &parts),
             "use x::Ctx;\nuse hoist_part_0::code::a;\nuse hoist_part_0::code::b;\n\
              use hoist_part_1::code::c;\nuse hoist_part_2::code::big;\n\n\
              fn run() {}\nmod rsp {\nuse x::RspCtx as Ctx;\nuse hoist_part_3::code::d;\n\n\

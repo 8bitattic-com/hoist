@@ -245,7 +245,6 @@ name = "hoist-gb-build"
 version = "0.1.0"
 dependencies = [
  "hoist-codegen",
- "hoist-core",
  "hoist-discovery",
  "hoist-gb",
  "hoist-ir",
@@ -463,7 +462,6 @@ name = "hoist-nes-build"
 version = "0.1.0"
 dependencies = [
  "hoist-codegen",
- "hoist-core",
  "hoist-discovery",
  "hoist-ir",
  "hoist-isa-6502",
@@ -491,7 +489,6 @@ dependencies = [
  "hoist-core",
  "hoist-disc",
  "hoist-discovery",
- "hoist-interp",
  "hoist-ir",
  "hoist-isa-r3000",
  "hoist-ps1",
@@ -526,7 +523,6 @@ name = "hoist-sms-build"
 version = "0.1.0"
 dependencies = [
  "hoist-codegen",
- "hoist-core",
  "hoist-discovery",
  "hoist-ir",
  "hoist-isa-z80",
@@ -550,7 +546,6 @@ name = "hoist-snes-build"
 version = "0.1.0"
 dependencies = [
  "hoist-codegen",
- "hoist-core",
  "hoist-discovery",
  "hoist-interp",
  "hoist-ir",

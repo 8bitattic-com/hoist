@@ -25,7 +25,6 @@ use hoist_discovery::play::RamRoutine;
 use hoist_ir::{Exit, Inst, Op, RegInfo};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io;
 use std::path::{Path, PathBuf};
 
 /// Instructions per region function. Larger regions keep more loops inside
@@ -42,7 +41,7 @@ pub struct Generated {
     pub regions: usize,
     pub banks: usize,
     pub lines: usize,
-    /// The files `root.rs` declares ([`Generated::declare`]).
+    /// The files `root.rs` declares ([`Program::declare`]).
     pub files: Vec<Files>,
 }
 
@@ -64,29 +63,6 @@ impl Files {
             let _ = writeln!(s, "#[path = {path:?}]\n{vis}mod {name};");
         }
         s
-    }
-}
-
-impl Generated {
-    /// The start of `root.rs`, or of a module in it: `prelude`, then the
-    /// modules `names`, each in the file of its name in `dir`. Those `use`
-    /// all of the prelude, which must do as the start of another crate too.
-    pub fn declare(
-        &mut self,
-        dir: &Path,
-        prelude: &str,
-        names: impl IntoIterator<Item = String>,
-    ) -> String {
-        let files = Files {
-            prelude: prelude.to_string(),
-            modules: names
-                .into_iter()
-                .map(|n| (dir.join(format!("{n}.rs")), n))
-                .collect(),
-        };
-        let text = format!("{prelude}{}\n", files.declarations(""));
-        self.files.push(files);
-        text
     }
 }
 
@@ -493,7 +469,7 @@ fn emit_space<S: Space>(space: &S, items: &[Inst]) -> (String, usize) {
 fn entered_elsewhere(
     routine: &RamRoutine,
     items: &[Inst],
-    routines: &[(RamRoutine, Vec<Inst>)],
+    routines: &[(&RamRoutine, Vec<Inst>)],
 ) -> BTreeSet<u32> {
     let inside = routine.addr..routine.addr + routine.bytes.len() as u32;
     let mut others: BTreeSet<u32> = routines
@@ -514,7 +490,7 @@ fn entered_elsewhere(
 /// different times) are tried in turn, but for those with no instruction at
 /// the address, which would only hand it back. The console's `root.rs` brings
 /// in `Routine`, and its `Ctx` has `holds`, which checks one.
-fn emit_ram<S: Space>(space: &S, routines: &[(RamRoutine, Vec<Inst>)]) -> (String, usize) {
+fn emit_ram<S: Space>(space: &S, routines: &[(&RamRoutine, Vec<Inst>)]) -> (String, usize) {
     let mut text = String::from(
         "use super::*;
 
@@ -574,38 +550,91 @@ fn emit_ram<S: Space>(space: &S, routines: &[(RamRoutine, Vec<Inst>)]) -> (Strin
     (text, routines.len())
 }
 
-/// Write one file per space (named by `file`) into `dir`, with the
-/// [`Space`] each is compiled for. Returns the spaces written.
-pub fn write_program<S: Space>(
-    dir: &Path,
-    spaces: BTreeMap<u16, Vec<Inst>>,
-    file: impl Fn(u16) -> String,
-    space: impl Fn(u16) -> S,
-    stats: &mut Generated,
-) -> io::Result<Vec<u16>> {
-    let banks: Vec<u16> = spaces.keys().copied().collect();
-    for (id, items) in spaces {
-        stats.instructions += items.len();
-        let (text, regions) = emit_space(&space(id), &items);
-        stats.regions += regions;
-        stats.lines += text.lines().count();
-        std::fs::write(dir.join(file(id)), text)?;
-    }
-    stats.banks = banks.len();
-    Ok(banks)
+/// A program being written into its folder: its files, then the `root.rs`
+/// that ties them together ([`Program::finish`]).
+pub struct Program {
+    /// As the caller names it, for errors.
+    name: String,
+    dir: PathBuf,
+    pub stats: Generated,
 }
 
-/// Write `ram.rs` into `dir`: the RAM routines, compiled for `space`, and
-/// its `run` (address to routine).
-pub fn write_ram<S: Space>(
-    dir: &Path,
-    space: &S,
-    routines: &[(RamRoutine, Vec<Inst>)],
-    stats: &mut Generated,
-) -> io::Result<()> {
-    let (text, regions) = emit_ram(space, routines);
-    stats.instructions += routines.iter().map(|(_, items)| items.len()).sum::<usize>();
-    stats.regions += regions;
-    stats.lines += text.lines().count();
-    std::fs::write(dir.join("ram.rs"), text)
+impl Program {
+    pub fn create(dir: &Path) -> Result<Program, String> {
+        let name = dir.display().to_string();
+        let dir = std::fs::create_dir_all(dir)
+            .and_then(|()| std::fs::canonicalize(dir))
+            .map_err(|e| format!("{name}: {e}"))?;
+        Ok(Program {
+            name,
+            dir,
+            stats: Generated::default(),
+        })
+    }
+
+    fn write(&self, file: &str, text: &str) -> Result<(), String> {
+        std::fs::write(self.dir.join(file), text).map_err(|e| format!("{}: {e}", self.name))
+    }
+
+    /// Write the file of one space, or of the RAM routines.
+    fn regions(&mut self, file: &str, (text, regions): (String, usize)) -> Result<(), String> {
+        self.stats.regions += regions;
+        self.stats.lines += text.lines().count();
+        self.write(file, &text)
+    }
+
+    /// Write a file per space, `module` its name, with the [`Space`] each is
+    /// compiled for. Returns the spaces written.
+    pub fn spaces<S: Space>(
+        &mut self,
+        spaces: BTreeMap<u16, Vec<Inst>>,
+        module: impl Fn(u16) -> String,
+        space: impl Fn(u16) -> S,
+    ) -> Result<Vec<u16>, String> {
+        let ids: Vec<u16> = spaces.keys().copied().collect();
+        for (id, items) in spaces {
+            self.stats.instructions += items.len();
+            self.regions(
+                &format!("{}.rs", module(id)),
+                emit_space(&space(id), &items),
+            )?;
+        }
+        self.stats.banks = ids.len();
+        Ok(ids)
+    }
+
+    /// Write `ram.rs`: the RAM routines, as `lift` decodes them, compiled for
+    /// `space`, and its `run` (address to routine).
+    pub fn ram<S: Space>(
+        &mut self,
+        space: &S,
+        routines: &[RamRoutine],
+        lift: impl Fn(&RamRoutine) -> Vec<Inst>,
+    ) -> Result<(), String> {
+        let routines: Vec<_> = routines.iter().map(|r| (r, lift(r))).collect();
+        self.stats.instructions += routines.iter().map(|(_, items)| items.len()).sum::<usize>();
+        self.regions("ram.rs", emit_ram(space, &routines))
+    }
+
+    /// The start of `root.rs`, or of a module in it: `prelude`, then the
+    /// modules `names`, each in the file of its name. Those `use` all of the
+    /// prelude, which must do as the start of another crate too.
+    pub fn declare(&mut self, prelude: &str, names: impl IntoIterator<Item = String>) -> String {
+        let files = Files {
+            prelude: prelude.to_string(),
+            modules: names
+                .into_iter()
+                .map(|n| (self.dir.join(format!("{n}.rs")), n))
+                .collect(),
+        };
+        let text = format!("{prelude}{}\n", files.declarations(""));
+        self.stats.files.push(files);
+        text
+    }
+
+    /// Write `root.rs`.
+    pub fn finish(self, root: &str) -> Result<Generated, String> {
+        self.write("root.rs", root)?;
+        Ok(self.stats)
+    }
 }

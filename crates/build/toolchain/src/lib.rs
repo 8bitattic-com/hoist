@@ -7,7 +7,7 @@
 //! generated program to the console's runtime for `hoist-module`. Nothing
 //! here knows about a specific console.
 
-pub use hoist_codegen::regions::{Files, Generated};
+pub use hoist_codegen::regions::{Files, Generated, Program};
 use hoist_core::files::CodePage;
 use hoist_discovery::play::{self, Play, RamImage};
 use hoist_discovery::{CodeMap, Loc, RAM_SPACE};
@@ -41,6 +41,16 @@ pub type Loaded = (Vec<u8>, std::ops::Range<usize>);
 pub struct Inspection {
     pub header: Vec<HeaderField>,
     pub problems: Vec<String>,
+}
+
+impl Inspection {
+    /// Of an image that can't be read.
+    pub fn unreadable(problem: impl ToString) -> Self {
+        Inspection {
+            header: Vec::new(),
+            problems: vec![problem.to_string()],
+        }
+    }
 }
 
 /// One console's part of the toolchain.
@@ -92,9 +102,9 @@ pub trait Console: Sync {
         play: &Play,
     ) -> Result<CodeMap, String>;
     /// RAM snapshots made from the pages of code modules ran through their
-    /// interpreter, for consoles that compile code in RAM from snapshots.
-    fn page_images(&self, _pages: &[CodePage]) -> Vec<RamImage> {
-        Vec::new()
+    /// interpreter. By default one of each page.
+    fn page_images(&self, pages: &[CodePage]) -> Vec<RamImage> {
+        pages.iter().map(page_image).collect()
     }
     /// Whether a module of `rom` can run code at a location, as its misses
     /// name it.
@@ -106,8 +116,7 @@ pub trait Console: Sync {
     fn generate(&self, rom: &[u8], plan: &Plan, dir: &Path) -> Result<Generated, String>;
 }
 
-/// A page of RAM a module kept as a snapshot of RAM from the page's
-/// address, for consoles whose [`Console::page_images`] are their pages.
+/// A page of RAM a module kept, as a snapshot of RAM from the page's address.
 pub fn page_image(page: &CodePage) -> RamImage {
     let mut ran = page.ran.clone();
     ran.sort_unstable();
@@ -117,6 +126,45 @@ pub fn page_image(page: &CodePage) -> RamImage {
         bytes: page.bytes.clone(),
         ran,
     }
+}
+
+/// Snapshots of RAM of `size` bytes holding `pages`, for consoles that compile
+/// code in RAM from the whole of it: as few as hold them all, each page in the
+/// first snapshot where its place is free, or already holds the same if
+/// `share`. A page is where it is in a snapshot, its bytes, and what ran.
+/// Pages that were in RAM at different times can share a snapshot: what is
+/// compiled from them only runs where RAM holds it.
+pub fn pack_pages<'a>(
+    size: usize,
+    share: bool,
+    pages: impl Iterator<Item = (usize, &'a [u8], &'a [u32])>,
+) -> Vec<RamImage> {
+    let mut images: Vec<(RamImage, HashSet<usize>)> = Vec::new();
+    for (at, bytes, ran) in pages {
+        let place = at..at + bytes.len();
+        let fits = |(image, used): &(RamImage, HashSet<usize>)| {
+            !used.contains(&at) || share && image.bytes[place.clone()] == *bytes
+        };
+        let i = images.iter().position(fits).unwrap_or_else(|| {
+            let image = RamImage {
+                base: 0,
+                bytes: vec![0; size],
+                ran: Vec::new(),
+            };
+            images.push((image, HashSet::new()));
+            images.len() - 1
+        });
+        let (image, used) = &mut images[i];
+        image.bytes[place].copy_from_slice(bytes);
+        image.ran.extend(ran);
+        used.insert(at);
+    }
+    let mut images: Vec<RamImage> = images.into_iter().map(|(image, _)| image).collect();
+    for image in &mut images {
+        image.ran.sort_unstable();
+        image.ran.dedup();
+    }
+    images
 }
 
 /// What the build compiles: discovered code, and RAM as code ran from it.

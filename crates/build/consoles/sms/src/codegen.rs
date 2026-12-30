@@ -18,7 +18,7 @@
 //! write to the mapper always returns to the dispatcher.
 
 use crate::discovery::RomView;
-use hoist_codegen::regions::{self, Generated, Space};
+use hoist_codegen::regions::{Generated, Program, Space};
 use hoist_codegen::{Target, Val};
 use hoist_discovery::play::RamRoutine;
 use hoist_discovery::{CodeMap, RAM_SPACE};
@@ -30,7 +30,6 @@ use hoist_sms::rec::REGS;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::io;
 use std::path::Path;
 
 /// The space of `low.rs`: no cartridge has so many banks.
@@ -178,7 +177,7 @@ fn module(space: u16) -> String {
     }
 }
 
-fn root_rs(view: &RomView, rom_len: usize, banks: &[u16], dir: &Path, g: &mut Generated) -> String {
+fn root_rs(view: &RomView, rom_len: usize, banks: &[u16], out: &mut Program) -> String {
     let fixed = match view.mapper {
         // The first 1 KiB is dealt with on its own.
         Mapper::Sega | Mapper::Codemasters => ["usize::MAX"; 3].join(", "),
@@ -226,8 +225,8 @@ fn rd<const B: usize, const P: usize>(cx: &mut Ctx, a: u32) -> u32 {{
 }}
 "#
     );
-    let banked = banks.iter().map(|&b| module(b).to_string());
-    let mut s = g.declare(dir, &s, banked.chain(["ram".into()]));
+    let banked = banks.iter().map(|&b| module(b));
+    let mut s = out.declare(&s, banked.chain(["ram".into()]));
     s.push_str(
         "pub fn run(cx: &mut Ctx, r: &mut [u32; REGS], pc: u32) -> u32 {\n    let a = pc & 0xFFFF;\n",
     );
@@ -263,9 +262,8 @@ pub fn generate(
     map: &CodeMap,
     ram: &[RamRoutine],
     dir: &Path,
-) -> io::Result<Generated> {
-    std::fs::create_dir_all(dir)?;
-    let dir = std::fs::canonicalize(dir)?;
+) -> Result<Generated, String> {
+    let mut out = Program::create(dir)?;
     let ports = PortTimes::default();
     let mut by_bank: BTreeMap<u16, Vec<Inst>> = BTreeMap::new();
     for loc in map.insts.keys().filter(|loc| loc.space != RAM_SPACE) {
@@ -277,28 +275,16 @@ pub fn generate(
         let space = if seam { SEAM } else { loc.space };
         by_bank.entry(space).or_default().push(inst);
     }
-    let in_ram = |r: &RamRoutine| {
-        let lift = |a, fetch: &mut dyn FnMut(u32) -> u8| ports.note(Z80.lift_timed(a, fetch));
-        (r.clone(), r.lift(0, lift))
-    };
-    let ram: Vec<(RamRoutine, Vec<Inst>)> = ram.iter().map(in_ram).collect();
     let space = |space| Bank {
         space,
         ports: &ports,
         view,
     };
-    let mut g = Generated::default();
-    let written = regions::write_program(
-        &dir,
-        by_bank,
-        |b| format!("{}.rs", module(b)),
-        space,
-        &mut g,
-    )?;
-    regions::write_ram(&dir, &space(RAM_SPACE), &ram, &mut g)?;
-    std::fs::write(
-        dir.join("root.rs"),
-        root_rs(view, rom_len, &written, &dir, &mut g),
-    )?;
-    Ok(g)
+    // First, for its port times.
+    out.ram(&space(RAM_SPACE), ram, |r| {
+        r.lift(0, |a, fetch| ports.note(Z80.lift_timed(a, fetch)))
+    })?;
+    let written = out.spaces(by_bank, module, space)?;
+    let root = root_rs(view, rom_len, &written, &mut out);
+    out.finish(&root)
 }

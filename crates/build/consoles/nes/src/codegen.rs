@@ -14,7 +14,7 @@
 //! returns to the dispatcher.
 
 use crate::discovery;
-use hoist_codegen::regions::{self, Generated, Space};
+use hoist_codegen::regions::{Generated, Program, Space};
 use hoist_codegen::{Target, Val, reg_name};
 use hoist_discovery::CodeMap;
 use hoist_discovery::RAM_SPACE;
@@ -147,7 +147,7 @@ pub fn lift_ram(r: &RamRoutine) -> Vec<Inst> {
     r.lift(0x02, |a, fetch| cpu::lift_live(a, fetch))
 }
 
-fn root_rs(cart: &Cartridge, banks: &[u16], dir: &Path, g: &mut Generated) -> String {
+fn root_rs(cart: &Cartridge, banks: &[u16], out: &mut Program) -> String {
     let prg_offset = cart.header.prg_offset();
     let fixed: Vec<String> = (0..4)
         .map(|w| cart.never_switched(w))
@@ -186,7 +186,7 @@ fn rd<const B: usize, const W: usize>(cx: &mut Ctx, a: u32) -> u32 {
 "#,
     );
     let banked = banks.iter().map(|b| format!("b{b:03x}"));
-    let mut s = g.declare(dir, &s, banked.chain(["ram".into()]));
+    let mut s = out.declare(&s, banked.chain(["ram".into()]));
     s.push_str(
         "pub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {\n    let a = pc & 0xFFFF;\n    if a >= 0x8000 {\n        return match cx.bank(a as u16) {\n",
     );
@@ -208,9 +208,7 @@ pub fn generate(
     dir: &Path,
 ) -> Result<Generated, String> {
     let cart = Cartridge::new(rom).map_err(|e| e.to_string())?;
-    let io = |e: std::io::Error| format!("{}: {e}", dir.display());
-    std::fs::create_dir_all(dir).map_err(io)?;
-    let dir = std::fs::canonicalize(dir).map_err(io)?;
+    let mut out = Program::create(dir)?;
     let mut by_bank: BTreeMap<u16, Vec<Inst>> = BTreeMap::new();
     for loc in map.insts.keys() {
         if loc.space == RAM_SPACE {
@@ -221,17 +219,9 @@ pub fn generate(
             .or_default()
             .push(discovery::lift_prg(&cart, *loc));
     }
-    let ram: Vec<(RamRoutine, Vec<Inst>)> = ram.iter().map(|r| (r.clone(), lift_ram(r))).collect();
-    let mut g = Generated::default();
-    let banks = regions::write_program(
-        &dir,
-        by_bank,
-        |b| format!("b{b:03x}.rs"),
-        |bank| Bank { bank, ram: false },
-        &mut g,
-    )
-    .map_err(io)?;
-    regions::write_ram(&dir, &Bank { bank: 0, ram: true }, &ram, &mut g).map_err(io)?;
-    std::fs::write(dir.join("root.rs"), root_rs(&cart, &banks, &dir, &mut g)).map_err(io)?;
-    Ok(g)
+    let module = |b| format!("b{b:03x}");
+    let banks = out.spaces(by_bank, module, |bank| Bank { bank, ram: false })?;
+    out.ram(&Bank { bank: 0, ram: true }, ram, lift_ram)?;
+    let root = root_rs(&cart, &banks, &mut out);
+    out.finish(&root)
 }

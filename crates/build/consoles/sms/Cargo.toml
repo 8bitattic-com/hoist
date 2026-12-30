@@ -8,7 +8,6 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-hoist-core.workspace = true
 hoist-sms.workspace = true
 hoist-ir.workspace = true
 hoist-isa-z80.workspace = true

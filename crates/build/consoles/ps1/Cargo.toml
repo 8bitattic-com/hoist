@@ -11,7 +11,6 @@ license.workspace = true
 hoist-core.workspace = true
 hoist-ps1.workspace = true
 hoist-ir.workspace = true
-hoist-interp.workspace = true
 hoist-isa-r3000.workspace = true
 hoist-discovery.workspace = true
 hoist-codegen.workspace = true

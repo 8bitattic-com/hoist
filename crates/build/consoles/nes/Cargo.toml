@@ -8,7 +8,6 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-hoist-core.workspace = true
 hoist-nes.workspace = true
 hoist-ir.workspace = true
 hoist-isa-6502.workspace = true

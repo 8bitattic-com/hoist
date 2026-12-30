@@ -13,9 +13,8 @@ use hoist_discovery::{CodeMap, Loc, RAM_SPACE};
 use hoist_ir::Inst;
 use hoist_ps1::disc::{BootPack, DiscInfo, SECTOR, image_start};
 use hoist_ps1::machine::RAM_SIZE;
-use hoist_toolchain::{Console, Generated, HeaderField, Inspection, Loaded, Plan};
+use hoist_toolchain::{Console, Generated, HeaderField, Inspection, Loaded, Plan, pack_pages};
 use hoist_util::json::Value;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// PlayStation.
@@ -61,47 +60,6 @@ fn programs(pack: &BootPack, data: &[u8]) -> Vec<RamImage> {
         .collect()
 }
 
-/// Snapshots of RAM holding the pages modules ran code from: as few as
-/// hold them all, each page in the first snapshot where its place is free
-/// or already holds it. Pages that were in RAM at different times can share
-/// a snapshot: what is compiled from them only runs where RAM holds it.
-fn page_images(pages: &[CodePage]) -> Vec<RamImage> {
-    let mut images: Vec<(RamImage, HashSet<usize>)> = Vec::new();
-    for page in pages {
-        let at = (page.addr & 0x1F_FFFF) as usize;
-        let Some(end) = at.checked_add(page.bytes.len()).filter(|&e| e <= RAM_SIZE) else {
-            continue;
-        };
-        let fits = |(image, used): &(RamImage, HashSet<usize>)| {
-            !used.contains(&at) || image.bytes[at..end] == page.bytes[..]
-        };
-        let i = match images.iter().position(fits) {
-            Some(i) => i,
-            None => {
-                let image = RamImage {
-                    base: 0,
-                    bytes: vec![0; RAM_SIZE],
-                    ran: Vec::new(),
-                };
-                images.push((image, HashSet::new()));
-                images.len() - 1
-            }
-        };
-        let (image, used) = &mut images[i];
-        image.bytes[at..end].copy_from_slice(&page.bytes);
-        image.ran.extend(&page.ran);
-        used.insert(at);
-    }
-    images
-        .into_iter()
-        .map(|(mut image, _)| {
-            image.ran.sort_unstable();
-            image.ran.dedup();
-            image
-        })
-        .collect()
-}
-
 impl Console for Ps1Console {
     fn id(&self) -> &'static str {
         "ps1"
@@ -118,12 +76,7 @@ impl Console for Ps1Console {
     fn inspect(&self, rom: &[u8]) -> Inspection {
         let (pack, data) = match BootPack::read(rom) {
             Ok(p) => p,
-            Err(e) => {
-                return Inspection {
-                    header: Vec::new(),
-                    problems: vec![e],
-                };
-            }
+            Err(e) => return Inspection::unreadable(e),
         };
         let mut header = Vec::new();
         let mut problems = Vec::new();
@@ -249,7 +202,11 @@ impl Console for Ps1Console {
     }
 
     fn page_images(&self, pages: &[CodePage]) -> Vec<RamImage> {
-        page_images(pages)
+        let pages = pages.iter().filter_map(|p| {
+            let at = (p.addr & 0x1F_FFFF) as usize;
+            (at + p.bytes.len() <= RAM_SIZE).then_some((at, &p.bytes[..], &p.ran[..]))
+        });
+        pack_pages(RAM_SIZE, true, pages)
     }
 
     fn runs_at<'a>(&self, _rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> bool + 'a>, String> {

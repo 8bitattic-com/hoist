@@ -1,8 +1,7 @@
 //! The NES's part of the build: [`hoist_toolchain::Console`].
 
 use crate::{codegen, discovery};
-use hoist_core::files::CodePage;
-use hoist_discovery::play::{Play, RamImage, RamRoutine};
+use hoist_discovery::play::{Play, RamRoutine};
 use hoist_discovery::{CodeMap, Loc, RAM_SPACE};
 use hoist_ir::Inst;
 use hoist_nes::cart::{Cartridge, Header};
@@ -35,10 +34,7 @@ impl Console for NesConsole {
                     .into_iter()
                     .collect(),
             },
-            Err(e) => Inspection {
-                header: Vec::new(),
-                problems: vec![e.to_string()],
-            },
+            Err(e) => Inspection::unreadable(e),
         }
     }
 
@@ -68,10 +64,6 @@ impl Console for NesConsole {
     fn lifter<'a>(&self, rom: &'a [u8]) -> Result<Box<dyn Fn(Loc) -> Inst + 'a>, String> {
         let cart = Cartridge::new(rom).map_err(|e| e.to_string())?;
         Ok(Box::new(move |loc| discovery::lift_prg(&cart, loc)))
-    }
-
-    fn page_images(&self, pages: &[CodePage]) -> Vec<RamImage> {
-        pages.iter().map(hoist_toolchain::page_image).collect()
     }
 
     fn generate(&self, rom: &[u8], plan: &Plan, dir: &Path) -> Result<Generated, String> {
