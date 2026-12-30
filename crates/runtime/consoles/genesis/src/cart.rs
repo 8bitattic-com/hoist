@@ -262,11 +262,17 @@ const UNCODED_J_CARTS: &[(u32, Option<Kind>)] = &[
 /// Battery RAM the header leaves out or has wrong, by product code: its last
 /// address. It starts at 200001, on the odd bytes.
 const RAM: &[(&str, u32)] = &[
-    ("ACLD007", 0x20_0FFF), // Winter Challenge
-    ("T-26013", 0x20_3FFF), // Psy-O-Blade
-    ("T-50086", 0x20_3FFF), // PGA Tour Golf
-    ("T-50286", 0x20_3FFF), // Buck Rogers: Countdown to Doomsday
+    ("ACLD007", 0x20_0FFF),  // Winter Challenge
+    ("T-26013", 0x20_3FFF),  // Psy-O-Blade
+    ("T-50086", 0x20_3FFF),  // PGA Tour Golf
+    ("T-50286", 0x20_3FFF),  // Buck Rogers: Countdown to Doomsday
+    ("T-172026", 0x20_FFFF), // Triple Play 96
+    ("T-172116", 0x20_FFFF), // Triple Play: Gold Edition
 ];
+
+/// Product codes of the cartridges whose battery RAM is always over the ROM,
+/// with no switch. Dumps of them have a save where it is.
+const NO_SWITCH: &[&str] = &["T-172026", "T-172116"];
 
 /// What a 512 KiB bank of the cartridge's space reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,6 +297,10 @@ pub struct Cartridge {
     /// What the game saves to is over the ROM.
     ram_on: bool,
     ram_locked: bool,
+    /// The addresses `ram` answers at, first and last.
+    ram_range: (u32, u32),
+    /// Nothing turns `ram` off.
+    ram_fixed: bool,
     eeprom: Option<(Wiring, Eeprom)>,
     pub j_cart: bool,
     /// The level of the J-Cart ports' TH lines.
@@ -336,6 +346,15 @@ impl Cartridge {
             _ => Vec::new(),
         };
         let j_cart = uncoded.is_some() || J_CARTS.iter().any(|code| coded(code));
+        // Past the end of a ROM too small to need the space, nothing else
+        // answers, so nothing tells the RAM's addresses from the ones above:
+        // Barkley: Shut Up and Jam 2 saves at 230001, its header says 200001.
+        let ram_range = match header.ram {
+            Some((start, ..)) if !j_cart && image.len() as u32 <= start => (start, 0x3F_FFFF),
+            Some((start, end, _)) => (start, end),
+            None => (0, 0),
+        };
+        let ram_fixed = NO_SWITCH.iter().any(|code| coded(code));
         let mut cart = Cartridge {
             rom,
             rom_len: image.len(),
@@ -344,6 +363,8 @@ impl Cartridge {
             ram,
             ram_on: false,
             ram_locked: false,
+            ram_range,
+            ram_fixed,
             eeprom,
             j_cart,
             j_th: true,
@@ -388,7 +409,7 @@ impl Cartridge {
             (None, Some((start, ..))) => start,
             (None, None) => 0,
         };
-        self.ram_on = self.rom_len as u32 <= start;
+        self.ram_on = self.ram_fixed || self.rom_len as u32 <= start;
         self.ram_locked = false;
         self.j_th = true;
         if let Some((_, e)) = &mut self.eeprom {
@@ -403,10 +424,8 @@ impl Cartridge {
             let rom = (self.banks[n] as u32 * BANK) & (self.rom.len() as u32 - 1);
             let (first, last) = (n as u32 * BANK, (n as u32 + 1) * BANK - 1);
             let over = |start: u32, end: u32| start <= last && end >= first;
-            let ram = match self.header.ram {
-                Some((start, end, _)) => self.ram_on && !self.ram.is_empty() && over(start, end),
-                None => false,
-            };
+            let (start, end) = self.ram_range;
+            let ram = self.ram_on && !self.ram.is_empty() && over(start, end);
             let eeprom =
                 matches!(&self.eeprom, Some((w, _)) if self.ram_on && over(w.range.0, w.range.1));
             self.slots[n] = if ram || eeprom || self.j_cart && first >= 0x30_0000 {
@@ -450,7 +469,8 @@ impl Cartridge {
     }
 
     fn ram_at(&self, addr: u32) -> Option<(usize, Lanes)> {
-        let (start, end, lanes) = self.header.ram?;
+        let (.., lanes) = self.header.ram?;
+        let (start, end) = self.ram_range;
         if !self.ram_on || self.ram.is_empty() || !(start..=end).contains(&addr) {
             return None;
         }
@@ -535,6 +555,7 @@ impl Cartridge {
     /// the bank of each slot but the first.
     pub fn write_register(&mut self, addr: u32, value: u8) {
         match addr & 0xFF {
+            0xF1 if self.ram_fixed => return,
             0xF1 => {
                 self.ram_on = value & 1 != 0;
                 self.ram_locked = value & 2 != 0;
@@ -620,6 +641,51 @@ mod tests {
         c.write_register(0xA1_30F1, 3);
         c.write(0x20_0002, 0x7878, Some(1));
         assert_eq!(c.save_mut()[1], 0x34);
+    }
+
+    /// An image whose header has battery RAM on the odd bytes up to `last`.
+    fn with_ram(len: usize, serial: &str, last: u32) -> Vec<u8> {
+        let mut rom = image(len, serial, "U");
+        rom[0x1B0..0x1B4].copy_from_slice(&[b'R', b'A', 0xF8, 0x20]);
+        rom[0x1B4..0x1B8].copy_from_slice(&0x20_0001u32.to_be_bytes());
+        rom[0x1B8..0x1BC].copy_from_slice(&last.to_be_bytes());
+        rom
+    }
+
+    #[test]
+    fn battery_ram_repeats_past_a_small_rom() {
+        let mut c = Cartridge::new(&with_ram(0x20_0000, "T-119186-00", 0x20_0FFF)).unwrap();
+        assert_eq!(c.save(), Some(("cart_ram", 0x800)));
+        for at in [0x23_0000, 0x3F_F000] {
+            c.write(at, at as u16 >> 8, Some(1));
+            assert_eq!(c.read(0x20_0000, none), 0xFF00 | (at as u16 >> 8));
+            assert_eq!(c.read(at, none), c.read(0x20_0000, none));
+        }
+        assert_eq!(c.read(0x1F_FFFE, none), 0x0303);
+        // Over a larger ROM, only where the header says.
+        let mut c = Cartridge::new(&with_ram(0x28_0000, "1", 0x20_0FFF)).unwrap();
+        c.write_register(0xA1_30F1, 1);
+        c.write(0x20_1000, 0x1234, None);
+        assert_eq!(c.read(0x20_1000, none), 0x0404);
+        assert_eq!(c.read(0x20_0000, none), 0xFFFF);
+    }
+
+    #[test]
+    fn battery_ram_without_a_switch_is_always_there() {
+        for code in ["T-172026-00", "T-172116-00"] {
+            let mut c = Cartridge::new(&image(0x40_0000, code, "U")).unwrap();
+            assert_eq!(c.save(), Some(("cart_ram", 0x8000)));
+            for off in [false, true] {
+                if off {
+                    c.write_register(0xA1_30F1, 2);
+                }
+                c.write(0x20_FFFE, 0x1234 + off as u16, None);
+                assert_eq!(c.read(0x20_FFFE, none), 0xFF34 + off as u16);
+                assert_eq!(c.read(0x21_0000, none), 0x0404);
+            }
+            c.reset();
+            assert_eq!(c.read(0x20_FFFE, none), 0xFF35);
+        }
     }
 
     #[test]

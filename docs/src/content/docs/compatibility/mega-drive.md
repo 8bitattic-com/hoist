@@ -26,8 +26,13 @@ J-Cart, so both are looked up: by product code, or by the ROM's CRC-32 for the
 three Codemasters games without one (Micro Machines Military, Micro Machines
 Turbo Tournament 96 and Super Skidmarks). Four games whose header leaves out
 their battery RAM, or has it wrong, are listed too: PGA Tour Golf, Winter
-Challenge, Buck Rogers and Psy-O-Blade. All of this comes from public
-documentation and other emulators. Only Micro Machines 2 has been tried.
+Challenge, Buck Rogers and Psy-O-Blade. So are Triple Play 96 and Triple Play:
+Gold Edition, whose battery RAM is always over the ROM, with no switch. All of
+this comes from public documentation and other emulators. Only Micro Machines 2
+has been tried.
+
+Battery RAM past the end of a ROM repeats up to the end of the cartridge's
+space, as Barkley: Shut Up and Jam 2 needs. It hasn't been tried with the game.
 
 Not implemented:
 
