@@ -1,6 +1,8 @@
 //! The four DMA channels' registers. The machine does the transfers, a unit
 //! at a time, so that a channel with a lower number can cut in.
 
+use hoist_ir::Size;
+
 /// When a channel starts, as in its control register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Start {
@@ -76,18 +78,18 @@ impl Channel {
         self.control & 0x400 != 0
     }
 
-    /// How far the source moves per unit.
-    pub fn src_step(&self) -> i32 {
-        step(self.control >> 7 & 3, self.words())
+    /// How far the source moves per unit of `size`.
+    pub fn src_step(&self, size: Size) -> i32 {
+        step(self.control >> 7 & 3, size)
     }
 
-    pub fn dst_step(&self) -> i32 {
-        step(self.control >> 5 & 3, self.words())
+    pub fn dst_step(&self, size: Size) -> i32 {
+        step(self.control >> 5 & 3, size)
     }
 }
 
-fn step(mode: u16, words: bool) -> i32 {
-    let size = if words { 4 } else { 2 };
+fn step(mode: u16, size: Size) -> i32 {
+    let size = size.bytes() as i32;
     match mode {
         1 => -size,
         2 => 0,

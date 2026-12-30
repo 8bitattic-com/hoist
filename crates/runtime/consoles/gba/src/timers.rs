@@ -91,7 +91,7 @@ impl Timer {
 #[derive(Debug, Default)]
 pub struct Timers {
     pub t: [Timer; 4],
-    /// Which timers feed the sound FIFOs, a bit each.
+    /// Which timers feed the sound FIFOs, a bit each ([`Timers::feed`]).
     pub sound: u8,
 }
 
@@ -146,8 +146,27 @@ impl Timers {
         self.t[(reg >> 2 & 3) as usize].reload
     }
 
+    /// The timers `sound` feed the sound FIFOs from `now` on, a bit each.
+    pub fn feed(&mut self, sound: u8, now: u64) {
+        for i in 0..2 {
+            self.forget(i, now);
+        }
+        self.sound = sound;
+    }
+
+    /// Leave out what timer `i` did until `now` if nobody watched it, as
+    /// somebody is about to.
+    fn forget(&mut self, i: usize, now: u64) {
+        if !self.watched(i) {
+            self.t[i].catch_up(now);
+        }
+    }
+
     pub fn write(&mut self, reg: u32, v: u16, now: u64) {
         let i = (reg >> 2 & 3) as usize;
+        if i > 0 {
+            self.forget(i - 1, now);
+        }
         let t = &mut self.t[i];
         t.catch_up(now);
         if reg & 2 == 0 {
@@ -198,5 +217,26 @@ mod tests {
         assert_eq!(t.run(t.next()), 0b01);
         assert_eq!(t.run(t.next()), 0b11);
         assert_eq!(t.read(4, 10), 0xFFFE);
+    }
+
+    /// What the timer below did before anybody counted it doesn't count.
+    #[test]
+    fn a_cascade_starts_from_now() {
+        let mut t = Timers::default();
+        t.write(0, 0xFFF0, 0);
+        t.write(2, 0x80, 0);
+        // It has overflowed 6 times.
+        t.write(6, 0x84, 100);
+        assert_eq!((t.next(), t.run(101)), (114, 0));
+        assert_eq!(t.read(4, 101), 0);
+        assert_eq!(t.run(114), 0b01);
+        assert_eq!(t.read(4, 114), 1);
+        // Nor has the sound's timer overflowed for a FIFO.
+        let mut t = Timers::default();
+        t.write(0, 0xFFF0, 0);
+        t.write(2, 0x80, 0);
+        t.feed(1, 100);
+        assert_eq!(t.next(), 114);
+        assert_eq!(t.run(101), 0);
     }
 }

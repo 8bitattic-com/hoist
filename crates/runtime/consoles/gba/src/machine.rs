@@ -559,6 +559,7 @@ impl Machine {
     fn run_dma(&mut self, i: usize) {
         let mut c = self.dma.ch[i];
         let sound = self.dma.is_sound(i);
+        // A FIFO takes words, whatever the control register says.
         let size = if c.words() || sound {
             Size::Word
         } else {
@@ -585,9 +586,9 @@ impl Machine {
         }
         let at = self.dma_access(c.dst, size, !first);
         let v = c.latch >> if size == Size::Half { 8 * (at & 2) } else { 0 };
-        c.src = c.src.wrapping_add_signed(c.src_step());
+        c.src = c.src.wrapping_add_signed(c.src_step(size));
         if !sound {
-            c.dst = c.dst.wrapping_add_signed(c.dst_step());
+            c.dst = c.dst.wrapping_add_signed(c.dst_step(size));
         }
         c.left -= 1;
         self.dma.ch[i] = c;
@@ -975,7 +976,7 @@ impl Machine {
                 for i in (0..2).filter(|i| mask >> (8 * i) & 1 != 0) {
                     self.apu.write(a + i, (v >> (8 * i)) as u8, now);
                 }
-                self.timers.sound = self.apu.timers();
+                self.timers.feed(self.apu.timers(), now);
             }
             a @ 0x0A0..=0x0A6 => {
                 self.apu.run(now);
@@ -1122,5 +1123,27 @@ impl Bus for Machine {
             _ => unreachable!("no bus function {func} of {} values", args.len()),
         }
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sound_transfers_move_words() {
+        let mut m = Machine::new(&[], Cartridge::new(&[0; 0x200]));
+        // From EWRAM to FIFO A, repeating, when it asks, without the bit for
+        // words, up and down.
+        for (down, last) in [(0, 0x0200_0110), (1, 0x0200_00F0)] {
+            m.bus_write(0x0400_00C4, Size::Word, 0);
+            m.bus_write(0x0400_00BC, Size::Word, 0x0200_0100);
+            m.bus_write(0x0400_00C0, Size::Word, 0x0400_00A0);
+            m.bus_write(0x0400_00C4, Size::Word, (0xB200 | down << 7) << 16);
+            for _ in 0..4 {
+                m.run_dma(1);
+            }
+            assert_eq!(m.dma.ch[1].src, last);
+        }
     }
 }
