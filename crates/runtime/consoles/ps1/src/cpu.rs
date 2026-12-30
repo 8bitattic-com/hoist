@@ -3,9 +3,9 @@
 //! (`PS-X EXE`) straight into RAM for tests.
 
 use crate::machine::{Machine, RAM_SIZE};
-use hoist_core::loc::{LocHash, Trace};
+use hoist_core::loc::LocHash;
 use hoist_core::ram_code::{PAGE, PageLog};
-use hoist_core::{Loc, RAM_SPACE};
+use hoist_core::{Loc, Misses, RAM_SPACE};
 use hoist_interp::{Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa, Reg};
 use hoist_isa_r3000::{self as isa, R3000};
@@ -192,10 +192,9 @@ pub struct Ps1 {
     pub pc: u32,
     cache: HashMap<u32, (u64, Rc<Inst>), LocHash>,
     scratch: Scratch,
-    /// Every instruction the interpreter ran, when set.
-    pub trace: Option<Trace>,
-    /// Pages of the RAM code the interpreter ran, when set.
-    pub page_log: Option<PageLog>,
+    /// What ran, with the pages of RAM it ran from, when compiled code runs
+    /// the rest.
+    pub misses: Option<Misses<PageLog>>,
     /// A program to start in place of the BIOS's shell.
     pub exe: Option<Exe>,
     /// Copy what the game prints through the BIOS to `machine.tty`.
@@ -212,8 +211,7 @@ impl Ps1 {
             pc: isa::RESET,
             cache: HashMap::default(),
             scratch: Scratch::default(),
-            trace: None,
-            page_log: None,
+            misses: None,
             exe: None,
             tty: false,
         }
@@ -280,13 +278,11 @@ impl Ps1 {
         self.machine.isolated = self.regs.get(isa::SR) & isa::sr::ISC != 0;
         let pc = self.pc;
         let inst = self.lifted(pc);
-        if let Some(t) = &mut self.trace {
-            t.insert(loc(pc));
-        }
-        if let Some(log) = &mut self.page_log
-            && is_ram(pc)
-        {
-            note(log, &self.machine, pc, inst.len);
+        if let Some(misses) = &mut self.misses {
+            misses.ran.insert(loc(pc));
+            if is_ram(pc) {
+                note(&mut misses.log, &self.machine, pc, inst.len);
+            }
         }
         self.machine.clock += inst.cycles as u64;
         let modes = (self.regs.get(isa::SR), self.regs.get(isa::CAUSE));

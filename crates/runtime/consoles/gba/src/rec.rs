@@ -435,7 +435,7 @@ impl Compiled {
     }
 
     /// Run until the picture is done; code that was not compiled runs
-    /// through the interpreter (which notes it in `gba.trace`).
+    /// through the interpreter (which notes it in `gba.misses`).
     pub fn run_frame(&mut self, gba: &mut Gba) {
         gba.machine.frame_done = false;
         gba.machine.budget = 0;

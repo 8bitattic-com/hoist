@@ -1,11 +1,11 @@
 //! Pages of RAM that code ran from, as they were then. A module keeps them
 //! for the code its interpreter runs and reports them with its misses
-//! ([`crate::GameCore::miss_pages`]), so a build can compile that code from
+//! ([`crate::Misses`]), so a build can compile that code from
 //! their bytes. [`Copies`] decides when a page is kept again, for every
-//! console; [`PageLog`] is the rest, for those with an address space of up
-//! to 24 bits.
+//! console; [`PageLog`] is the rest, for those with little RAM.
 
 use crate::files::CodePage;
+use crate::misses::Pages;
 use std::collections::HashMap;
 
 /// Code is kept in pages of this many bytes: small, as these consoles' RAM
@@ -136,8 +136,8 @@ pub struct PageLog {
     /// What each kept page's `ran` holds, to keep each once: a bit for each
     /// low byte, by what is above it (which differs only by the mode).
     seen: Vec<Vec<(u32, [u64; PAGE as usize / 64])>>,
-    /// Pages kept and instructions noted so far: a cheap sign of change.
-    pub changes: u64,
+    /// [`Pages::changes`].
+    changes: u64,
 }
 
 impl Default for PageLog {
@@ -161,10 +161,6 @@ impl PageLog {
             seen: Vec::new(),
             changes: 0,
         }
-    }
-
-    pub fn pages(&self) -> &[CodePage] {
-        &self.copies.pages
     }
 
     /// How often a page's code has changed to another copy. Until it does
@@ -210,6 +206,16 @@ impl PageLog {
             self.changes += 1;
         }
         true
+    }
+}
+
+impl Pages for PageLog {
+    fn pages(&self) -> &[CodePage] {
+        &self.copies.pages
+    }
+
+    fn changes(&self) -> u64 {
+        self.changes
     }
 }
 

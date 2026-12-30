@@ -4,11 +4,8 @@ use crate::header::{Mapper, Model};
 use crate::machine::{BUTTONS, Console};
 use crate::psg::{SAMPLE_RATE, clock_rate};
 use crate::rec::{Compiled, RunFn};
-use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
-use hoist_core::loc::Trace;
-use hoist_core::pages::PageLog;
-use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime};
+use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime};
 
 pub struct SmsCore {
     rom: &'static [u8],
@@ -25,29 +22,28 @@ pub struct SmsCore {
 const START: u32 = 0x40;
 
 impl SmsCore {
-    pub fn new(rom: &'static [u8], title: Option<String>) -> Result<Self, String> {
-        let console = Console::new(rom).map_err(|e| e.to_string())?;
+    /// Without a `program` the interpreter runs. With one, code that was not
+    /// compiled still runs, through the interpreter, which records where, and
+    /// keeps the pages of RAM it ran from.
+    pub fn new(
+        rom: &'static [u8],
+        title: Option<String>,
+        program: Option<RunFn>,
+    ) -> Result<Self, String> {
+        let mut console = Console::new(rom).map_err(|e| e.to_string())?;
         let title = title
             .or_else(|| console.header.title.clone())
             .unwrap_or_default();
+        let compiled = program.map(|run| Compiled::new(run, &console.cpu));
+        console.cpu.misses = compiled.is_some().then(Misses::default);
         Ok(SmsCore {
             rom,
             title,
             console,
-            compiled: None,
+            compiled,
             held: [0; 2],
             connected: [true; 2],
         })
-    }
-
-    /// Run compiled code instead of the interpreter. Code that was not
-    /// compiled still runs, through the interpreter, which records where,
-    /// and keeps the pages of RAM it ran from.
-    pub fn with_program(mut self, run: RunFn) -> Self {
-        self.compiled = Some(Compiled::new(run, &self.console.cpu));
-        self.console.cpu.trace = Some(Trace::default());
-        self.console.cpu.pages = Some(PageLog::default());
-        self
     }
 
     /// Whether the cartridge has RAM that keeps a game's progress. The one
@@ -109,14 +105,12 @@ impl GameCore for SmsCore {
         let buttons = self.console.machine.buttons();
         let dirty = self.console.machine.cart.ram_dirty;
         let ram = std::mem::take(&mut self.console.machine.cart.ram);
-        let misses = self.console.cpu.trace.take();
-        let pages = self.console.cpu.pages.take();
+        let misses = self.console.cpu.misses.take();
         self.console = Console::new(self.rom).expect("ROM parsed before");
         self.console.machine.cart.ram = ram;
         self.console.machine.cart.ram_dirty = dirty;
         self.console.machine.hold(buttons);
-        self.console.cpu.trace = misses;
-        self.console.cpu.pages = pages;
+        self.console.cpu.misses = misses;
         self.compiled = self.compiled.take().map(|c| c.restart(&self.console.cpu));
     }
 
@@ -170,22 +164,8 @@ impl GameCore for SmsCore {
 
     fn set_time(&mut self, _unix_seconds: f64) {}
 
-    fn misses(&self) -> Vec<Loc> {
-        hoist_core::loc::sorted(self.console.cpu.trace.as_ref())
-    }
-
-    fn miss_pages(&self) -> Option<&[CodePage]> {
-        Some(self.console.cpu.pages.as_ref().map_or(&[], |l| l.pages()))
-    }
-
-    fn misses_version(&self) -> u64 {
-        let misses = self
-            .console
-            .cpu
-            .trace
-            .as_ref()
-            .map_or(0, |t| t.len() as u64);
-        misses + self.console.cpu.pages.as_ref().map_or(0, |l| l.changes)
+    fn misses(&self) -> Option<&Misses<dyn Pages>> {
+        self.console.cpu.misses.as_ref().map(|m| m as _)
     }
 
     fn cpu_state(&self) -> CpuState {
@@ -230,11 +210,7 @@ impl Runtime for SmsRuntime {
         title: Option<String>,
         program: Option<RunFn>,
     ) -> Result<Box<dyn GameCore>, String> {
-        let core = SmsCore::new(rom, title)?;
-        Ok(Box::new(match program {
-            Some(run) => core.with_program(run),
-            None => core,
-        }))
+        Ok(Box::new(SmsCore::new(rom, title, program)?))
     }
 }
 
@@ -295,8 +271,8 @@ mod tests {
 
     #[test]
     fn compiled_code_is_interrupted_where_the_interpreter_is() {
-        let new = || SmsCore::new(game(), None).unwrap();
-        let (mut one, mut other) = (new(), new().with_program(compiled));
+        let new = |program| SmsCore::new(game(), None, program).unwrap();
+        let (mut one, mut other) = (new(None), new(Some(compiled)));
         for frame in 0..200 {
             one.run_frame().unwrap();
             other.run_frame().unwrap();
@@ -305,14 +281,15 @@ mod tests {
         }
         // It counted, and only the loop was compiled.
         assert!(one.save_mut(0).unwrap()[1] > 190);
-        let missed: Vec<u32> = other.misses().iter().map(|l| l.addr).collect();
+        let missed = other.misses().unwrap().locations();
+        let missed: Vec<u32> = missed.iter().map(|l| l.addr).collect();
         assert!(missed.contains(&0) && missed.contains(&0x38));
         assert!(!missed.contains(&LOOP));
     }
 
     #[test]
     fn a_reset_leaves_what_is_outside_the_console() {
-        let mut core = SmsCore::new(game(), None).unwrap();
+        let mut core = SmsCore::new(game(), None, None).unwrap();
         assert!(!core.take_save_dirty(0));
         core.run_frame().unwrap();
         core.save_mut(0).unwrap()[0x7FFF] = 0x12;

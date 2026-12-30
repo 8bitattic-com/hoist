@@ -1,8 +1,7 @@
-//! Where code is, and what runtimes record about the code a game runs.
+//! Where code is.
 
-use std::collections::HashSet;
 use std::fmt;
-use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
+use std::hash::{BuildHasherDefault, Hasher};
 
 /// The space (bank) of code that runs from RAM, in traces, misses and labels.
 pub const RAM_SPACE: u16 = 0xFFFF;
@@ -36,9 +35,6 @@ impl fmt::Display for Loc {
     }
 }
 
-/// A runtime's trace: where each instruction its interpreter ran was.
-pub type Trace = HashSet<Loc, LocHash>;
-
 /// Hashes where code is, for the tables interpreters look in at every
 /// instruction: much quicker than the default, which guards against keys
 /// chosen to collide.
@@ -66,14 +62,6 @@ impl Hasher for LocHasher {
         // The table looks at the lowest bits, and the product's best are high.
         self.0 ^ self.0 >> 32
     }
-}
-
-/// A runtime's trace of instructions run, sorted, as [`crate::GameCore::misses`]
-/// returns it.
-pub fn sorted<S: BuildHasher>(trace: Option<&HashSet<Loc, S>>) -> Vec<Loc> {
-    let mut v: Vec<Loc> = trace.into_iter().flatten().copied().collect();
-    v.sort_unstable();
-    v
 }
 
 #[cfg(test)]

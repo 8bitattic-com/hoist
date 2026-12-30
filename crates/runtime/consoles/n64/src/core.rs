@@ -8,11 +8,9 @@ use crate::pak;
 use crate::rec::{Compiled, Program};
 use crate::si::{AXES, BUTTONS, PORTS};
 use crate::vi;
-use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
-use hoist_core::loc::Trace;
 use hoist_core::ram_code::PageLog;
-use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime, gpu, to_bytes};
+use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime, gpu, to_bytes};
 use hoist_ir::Reg;
 
 /// The save slot of the first controller's pak: the cart's save is slot 0.
@@ -28,25 +26,26 @@ pub struct N64Core {
 
 impl N64Core {
     /// Start `rom`, in the console's byte order.
-    pub fn new(rom: &'static [u8], title: Option<String>) -> Result<Self, String> {
+    ///
+    /// Without a `program` the interpreter runs. With one, code that was not
+    /// compiled still runs, through the interpreter. It records where, and
+    /// keeps the pages of RAM it ran from, either way.
+    pub fn new(
+        rom: &'static [u8],
+        title: Option<String>,
+        program: Option<Program>,
+    ) -> Result<Self, String> {
         let header = Header::parse(rom).ok_or("not an N64 ROM image")?;
         let mut n64 = N64::new(Machine::new(rom)?);
-        n64.trace = Some(Trace::default());
-        n64.machine.page_log = Some(PageLog::new(RDRAM_SIZE));
+        n64.machine.misses = Some(Misses::new(PageLog::new(RDRAM_SIZE)));
+        let compiled = program.map(|p| Compiled::new(p, &mut n64));
         Ok(N64Core {
             rom,
             title: title.unwrap_or(header.title),
             n64,
             audio: Vec::new(),
-            compiled: None,
+            compiled,
         })
-    }
-
-    /// Run compiled code instead of the interpreter. Code that was not
-    /// compiled still runs, through the interpreter, which records where.
-    pub fn with_program(mut self, program: Program) -> Self {
-        self.compiled = Some(Compiled::new(program, &mut self.n64));
-        self
     }
 }
 
@@ -98,8 +97,7 @@ impl GameCore for N64Core {
     }
 
     fn reset(&mut self) {
-        let trace = self.n64.trace.take();
-        let pages = self.n64.machine.page_log.take();
+        let misses = self.n64.machine.misses.take();
         // The host reads the GPU ring where it is: it outlives the console.
         let gpu = self.n64.machine.vi.gpu.take();
         if let Ok(mut m) = Machine::new(self.rom) {
@@ -113,8 +111,7 @@ impl GameCore for N64Core {
             }
             self.n64 = N64::new(m);
         }
-        self.n64.trace = trace;
-        self.n64.machine.page_log = pages;
+        self.n64.machine.misses = misses;
         self.n64.machine.vi.gpu = gpu;
         self.compiled = self.compiled.take().map(|c| c.restart(&mut self.n64));
     }
@@ -181,23 +178,8 @@ impl GameCore for N64Core {
 
     fn set_time(&mut self, _unix_seconds: f64) {}
 
-    fn misses(&self) -> Vec<Loc> {
-        hoist_core::loc::sorted(self.n64.trace.as_ref())
-    }
-
-    fn miss_pages(&self) -> Option<&[CodePage]> {
-        Some(
-            self.n64
-                .machine
-                .page_log
-                .as_ref()
-                .map_or(&[], |l| l.pages()),
-        )
-    }
-
-    fn misses_version(&self) -> u64 {
-        let misses = self.n64.trace.as_ref().map_or(0, |t| t.len() as u64);
-        misses + self.n64.machine.page_log.as_ref().map_or(0, |l| l.changes)
+    fn misses(&self) -> Option<&Misses<dyn Pages>> {
+        self.n64.machine.misses.as_ref().map(|m| m as _)
     }
 
     fn gpu(&mut self, offered: u32) -> u32 {
@@ -269,11 +251,7 @@ impl Runtime for N64Runtime {
         title: Option<String>,
         program: Option<Program>,
     ) -> Result<Box<dyn GameCore>, String> {
-        let core = N64Core::new(rom, title)?;
-        Ok(Box::new(match program {
-            Some(p) => core.with_program(p),
-            None => core,
-        }))
+        Ok(Box::new(N64Core::new(rom, title, program)?))
     }
 }
 
@@ -287,7 +265,7 @@ mod tests {
         rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
         rom[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
         rom[0x3B..0x3F].copy_from_slice(b"NHOE");
-        let mut core = N64Core::new(rom.leak(), None).unwrap();
+        let mut core = N64Core::new(rom.leak(), None, None).unwrap();
         core.set_buttons(0, 0x81);
         core.set_axis(0, 1, -5000);
         core.connect(3, false);
@@ -302,7 +280,7 @@ mod tests {
     fn a_save_outlives_a_reset_where_it_is() {
         let mut rom = vec![0u8; 0x1000];
         rom[0x3B..0x3F].copy_from_slice(b"NSME");
-        let mut core = N64Core::new(rom.leak(), None).unwrap();
+        let mut core = N64Core::new(rom.leak(), None, None).unwrap();
         let info = core.info();
         let saves: Vec<_> = info.saves.iter().map(|s| (s.slot, s.kind)).collect();
         let pak = "controller_pak";

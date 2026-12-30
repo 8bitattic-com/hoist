@@ -18,10 +18,10 @@ use crate::apu::Apu;
 use crate::cart::{CartError, Cartridge, Region};
 use crate::cpu;
 use crate::ppu::{self, Ppu};
-use hoist_core::loc::{LocHash, Trace};
+use hoist_core::loc::LocHash;
 use hoist_core::pages::PageLog;
 use hoist_core::routine::Routine;
-use hoist_core::{Loc, RAM_SPACE};
+use hoist_core::{Loc, Misses, RAM_SPACE};
 use hoist_interp::{Bus, Decoded, Event, Registers, Scratch, execute};
 use hoist_ir::{Exit, Inst};
 use hoist_isa_65816::{self as isa, Mode};
@@ -1050,12 +1050,9 @@ pub struct Snes {
     cache: HashMap<(u16, u32), Inst, LocHash>,
     /// Lifted RAM instructions.
     ram_cache: Decoded<Inst>,
-    /// When set, every executed instruction: ROM code as its mode and
-    /// `K:PC` ([`cpu::loc`]), RAM code in space [`RAM_SPACE`].
-    pub trace: Option<Trace>,
-    /// When set, the pages of RAM code ran from, as they were then, each
-    /// instruction noted with its mode above `K:PC` ([`ram_loc`]).
-    pub pages: Option<PageLog>,
+    /// What ran, with the pages of RAM it ran from, when compiled code runs
+    /// the rest.
+    pub misses: Option<Misses<PageLog>>,
 }
 
 /// How a page of RAM code ([`Snes::pages`]) notes an instruction that ran
@@ -1091,8 +1088,7 @@ impl Snes {
             scratch: Scratch::default(),
             cache: HashMap::default(),
             ram_cache: Decoded::default(),
-            trace: None,
-            pages: None,
+            misses: None,
         })
     }
 
@@ -1125,8 +1121,8 @@ impl Snes {
         let mode = Mode::of(&|r| self.regs.get(r));
         let pc = self.pc;
         let rom = self.machine.is_rom(pc);
-        if let Some(trace) = &mut self.trace {
-            trace.insert(if rom {
+        if let Some(misses) = &mut self.misses {
+            misses.ran.insert(if rom {
                 cpu::loc(mode, pc)
             } else {
                 Loc {
@@ -1146,8 +1142,8 @@ impl Snes {
             let inst =
                 self.ram_cache
                     .get(at, pc, |a| m.peek(a), |fetch| cpu::lift(mode, pc, fetch));
-            if let Some(log) = &mut self.pages {
-                log.note(pc, at, inst.len, |a| m.peek(a & 0xFF_FFFF));
+            if let Some(misses) = &mut self.misses {
+                misses.log.note(pc, at, inst.len, |a| m.peek(a & 0xFF_FFFF));
             }
             inst
         };

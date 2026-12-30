@@ -17,6 +17,7 @@ use crate::rsp::{Events, Irq, RspCore, Sp, status as sp_status};
 use crate::save::{Save, SaveKind};
 use crate::si::{self, Si};
 use crate::vi::{self, Vi};
+use hoist_core::Misses;
 use hoist_core::ram_code::PageLog;
 use hoist_interp::Bus;
 use hoist_ir::Size;
@@ -93,9 +94,9 @@ pub struct Machine {
     pub tty: Vec<u8>,
     /// Which RDRAM words compiled code came from.
     pub code: CodeWatch,
-    /// Pages of the code the interpreters ran (the CPU's in RDRAM, the
-    /// RSP's in IMEM), when set.
-    pub page_log: Option<PageLog>,
+    /// What the CPU's interpreter ran, when set, with the pages of RDRAM it
+    /// ran from and the pages of IMEM the RSP's did.
+    pub misses: Option<Misses<PageLog>>,
     /// A field ended: the frame is done.
     pub frame_done: bool,
     /// Something changed when the hardware next needs a look, or an
@@ -141,7 +142,7 @@ impl Machine {
             isv: vec![0; ISV_SIZE],
             tty: Vec::new(),
             code: CodeWatch::default(),
-            page_log: None,
+            misses: None,
             frame_done: false,
             replan: true,
         };
@@ -312,7 +313,7 @@ impl Machine {
             &mut self.rdram[..],
             target - self.rsp_cycles,
             &mut events,
-            self.page_log.as_mut(),
+            self.misses.as_mut().map(|m| &mut m.log),
         );
         self.rsp_cycles = if self.sp.status & sp_status::HALT != 0 {
             target

@@ -4,7 +4,7 @@
 //! `hoist_*` WASM exports. Hosts only ever see those exports, so a host written
 //! for one console works for all of them.
 
-use crate::Loc;
+use crate::{Misses, Pages};
 use hoist_util::json::Value;
 use std::borrow::Cow;
 
@@ -226,20 +226,9 @@ pub trait GameCore {
     fn rumble(&self, _port: u32) -> f32 {
         0.0
     }
-    /// Every instruction that ran through the interpreter because the
-    /// compiled code did not have it, since the module started, as
-    /// sorted ([`crate::loc::sorted`]); empty if all of it ran compiled.
-    fn misses(&self) -> Vec<Loc>;
-    /// The pages of RAM the misses there ran from, as they were then, so a
-    /// build can compile them; `None` for consoles that do not keep them.
-    fn miss_pages(&self) -> Option<&[crate::files::CodePage]> {
-        None
-    }
-    /// A number that changes whenever the misses or their pages do, so a
-    /// host can skip fetching them when it has not.
-    fn misses_version(&self) -> u64 {
-        self.misses().len() as u64
-    }
+    /// What ran through the interpreter because the compiled code did not
+    /// have it. `None` without compiled code.
+    fn misses(&self) -> Option<&Misses<dyn Pages>>;
     /// The CPU's state after the last frame, for development tools that
     /// compare compiled code with the interpreter.
     fn cpu_state(&self) -> CpuState;
@@ -427,8 +416,8 @@ mod tests {
             false
         }
         fn set_time(&mut self, _unix_seconds: f64) {}
-        fn misses(&self) -> Vec<Loc> {
-            Vec::new()
+        fn misses(&self) -> Option<&Misses<dyn Pages>> {
+            None
         }
         fn cpu_state(&self) -> CpuState {
             CpuState {

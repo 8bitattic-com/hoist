@@ -8,11 +8,8 @@ use crate::pack;
 use crate::ppu::{HEIGHT, LINE_CYCLES, LINES, WIDTH};
 use crate::rec::{Compiled, Program};
 use crate::rtc::STATE_SIZE;
-use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
-use hoist_core::loc::Trace;
-use hoist_core::pages::PageLog;
-use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime};
+use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime};
 
 /// Switch the console on with a pack's BIOS and ROM ([`pack`]).
 pub fn boot(image: &'static [u8]) -> Result<Gba, String> {
@@ -40,27 +37,26 @@ pub struct GbaCore {
 }
 
 impl GbaCore {
-    pub fn new(image: &'static [u8], title: Option<String>) -> Result<Self, String> {
-        let gba = boot(image)?;
+    /// Without a `program` the interpreter runs. With one, code that was not
+    /// compiled still runs, through the interpreter, which records where, and
+    /// keeps the pages of RAM it ran from.
+    pub fn new(
+        image: &'static [u8],
+        title: Option<String>,
+        program: Option<Program>,
+    ) -> Result<Self, String> {
+        let mut gba = boot(image)?;
+        let compiled = program.map(|p| Compiled::new(p, &mut gba));
+        gba.misses = compiled.is_some().then(Misses::default);
         Ok(GbaCore {
             image,
             title: title.unwrap_or_else(|| pack::title(gba.machine.cart.rom)),
             gba,
             audio: Vec::new(),
-            compiled: None,
+            compiled,
             rtc_slot: [0; STATE_SIZE],
             rtc_handed: [0; STATE_SIZE],
         })
-    }
-
-    /// Run compiled code instead of the interpreter. Code that was not
-    /// compiled still runs, through the interpreter, which records where,
-    /// and keeps the pages of RAM it ran from.
-    pub fn with_program(mut self, program: Program) -> Self {
-        self.compiled = Some(Compiled::new(program, &mut self.gba));
-        self.gba.trace = Some(Trace::default());
-        self.gba.page_log = Some(PageLog::default());
-        self
     }
 
     /// Take in a clock state the host wrote into save slot 1.
@@ -128,8 +124,7 @@ impl GameCore for GbaCore {
         new.dirty = old.dirty;
         new.rtc = old.rtc.take();
         gba.machine.set_buttons(self.gba.machine.buttons());
-        gba.trace = self.gba.trace.take();
-        gba.page_log = self.gba.page_log.take();
+        gba.misses = self.gba.misses.take();
         self.gba = gba;
         self.compiled = self.compiled.take().map(|c| c.restart(&mut self.gba));
     }
@@ -204,17 +199,8 @@ impl GameCore for GbaCore {
         }
     }
 
-    fn misses(&self) -> Vec<Loc> {
-        hoist_core::loc::sorted(self.gba.trace.as_ref())
-    }
-
-    fn miss_pages(&self) -> Option<&[CodePage]> {
-        Some(self.gba.page_log.as_ref().map_or(&[], |l| l.pages()))
-    }
-
-    fn misses_version(&self) -> u64 {
-        let misses = self.gba.trace.as_ref().map_or(0, |t| t.len() as u64);
-        misses + self.gba.page_log.as_ref().map_or(0, |l| l.changes)
+    fn misses(&self) -> Option<&Misses<dyn Pages>> {
+        self.gba.misses.as_ref().map(|m| m as _)
     }
 
     fn cpu_state(&self) -> CpuState {
@@ -255,11 +241,7 @@ impl Runtime for GbaRuntime {
         title: Option<String>,
         program: Option<Program>,
     ) -> Result<Box<dyn GameCore>, String> {
-        let core = GbaCore::new(rom, title)?;
-        Ok(Box::new(match program {
-            Some(p) => core.with_program(p),
-            None => core,
-        }))
+        Ok(Box::new(GbaCore::new(rom, title, program)?))
     }
 }
 
@@ -270,7 +252,7 @@ mod tests {
     #[test]
     fn a_reset_leaves_the_held_buttons() {
         let image = pack::write(&[1], &[0; 0x200]).leak();
-        let mut core = GbaCore::new(image, None).unwrap();
+        let mut core = GbaCore::new(image, None, None).unwrap();
         core.set_buttons(0, 0x81);
         core.reset();
         assert_eq!(core.gba.machine.buttons(), 0x81);

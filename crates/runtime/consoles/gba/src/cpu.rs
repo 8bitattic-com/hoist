@@ -2,9 +2,9 @@
 //! interrupts, and [`Gba`], the interpreter.
 
 use crate::machine::{BIOS_SIZE, Machine};
-use hoist_core::loc::{LocHash, Trace};
+use hoist_core::loc::LocHash;
 use hoist_core::pages::PageLog;
-use hoist_core::{Loc, RAM_SPACE};
+use hoist_core::{Loc, Misses, RAM_SPACE};
 use hoist_interp::{Bus, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa, Reg};
 use hoist_isa_arm7tdmi::{self as isa, Arm7, THUMB, bank_of, mode, vector};
@@ -133,10 +133,9 @@ pub struct Gba {
     pub pc: u32,
     cache: HashMap<u32, Cached, LocHash>,
     scratch: Scratch,
-    /// Every instruction the interpreter ran, when set.
-    pub trace: Option<Trace>,
-    /// Pages of the RAM code the interpreter ran, when set.
-    pub page_log: Option<PageLog>,
+    /// What ran, with the pages of RAM it ran from, when compiled code runs
+    /// the rest.
+    pub misses: Option<Misses<PageLog>>,
 }
 
 impl Gba {
@@ -153,8 +152,7 @@ impl Gba {
             pc: vector::RESET,
             cache: HashMap::default(),
             scratch: Scratch::default(),
-            trace: None,
-            page_log: None,
+            misses: None,
         }
     }
 
@@ -185,7 +183,7 @@ impl Gba {
     /// Changes when an instruction that was noted may have to be again: never
     /// 0.
     fn notes(&self) -> u64 {
-        self.page_log.as_ref().map_or(1, |l| 1 + l.turns())
+        self.misses.as_ref().map_or(1, |m| 1 + m.log.turns())
     }
 
     /// Note that the interpreter ran the instruction at `pc`.
@@ -193,15 +191,11 @@ impl Gba {
         if !is_known(pc, self.machine.cart.rom.len()) {
             return;
         }
-        if let Some(t) = &mut self.trace {
-            t.insert(loc(canonical(pc)));
-        }
-        if let Some(log) = &mut self.page_log
-            && is_ram(pc)
-        {
+        if let Some(misses) = &mut self.misses {
             let m = &self.machine;
             let at = canonical(pc);
-            if !log.note(at & !THUMB, at, inst.len, |a| m.peek(a)) {
+            misses.ran.insert(loc(at));
+            if is_ram(pc) && !misses.log.note(at & !THUMB, at, inst.len, |a| m.peek(a)) {
                 return;
             }
         }

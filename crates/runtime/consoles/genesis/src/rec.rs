@@ -193,9 +193,9 @@ impl Compiled {
     /// Run the instruction at `pc` through the interpreter, which isn't a
     /// miss: compiling it would change nothing.
     fn interpret_unnoted(&mut self, g: &mut Genesis) -> Result<(), CpuError> {
-        let (trace, pages) = (g.trace.take(), g.pages.take());
+        let misses = g.misses.take();
         let r = self.interpret_one(g);
-        (g.trace, g.pages) = (trace, pages);
+        g.misses = misses;
         r
     }
 

@@ -17,7 +17,7 @@ fn main() -> Result<(), String> {
     let frames: u32 = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(60);
     let out = args.get(2).cloned().unwrap_or_else(|| "frame.png".into());
     let rom = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let mut core = GenesisCore::new(rom.leak(), String::new())?;
+    let mut core = GenesisCore::new(rom.leak(), None, None)?;
     let dump = std::env::var("HOIST_DUMP").ok().and_then(|v| {
         let (dir, n) = v.rsplit_once(':')?;
         Some((dir.to_string(), n.parse::<u32>().ok()?.max(1)))

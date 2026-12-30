@@ -3,11 +3,8 @@
 use crate::machine::{BUTTONS, Nes};
 use crate::ppu::{HEIGHT, WIDTH};
 use crate::rec::{Compiled, RunFn};
-use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
-use hoist_core::loc::Trace;
-use hoist_core::pages::PageLog;
-use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime};
+use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime};
 
 /// NTSC frame rate: 1.789773 MHz / 29780.5 cycles.
 pub const FPS: f64 = 60.0988;
@@ -23,25 +20,24 @@ pub struct NesCore {
 }
 
 impl NesCore {
-    pub fn new(rom: &'static [u8], title: String) -> Result<Self, String> {
-        let nes = Nes::new(rom).map_err(|e| e.to_string())?;
+    /// Without a `program` the interpreter runs. With one, code that was not
+    /// compiled still runs, through the interpreter, which records where, and
+    /// keeps the pages of RAM it ran from.
+    pub fn new(
+        rom: &'static [u8],
+        title: Option<String>,
+        program: Option<RunFn>,
+    ) -> Result<Self, String> {
+        let mut nes = Nes::new(rom).map_err(|e| e.to_string())?;
+        let compiled = program.map(|run| Compiled::new(run, &nes));
+        nes.misses = compiled.is_some().then(Misses::default);
         Ok(NesCore {
             rom,
-            title,
+            title: title.unwrap_or_default(),
             nes,
             audio: Vec::new(),
-            compiled: None,
+            compiled,
         })
-    }
-
-    /// Run compiled code instead of the interpreter. Code that was not
-    /// compiled still runs, through the interpreter, which records where,
-    /// and keeps the pages of RAM it ran from.
-    pub fn with_program(mut self, run: RunFn) -> Self {
-        self.compiled = Some(Compiled::new(run, &self.nes));
-        self.nes.trace = Some(Trace::default());
-        self.nes.pages = Some(PageLog::default());
-        self
     }
 }
 
@@ -88,14 +84,12 @@ impl GameCore for NesCore {
         let ram = std::mem::take(&mut self.nes.machine.cart.prg_ram);
         let dirty = self.nes.machine.cart.prg_ram_dirty;
         let controllers = self.nes.machine.controllers();
-        let misses = self.nes.trace.take();
-        let pages = self.nes.pages.take();
+        let misses = self.nes.misses.take();
         self.nes = Nes::new(self.rom).expect("ROM parsed before");
         self.nes.machine.cart.prg_ram = ram;
         self.nes.machine.cart.prg_ram_dirty = dirty;
         self.nes.machine.set_controllers(controllers);
-        self.nes.trace = misses;
-        self.nes.pages = pages;
+        self.nes.misses = misses;
         self.compiled = self.compiled.take().map(|c| c.restart(&self.nes));
     }
 
@@ -140,17 +134,8 @@ impl GameCore for NesCore {
 
     fn set_time(&mut self, _unix_seconds: f64) {}
 
-    fn misses(&self) -> Vec<Loc> {
-        hoist_core::loc::sorted(self.nes.trace.as_ref())
-    }
-
-    fn miss_pages(&self) -> Option<&[CodePage]> {
-        Some(self.nes.pages.as_ref().map_or(&[], |l| l.pages()))
-    }
-
-    fn misses_version(&self) -> u64 {
-        let misses = self.nes.trace.as_ref().map_or(0, |t| t.len() as u64);
-        misses + self.nes.pages.as_ref().map_or(0, |l| l.changes)
+    fn misses(&self) -> Option<&Misses<dyn Pages>> {
+        self.nes.misses.as_ref().map(|m| m as _)
     }
 
     fn cpu_state(&self) -> CpuState {
@@ -196,11 +181,7 @@ impl Runtime for NesRuntime {
         title: Option<String>,
         program: Option<RunFn>,
     ) -> Result<Box<dyn GameCore>, String> {
-        let core = NesCore::new(rom, title.unwrap_or_default())?;
-        Ok(Box::new(match program {
-            Some(run) => core.with_program(run),
-            None => core,
-        }))
+        Ok(Box::new(NesCore::new(rom, title, program)?))
     }
 }
 
@@ -213,7 +194,7 @@ mod tests {
         // A cartridge of one 16 KiB bank, and no code to speak of.
         let mut rom = b"NES\x1A\x01\x01".to_vec();
         rom.resize(16 + 0x4000 + 0x2000, 0);
-        let mut core = NesCore::new(rom.leak(), String::new()).unwrap();
+        let mut core = NesCore::new(rom.leak(), None, None).unwrap();
         core.set_buttons(0, 0x81);
         core.connect(1, false);
         core.nes.machine.cart.prg_ram_dirty = true;

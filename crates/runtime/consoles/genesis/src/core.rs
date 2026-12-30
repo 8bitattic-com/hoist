@@ -7,11 +7,9 @@ use crate::pads::BUTTONS;
 use crate::rec::{Compiled, RunFn};
 use crate::vdp::WIDTH;
 use crate::ym2612::SAMPLE;
-use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
-use hoist_core::loc::Trace;
 use hoist_core::pages::PageLog;
-use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime, to_bytes};
+use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime, to_bytes};
 
 pub struct GenesisCore {
     genesis: Genesis,
@@ -25,29 +23,28 @@ pub struct GenesisCore {
 }
 
 impl GenesisCore {
-    pub fn new(rom: &'static [u8], title: String) -> Result<Self, String> {
-        let genesis = Genesis::new(rom).map_err(|e| e.to_string())?;
+    /// Without a `program` the interpreter runs. With one, code that was not
+    /// compiled still runs, through the interpreter, which records where, and
+    /// keeps the pages of RAM it ran from.
+    pub fn new(
+        rom: &'static [u8],
+        title: Option<String>,
+        program: Option<RunFn>,
+    ) -> Result<Self, String> {
+        let mut genesis = Genesis::new(rom).map_err(|e| e.to_string())?;
+        let compiled = program.map(|run| Compiled::new(run, &genesis));
+        genesis.misses = compiled.is_some().then(|| Misses::new(PageLog::new(TAIL)));
         let mut core = GenesisCore {
             genesis,
             rom,
-            title,
+            title: title.unwrap_or_default(),
             pixels: Vec::new(),
             size: (0, 0),
             audio: Vec::new(),
-            compiled: None,
+            compiled,
         };
         core.show();
         Ok(core)
-    }
-
-    /// Run compiled code instead of the interpreter. Code that was not
-    /// compiled still runs, through the interpreter, which records where,
-    /// and keeps the pages of RAM it ran from.
-    pub fn with_program(mut self, run: RunFn) -> Self {
-        self.compiled = Some(Compiled::new(run, &self.genesis));
-        self.genesis.trace = Some(Trace::default());
-        self.genesis.pages = Some(PageLog::new(TAIL));
-        self
     }
 
     /// Take the VDP's finished picture.
@@ -119,8 +116,7 @@ impl GameCore for GenesisCore {
             new.connected = old.connected;
             new.buttons = old.buttons;
         }
-        new.trace = old.trace.take();
-        new.pages = old.pages.take();
+        new.misses = old.misses.take();
         self.genesis = new;
         self.compiled = self.compiled.take().map(|c| c.restart(&self.genesis));
     }
@@ -169,17 +165,8 @@ impl GameCore for GenesisCore {
 
     fn set_time(&mut self, _unix_seconds: f64) {}
 
-    fn misses(&self) -> Vec<Loc> {
-        hoist_core::loc::sorted(self.genesis.trace.as_ref())
-    }
-
-    fn miss_pages(&self) -> Option<&[CodePage]> {
-        Some(self.genesis.pages.as_ref().map_or(&[], |l| l.pages()))
-    }
-
-    fn misses_version(&self) -> u64 {
-        let misses = self.genesis.trace.as_ref().map_or(0, |t| t.len() as u64);
-        misses + self.genesis.pages.as_ref().map_or(0, |l| l.changes)
+    fn misses(&self) -> Option<&Misses<dyn Pages>> {
+        self.genesis.misses.as_ref().map(|m| m as _)
     }
 
     fn cpu_state(&self) -> CpuState {
@@ -227,10 +214,6 @@ impl Runtime for GenesisRuntime {
         title: Option<String>,
         program: Option<RunFn>,
     ) -> Result<Box<dyn GameCore>, String> {
-        let core = GenesisCore::new(rom, title.unwrap_or_default())?;
-        Ok(Box::new(match program {
-            Some(run) => core.with_program(run),
-            None => core,
-        }))
+        Ok(Box::new(GenesisCore::new(rom, title, program)?))
     }
 }

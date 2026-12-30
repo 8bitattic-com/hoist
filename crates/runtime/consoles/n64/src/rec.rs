@@ -242,7 +242,7 @@ impl Compiled {
     }
 
     /// Run until the frame is done; code that was not compiled runs
-    /// through the interpreter (which notes it in `n64.trace`).
+    /// through the interpreter (which notes it in `machine.misses`).
     pub fn run_frame(&mut self, n64: &mut N64) -> Result<(), CpuError> {
         n64.machine.frame_done = false;
         let mut due = 0;

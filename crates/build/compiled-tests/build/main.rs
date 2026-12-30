@@ -156,8 +156,9 @@ fn generate(build: &Build, rom: &Rom, root: &Path, dir: &Path) -> Result<(), Str
             break;
         }
     }
-    let pages = core.miss_pages().unwrap_or_default();
-    let mut ran = core.misses();
+    let misses = core.misses().ok_or("the interpreter kept no misses")?;
+    let pages = misses.pages();
+    let mut ran = misses.locations();
     ran.extend(pages.iter().flat_map(|p| p.places().skip(1)));
     let play = SavedPlay { ran: &ran, pages };
     let plan = hoist_toolchain::plan(build.console, image, vec![], vec![], &play)?;

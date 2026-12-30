@@ -356,7 +356,10 @@ pub extern "C" fn hoist_misses() -> *const u8 {
                     title: &info.title,
                     sha1: sha1(),
                 };
-                hoist_core::files::write_misses(game, &c.misses(), c.miss_pages()).into_bytes()
+                let (ran, pages) = c
+                    .misses()
+                    .map_or((Vec::new(), &[][..]), |m| (m.locations(), m.pages()));
+                hoist_core::files::write_misses(game, &ran, pages).into_bytes()
             }
             None => Vec::new(),
         };
@@ -372,7 +375,7 @@ pub extern "C" fn hoist_misses_len() -> u32 {
 /// Changes whenever the misses do, so a host need only fetch them then.
 #[unsafe(no_mangle)]
 pub extern "C" fn hoist_misses_version() -> u32 {
-    with_core(0, |c| c.misses_version() as u32)
+    with_core(0, |c| c.misses().map_or(0, |m| m.version()) as u32)
 }
 
 #[unsafe(no_mangle)]

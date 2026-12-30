@@ -21,7 +21,7 @@ use crate::pads::{Pad, Port};
 use crate::sound::Sound;
 use crate::vdp::{Transfer, Vdp};
 use crate::z80::Z80;
-use hoist_core::loc::Trace;
+use hoist_core::Misses;
 use hoist_core::pages::PageLog;
 use hoist_interp::{Bus, Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Size};
@@ -529,10 +529,9 @@ pub struct Genesis {
     pub pc: u32,
     /// Waiting for an interrupt (`STOP`).
     pub stopped: bool,
-    /// Every instruction the interpreter ran, when set.
-    pub trace: Option<Trace>,
-    /// The pages of RAM they ran from, when set.
-    pub pages: Option<PageLog>,
+    /// What ran, with the pages of RAM it ran from, when compiled code runs
+    /// the rest.
+    pub misses: Option<Misses<PageLog>>,
     scratch: Scratch,
     /// Decoded instructions of the ROM, by offset, and of RAM.
     rom_code: Vec<Option<Rc<Inst>>>,
@@ -546,8 +545,7 @@ impl Genesis {
             regs: Registers::new(isa::REGISTERS),
             pc: 0,
             stopped: false,
-            trace: None,
-            pages: None,
+            misses: None,
             scratch: Scratch::default(),
             rom_code: Vec::new(),
             ram_code: Vec::new(),
@@ -586,11 +584,11 @@ impl Genesis {
                     inst
                 }
             };
-            if let Some(trace) = &mut self.trace {
-                trace.insert(cpu::ram_loc(pc));
-            }
-            if let Some(log) = &mut self.pages {
-                log.note(at | RAM, at | RAM, inst.len, |a| m.ram[a as usize & 0xFFFF]);
+            if let Some(misses) = &mut self.misses {
+                misses.ran.insert(cpu::ram_loc(pc));
+                misses
+                    .log
+                    .note(at | RAM, at | RAM, inst.len, |a| m.ram[a as usize & 0xFFFF]);
             }
             return inst;
         }
@@ -603,8 +601,8 @@ impl Genesis {
             return lift();
         };
         let loc = cpu::rom_loc(bank, pc);
-        if let Some(trace) = &mut self.trace {
-            trace.insert(loc);
+        if let Some(misses) = &mut self.misses {
+            misses.ran.insert(loc);
         }
         if self.rom_code.is_empty() {
             self.rom_code.resize(m.cart.rom().len() / 2, None);

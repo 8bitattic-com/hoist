@@ -10,9 +10,9 @@
 use crate::apu::Apu;
 use crate::cart::{CartError, Cartridge};
 use crate::ppu::Ppu;
-use hoist_core::loc::{LocHash, Trace};
+use hoist_core::loc::LocHash;
 use hoist_core::pages::PageLog;
-use hoist_core::{Loc, RAM_SPACE};
+use hoist_core::{Loc, Misses, RAM_SPACE};
 use hoist_interp::{Bus, Decoded, Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa};
 use hoist_isa_6502::{self as cpu, Mos6502};
@@ -317,10 +317,9 @@ pub struct Nes {
     /// Lifted instructions, of ROM and of RAM.
     cache: HashMap<(u16, u16), Inst, LocHash>,
     ram_cache: Decoded<Inst>,
-    /// When set, every executed instruction's (bank, address); RAM is bank [`RAM_SPACE`].
-    pub trace: Option<Trace>,
-    /// When set, the pages of RAM code ran from, as they were then.
-    pub pages: Option<PageLog>,
+    /// What ran, with the pages of RAM it ran from, when compiled code runs
+    /// the rest.
+    pub misses: Option<Misses<PageLog>>,
 }
 
 impl Nes {
@@ -342,8 +341,7 @@ impl Nes {
             scratch: Scratch::default(),
             cache: HashMap::default(),
             ram_cache: Decoded::default(),
-            trace: None,
-            pages: None,
+            misses: None,
         })
     }
 
@@ -383,8 +381,8 @@ impl Nes {
     pub fn run_instruction(&mut self) -> Result<(), CpuError> {
         let i_before = self.regs.get(cpu::FI) != 0;
         let key = self.machine.cart.code_bank(self.pc).map(|b| (b, self.pc));
-        if let Some(trace) = &mut self.trace {
-            trace.insert(Loc {
+        if let Some(misses) = &mut self.misses {
+            misses.ran.insert(Loc {
                 space: key.map_or(RAM_SPACE, |k| k.0),
                 addr: self.pc as u32,
             });
@@ -406,12 +404,14 @@ impl Nes {
                     |fetch| Mos6502.lift(pc, fetch),
                 );
                 if key.is_none()
-                    && let Some(log) = &mut self.pages
+                    && let Some(misses) = &mut self.misses
                 {
                     // A build reads RAM code's operands as it runs, so only
                     // the opcode (and a branch's offset) decide its code.
                     let fixed = cpu::fixed_len(self.machine.peek(self.pc));
-                    log.note(pc, pc, fixed, |a| self.machine.peek(a as u16));
+                    misses
+                        .log
+                        .note(pc, pc, fixed, |a| self.machine.peek(a as u16));
                 }
                 inst
             }

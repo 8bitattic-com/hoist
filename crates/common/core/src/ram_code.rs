@@ -9,6 +9,7 @@
 //! The console says where in RAM an address is, and how its words are read.
 
 use crate::files::CodePage;
+use crate::misses::Pages;
 use crate::pages::Copies;
 
 /// Code is watched, kept and compiled in pages of this many bytes.
@@ -223,8 +224,8 @@ pub struct PageLog {
     copies: Copies,
     /// Which words of each kept page ran, a bit each, so `ran` lists each once.
     seen: Vec<[u64; WORDS_LEN]>,
-    /// Pages kept and instructions noted so far: a cheap sign of change.
-    pub changes: u64,
+    /// [`Pages::changes`].
+    changes: u64,
 }
 
 impl PageLog {
@@ -238,10 +239,6 @@ impl PageLog {
             seen: Vec::new(),
             changes: 0,
         }
-    }
-
-    pub fn pages(&self) -> &[CodePage] {
-        &self.copies.pages
     }
 
     /// The copy of `page` (any number for it) holding the `len` bytes of
@@ -286,6 +283,16 @@ impl PageLog {
             self.copies.pages[i].ran.push(at);
             self.changes += 1;
         }
+    }
+}
+
+impl Pages for PageLog {
+    fn pages(&self) -> &[CodePage] {
+        &self.copies.pages
+    }
+
+    fn changes(&self) -> u64 {
+        self.changes
     }
 }
 

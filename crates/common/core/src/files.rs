@@ -137,29 +137,26 @@ impl CodePage {
 }
 
 /// A misses document: which game, every location the module ran through
-/// its interpreter, and the pages of RAM code it ran from, for consoles
-/// that keep them (`None` for the others).
-pub fn write_misses(game: Game, locations: &[Loc], pages: Option<&[CodePage]>) -> String {
+/// its interpreter, and the pages of RAM code it ran from.
+pub fn write_misses(game: Game, locations: &[Loc], pages: &[CodePage]) -> String {
     let hex = |a: &u32| format!("{a:08x}");
     let locations: Vec<String> = locations.iter().map(Loc::to_string).collect();
-    let mut fields = vec![
+    let pages = pages.iter().map(|p| {
+        Value::object([
+            ("addr", hex(&p.addr).into()),
+            ("bytes", base64::encode(&p.bytes).into()),
+            ("ran", p.ran.iter().map(hex).collect::<Vec<String>>().into()),
+        ])
+    });
+    Value::object([
         ("format", MISSES_FORMAT.into()),
         ("console", game.console.into()),
         ("title", game.title.into()),
         ("sha1", game.sha1.into()),
         ("locations", locations.into()),
-    ];
-    if let Some(pages) = pages {
-        let pages = pages.iter().map(|p| {
-            Value::object([
-                ("addr", hex(&p.addr).into()),
-                ("bytes", base64::encode(&p.bytes).into()),
-                ("ran", p.ran.iter().map(hex).collect::<Vec<String>>().into()),
-            ])
-        });
-        fields.push(("pages", Value::Array(pages.collect())));
-    }
-    Value::object(fields).to_string()
+        ("pages", Value::Array(pages.collect())),
+    ])
+    .to_string()
 }
 
 /// The pages of RAM code in a parsed misses document; none in one written
@@ -348,7 +345,9 @@ mod tests {
                 addr: 0xff80,
             },
         ];
-        let doc = json::parse(&write_misses(game("gb"), &locs, None)).unwrap();
+        // Modules from before they kept pages.
+        assert_eq!(read_miss_pages(&json::parse("{}").unwrap()).unwrap(), []);
+        let doc = json::parse(&write_misses(game("gb"), &locs, &[])).unwrap();
         assert_eq!(game_of(&doc), game("gb"));
         assert_eq!(read_misses(&doc).unwrap(), locs);
         assert_eq!(read_miss_pages(&doc).unwrap(), []);
@@ -357,7 +356,7 @@ mod tests {
             bytes: vec![1, 2, 3, 4, 5],
             ran: vec![0x8002_9000],
         }];
-        let doc = json::parse(&write_misses(game("ps1"), &locs, Some(&pages))).unwrap();
+        let doc = json::parse(&write_misses(game("ps1"), &locs, &pages)).unwrap();
         assert_eq!(read_misses(&doc).unwrap(), locs);
         assert_eq!(read_miss_pages(&doc).unwrap(), pages);
         assert!(read_misses(&json::parse(r#"{"format":"x"}"#).unwrap()).is_err());
@@ -399,7 +398,7 @@ mod tests {
         });
         let merged = merge_pages(&mut pages, many.collect());
         assert_eq!((merged.pages, merged.left_out), (MAX_COPIES, MAX_COPIES));
-        let text = write_misses(game("gb"), &[], Some(&pages));
+        let text = write_misses(game("gb"), &[], &pages);
         assert_eq!(
             read_miss_pages(&json::parse(&text).unwrap()).unwrap(),
             pages
@@ -456,7 +455,7 @@ mod tests {
             ran: ran.to_vec(),
         };
         let read = |pages: &[CodePage]| {
-            let text = write_misses(game("snes"), &[], Some(pages));
+            let text = write_misses(game("snes"), &[], pages);
             read_miss_pages(&json::parse(&text).unwrap())
         };
         // Code that ran in mode 1, and the last instruction on a page.

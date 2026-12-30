@@ -4,11 +4,8 @@ use crate::apu::SAMPLE_RATE;
 use crate::machine::{BUTTONS, Snes};
 use crate::ppu::{HEIGHT, WIDTH};
 use crate::rec::{Compiled, RunFn};
-use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
-use hoist_core::loc::Trace;
-use hoist_core::pages::PageLog;
-use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime, to_bytes};
+use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime, to_bytes};
 
 pub struct SnesCore {
     rom: &'static [u8],
@@ -20,25 +17,24 @@ pub struct SnesCore {
 }
 
 impl SnesCore {
-    pub fn new(rom: &'static [u8], title: String) -> Result<Self, String> {
-        let snes = Snes::new(rom).map_err(|e| e.to_string())?;
+    /// Without a `program` the interpreter runs. With one, code that was not
+    /// compiled still runs, through the interpreter, which records where, and
+    /// keeps the pages of RAM it ran from.
+    pub fn new(
+        rom: &'static [u8],
+        title: Option<String>,
+        program: Option<RunFn>,
+    ) -> Result<Self, String> {
+        let mut snes = Snes::new(rom).map_err(|e| e.to_string())?;
+        let compiled = program.map(|run| Compiled::new(run, &snes));
+        snes.misses = compiled.is_some().then(Misses::default);
         Ok(SnesCore {
             rom,
-            title,
+            title: title.unwrap_or_default(),
             snes,
             audio: Vec::new(),
-            compiled: None,
+            compiled,
         })
-    }
-
-    /// Run compiled code instead of the interpreter. Code that was not
-    /// compiled still runs, through the interpreter, which records where,
-    /// and keeps the pages of RAM it ran from.
-    pub fn with_program(mut self, run: RunFn) -> Self {
-        self.compiled = Some(Compiled::new(run, &self.snes));
-        self.snes.trace = Some(Trace::default());
-        self.snes.pages = Some(PageLog::default());
-        self
     }
 }
 
@@ -88,14 +84,12 @@ impl GameCore for SnesCore {
         let ram = std::mem::take(&mut self.snes.machine.cart.sram);
         let dirty = self.snes.machine.cart.sram_dirty;
         let controllers = self.snes.machine.controllers();
-        let misses = self.snes.trace.take();
-        let pages = self.snes.pages.take();
+        let misses = self.snes.misses.take();
         self.snes = Snes::new(self.rom).expect("ROM parsed before");
         self.snes.machine.cart.sram = ram;
         self.snes.machine.cart.sram_dirty = dirty;
         self.snes.machine.set_controllers(controllers);
-        self.snes.trace = misses;
-        self.snes.pages = pages;
+        self.snes.misses = misses;
         self.compiled = self.compiled.take().map(|c| c.restart(&self.snes));
     }
 
@@ -143,17 +137,8 @@ impl GameCore for SnesCore {
 
     fn set_time(&mut self, _unix_seconds: f64) {}
 
-    fn misses(&self) -> Vec<Loc> {
-        hoist_core::loc::sorted(self.snes.trace.as_ref())
-    }
-
-    fn miss_pages(&self) -> Option<&[CodePage]> {
-        Some(self.snes.pages.as_ref().map_or(&[], |l| l.pages()))
-    }
-
-    fn misses_version(&self) -> u64 {
-        let misses = self.snes.trace.as_ref().map_or(0, |t| t.len() as u64);
-        misses + self.snes.pages.as_ref().map_or(0, |l| l.changes)
+    fn misses(&self) -> Option<&Misses<dyn Pages>> {
+        self.snes.misses.as_ref().map(|m| m as _)
     }
 
     fn cpu_state(&self) -> CpuState {
@@ -197,11 +182,7 @@ impl Runtime for SnesRuntime {
         title: Option<String>,
         program: Option<RunFn>,
     ) -> Result<Box<dyn GameCore>, String> {
-        let core = SnesCore::new(rom, title.unwrap_or_default())?;
-        Ok(Box::new(match program {
-            Some(run) => core.with_program(run),
-            None => core,
-        }))
+        Ok(Box::new(SnesCore::new(rom, title, program)?))
     }
 }
 
@@ -217,7 +198,7 @@ mod tests {
         rom[0x7FD5..0x7FDA].copy_from_slice(&[0x20, 0, 0x08, 0, 0x01]);
         rom[0x7FDC..0x7FE0].copy_from_slice(&[0xFF, 0xFF, 0, 0]);
         rom[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
-        let mut core = SnesCore::new(rom.leak(), String::new()).unwrap();
+        let mut core = SnesCore::new(rom.leak(), None, None).unwrap();
         core.set_buttons(0, 0x801);
         core.connect(1, false);
         core.snes.machine.cart.sram_dirty = true;

@@ -89,7 +89,7 @@ fn main() -> ExitCode {
         println!(
             "{frames} frames identical (picture, sound, saves, memories, registers, cycles); checksum {sum:016x}"
         );
-        let misses = comp.misses();
+        let misses = comp.misses().map_or(Vec::new(), |m| m.locations());
         if let Some(path) = std::env::var_os("HOIST_MISSES") {
             let info = comp.info();
             let doc = hoist_core::files::write_misses(
@@ -99,7 +99,7 @@ fn main() -> ExitCode {
                     sha1: hoist_module::sha1(),
                 },
                 &misses,
-                comp.miss_pages(),
+                comp.misses().map_or(&[], |m| m.pages()),
             );
             std::fs::write(&path, doc).expect("writing the misses");
         }

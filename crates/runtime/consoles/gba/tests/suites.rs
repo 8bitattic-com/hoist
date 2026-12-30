@@ -198,7 +198,7 @@ fn hardware_pictures() {
 fn saves_survive_a_reset() {
     let gba = boot("jsmolka/flash128.gba");
     let image = pack::write(&gba.machine.bios[..], gba.machine.cart.rom).leak();
-    let mut core = GbaCore::new(image, None).unwrap();
+    let mut core = GbaCore::new(image, None, None).unwrap();
     let info = core.info();
     assert_eq!(info.saves[0].kind, "flash");
     assert_eq!(info.saves[0].size, 0x2_0000);

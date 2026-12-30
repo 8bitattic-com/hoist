@@ -60,6 +60,7 @@ pub const TAIL: u32 = LONGEST - 2;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hoist_core::Pages;
     use hoist_core::pages::PageLog;
 
     #[test]

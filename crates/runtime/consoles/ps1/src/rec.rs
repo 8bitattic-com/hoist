@@ -244,16 +244,16 @@ impl Compiled {
     /// which compiled code doesn't look for: not a miss a build could learn
     /// from.
     fn interpret_isolated(&mut self, ps1: &mut Ps1) -> Result<(), CpuError> {
-        let (trace, pages) = (ps1.trace.take(), ps1.page_log.take());
+        let misses = ps1.misses.take();
         let r = self.interpret_one(ps1);
-        (ps1.trace, ps1.page_log) = (trace, pages);
+        ps1.misses = misses;
         ps1.machine.isolated = false;
         r
     }
 
     /// Run until the frame is done, or the drive waits for the host;
     /// code that was not compiled runs through the interpreter (which
-    /// notes it in `ps1.trace`).
+    /// notes it in `ps1.misses`).
     pub fn run_frame(&mut self, ps1: &mut Ps1) -> Result<Progress, CpuError> {
         // A frame that ended as the drive began to wait is still to be given.
         ps1.machine.frame_done &= ps1.machine.media_wait();
@@ -303,6 +303,8 @@ mod tests {
     use super::*;
     use crate::disc::Discs;
     use crate::machine::BIOS_SIZE;
+    use hoist_core::Misses;
+    use hoist_core::ram_code::PageLog;
 
     /// Two versions of a page, whose code differs at word 4 and in the first
     /// word of the next page; only the second has code at word 8. And the
@@ -407,14 +409,14 @@ mod tests {
         ps1.regs.set(isa::gpr(8), 7);
         ps1.regs.set(isa::gpr(9), 0x8002_0000);
         ps1.pc = AT;
-        ps1.trace = Some(Default::default());
+        ps1.misses = Some(Misses::new(PageLog::new(RAM_SIZE)));
         let program = Program { run, variants: &[] };
         Compiled::new(program, &mut ps1)
             .run_frame(&mut ps1)
             .unwrap();
         assert_eq!(ps1.machine.ram_word(0x2_0100), 0);
         assert_eq!(ps1.machine.ram_word(0x2_0104), 7);
-        let mut ran: Vec<u32> = ps1.trace.unwrap().iter().map(|l| l.addr).collect();
+        let mut ran: Vec<u32> = ps1.misses.unwrap().ran.iter().map(|l| l.addr).collect();
         ran.sort();
         assert_eq!(ran, [AT + 12, AT + 16]);
     }

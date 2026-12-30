@@ -144,7 +144,7 @@ impl Entry {
         let added = files::merge_pages(&mut pages, new);
         if added.pages + added.instructions > 0 {
             let path = self.pages_path();
-            let text = files::write_misses(self.meta.game(), &[], Some(&pages));
+            let text = files::write_misses(self.meta.game(), &[], &pages);
             replace(&path, &text).map_err(|e| format!("{}: not saved: {e}", path.display()))?;
         }
         Ok(added)

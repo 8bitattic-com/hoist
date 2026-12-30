@@ -210,6 +210,7 @@ pub fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hoist_core::Pages;
     use hoist_core::files::CodePage;
     use hoist_core::pages::PageLog;
     use hoist_genesis::cpu::{LONGEST, TAIL};

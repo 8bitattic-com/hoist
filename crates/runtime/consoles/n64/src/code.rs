@@ -56,6 +56,7 @@ pub fn note_imem(log: &mut PageLog, imem: &[u8], pc: u32, len: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hoist_core::Pages;
 
     #[test]
     fn pages_that_change_back_are_kept_once() {

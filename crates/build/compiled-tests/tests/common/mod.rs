@@ -67,7 +67,7 @@ fn compare(rom: &Rom) -> Result<(), String> {
     }
     // The same play found the code, so all of it should have been compiled:
     // what wasn't, the interpreter ran in both.
-    let missed = compiled.misses();
+    let missed = compiled.misses().map_or(Vec::new(), |m| m.locations());
     let known = REWRITTEN.iter().find(|(name, _)| *name == rom.name);
     if missed.len() > known.map_or(0, |k| k.1) {
         let some: Vec<String> = missed.iter().take(8).map(|l| l.to_string()).collect();

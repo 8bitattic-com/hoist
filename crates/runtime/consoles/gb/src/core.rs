@@ -4,11 +4,8 @@ use crate::machine::{BUTTONS, GameBoy, Model};
 use crate::mbc::{CYCLES_PER_SECOND, RTC_STATE_SIZE};
 use crate::ppu::{FRAME_CYCLES, HEIGHT, WIDTH};
 use crate::rec::{Compiled, RunFn};
-use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
-use hoist_core::loc::Trace;
-use hoist_core::pages::PageLog;
-use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime};
+use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime};
 
 pub struct GbCore {
     rom: &'static [u8],
@@ -35,28 +32,28 @@ const TILT_AXES: [&str; 2] = ["tilt_x", "tilt_y"];
 impl GbCore {
     /// Start `rom` on the model its header asks for: a Game Boy Color for
     /// colour games, a Game Boy for the rest.
-    pub fn new(rom: &'static [u8], title: Option<String>) -> Result<Self, String> {
-        let gb = GameBoy::new(rom).map_err(|e| e.to_string())?;
+    ///
+    /// Without a `program` the interpreter runs. With one, code that was not
+    /// compiled still runs, through the interpreter, which records where, and
+    /// keeps the pages of RAM it ran from.
+    pub fn new(
+        rom: &'static [u8],
+        title: Option<String>,
+        program: Option<RunFn>,
+    ) -> Result<Self, String> {
+        let mut gb = GameBoy::new(rom).map_err(|e| e.to_string())?;
         let title = title.unwrap_or_else(|| gb.header.title.clone());
+        let compiled = program.map(|run| Compiled::new(run, &gb.cpu));
+        gb.cpu.misses = compiled.is_some().then(Misses::default);
         Ok(GbCore {
             rom,
             title,
             gb,
-            compiled: None,
+            compiled,
             rtc_slot: [0; RTC_STATE_SIZE],
             rtc_handed: [0; RTC_STATE_SIZE],
             rumble: 0.0,
         })
-    }
-
-    /// Run compiled code instead of the interpreter. Code that was not
-    /// compiled still runs, through the interpreter, which records where,
-    /// and keeps the pages of RAM it ran from.
-    pub fn with_program(mut self, run: RunFn) -> Self {
-        self.compiled = Some(Compiled::new(run, &self.gb.cpu));
-        self.gb.cpu.trace = Some(Trace::default());
-        self.gb.cpu.pages = Some(PageLog::default());
-        self
     }
 
     /// Take in a clock state the host wrote into save slot 1.
@@ -132,11 +129,9 @@ impl GameCore for GbCore {
         let dirty = self.gb.machine.cart.ram_dirty;
         let ram = std::mem::take(&mut self.gb.machine.cart.ram);
         let clock = self.gb.machine.cart.clock.take();
-        let misses = self.gb.cpu.trace.take();
-        let pages = self.gb.cpu.pages.take();
+        let misses = self.gb.cpu.misses.take();
         self.gb = GameBoy::new(self.rom).expect("ROM parsed before");
-        self.gb.cpu.trace = misses;
-        self.gb.cpu.pages = pages;
+        self.gb.cpu.misses = misses;
         if self.gb.machine.cart.ram.len() == ram.len() {
             self.gb.machine.cart.ram = ram;
             self.gb.machine.cart.ram_dirty = dirty;
@@ -222,17 +217,8 @@ impl GameCore for GbCore {
         if port == 0 { self.rumble } else { 0.0 }
     }
 
-    fn misses(&self) -> Vec<Loc> {
-        hoist_core::loc::sorted(self.gb.cpu.trace.as_ref())
-    }
-
-    fn miss_pages(&self) -> Option<&[CodePage]> {
-        Some(self.gb.cpu.pages.as_ref().map_or(&[], |l| l.pages()))
-    }
-
-    fn misses_version(&self) -> u64 {
-        let misses = self.gb.cpu.trace.as_ref().map_or(0, |t| t.len() as u64);
-        misses + self.gb.cpu.pages.as_ref().map_or(0, |l| l.changes)
+    fn misses(&self) -> Option<&Misses<dyn Pages>> {
+        self.gb.cpu.misses.as_ref().map(|m| m as _)
     }
 
     fn cpu_state(&self) -> CpuState {
@@ -280,11 +266,7 @@ impl Runtime for GbRuntime {
         title: Option<String>,
         program: Option<RunFn>,
     ) -> Result<Box<dyn GameCore>, String> {
-        let core = GbCore::new(rom, title)?;
-        Ok(Box::new(match program {
-            Some(run) => core.with_program(run),
-            None => core,
-        }))
+        Ok(Box::new(GbCore::new(rom, title, program)?))
     }
 }
 
@@ -302,7 +284,7 @@ mod tests {
         rom[0x14D] = rom[0x134..0x14D]
             .iter()
             .fold(0u8, |c, b| c.wrapping_sub(*b).wrapping_sub(1));
-        GbCore::new(rom.leak(), None).unwrap()
+        GbCore::new(rom.leak(), None, None).unwrap()
     }
 
     #[test]

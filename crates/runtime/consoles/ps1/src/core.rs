@@ -7,24 +7,17 @@ use crate::machine::{Machine, RAM_SIZE};
 use crate::rec::{Compiled, Program};
 use crate::sio::{AXES, BUTTONS, CARD_SIZE, PORTS};
 use crate::spu::SAMPLE_RATE;
-use hoist_core::files::CodePage;
 use hoist_core::game::{AudioInfo, GameInfo, MediaInfo, PortInfo, SaveInfo, VideoInfo};
-use hoist_core::loc::Trace;
 use hoist_core::ram_code::PageLog;
-use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime, to_bytes};
+use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime, to_bytes};
 
 /// Start the console from a boot pack, with its first disc in: with the
 /// discs' sectors after it (a build), discs are read from there; without,
 /// the host supplies them.
 pub fn boot(pack: &[u8]) -> Result<Ps1, String> {
-    boot_disc(pack, 0)
-}
-
-/// Start the console with disc `first` in.
-pub fn boot_disc(pack: &[u8], first: usize) -> Result<Ps1, String> {
     let (pack, data) = BootPack::read(pack)?;
     let discs = Discs::new(pack.discs, data);
-    Ok(Ps1::new(Machine::new(pack.bios, discs, first)))
+    Ok(Ps1::new(Machine::new(pack.bios, discs, 0)))
 }
 
 pub struct Ps1Core {
@@ -36,23 +29,26 @@ pub struct Ps1Core {
 }
 
 impl Ps1Core {
-    pub fn new(pack: &'static [u8], title: String) -> Result<Self, String> {
+    /// Without a `program` the interpreter runs. With one, code that was not
+    /// compiled still runs, through the interpreter, which records where, and
+    /// keeps the pages of RAM it ran from.
+    pub fn new(
+        pack: &'static [u8],
+        title: Option<String>,
+        program: Option<Program>,
+    ) -> Result<Self, String> {
+        let mut ps1 = boot(pack)?;
+        let compiled = program.map(|p| Compiled::new(p, &mut ps1));
+        ps1.misses = compiled
+            .is_some()
+            .then(|| Misses::new(PageLog::new(RAM_SIZE)));
         Ok(Ps1Core {
             pack,
-            title,
-            ps1: boot(pack)?,
+            title: title.unwrap_or_default(),
+            ps1,
             audio: Vec::new(),
-            compiled: None,
+            compiled,
         })
-    }
-
-    /// Run compiled code instead of the interpreter. Code that was not
-    /// compiled still runs, through the interpreter, which records where.
-    pub fn with_program(mut self, program: Program) -> Self {
-        self.compiled = Some(Compiled::new(program, &mut self.ps1));
-        self.ps1.trace = Some(Trace::default());
-        self.ps1.page_log = Some(PageLog::new(RAM_SIZE));
-        self
     }
 }
 
@@ -107,15 +103,13 @@ impl GameCore for Ps1Core {
         // starts over, with the first disc in. The host's sectors are kept if
         // it was in.
         let disc = self.ps1.machine.disc.take().filter(|d| d.number == 0);
-        let misses = self.ps1.trace.take();
-        let pages = self.ps1.page_log.take();
+        let misses = self.ps1.misses.take();
         let Ok(mut ps1) = boot(self.pack) else { return };
         ps1.machine.sio.keep_devices(&mut self.ps1.machine.sio);
         if disc.is_some() {
             ps1.machine.disc = disc;
         }
-        ps1.trace = misses;
-        ps1.page_log = pages;
+        ps1.misses = misses;
         self.ps1 = ps1;
         self.compiled = self.compiled.take().map(|c| c.restart(&mut self.ps1));
     }
@@ -208,17 +202,8 @@ impl GameCore for Ps1Core {
 
     fn set_time(&mut self, _unix_seconds: f64) {}
 
-    fn misses(&self) -> Vec<Loc> {
-        hoist_core::loc::sorted(self.ps1.trace.as_ref())
-    }
-
-    fn miss_pages(&self) -> Option<&[CodePage]> {
-        Some(self.ps1.page_log.as_ref().map_or(&[], |l| l.pages()))
-    }
-
-    fn misses_version(&self) -> u64 {
-        let misses = self.ps1.trace.as_ref().map_or(0, |t| t.len() as u64);
-        misses + self.ps1.page_log.as_ref().map_or(0, |l| l.changes)
+    fn misses(&self) -> Option<&Misses<dyn Pages>> {
+        self.ps1.misses.as_ref().map(|m| m as _)
     }
 
     fn cpu_state(&self) -> CpuState {
@@ -260,11 +245,7 @@ impl Runtime for Ps1Runtime {
         title: Option<String>,
         program: Option<Program>,
     ) -> Result<Box<dyn GameCore>, String> {
-        let core = Ps1Core::new(rom, title.unwrap_or_default())?;
-        Ok(Box::new(match program {
-            Some(p) => core.with_program(p),
-            None => core,
-        }))
+        Ok(Box::new(Ps1Core::new(rom, title, program)?))
     }
 }
 
@@ -310,7 +291,7 @@ mod tests {
             bios: vec![],
             discs: vec![info],
         };
-        let mut core = Ps1Core::new(pack.write(&[]).leak(), String::new()).unwrap();
+        let mut core = Ps1Core::new(pack.write(&[]).leak(), None, None).unwrap();
         // Cross, and Analog: the pad goes to analog mode.
         core.set_buttons(0, 1 << 14 | 1 << 16);
         core.connect(1, false);

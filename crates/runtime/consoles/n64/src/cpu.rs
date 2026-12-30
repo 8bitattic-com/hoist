@@ -3,7 +3,7 @@
 
 use crate::code::note;
 use crate::machine::Machine;
-use hoist_core::loc::{LocHash, Trace};
+use hoist_core::loc::LocHash;
 use hoist_core::{Loc, RAM_SPACE};
 use hoist_interp::{Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa};
@@ -43,8 +43,6 @@ pub struct N64 {
     pub pc: u32,
     cache: HashMap<u32, (u64, Rc<Inst>), LocHash>,
     scratch: Scratch,
-    /// Every instruction the interpreter ran, when set.
-    pub trace: Option<Trace>,
     /// The clock the hardware next needs a look at, which an idle loop skips to.
     budget: u64,
 }
@@ -70,7 +68,6 @@ impl N64 {
             pc,
             cache: HashMap::default(),
             scratch: Scratch::default(),
-            trace: None,
             budget: 0,
         }
     }
@@ -120,14 +117,12 @@ impl N64 {
                 return Ok(());
             }
         }
-        if let Some(t) = &mut self.trace {
-            t.insert(loc(&self.machine, pc));
-        }
-        if self.machine.page_log.is_some() {
-            let phys = self.machine.phys(pc);
+        if self.machine.misses.is_some() {
+            let (at, phys) = (loc(&self.machine, pc), self.machine.phys(pc));
             let m = &mut self.machine;
-            if let Some(log) = &mut m.page_log {
-                note(log, &m.rdram[..], phys, pc, inst.len);
+            if let Some(misses) = &mut m.misses {
+                misses.ran.insert(at);
+                note(&mut misses.log, &m.rdram[..], phys, pc, inst.len);
             }
         }
         if is_idle_loop(pc, words) {

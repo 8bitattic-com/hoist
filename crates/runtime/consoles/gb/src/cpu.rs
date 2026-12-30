@@ -1,6 +1,6 @@
-use hoist_core::loc::{LocHash, Trace};
+use hoist_core::loc::LocHash;
 use hoist_core::pages::PageLog;
-use hoist_core::{Loc, RAM_SPACE};
+use hoist_core::{Loc, Misses, RAM_SPACE};
 use hoist_interp::{Bus, Decoded, Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa};
 use hoist_isa_sm83::{self as sm83, Sm83};
@@ -92,11 +92,9 @@ pub struct Cpu {
     ram_cache: Decoded<Inst>,
     /// Total T-cycles executed.
     pub cycles: u64,
-    /// When set, every executed instruction's (bank, address) is recorded.
-    /// RAM addresses are recorded with bank [`RAM_SPACE`].
-    pub trace: Option<Trace>,
-    /// When set, the pages of RAM code ran from, as they were then.
-    pub pages: Option<PageLog>,
+    /// What ran, with the pages of RAM it ran from, when compiled code runs
+    /// the rest.
+    pub misses: Option<Misses<PageLog>>,
 }
 
 impl Cpu {
@@ -109,8 +107,7 @@ impl Cpu {
             cache: HashMap::default(),
             ram_cache: Decoded::default(),
             cycles: 0,
-            trace: None,
-            pages: None,
+            misses: None,
         }
     }
 
@@ -171,8 +168,8 @@ impl Cpu {
 
         let ei_was_pending = self.regs.get(sm83::IME_PENDING) != 0;
         let key = bus.code_bank(self.pc).map(|bank| (bank, self.pc));
-        if let Some(trace) = &mut self.trace {
-            trace.insert(Loc {
+        if let Some(misses) = &mut self.misses {
+            misses.ran.insert(Loc {
                 space: key.map_or(RAM_SPACE, |k| k.0),
                 addr: self.pc as u32,
             });
@@ -198,9 +195,9 @@ impl Cpu {
                     |fetch| Sm83.lift(pc, fetch),
                 );
                 if key.is_none()
-                    && let Some(log) = &mut self.pages
+                    && let Some(misses) = &mut self.misses
                 {
-                    log.note(pc, pc, inst.len, |a| bus.peek(a as u16));
+                    misses.log.note(pc, pc, inst.len, |a| bus.peek(a as u16));
                 }
                 inst
             }

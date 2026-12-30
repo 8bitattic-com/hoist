@@ -2,9 +2,9 @@
 //! the `EI` delay, and a decode cache.
 
 use crate::machine::Machine;
-use hoist_core::loc::{LocHash, Trace};
+use hoist_core::loc::LocHash;
 use hoist_core::pages::PageLog;
-use hoist_core::{Loc, RAM_SPACE};
+use hoist_core::{Loc, Misses, RAM_SPACE};
 use hoist_interp::{Bus, Decoded, Event, Registers, Scratch, execute};
 use hoist_ir::Isa;
 use hoist_isa_z80::{self as z80, Timed, Z80};
@@ -72,11 +72,9 @@ pub struct Cpu {
     ram_cache: Decoded<Rc<Timed>>,
     /// Total T-states run.
     pub cycles: u64,
-    /// When set, where every instruction run was: its bank, or
-    /// [`RAM_SPACE`], and address.
-    pub trace: Option<Trace>,
-    /// When set, the pages of RAM code ran from, as they were then.
-    pub pages: Option<PageLog>,
+    /// What ran, with the pages of RAM it ran from, when compiled code runs
+    /// the rest.
+    pub misses: Option<Misses<PageLog>>,
 }
 
 impl Cpu {
@@ -93,8 +91,7 @@ impl Cpu {
             cache: HashMap::default(),
             ram_cache: Decoded::default(),
             cycles: 0,
-            trace: None,
-            pages: None,
+            misses: None,
         }
     }
 
@@ -117,8 +114,8 @@ impl Cpu {
 
         let pc = self.pc;
         let bank = bus.code_bank(pc);
-        if let Some(trace) = &mut self.trace {
-            trace.insert(Loc {
+        if let Some(misses) = &mut self.misses {
+            misses.ran.insert(Loc {
                 space: bank.unwrap_or(RAM_SPACE),
                 addr: pc as u32,
             });
@@ -138,9 +135,11 @@ impl Cpu {
                 )
                 .clone();
             if bank.is_none()
-                && let Some(log) = &mut self.pages
+                && let Some(misses) = &mut self.misses
             {
-                log.note(pc as u32, pc as u32, timed.inst.len, |a| bus.peek(a as u16));
+                misses
+                    .log
+                    .note(pc as u32, pc as u32, timed.inst.len, |a| bus.peek(a as u16));
             }
             return Ok(self.run(bus, &timed));
         };
