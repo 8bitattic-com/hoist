@@ -9,7 +9,7 @@
 
 pub use hoist_codegen::regions::{Files, Generated, Program};
 use hoist_core::files::CodePage;
-use hoist_discovery::play::{self, Play, RamImage};
+use hoist_discovery::play::{Play, RamImage};
 use hoist_discovery::{CodeMap, Loc, RAM_SPACE};
 use hoist_ir::{Exit, Inst};
 use std::collections::{BTreeSet, HashSet};
@@ -172,7 +172,8 @@ pub struct Plan {
     pub map: CodeMap,
     /// Instructions play ran that discovery did not find.
     pub missing: Vec<Loc>,
-    pub traced: usize,
+    /// How many instructions play ran.
+    pub played: usize,
     /// Learned entry points: the ones passed in, plus where play reached code
     /// that analysis alone did not find. Saving these lets later builds find
     /// the same code without the misses.
@@ -240,14 +241,22 @@ pub fn plan(
         map = console.discover(rom, &symbols, &seeds, &seen)?;
     }
     let learned: Vec<Loc> = all.into_iter().collect();
-    let cov = play::coverage(&map, &seen.executed);
     Ok(Plan {
+        missing: missed(&map, &seen.executed).into_iter().collect(),
         map,
-        missing: cov.missing,
-        traced: cov.executed,
+        played: seen.executed.len(),
         learned,
         images: seen.images,
     })
+}
+
+/// Instructions `executed` in ROM that are not in `map`.
+fn missed(map: &CodeMap, executed: &HashSet<Loc>) -> BTreeSet<Loc> {
+    executed
+        .iter()
+        .filter(|l| l.space != RAM_SPACE && !map.contains(**l))
+        .copied()
+        .collect()
 }
 
 /// Where `executed` ROM code went beyond `map`: the start of each run of
@@ -260,11 +269,7 @@ fn missed_starts(
     executed: &HashSet<Loc>,
 ) -> Result<BTreeSet<Loc>, String> {
     let lift = console.lifter(rom)?;
-    let missed: BTreeSet<Loc> = executed
-        .iter()
-        .filter(|l| l.space != RAM_SPACE && !map.contains(**l))
-        .copied()
-        .collect();
+    let missed = missed(map, executed);
     let follows: BTreeSet<Loc> = missed
         .iter()
         .filter_map(|&m| {

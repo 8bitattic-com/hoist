@@ -55,7 +55,7 @@ impl Bank {
 
 struct GbTarget<'a> {
     bank: &'a Bank,
-    /// The routine the instruction is in ([`Space::ram_target`]), in RAM.
+    /// The routine the instruction is in ([`Space::target`]), in RAM.
     routine: Option<String>,
 }
 
@@ -86,17 +86,14 @@ fn enables_interrupts(inst: &Inst) -> bool {
 impl<'a> Space for &'a Bank {
     type Target = GbTarget<'a>;
 
-    fn target(&self, _inst: &Inst) -> GbTarget<'a> {
+    fn target(&self, _inst: &Inst, routine: Option<&str>) -> GbTarget<'a> {
         GbTarget {
             bank: self,
-            routine: None,
+            routine: routine.map(str::to_string),
         }
     }
-    fn ram_target(&self, _inst: &Inst, routine: &str) -> Option<GbTarget<'a>> {
-        Some(GbTarget {
-            bank: self,
-            routine: Some(routine.to_string()),
-        })
+    fn stores_look(&self) -> bool {
+        true
     }
     fn registers(&self) -> &'static [RegInfo] {
         sm83::REGISTERS

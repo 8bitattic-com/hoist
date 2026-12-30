@@ -10,23 +10,13 @@
 
 use hoist_discovery::eval::{self, Consts};
 use hoist_discovery::play::RamImage;
-use hoist_discovery::{CodeMap, Discovery, Loc, Origin, Platform, RAM_SPACE, State};
+use hoist_discovery::{CodeMap, Discovery, Loc, Origin, Platform, RAM_SPACE};
 use hoist_ir::{Exit, Inst, JumpKind};
 use hoist_isa_r3000 as isa;
 use hoist_ps1::cpu::{self, is_bios, is_ram};
-use std::collections::BTreeMap;
 
 /// Kernel entry points: the exception vector and the A, B and C function tables.
 const KERNEL: [u32; 4] = [0x8000_0080, 0xA0, 0xB0, 0xC0];
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Regs(Consts);
-
-impl State for Regs {
-    fn merge(&mut self, other: &Self) -> bool {
-        self.0.merge(&other.0)
-    }
-}
 
 pub struct Ps1Platform<'a> {
     pub bios: &'a [u8],
@@ -66,13 +56,7 @@ impl Ps1Platform<'_> {
 }
 
 impl Platform for Ps1Platform<'_> {
-    type State = Regs;
-
-    const OPCODES: usize = 64;
-
-    fn opcode(&self, loc: Loc) -> Option<usize> {
-        self.word(loc).map(|w| (w >> 26) as usize)
-    }
+    type State = Consts;
 
     fn lift(&self, loc: Loc) -> Option<Inst> {
         if loc.addr & 3 != 0 {
@@ -102,30 +86,30 @@ impl Platform for Ps1Platform<'_> {
         (!missing).then_some(inst)
     }
 
-    fn seed_state(&self, _loc: Loc) -> Regs {
-        Regs(Consts::unknown(isa::REGISTERS))
+    fn seed_state(&self, _loc: Loc) -> Consts {
+        Consts::unknown(isa::REGISTERS)
     }
 
-    fn transfer(&self, _loc: Loc, inst: &Inst, state: &mut Regs) -> Option<u32> {
+    fn transfer(&self, _loc: Loc, inst: &Inst, state: &mut Consts) -> Option<u32> {
         // Only the BIOS's bytes are constant.
         let load = |a: u32| is_bios(a).then(|| self.byte(0, a).map(u32::from)).flatten();
-        eval::eval(inst, &mut state.0, &load).target
+        eval::eval(inst, state, &load).target
     }
 
-    fn locate(&self, _from: Loc, addr: u32, _state: &Regs) -> Option<Loc> {
+    fn locate(&self, _from: Loc, addr: u32, _state: &Consts) -> Option<Loc> {
         Some(Loc {
             space: self.space_of(addr)?,
             addr,
         })
     }
 
-    fn after_call(&self, _site: Loc, _callee: Option<Loc>, before: &Regs) -> Regs {
+    fn after_call(&self, _site: Loc, _callee: Option<Loc>, before: &Consts) -> Consts {
         // Calls keep the stack and global pointers.
         let mut after = Consts::unknown(isa::REGISTERS);
         for r in [isa::SP, isa::gpr(28)] {
-            after.regs[r.0 as usize] = before.0.regs[r.0 as usize];
+            after.regs[r.0 as usize] = before.regs[r.0 as usize];
         }
-        Regs(after)
+        after
     }
 }
 
@@ -165,13 +149,6 @@ fn function_start(p: &Ps1Platform, loc: Loc) -> bool {
 /// [`RAM_SPACE`]).
 pub fn discover(bios: &[u8], images: &[RamImage], seeds: &[Loc]) -> CodeMap {
     let mut map = CodeMap::default();
-    let mut merge = |m: CodeMap| {
-        map.insts.extend(m.insts);
-        map.functions.extend(m.functions);
-        map.indirect.extend(m.indirect);
-        map.unresolved.extend(m.unresolved);
-        map.rejected_seeds.extend(m.rejected_seeds);
-    };
     let empty = Vec::new();
     // The BIOS on its own (its ROM code, without any RAM).
     {
@@ -190,10 +167,10 @@ pub fn discover(bios: &[u8], images: &[RamImage], seeds: &[Loc]) -> CodeMap {
             Origin::Entry,
         );
         for s in seeds.iter().filter(|s| s.space == 0) {
-            d.seed(*s, Origin::Trace);
+            d.seed(*s, Origin::Played);
         }
         d.process();
-        merge(d.finish());
+        map.extend(d.finish());
     }
     for (k, image) in images.iter().enumerate() {
         let space = RamImage::space(k);
@@ -211,7 +188,7 @@ pub fn discover(bios: &[u8], images: &[RamImage], seeds: &[Loc]) -> CodeMap {
             }
         }
         for &a in &image.ran {
-            d.seed(at(a), Origin::Trace);
+            d.seed(at(a), Origin::Played);
         }
         // What ran in other snapshots, where this one holds the same code.
         for (j, other) in images.iter().enumerate() {
@@ -224,7 +201,7 @@ pub fn discover(bios: &[u8], images: &[RamImage], seeds: &[Loc]) -> CodeMap {
                     img.bytes.get(i..i + 8).map(|b| b.to_vec())
                 };
                 if w(image) == w(other) {
-                    d.seed(at(a), Origin::Trace);
+                    d.seed(at(a), Origin::Played);
                 }
             }
         }
@@ -267,17 +244,8 @@ pub fn discover(bios: &[u8], images: &[RamImage], seeds: &[Loc]) -> CodeMap {
         let mut m = d.finish();
         // BIOS code reached from RAM was found on its own above.
         m.insts.retain(|l, _| l.space == space);
-        merge(m);
+        map.extend(m);
     }
     map.indirect.sort_by_key(|s| s.loc);
     map
-}
-
-/// The RAM code found, by snapshot: `space - 1` to its instructions.
-pub fn by_image(map: &CodeMap) -> BTreeMap<u16, Vec<u32>> {
-    let mut out: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
-    for l in map.insts.keys().filter(|l| l.space != 0) {
-        out.entry(l.space - 1).or_default().push(l.addr);
-    }
-    out
 }

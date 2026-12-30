@@ -38,7 +38,7 @@ struct NesTarget {
     /// window 4 for RAM code, which folds nothing of its own.
     bank: usize,
     window: usize,
-    /// The routine the instruction is in ([`Space::ram_target`]), in RAM.
+    /// The routine the instruction is in ([`Space::target`]), in RAM.
     routine: Option<String>,
 }
 
@@ -67,7 +67,7 @@ fn restores_flags(inst: &Inst) -> bool {
 impl Space for Bank {
     type Target = NesTarget;
 
-    fn target(&self, inst: &Inst) -> NesTarget {
+    fn target(&self, inst: &Inst, routine: Option<&str>) -> NesTarget {
         NesTarget {
             bank: self.bank as usize,
             window: if self.ram {
@@ -75,14 +75,11 @@ impl Space for Bank {
             } else {
                 (inst.addr as usize - 0x8000) >> 13
             },
-            routine: None,
+            routine: routine.map(str::to_string),
         }
     }
-    fn ram_target(&self, inst: &Inst, routine: &str) -> Option<NesTarget> {
-        Some(NesTarget {
-            routine: Some(routine.to_string()),
-            ..self.target(inst)
-        })
+    fn stores_look(&self) -> bool {
+        true
     }
     fn registers(&self) -> &'static [RegInfo] {
         cpu::REGISTERS

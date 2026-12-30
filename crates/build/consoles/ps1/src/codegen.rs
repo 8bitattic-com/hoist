@@ -13,7 +13,7 @@
 //! An instruction that changes the status or cause register (which decide
 //! whether an interrupt is taken) returns to the dispatcher.
 
-use crate::discovery::{self, Ps1Platform};
+use crate::discovery::Ps1Platform;
 use hoist_codegen::ram_code::{self, Seen, Variant};
 use hoist_codegen::regions::{Generated, Program, Space};
 use hoist_codegen::{Target, Val};
@@ -50,7 +50,7 @@ struct Code;
 impl Space for Code {
     type Target = Bus;
 
-    fn target(&self, _inst: &Inst) -> Bus {
+    fn target(&self, _inst: &Inst, _routine: Option<&str>) -> Bus {
         Bus
     }
     fn registers(&self) -> &'static [RegInfo] {
@@ -101,12 +101,13 @@ fn variants(bios: &[u8], images: &[RamImage], map: &CodeMap) -> Vec<Variant> {
     );
     // Per page: each snapshot's instructions there, with their words.
     let mut pages: BTreeMap<u32, Vec<Seen>> = BTreeMap::new();
-    for (k, addrs) in discovery::by_image(map) {
-        let image = &images[k as usize];
+    for (k, addrs) in map.by_image() {
+        let image = &images[k];
+        let space = RamImage::space(k);
         let p = Ps1Platform {
             bios,
             ram: &image.bytes,
-            space: k + 1,
+            space,
             ran: &image.ran,
         };
         // A branch in a page's last word has its delay slot on the next
@@ -115,13 +116,13 @@ fn variants(bios: &[u8], images: &[RamImage], map: &CodeMap) -> Vec<Variant> {
         // page, and the rest of it must run whatever does.
         let mut per: BTreeMap<(u32, bool), Seen> = BTreeMap::new();
         for addr in addrs {
-            let Some(inst) = p.lift(Loc { space: k + 1, addr }) else {
+            let Some(inst) = p.lift(Loc { space, addr }) else {
                 continue;
             };
             let page = addr & !(PAGE - 1);
             let crosses = addr - page + inst.len > PAGE;
             let seen = per.entry((page, crosses)).or_insert_with(|| Seen {
-                image: k as usize,
+                image: k,
                 words: BTreeMap::new(),
                 insts: Vec::new(),
             });
@@ -215,6 +216,7 @@ pub fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discovery;
 
     #[test]
     fn code_that_rewrites_itself_is_one_page() {

@@ -24,10 +24,10 @@ pub use hoist_core::{Loc, RAM_SPACE};
 pub enum Origin {
     /// A hardware entry point (reset, interrupt vectors).
     Entry,
-    /// A symbol from a disassembly project.
+    /// Named as code, by a label for one, but not certain to be.
     Symbol,
-    /// Executed in a recorded trace.
-    Trace,
+    /// Play ran it.
+    Played,
     /// An entry of a jump table found by a platform heuristic.
     Table,
 }
@@ -36,6 +36,19 @@ pub enum Origin {
 pub trait State: Clone + PartialEq + fmt::Debug {
     /// Combine two states reaching the same location. Returns true if `self` changed.
     fn merge(&mut self, other: &Self) -> bool;
+}
+
+/// Keep only what is known on both sides, and the same. Returns true if `mine`
+/// changed.
+pub fn agree<T: PartialEq>(mine: &mut [Option<T>], other: &[Option<T>]) -> bool {
+    let mut changed = false;
+    for (a, b) in mine.iter_mut().zip(other) {
+        if a.is_some() && a != b {
+            *a = None;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// What a platform tells the driver.
@@ -81,13 +94,6 @@ pub trait Platform {
             addr: inst.next_addr(),
         })
     }
-
-    /// How many distinct opcodes [`Platform::opcode`] can return.
-    const OPCODES: usize;
-
-    /// The opcode of the instruction at `loc`, as an index below
-    /// [`Platform::OPCODES`] (for [`play::CodeLikeness`]).
-    fn opcode(&self, loc: Loc) -> Option<usize>;
 }
 
 /// A transfer whose target could not be computed statically.
@@ -117,6 +123,39 @@ impl CodeMap {
     pub fn contains(&self, loc: Loc) -> bool {
         self.insts.contains_key(&loc)
     }
+
+    /// Add what another discovery found.
+    pub fn extend(&mut self, other: CodeMap) {
+        self.insts.extend(other.insts);
+        self.functions.extend(other.functions);
+        self.indirect.extend(other.indirect);
+        self.unresolved.extend(other.unresolved);
+        self.rejected_seeds.extend(other.rejected_seeds);
+    }
+
+    /// The code found in RAM, by snapshot ([`play::RamImage::space`]): the
+    /// addresses of its instructions.
+    pub fn by_image(&self) -> BTreeMap<usize, Vec<u32>> {
+        let mut out: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+        for l in self.insts.keys().filter(|l| l.space != 0) {
+            let image = l.space as usize - 1;
+            out.entry(image).or_default().push(l.addr);
+        }
+        out
+    }
+
+    /// The map, unless it has too much code for a ROM of `rom_len` bytes. Data
+    /// read as code jumps anywhere, and what it reaches does too. Real code
+    /// is a fraction of the ROM.
+    pub fn checked(self, rom_len: usize) -> Result<CodeMap, String> {
+        let n = self.insts.len();
+        if n > rom_len / 4 {
+            return Err(format!(
+                "discovery ran away: {n} instructions in a ROM of {rom_len} bytes"
+            ));
+        }
+        Ok(self)
+    }
 }
 
 pub struct Discovery<'p, P: Platform> {
@@ -138,8 +177,9 @@ impl<'p, P: Platform> Discovery<'p, P> {
         }
     }
 
-    /// Add a seed. Symbol and table seeds are checked first: a seed whose
-    /// straight-line code hits an illegal opcode is treated as data.
+    /// Add a seed. One that may not be code ([`Origin::Symbol`] and
+    /// [`Origin::Table`]) is checked first: a seed whose straight-line code
+    /// hits an illegal opcode is treated as data.
     /// Returns whether the seed was accepted.
     pub fn seed(&mut self, loc: Loc, origin: Origin) -> bool {
         if matches!(origin, Origin::Symbol | Origin::Table) && !self.plausible(loc) {
@@ -150,6 +190,33 @@ impl<'p, P: Platform> Discovery<'p, P> {
         self.map.functions.insert(loc);
         self.enqueue(loc, state, origin);
         true
+    }
+
+    /// Seed and follow code in the ROM that is known of: the `learned`
+    /// locations (from play) and the disassembly's `symbols`.
+    pub fn follow_known(&mut self, learned: &[Loc], symbols: &[Loc]) {
+        for &loc in learned.iter().filter(|l| l.space != RAM_SPACE) {
+            self.seed(loc, Origin::Played);
+        }
+        for &loc in symbols {
+            self.seed(loc, Origin::Symbol);
+        }
+        self.process();
+    }
+
+    /// Seed and follow the entries of jump tables that `entries` reads next to
+    /// the code found so far, until there are no new ones.
+    pub fn follow_tables(&mut self, mut entries: impl FnMut(&Self) -> Vec<Loc>) {
+        loop {
+            let mut added = false;
+            for loc in entries(self) {
+                added |= !self.map.contains(loc) && self.seed(loc, Origin::Table);
+            }
+            if !added {
+                break;
+            }
+            self.process();
+        }
     }
 
     /// The state on entry to `loc`, once it has been reached.

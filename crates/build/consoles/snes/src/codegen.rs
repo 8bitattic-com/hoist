@@ -37,7 +37,7 @@ struct Code {
 }
 
 struct Bus {
-    /// The routine the instruction is in ([`Space::ram_target`]), in RAM.
+    /// The routine the instruction is in ([`Space::target`]), in RAM.
     routine: Option<String>,
 }
 
@@ -62,13 +62,13 @@ fn changes_mode(inst: &Inst) -> bool {
 impl Space for Code {
     type Target = Bus;
 
-    fn target(&self, _inst: &Inst) -> Bus {
-        Bus { routine: None }
+    fn target(&self, _inst: &Inst, routine: Option<&str>) -> Bus {
+        Bus {
+            routine: routine.map(str::to_string),
+        }
     }
-    fn ram_target(&self, _inst: &Inst, routine: &str) -> Option<Bus> {
-        Some(Bus {
-            routine: Some(routine.to_string()),
-        })
+    fn stores_look(&self) -> bool {
+        true
     }
     fn registers(&self) -> &'static [RegInfo] {
         isa::REGISTERS

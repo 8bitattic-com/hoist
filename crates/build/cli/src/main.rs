@@ -391,7 +391,7 @@ fn generate_program(
     eprintln!(
         "discovery: {} instructions; play ran {} ({:.1}s)",
         plan.map.insts.len(),
-        plan.traced,
+        plan.played,
         t.elapsed().as_secs_f64()
     );
     if !plan.missing.is_empty() {

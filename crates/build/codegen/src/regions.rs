@@ -71,15 +71,15 @@ impl Files {
 pub trait Space {
     type Target: Target;
 
-    /// How the instruction's ops reach registers and memory.
-    fn target(&self, inst: &Inst) -> Self::Target;
-    /// [`Space::target`], for an instruction of a routine in RAM: `routine` is
-    /// the name of its `hoist_core::routine::Routine` in the generated code.
-    /// The region must return to the dispatcher after a store that hits the
-    /// routine, or anything else that may change it. By default it does after
-    /// every store.
-    fn ram_target(&self, _inst: &Inst, _routine: &str) -> Option<Self::Target> {
-        None
+    /// How the instruction's ops reach registers and memory. For code in RAM,
+    /// `routine` is the name of its `hoist_core::routine::Routine` in the
+    /// generated code.
+    fn target(&self, inst: &Inst, routine: Option<&str>) -> Self::Target;
+    /// Whether the target's stores look whether they hit the `routine`, and
+    /// end the region then. By default a region of a routine returns to the
+    /// dispatcher after every store.
+    fn stores_look(&self) -> bool {
+        false
     }
     /// The CPU's register file. Regions keep register `n` in the local `rn`.
     fn registers(&self) -> &'static [RegInfo];
@@ -188,8 +188,7 @@ enum Tail {
 
 struct Emitter<'a, S: Space> {
     space: &'a S,
-    /// The routine's name ([`Space::ram_target`]) when compiling code copied
-    /// to RAM.
+    /// The routine's name ([`Space::target`]) when compiling code copied to RAM.
     ram: Option<&'a str>,
     out: &'a mut String,
 }
@@ -199,19 +198,12 @@ impl<S: Space> Emitter<'_, S> {
         matches!(inst.exit, Exit::Next) && self.space.may_fall(inst) && !self.checks_again(inst)
     }
 
-    /// The target of an instruction of a routine in RAM, where its stores
-    /// look whether they hit the routine.
-    fn ram_target(&self, inst: &Inst) -> Option<S::Target> {
-        self.ram
-            .and_then(|routine| self.space.ram_target(inst, routine))
-    }
-
     /// Whether the routine must be checked against RAM again after the
     /// instruction, as it may have changed it.
     fn checks_again(&self, inst: &Inst) -> bool {
         self.ram.is_some()
             && hoist_ir::any(&inst.ops, |op| matches!(op, Op::Store { .. }))
-            && self.ram_target(inst).is_none()
+            && !self.space.stores_look()
     }
 
     /// What a region's `match` looks at.
@@ -249,7 +241,7 @@ impl<S: Space> Emitter<'_, S> {
         let space = self.space;
         let (cyc, budget) = (space.cycles(), space.budget());
         let checks_again = self.checks_again(inst);
-        let target = self.ram_target(inst).unwrap_or_else(|| space.target(inst));
+        let target = space.target(inst, self.ram);
         let out = &mut *self.out;
         let _ = writeln!(out, "                // {:04x}: {}", inst.addr, inst.asm);
         if space.cycles_first() {

@@ -20,7 +20,7 @@ use hoist_gba::machine::{BIOS_SIZE, EWRAM_SIZE, IWRAM_SIZE};
 use hoist_ir::{Exit, Inst, Isa, JumpKind};
 use hoist_isa_arm7tdmi::{self as isa, Arm7, THUMB};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Where the cartridge starts.
 pub const ROM: u32 = 0x0800_0000;
@@ -132,12 +132,6 @@ pub fn aligned(addr: u32) -> bool {
 
 impl Platform for GbaPlatform<'_> {
     type State = Regs;
-
-    const OPCODES: usize = 1;
-
-    fn opcode(&self, _loc: Loc) -> Option<usize> {
-        None
-    }
 
     fn lift(&self, loc: Loc) -> Option<Inst> {
         let addr = loc.addr;
@@ -408,7 +402,7 @@ pub fn discover(bios: &[u8], rom: &[u8], images: &[RamImage], seeds: &[Loc]) -> 
         let p = GbaPlatform::new(bios, rom, Some((image, space)));
         let mut d = Discovery::new(&p);
         for &a in &image.ran {
-            d.seed(p.at(a), Origin::Trace);
+            d.seed(p.at(a), Origin::Played);
         }
         for &a in &ram_seeds {
             d.seed(p.at(a), Origin::Symbol);
@@ -432,7 +426,7 @@ pub fn discover(bios: &[u8], rom: &[u8], images: &[RamImage], seeds: &[Loc]) -> 
         d.seed(p.at(a), Origin::Entry);
     }
     for s in seeds.iter().filter(|s| s.space == 0) {
-        d.seed(*s, Origin::Trace);
+        d.seed(*s, Origin::Played);
     }
     for a in from_ram {
         d.seed(p.at(a), Origin::Symbol);
@@ -478,15 +472,6 @@ fn bios_calls(p: &GbaPlatform) -> Vec<u32> {
 
 fn is_code(word: u32) -> bool {
     (0x20..BIOS_SIZE as u32).contains(&word) && aligned(word)
-}
-
-/// The RAM code found, by snapshot: `space - 1` to its instructions.
-pub fn by_image(map: &CodeMap) -> BTreeMap<u16, Vec<u32>> {
-    let mut out: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
-    for l in map.insts.keys().filter(|l| l.space != 0) {
-        out.entry(l.space - 1).or_default().push(l.addr);
-    }
-    out
 }
 
 #[cfg(test)]

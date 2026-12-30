@@ -17,7 +17,7 @@
 //! that can let an interrupt in returns to the dispatcher.
 
 use crate::blocks;
-use crate::discovery::{self, GbaPlatform, ram_offset};
+use crate::discovery::{GbaPlatform, ram_offset};
 use hoist_codegen::regions::{Generated, Program, Space};
 use hoist_codegen::{Target, Val};
 use hoist_core::pages::PAGE;
@@ -80,7 +80,7 @@ struct Code;
 impl Space for Code {
     type Target = Bus;
 
-    fn target(&self, inst: &Inst) -> Bus {
+    fn target(&self, inst: &Inst, _routine: Option<&str>) -> Bus {
         Bus {
             near: matches!(inst.addr >> 24, 0 | 3),
         }
@@ -137,12 +137,13 @@ type Seen = (usize, BTreeMap<u32, u16>, Vec<Inst>);
 fn variants(bios: &[u8], rom: &[u8], images: &[RamImage], map: &CodeMap) -> Vec<Variant> {
     // Per page: each snapshot's instructions there, with their halfwords.
     let mut pages: BTreeMap<u32, Vec<Seen>> = BTreeMap::new();
-    for (k, addrs) in discovery::by_image(map) {
-        let image = &images[k as usize];
-        let p = GbaPlatform::new(bios, rom, Some((image, k + 1)));
+    for (k, addrs) in map.by_image() {
+        let image = &images[k];
+        let space = RamImage::space(k);
+        let p = GbaPlatform::new(bios, rom, Some((image, space)));
         let mut per: BTreeMap<u32, (BTreeMap<u32, u16>, Vec<Inst>)> = BTreeMap::new();
         for addr in addrs {
-            let Some(inst) = p.lift(Loc { space: k + 1, addr }) else {
+            let Some(inst) = p.lift(Loc { space, addr }) else {
                 continue;
             };
             if inst.exit == Exit::Illegal {
@@ -157,10 +158,7 @@ fn variants(bios: &[u8], rom: &[u8], images: &[RamImage], map: &CodeMap) -> Vec<
             e.1.push(inst);
         }
         for (page, (halves, insts)) in per {
-            pages
-                .entry(page)
-                .or_default()
-                .push((k as usize, halves, insts));
+            pages.entry(page).or_default().push((k, halves, insts));
         }
     }
     let mut out: Vec<Variant> = Vec::new();

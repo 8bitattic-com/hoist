@@ -81,7 +81,7 @@ impl Target for Bus {
 impl Space for Code {
     type Target = Bus;
 
-    fn target(&self, inst: &Inst) -> Bus {
+    fn target(&self, inst: &Inst, _routine: Option<&str>) -> Bus {
         Bus {
             addr: inst.addr,
             cycles: inst.cycles,
@@ -110,7 +110,7 @@ impl Space for Code {
                 "                if {} & {:#x} == 0 {{ {} }}",
                 reg_name(isa::SYS),
                 isa::sys::S,
-                self.target(inst).undo()
+                self.target(inst, None).undo()
             );
         }
     }

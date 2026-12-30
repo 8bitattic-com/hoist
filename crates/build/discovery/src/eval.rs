@@ -1,6 +1,7 @@
 //! Constant evaluation of IR: which registers hold known values, which stores
 //! go to known addresses, and whether a jump target is a constant.
 
+use crate::{State, agree};
 use hoist_ir::{Exit, Inst, Op, RegInfo};
 
 /// Known register values (`None` = unknown), as wide as the registers.
@@ -17,17 +18,11 @@ impl Consts {
             masks: info.iter().map(RegInfo::mask64).collect(),
         }
     }
+}
 
-    /// Keep only values both sides agree on. Returns true if `self` changed.
-    pub fn merge(&mut self, other: &Consts) -> bool {
-        let mut changed = false;
-        for (a, b) in self.regs.iter_mut().zip(&other.regs) {
-            if a.is_some() && a != b {
-                *a = None;
-                changed = true;
-            }
-        }
-        changed
+impl State for Consts {
+    fn merge(&mut self, other: &Self) -> bool {
+        agree(&mut self.regs, &other.regs)
     }
 }
 

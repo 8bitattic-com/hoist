@@ -529,12 +529,6 @@ fn is_code(map: &CodeMap, addr: u32) -> bool {
 impl Platform for SnesPlatform<'_> {
     type State = SnesState;
 
-    const OPCODES: usize = 256;
-
-    fn opcode(&self, loc: Loc) -> Option<usize> {
-        self.byte(loc.addr).map(usize::from)
-    }
-
     fn lift(&self, loc: Loc) -> Option<Inst> {
         if loc.space == RAM_SPACE {
             return None;
@@ -650,40 +644,13 @@ pub fn discover(rom: &[u8], symbols: &[Loc], learned: &[Loc]) -> Result<CodeMap,
     for loc in entry_points(&cart) {
         d.seed(loc, Origin::Entry);
     }
-    for &loc in learned {
-        if loc.space != RAM_SPACE {
-            d.seed(loc, Origin::Trace);
-        }
-    }
-    for &loc in symbols {
-        d.seed(loc, Origin::Symbol);
-    }
-    d.process();
-    loop {
-        let mut added = false;
+    d.follow_known(learned, symbols);
+    d.follow_tables(|d| {
         let mut entries = indexed_table_entries(&platform, d.map());
         entries.extend(platform.probed_table_entries(d.map()));
-        for loc in entries {
-            if !d.map().contains(loc) && d.seed(loc, Origin::Table) {
-                added = true;
-            }
-        }
-        if !added {
-            break;
-        }
-        d.process();
-    }
-    let map = d.finish();
-    // Data read as code jumps anywhere, and what it reaches does too. Real
-    // code is a fraction of the ROM; more than this is not code.
-    if map.insts.len() > cart.rom().len() / 4 {
-        return Err(format!(
-            "discovery ran away: {} instructions in a ROM of {} bytes",
-            map.insts.len(),
-            cart.rom().len()
-        ));
-    }
-    Ok(map)
+        entries
+    });
+    d.finish().checked(cart.rom().len())
 }
 
 /// Entries of the tables `jmp (abs,x)` and `jsr (abs,x)` jump through.

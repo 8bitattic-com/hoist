@@ -10,22 +10,11 @@
 
 use hoist_discovery::RAM_SPACE;
 use hoist_discovery::eval::{self, Consts};
-use hoist_discovery::{CodeMap, Discovery, Loc, Origin, Platform, State};
-use hoist_ir::{Inst, Isa};
+use hoist_discovery::{CodeMap, Discovery, Loc, Origin, Platform};
+use hoist_ir::{Exit, Inst, Isa, JumpKind};
 use hoist_isa_6502::{Mos6502, REGISTERS};
 use hoist_nes::cart::Cartridge;
-use std::collections::HashSet;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct NesState {
-    consts: Consts,
-}
-
-impl State for NesState {
-    fn merge(&mut self, other: &Self) -> bool {
-        self.consts.merge(&other.consts)
-    }
-}
+use std::collections::{HashMap, HashSet};
 
 pub struct NesPlatform<'a> {
     cart: &'a Cartridge,
@@ -60,16 +49,18 @@ impl<'a> NesPlatform<'a> {
             self.cart.fixed_bank(window, bank)
         }
     }
+
+    /// The place whose address is at `at`, both as code at `from` sees them.
+    fn pointer(&self, from: Loc, at: u32) -> Option<Loc> {
+        let bytes = [self.byte(from.space, at)?, self.byte(from.space, at + 1)?];
+        let addr = u16::from_le_bytes(bytes) as u32;
+        let space = self.bank_at(from, addr)?;
+        Some(Loc { space, addr })
+    }
 }
 
 impl Platform for NesPlatform<'_> {
-    type State = NesState;
-
-    const OPCODES: usize = 256;
-
-    fn opcode(&self, loc: Loc) -> Option<usize> {
-        self.byte(loc.space, loc.addr).map(usize::from)
-    }
+    type State = Consts;
 
     fn lift(&self, loc: Loc) -> Option<Inst> {
         if loc.space == RAM_SPACE {
@@ -98,30 +89,25 @@ impl Platform for NesPlatform<'_> {
         self.lift(next).is_some().then_some(next)
     }
 
-    fn fall(&self, loc: Loc, addr: u32, _state: &NesState) -> Option<Loc> {
+    fn fall(&self, loc: Loc, addr: u32, _state: &Consts) -> Option<Loc> {
         self.bank_at(loc, addr).map(|space| Loc { space, addr })
     }
 
-    fn seed_state(&self, _loc: Loc) -> NesState {
-        NesState {
-            consts: Consts::unknown(REGISTERS),
-        }
+    fn seed_state(&self, _loc: Loc) -> Consts {
+        Consts::unknown(REGISTERS)
     }
 
-    fn transfer(&self, loc: Loc, inst: &Inst, state: &mut NesState) -> Option<u32> {
+    fn transfer(&self, loc: Loc, inst: &Inst, state: &mut Consts) -> Option<u32> {
         let load = |a: u32| -> Option<u32> { Some(self.byte(self.bank_at(loc, a)?, a)? as u32) };
-        let ev = eval::eval(inst, &mut state.consts, &load);
-        ev.target
+        eval::eval(inst, state, &load).target
     }
 
-    fn locate(&self, from: Loc, addr: u32, _state: &NesState) -> Option<Loc> {
+    fn locate(&self, from: Loc, addr: u32, _state: &Consts) -> Option<Loc> {
         self.bank_at(from, addr).map(|space| Loc { space, addr })
     }
 
-    fn after_call(&self, _call_site: Loc, _callee: Option<Loc>, _before: &NesState) -> NesState {
-        NesState {
-            consts: Consts::unknown(REGISTERS),
-        }
+    fn after_call(&self, _call_site: Loc, _callee: Option<Loc>, _before: &Consts) -> Consts {
+        Consts::unknown(REGISTERS)
     }
 }
 
@@ -172,15 +158,7 @@ pub fn discover(rom: &[u8], symbols: &[Loc], learned: &[Loc]) -> Result<CodeMap,
     for loc in entry_points(&cart) {
         d.seed(loc, Origin::Entry);
     }
-    for &loc in learned {
-        if loc.space != RAM_SPACE {
-            d.seed(loc, Origin::Trace);
-        }
-    }
-    for &loc in symbols {
-        d.seed(loc, Origin::Symbol);
-    }
-    d.process();
+    d.follow_known(learned, symbols);
     // Inline jump tables, when no disassembly names every routine. A table
     // right after a call to a recognised helper is strong evidence, so
     // entries need only be plausible code: real entries can score low on
@@ -188,18 +166,7 @@ pub fn discover(rom: &[u8], symbols: &[Loc], learned: &[Loc]) -> Result<CodeMap,
     // size.
     if symbols.is_empty() {
         let mut scanned = HashSet::new();
-        loop {
-            let mut added = false;
-            for loc in inline_table_entries(&cart, &d, &mut scanned) {
-                if !d.map().contains(loc) && d.seed(loc, Origin::Table) {
-                    added = true;
-                }
-            }
-            if !added {
-                break;
-            }
-            d.process();
-        }
+        d.follow_tables(|d| inline_table_entries(&cart, d, &mut scanned));
     }
     Ok(d.finish())
 }
@@ -223,10 +190,10 @@ fn inline_table_entries(
     let indirect: HashSet<Loc> = map
         .indirect
         .iter()
-        .filter(|s| s.kind == hoist_ir::JumpKind::Jump)
+        .filter(|s| s.kind == JumpKind::Jump)
         .map(|s| s.loc)
         .collect();
-    let mut helpers: std::collections::HashMap<Loc, bool> = std::collections::HashMap::new();
+    let mut helpers: HashMap<Loc, bool> = HashMap::new();
     let mut is_helper = |start: Loc| -> bool {
         *helpers.entry(start).or_insert_with(|| {
             let mut loc = start;
@@ -240,23 +207,17 @@ fn inline_table_entries(
                 };
                 pulls |= platform.byte(loc.space, loc.addr) == Some(0x68);
                 loc = match inst.exit {
-                    hoist_ir::Exit::Next | hoist_ir::Exit::Branch { .. } => Loc {
+                    Exit::Next | Exit::Branch { .. } => Loc {
                         space: loc.space,
                         addr: inst.next_addr(),
                     },
                     // jmp abs: follow it.
-                    hoist_ir::Exit::Jump {
-                        kind: hoist_ir::JumpKind::Jump,
+                    Exit::Jump {
+                        kind: JumpKind::Jump,
                         ..
                     } if platform.byte(loc.space, loc.addr) == Some(0x4C) => {
-                        let lo = platform.byte(loc.space, loc.addr + 1);
-                        let hi = platform.byte(loc.space, loc.addr + 2);
-                        let (Some(lo), Some(hi)) = (lo, hi) else {
-                            return false;
-                        };
-                        let t = u16::from_le_bytes([lo, hi]) as u32;
-                        match platform.bank_at(loc, t) {
-                            Some(space) => Loc { space, addr: t },
+                        match platform.pointer(loc, loc.addr + 1) {
+                            Some(target) => target,
                             None => return false,
                         }
                     }
@@ -274,48 +235,23 @@ fn inline_table_entries(
         {
             continue;
         }
-        let (Some(lo), Some(hi)) = (
-            platform.byte(site.space, site.addr + 1),
-            platform.byte(site.space, site.addr + 2),
-        ) else {
-            continue;
-        };
-        let t = u16::from_le_bytes([lo, hi]) as u32;
-        let Some(space) = platform.bank_at(site, t) else {
-            continue;
-        };
-        if !is_helper(Loc { space, addr: t }) {
+        let called = platform.pointer(site, site.addr + 1);
+        if !called.is_some_and(&mut is_helper) {
             continue;
         }
         scanned.insert(site);
         let window_end = (site.addr & !0x1FFF) + 0x2000;
-        let mut a = site.addr + 3;
-        for _ in 0..TABLE_MAX {
-            if a + 1 >= window_end {
-                break;
-            }
-            let (Some(lo), Some(hi)) = (
-                platform.byte(site.space, a),
-                platform.byte(site.space, a + 1),
-            ) else {
+        for at in (site.addr + 3..window_end - 1).step_by(2).take(TABLE_MAX) {
+            let Some(loc) = platform.pointer(site, at).filter(|&l| d.plausible(l)) else {
                 break;
             };
-            let v = u16::from_le_bytes([lo, hi]) as u32;
-            let Some(space) = platform.bank_at(site, v) else {
-                break;
-            };
-            let loc = Loc { space, addr: v };
-            if !d.plausible(loc) {
-                break;
-            }
             found.push(loc);
-            a += 2;
         }
     }
     found
 }
 
-const TABLE_MAX: i64 = 256;
+const TABLE_MAX: usize = 256;
 
 #[cfg(test)]
 mod tests {

@@ -79,7 +79,7 @@ struct SmsTarget {
     /// Which 8 KiB of the CPU's addresses the code is in, or [`NO_PART`].
     part: usize,
     port_at: u32,
-    /// The routine the instruction is in ([`Space::ram_target`]), in RAM.
+    /// The routine the instruction is in ([`Space::target`]), in RAM.
     routine: Option<String>,
 }
 
@@ -115,7 +115,7 @@ fn returns(inst: &Inst) -> bool {
 impl Space for Bank<'_> {
     type Target = SmsTarget;
 
-    fn target(&self, inst: &Inst) -> SmsTarget {
+    fn target(&self, inst: &Inst, routine: Option<&str>) -> SmsTarget {
         let folds = self.space < LOW;
         SmsTarget {
             in_ram: self.space == RAM_SPACE,
@@ -126,14 +126,11 @@ impl Space for Bank<'_> {
                 inst.addr as usize >> 13
             },
             port_at: self.ports.of(inst),
-            routine: None,
+            routine: routine.map(str::to_string),
         }
     }
-    fn ram_target(&self, inst: &Inst, routine: &str) -> Option<SmsTarget> {
-        Some(SmsTarget {
-            routine: Some(routine.to_string()),
-            ..self.target(inst)
-        })
+    fn stores_look(&self) -> bool {
+        true
     }
     fn registers(&self) -> &'static [RegInfo] {
         z80::REGISTERS

@@ -5,7 +5,7 @@
 //! That finds code analysis alone cannot (code reached only through computed
 //! jumps, code loaded into RAM) and checks that discovery found everything.
 //! This module holds the parts every console shares: what play showed, how
-//! it compares with a [`CodeMap`], and the routines code ran in RAM.
+//! alike code is, and what of the code in RAM is compiled.
 
 use crate::{CodeMap, Loc, Platform, RAM_SPACE};
 use hoist_core::pages::rewrites_itself;
@@ -384,30 +384,15 @@ pub struct Play {
     pub images: Vec<RamImage>,
 }
 
-/// How much of what ran discovery found.
-pub struct Coverage {
-    pub executed: usize,
-    pub missing: Vec<Loc>,
-    pub ram: Vec<Loc>,
-}
+/// A platform that says what opcodes its instructions have, for
+/// [`CodeLikeness`].
+pub trait Opcodes: Platform {
+    /// How many there are.
+    const COUNT: usize;
 
-pub fn coverage(map: &CodeMap, executed: &HashSet<Loc>) -> Coverage {
-    let mut missing = Vec::new();
-    let mut ram = Vec::new();
-    for &loc in executed {
-        if loc.space == RAM_SPACE {
-            ram.push(loc);
-        } else if !map.contains(loc) {
-            missing.push(loc);
-        }
-    }
-    missing.sort();
-    ram.sort();
-    Coverage {
-        executed: executed.len(),
-        missing,
-        ram,
-    }
+    /// The opcode of the instruction at `loc`, as an index below
+    /// [`Opcodes::COUNT`].
+    fn opcode(&self, loc: Loc) -> Option<usize>;
 }
 
 /// How much the bytes at a location look like the code a game is known to
@@ -420,8 +405,8 @@ pub struct CodeLikeness {
 }
 
 impl CodeLikeness {
-    pub fn learn<'a, P: Platform>(platform: &P, code: impl IntoIterator<Item = &'a Loc>) -> Self {
-        let n = P::OPCODES;
+    pub fn learn<'a, P: Opcodes>(platform: &P, code: impl IntoIterator<Item = &'a Loc>) -> Self {
+        let n = P::COUNT;
         let mut count = vec![0u32; n];
         let mut total = 0u32;
         for &loc in code {
@@ -443,7 +428,7 @@ impl CodeLikeness {
 
     /// Mean weight of the first instructions along straight-line code from `loc`
     /// (up to 8, stopping after a jump or return).
-    pub fn score<P: Platform>(&self, platform: &P, mut loc: Loc) -> f64 {
+    pub fn score<P: Opcodes>(&self, platform: &P, mut loc: Loc) -> f64 {
         let (mut sum, mut n) = (0.0, 0);
         while n < 8 {
             let (Some(k), Some(inst)) = (platform.opcode(loc), platform.lift(loc)) else {

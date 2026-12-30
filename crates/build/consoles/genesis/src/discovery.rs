@@ -9,7 +9,7 @@
 //! not only when it is a known number, but also when it is a table's entry
 //! ([`Value`]): a jump to one is a jump to any of the table's.
 
-use hoist_discovery::{CodeMap, Discovery, Loc, Origin, Platform, RAM_SPACE, State};
+use hoist_discovery::{CodeMap, Discovery, Loc, Origin, Platform, RAM_SPACE, State, agree};
 use hoist_genesis::cart::{BANK, Cartridge};
 use hoist_genesis::cpu;
 use hoist_ir::{BinOp, Exit, Inst, JumpKind, Op, Size};
@@ -50,14 +50,7 @@ pub struct Regs([Option<Value>; isa::COUNT]);
 
 impl State for Regs {
     fn merge(&mut self, other: &Self) -> bool {
-        let mut changed = false;
-        for (a, b) in self.0.iter_mut().zip(&other.0) {
-            if a.is_some() && a != b {
-                *a = None;
-                changed = true;
-            }
-        }
-        changed
+        agree(&mut self.0, &other.0)
     }
 }
 
@@ -343,13 +336,6 @@ impl Platform for GenesisPlatform<'_> {
     fn straight_on(&self, loc: Loc, inst: &Inst) -> Option<Loc> {
         self.code(loc, inst.next_addr())
     }
-
-    /// The upper 10 bits: the operation, without the operand's mode.
-    const OPCODES: usize = 1024;
-
-    fn opcode(&self, loc: Loc) -> Option<usize> {
-        self.word(loc, loc.addr).map(|w| w as usize >> 6)
-    }
 }
 
 /// Decode the instruction at `loc`, in the ROM.
@@ -375,40 +361,13 @@ pub fn discover(rom: &[u8], symbols: &[Loc], learned: &[Loc]) -> Result<CodeMap,
     for loc in (2..48).filter_map(vector) {
         d.seed(loc, Origin::Symbol);
     }
-    for &loc in learned {
-        if loc.space != RAM_SPACE {
-            d.seed(loc, Origin::Trace);
-        }
-    }
-    for &loc in symbols {
-        d.seed(loc, Origin::Symbol);
-    }
-    d.process();
-    loop {
-        let tables = platform.tables.borrow().clone();
-        let mut added = false;
-        for (from, value) in tables {
-            for loc in platform.entries(from, value, d.map(), |l| d.plausible(l)) {
-                if !d.map().contains(loc) && d.seed(loc, Origin::Table) {
-                    added = true;
-                }
-            }
-        }
-        if !added {
-            break;
-        }
-        d.process();
-    }
-    let map = d.finish();
-    // Data read as code jumps anywhere, and what it reaches does too.
-    if map.insts.len() > cart.rom_len / 4 {
-        return Err(format!(
-            "discovery ran away: {} instructions in a ROM of {} bytes",
-            map.insts.len(),
-            cart.rom_len
-        ));
-    }
-    Ok(map)
+    d.follow_known(learned, symbols);
+    d.follow_tables(|d| {
+        let tables = platform.tables.borrow();
+        let entries = |(&from, &value)| platform.entries(from, value, d.map(), |l| d.plausible(l));
+        tables.iter().flat_map(entries).collect()
+    });
+    d.finish().checked(cart.rom_len)
 }
 
 #[cfg(test)]

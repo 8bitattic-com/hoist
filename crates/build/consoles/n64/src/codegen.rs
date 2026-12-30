@@ -87,7 +87,7 @@ struct Code;
 impl Space for Code {
     type Target = Bus;
 
-    fn target(&self, _inst: &Inst) -> Bus {
+    fn target(&self, _inst: &Inst, _routine: Option<&str>) -> Bus {
         Bus
     }
     fn registers(&self) -> &'static [RegInfo] {
@@ -174,7 +174,7 @@ struct Microcode;
 impl Space for Microcode {
     type Target = RspBus;
 
-    fn target(&self, _inst: &Inst) -> RspBus {
+    fn target(&self, _inst: &Inst, _routine: Option<&str>) -> RspBus {
         RspBus
     }
     fn registers(&self) -> &'static [RegInfo] {

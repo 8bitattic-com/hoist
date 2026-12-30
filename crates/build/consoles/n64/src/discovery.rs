@@ -12,19 +12,10 @@
 use hoist_core::ram_code::PAGE;
 use hoist_discovery::eval::{self, Consts};
 use hoist_discovery::play::RamImage;
-use hoist_discovery::{CodeMap, Discovery, Loc, Origin, Platform, RAM_SPACE, State};
+use hoist_discovery::{CodeMap, Discovery, Loc, Origin, Platform, RAM_SPACE};
 use hoist_ir::Inst;
 use hoist_isa_vr4300::{self as isa, Vr4300};
 use hoist_n64::code::{IMEM_BASE, mapped};
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Regs(Consts);
-
-impl State for Regs {
-    fn merge(&mut self, other: &Self) -> bool {
-        self.0.merge(&other.0)
-    }
-}
 
 pub struct PagePlatform<'a> {
     pub image: &'a RamImage,
@@ -104,13 +95,7 @@ impl<'a> PagePlatform<'a> {
 }
 
 impl Platform for PagePlatform<'_> {
-    type State = Regs;
-
-    const OPCODES: usize = 64;
-
-    fn opcode(&self, loc: Loc) -> Option<usize> {
-        self.word(loc).map(|w| (w >> 26) as usize)
-    }
+    type State = Consts;
 
     fn lift(&self, loc: Loc) -> Option<Inst> {
         if loc.addr & 3 != 0 || !self.in_page(loc.addr) {
@@ -143,39 +128,39 @@ impl Platform for PagePlatform<'_> {
         (!missing).then_some(inst)
     }
 
-    fn seed_state(&self, _loc: Loc) -> Regs {
-        Regs(Consts::unknown(self.registers()))
+    fn seed_state(&self, _loc: Loc) -> Consts {
+        Consts::unknown(self.registers())
     }
 
-    fn transfer(&self, _loc: Loc, inst: &Inst, state: &mut Regs) -> Option<u32> {
+    fn transfer(&self, _loc: Loc, inst: &Inst, state: &mut Consts) -> Option<u32> {
         // RDRAM's bytes aren't constant.
-        eval::eval(inst, &mut state.0, &|_| None).target
+        eval::eval(inst, state, &|_| None).target
     }
 
-    fn locate(&self, _from: Loc, addr: u32, _state: &Regs) -> Option<Loc> {
+    fn locate(&self, _from: Loc, addr: u32, _state: &Consts) -> Option<Loc> {
         self.in_page(addr).then_some(Loc {
             space: self.space,
             addr,
         })
     }
 
-    fn fall(&self, loc: Loc, addr: u32, _state: &Regs) -> Option<Loc> {
+    fn fall(&self, loc: Loc, addr: u32, _state: &Consts) -> Option<Loc> {
         self.in_page(addr).then_some(Loc {
             space: loc.space,
             addr,
         })
     }
 
-    fn after_call(&self, _site: Loc, _callee: Option<Loc>, before: &Regs) -> Regs {
+    fn after_call(&self, _site: Loc, _callee: Option<Loc>, before: &Consts) -> Consts {
         let mut after = Consts::unknown(self.registers());
         if self.rsp {
-            return Regs(after);
+            return after;
         }
         // Calls keep the stack and global pointers.
         for r in [isa::SP, isa::gpr(28)] {
-            after.regs[r.0 as usize] = before.0.regs[r.0 as usize];
+            after.regs[r.0 as usize] = before.regs[r.0 as usize];
         }
-        Regs(after)
+        after
     }
 }
 
@@ -189,7 +174,7 @@ pub fn discover(images: &[RamImage], seeds: &[Loc]) -> CodeMap {
         let mut d = Discovery::new(&p);
         let at = |addr| Loc { space, addr };
         for a in image.ran.iter().filter_map(|&a| p.local(a)) {
-            d.seed(at(a), Origin::Trace);
+            d.seed(at(a), Origin::Played);
         }
         for a in seeds
             .iter()
@@ -199,12 +184,7 @@ pub fn discover(images: &[RamImage], seeds: &[Loc]) -> CodeMap {
             d.seed(at(a), Origin::Symbol);
         }
         d.process();
-        let m = d.finish();
-        map.insts.extend(m.insts);
-        map.functions.extend(m.functions);
-        map.indirect.extend(m.indirect);
-        map.unresolved.extend(m.unresolved);
-        map.rejected_seeds.extend(m.rejected_seeds);
+        map.extend(d.finish());
     }
     map.indirect.sort_by_key(|s| s.loc);
     map

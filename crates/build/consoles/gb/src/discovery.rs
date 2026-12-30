@@ -1,5 +1,5 @@
-//! Game Boy code discovery: ROM bank tracking, symbol seeds and traces on top
-//! of the generic driver in `hoist-discovery`.
+//! Game Boy code discovery: ROM bank tracking, and jump tables, on top of the
+//! generic driver in `hoist-discovery`.
 //!
 //! Locations use the ROM bank as their space: bank 0 for 0x0000..=0x3FFF and
 //! the switchable bank for 0x4000..=0x7FFF. Code running from RAM is not in
@@ -18,8 +18,8 @@
 
 use hoist_discovery::RAM_SPACE;
 use hoist_discovery::eval::{self, Consts};
-use hoist_discovery::play::CodeLikeness;
-use hoist_discovery::{CodeMap, Discovery, Loc, Origin, Platform, State};
+use hoist_discovery::play::{CodeLikeness, Opcodes};
+use hoist_discovery::{CodeMap, Discovery, Loc, Origin, Platform, State, agree};
 use hoist_gb::header::{Header, Mapper};
 use hoist_gb::mbc;
 use hoist_ir::{Exit, Inst, Isa, JumpKind};
@@ -36,12 +36,9 @@ pub struct GbState {
 
 impl State for GbState {
     fn merge(&mut self, other: &Self) -> bool {
-        let mut changed = self.consts.merge(&other.consts);
-        if self.bank.is_some() && self.bank != other.bank {
-            self.bank = None;
-            changed = true;
-        }
-        changed
+        let consts = self.consts.merge(&other.consts);
+        let bank = std::slice::from_mut(&mut self.bank);
+        agree(bank, &[other.bank]) || consts
     }
 }
 
@@ -187,18 +184,6 @@ impl<'a> GbPlatform<'a> {
 impl Platform for GbPlatform<'_> {
     type State = GbState;
 
-    /// Every opcode, plus 0x100 more for the CB-prefixed ones.
-    const OPCODES: usize = 0x200;
-
-    fn opcode(&self, loc: Loc) -> Option<usize> {
-        let b = self.rom_byte(loc.space, loc.addr)?;
-        if b == 0xCB {
-            Some(0x100 + self.rom_byte(loc.space, loc.addr + 1)? as usize)
-        } else {
-            Some(b as usize)
-        }
-    }
-
     fn lift(&self, loc: Loc) -> Option<Inst> {
         // Bank 0 runs at 0x0000..=0x3FFF and the others at 0x4000..=0x7FFF.
         if loc.space == RAM_SPACE || (loc.space == 0) != (loc.addr < 0x4000) {
@@ -284,6 +269,20 @@ impl Platform for GbPlatform<'_> {
     }
 }
 
+impl Opcodes for GbPlatform<'_> {
+    /// Every opcode, plus 0x100 more for the CB-prefixed ones.
+    const COUNT: usize = 0x200;
+
+    fn opcode(&self, loc: Loc) -> Option<usize> {
+        let b = self.rom_byte(loc.space, loc.addr)?;
+        if b == 0xCB {
+            Some(0x100 + self.rom_byte(loc.space, loc.addr + 1)? as usize)
+        } else {
+            Some(b as usize)
+        }
+    }
+}
+
 /// Hardware entry points: reset vector, RST vectors and interrupt vectors.
 pub fn entry_points() -> Vec<Loc> {
     let mut v = vec![Loc {
@@ -309,36 +308,19 @@ pub fn discover(rom: &[u8], header: &Header, symbols: &[Loc], learned: &[Loc]) -
     for loc in entry_points() {
         d.seed(loc, Origin::Entry);
     }
-    for &loc in learned {
-        if loc.space != RAM_SPACE {
-            d.seed(loc, Origin::Trace);
-        }
-    }
-    for &loc in symbols {
-        d.seed(loc, Origin::Symbol);
-    }
-    d.process();
-    // Guessed table entries must also look like the code found so far.
-    let looks = CodeLikeness::learn(&platform, d.map().insts.keys());
+    d.follow_known(learned, symbols);
     // Jump tables: keep reading address tables next to indirect jumps until
     // no new code turns up. A disassembly's labels already name every
     // routine, and guessing on top of them only adds data compiled as code.
-    let mut scanned = HashSet::new();
-    while symbols.is_empty() {
-        let found = jump_table_entries(&platform, &d, &mut scanned);
-        let mut added = false;
-        for loc in found {
-            if looks.score(&platform, loc) < GUESS_LIKENESS_MIN {
-                continue;
-            }
-            if !d.map().contains(loc) && d.seed(loc, Origin::Table) {
-                added = true;
-            }
-        }
-        if !added {
-            break;
-        }
-        d.process();
+    if symbols.is_empty() {
+        // Guessed table entries must also look like the code found so far.
+        let looks = CodeLikeness::learn(&platform, d.map().insts.keys());
+        let mut scanned = HashSet::new();
+        d.follow_tables(|d| {
+            let mut found = jump_table_entries(&platform, d, &mut scanned);
+            found.retain(|&loc| looks.score(&platform, loc) >= GUESS_LIKENESS_MIN);
+            found
+        });
     }
     d.finish()
 }
@@ -394,12 +376,7 @@ fn jump_table_entries(
     };
     // Dispatchers: functions whose straight-line code (following `jp nn`, not
     // calls) reaches an indirect jump or call.
-    let indirect: HashSet<Loc> = map
-        .indirect
-        .iter()
-        .filter(|s| !matches!(s.kind, JumpKind::Return | JumpKind::ReturnFromInterrupt))
-        .map(|s| s.loc)
-        .collect();
+    let indirect: HashSet<Loc> = map.indirect.iter().map(|s| s.loc).collect();
     // Walks into calls too, so a far-call routine that calls a `jp hl` helper counts.
     // Returns `None` if no indirect jump is reached, else whether the code on
     // the way indexes a table (`add hl, rr`), which a far call does not.
@@ -482,7 +459,6 @@ fn jump_table_entries(
     let mut sites: Vec<(Loc, Option<Loc>, bool, bool)> = map
         .indirect
         .iter()
-        .filter(|s| !matches!(s.kind, JumpKind::Return | JumpKind::ReturnFromInterrupt))
         .map(|s| (s.loc, None, true, false))
         .collect();
     for (&loc, &len) in &map.insts {

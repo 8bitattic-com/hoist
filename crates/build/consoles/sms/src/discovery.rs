@@ -20,8 +20,8 @@
 
 use hoist_discovery::RAM_SPACE;
 use hoist_discovery::eval::{self, Consts};
-use hoist_discovery::play::CodeLikeness;
-use hoist_discovery::{CodeMap, Discovery, Loc, Origin, Platform, State};
+use hoist_discovery::play::{CodeLikeness, Opcodes};
+use hoist_discovery::{CodeMap, Discovery, Loc, Origin, Platform, State, agree};
 use hoist_ir::{Exit, Inst, JumpKind};
 use hoist_isa_z80::{A, B, C, D, E, IM1_VECTOR, NMI_VECTOR, REGISTERS, Timed, Z80};
 use hoist_sms::cart::{Cartridge, FIXED};
@@ -182,14 +182,8 @@ pub struct SmsState {
 
 impl State for SmsState {
     fn merge(&mut self, other: &Self) -> bool {
-        let mut changed = self.consts.merge(&other.consts);
-        for (a, b) in self.slots.iter_mut().zip(other.slots) {
-            if a.is_some() && *a != b {
-                *a = None;
-                changed = true;
-            }
-        }
-        changed
+        let consts = self.consts.merge(&other.consts);
+        agree(&mut self.slots, &other.slots) || consts
     }
 }
 
@@ -344,20 +338,6 @@ impl<'a> SmsPlatform<'a> {
 impl Platform for SmsPlatform<'_> {
     type State = SmsState;
 
-    /// Every opcode, and those after the CB, ED, and DD and FD prefixes.
-    const OPCODES: usize = 0x400;
-
-    fn opcode(&self, loc: Loc) -> Option<usize> {
-        let op = self.view.byte(loc.space, loc.addr)?;
-        let set = match op {
-            0xCB => 0x100,
-            0xED => 0x200,
-            0xDD | 0xFD => 0x300,
-            _ => return Some(op as usize),
-        };
-        Some(set + self.view.byte(loc.space, loc.addr + 1)? as usize)
-    }
-
     fn lift(&self, loc: Loc) -> Option<Inst> {
         self.view.lift(loc)
     }
@@ -414,6 +394,22 @@ impl Platform for SmsPlatform<'_> {
     }
 }
 
+impl Opcodes for SmsPlatform<'_> {
+    /// Every opcode, and those after the CB, ED, and DD and FD prefixes.
+    const COUNT: usize = 0x400;
+
+    fn opcode(&self, loc: Loc) -> Option<usize> {
+        let op = self.view.byte(loc.space, loc.addr)?;
+        let set = match op {
+            0xCB => 0x100,
+            0xED => 0x200,
+            0xDD | 0xFD => 0x300,
+            _ => return Some(op as usize),
+        };
+        Some(set + self.view.byte(loc.space, loc.addr + 1)? as usize)
+    }
+}
+
 /// Where the hardware starts code: reset, the interrupt, and the Master
 /// System's Pause button.
 pub fn entry_points(view: &RomView) -> Vec<Loc> {
@@ -433,32 +429,18 @@ pub fn discover(view: &RomView, symbols: &[Loc], learned: &[Loc]) -> CodeMap {
     for loc in entry_points(view) {
         d.seed(loc, Origin::Entry);
     }
-    for &loc in learned.iter().filter(|loc| loc.space != RAM_SPACE) {
-        d.seed(loc, Origin::Trace);
-    }
-    for &loc in symbols {
-        d.seed(loc, Origin::Symbol);
-    }
-    d.process();
+    d.follow_known(learned, symbols);
     // Jump tables: keep reading address tables next to indirect jumps until
     // no new code turns up. A disassembly's labels already name every
     // routine, and guessing on top of them only adds data compiled as code.
-    let looks = CodeLikeness::learn(&platform, d.map().insts.keys());
-    let mut scanned = HashSet::new();
-    while symbols.is_empty() {
-        let mut added = false;
-        for loc in table_entries(view, &d, &mut scanned) {
-            if !d.map().contains(loc)
-                && looks.score(&platform, loc) >= GUESS_LIKENESS_MIN
-                && d.seed(loc, Origin::Table)
-            {
-                added = true;
-            }
-        }
-        if !added {
-            break;
-        }
-        d.process();
+    if symbols.is_empty() {
+        let looks = CodeLikeness::learn(&platform, d.map().insts.keys());
+        let mut scanned = HashSet::new();
+        d.follow_tables(|d| {
+            let mut found = table_entries(view, d, &mut scanned);
+            found.retain(|&loc| looks.score(&platform, loc) >= GUESS_LIKENESS_MIN);
+            found
+        });
     }
     d.finish()
 }
