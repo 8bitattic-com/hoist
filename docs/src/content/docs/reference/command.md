@@ -62,6 +62,7 @@ added:
   "instructions": 6693,
   "optimised": false,
   "files": [{ "file": "Tetris (World)/publish/Tetris (World).wasm", "bytes": 957880 }],
+  "problems": [],
   "changed": true,
   "new_labels": 4,
   "new_pages": 0,
@@ -84,6 +85,7 @@ added:
 | `instructions` | How many of the game's instructions are compiled: 0 for one that runs wholly on the interpreter |
 | `optimised` | Whether it was built with `--optimise` |
 | `files` | All that was published, the module first and then each disc |
+| `problems` | What `info` would say is wrong with the ROM, such as a file shorter than its header says. The build goes on, and warns |
 | `changed` | Whether the misses had anything the library hadn't |
 | `new_labels`, `new_pages`, `new_instructions` | How much is new; the instructions are ones in RAM |
 | `pages_left_out` | Pages of RAM code the library had no room for |

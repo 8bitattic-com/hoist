@@ -132,6 +132,11 @@ pub fn build(args: &[String]) -> Result<ExitCode, String> {
         std::fs::remove_dir_all(&gen_dir).map_err(at(&gen_dir))?;
     }
     let program = generate_program(console, rom.bytes(), &entry, &gen_dir)?;
+    // Not errors: hacks and homebrew games leave odd headers.
+    let problems = console.inspect(rom.bytes()).problems;
+    for p in &problems {
+        eprintln!("warning: {p}");
+    }
     hoist_toolchain::write_runtime(console, &gen_dir)?;
 
     let publish = Publish::open(&out, &found.name)?;
@@ -182,6 +187,10 @@ pub fn build(args: &[String]) -> Result<ExitCode, String> {
             ("instructions", program.instructions.into()),
             ("optimised", optimise.into()),
             ("files", sizes(&files)),
+            (
+                "problems",
+                Value::Array(problems.into_iter().map(Value::from).collect()),
+            ),
         ];
         let learned = learned(&gathered, &deleted);
         println!("{}", report(&entry, done.into_iter().chain(learned)));

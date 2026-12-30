@@ -35,9 +35,14 @@ impl Console for GbConsole {
                 problems: (h.rom_size != rom.len())
                     .then(|| {
                         format!(
-                            "header says {} bytes of ROM, file is {} bytes",
+                            "header says {} bytes of ROM, file is {} bytes{}",
                             h.rom_size,
-                            rom.len()
+                            rom.len(),
+                            if rom.len() < h.rom_size {
+                                ": it may be cut off"
+                            } else {
+                                ""
+                            }
                         )
                     })
                     .into_iter()
@@ -123,4 +128,25 @@ fn fields(h: &Header) -> Vec<HeaderField> {
         HeaderField::new("Global checksum", yes_no(h.global_checksum_ok)),
     ]);
     fields
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rom_cut_short_is_said_to_be() {
+        // Of 64 KiB.
+        let mut rom = vec![0; 0x1_0000];
+        rom[0x148] = 1;
+        let problems = |rom: &[u8]| GbConsole.inspect(rom).problems;
+        assert!(problems(&rom).is_empty());
+        let cut = problems(&rom[..0xC000]);
+        assert!(
+            cut[0].ends_with("file is 49152 bytes: it may be cut off"),
+            "{cut:?}"
+        );
+        rom.resize(0x2_0000, 0);
+        assert!(problems(&rom)[0].ends_with("file is 131072 bytes"));
+    }
 }

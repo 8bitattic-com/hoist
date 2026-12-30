@@ -41,6 +41,9 @@ pub struct Header {
     /// What else is on the board: 0 ROM only, 1 with RAM, 2 with battery
     /// RAM; anything higher has a coprocessor.
     pub chipset: u8,
+    /// The ROM's size, rounded up to a power of two, if the header has a
+    /// possible one.
+    pub rom_size: Option<usize>,
     pub ram_size: usize,
     pub region: Region,
     /// Whether the header's checksum and its complement agree.
@@ -90,6 +93,11 @@ pub fn game_data(image: &[u8]) -> &[u8] {
     }
 }
 
+/// The size a header's `code` stands for: 128 KiB to 8 MiB.
+fn rom_size(code: u8) -> Option<usize> {
+    (0x07..=0x0D).contains(&code).then(|| 1024 << code)
+}
+
 /// How much the 64 bytes at `at` look like the header of a ROM laid out as
 /// `mapping`.
 fn score(rom: &[u8], mapping: Mapping, at: usize) -> u32 {
@@ -126,7 +134,7 @@ fn score(rom: &[u8], mapping: Mapping, at: usize) -> u32 {
     if h[..21].iter().all(|b| (0x20..0x7F).contains(b)) {
         score += 2;
     }
-    if (0x07..=0x0D).contains(&h[0x17]) {
+    if rom_size(h[0x17]).is_some() {
         score += 1;
     }
     if h[0x18] <= 0x08 {
@@ -165,6 +173,7 @@ impl Header {
             mapping,
             fast: h[0x15] & 0x10 != 0,
             chipset,
+            rom_size: rom_size(h[0x17]),
             ram_size: match h[0x18] {
                 0 => 0,
                 n => 1024 << n.min(8),
