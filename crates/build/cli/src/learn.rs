@@ -6,7 +6,7 @@
 //! code as pages. The file itself is then no longer needed.
 
 use crate::library::Profile;
-use crate::{flag, open, option, read_rom, report, rom_arg};
+use crate::{at, flag, open, option, read_rom, report, rom_arg};
 use hoist_core::files::{self, CodePage, MAX_FILE, MISSES_FORMAT};
 use hoist_discovery::{Loc, RAM_SPACE};
 use hoist_toolchain::SavedPlay;
@@ -44,13 +44,7 @@ pub fn learn(args: &[String]) -> Result<ExitCode, String> {
                 used.push(path);
             }
             Ok(None) => others += 1,
-            Err(e) => {
-                eprintln!("refused: {}: {e}", path.display());
-                refused.push(Value::object([
-                    ("file", Value::from(path.display().to_string())),
-                    ("error", e.into()),
-                ]));
-            }
+            Err(e) => refused.push(crate::refused(&path, e)),
         }
     }
     if !used.is_empty() {
@@ -103,7 +97,7 @@ pub fn learn(args: &[String]) -> Result<ExitCode, String> {
     // Only now that the library has what they say.
     for path in &used {
         if delete {
-            std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            std::fs::remove_file(path).map_err(at(path))?;
         }
         if !json {
             println!("{}", path.display());
@@ -140,11 +134,10 @@ pub fn ran_in(pages: &[CodePage]) -> Vec<Loc> {
 
 /// Every `.json` file in `dir` and the folders in it, sorted.
 pub fn json_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let err = |e: std::io::Error| format!("{}: {e}", dir.display());
     let mut found = Vec::new();
-    for item in std::fs::read_dir(dir).map_err(err)? {
-        let item = item.map_err(err)?;
-        let (path, kind) = (item.path(), item.file_type().map_err(err)?);
+    for item in std::fs::read_dir(dir).map_err(at(dir))? {
+        let item = item.map_err(at(dir))?;
+        let (path, kind) = (item.path(), item.file_type().map_err(at(dir))?);
         if kind.is_dir() {
             found.extend(json_files(&path)?);
         } else if kind.is_file() && path.extension().is_some_and(|x| x == "json") {

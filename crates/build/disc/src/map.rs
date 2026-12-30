@@ -105,7 +105,9 @@ impl Map {
     pub fn read(text: &str, index: &Index) -> Result<Map, String> {
         let doc = json::parse(text)?;
         let has = |k: &str, wanted: &str| doc.get(k).and_then(Value::as_str) == Some(wanted);
-        if !has("format", MAP_FORMAT) || doc.get("block").and_then(Value::as_u64) != Some(64) {
+        if !has("format", MAP_FORMAT)
+            || doc.get("block").and_then(Value::as_u64) != Some(BLOCK.into())
+        {
             return Err("not a disc map this hoist knows".into());
         }
         if !has("sha1", &index.sha1) {

@@ -7,8 +7,8 @@
 //! [`crate::learn`] adds to both, and neither need be there yet.
 
 use crate::labels::{self, Game, Label, LabelFile};
-use crate::lock;
 use crate::rom::Rom;
+use crate::{at, lock};
 use hoist_core::files::{self, CodePage};
 use hoist_discovery::Loc;
 use hoist_toolchain::Console;
@@ -91,11 +91,11 @@ impl Entry {
             new,
         };
         let file = entry.labels()?;
-        let err = |e: &str| format!("{}: {e}", entry.labels_path().display());
-        let title = file.title.ok_or_else(|| err("no title line"))?;
-        let game = file.game.ok_or_else(|| err("no game line"))?;
+        let path = entry.labels_path();
+        let title = file.title.ok_or("no title line").map_err(at(&path))?;
+        let game = file.game.ok_or("no game line").map_err(at(&path))?;
         if !rom.is(&game.sha1, game.size.map(|n| n as usize)) {
-            return Err(err(&format!("for another ROM, {title}")));
+            return Err(at(path)(format!("for another ROM, {title}")));
         }
         entry.meta.title = title;
         Ok(entry)
@@ -127,14 +127,13 @@ impl Entry {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-        let text = std::fs::read_to_string(&path).map_err(|e| err(&e))?;
-        let doc = json::parse(&text).map_err(|e| err(&e))?;
+        let text = std::fs::read_to_string(&path).map_err(at(&path))?;
+        let doc = json::parse(&text).map_err(at(&path))?;
         let from = files::game_of(&doc);
         if !self.meta.is_game(&from) {
-            return Err(err(&format!("from {from}, not {}", self.meta.game())));
+            return Err(at(&path)(format!("from {from}, not {}", self.meta.game())));
         }
-        files::read_miss_pages(&doc).map_err(|e| err(&e))
+        files::read_miss_pages(&doc).map_err(at(&path))
     }
 
     /// Add pages of RAM code, and save them if anything in them is new.
@@ -155,9 +154,8 @@ impl Entry {
         if !path.exists() {
             return Ok(self.new.clone());
         }
-        let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-        let text = std::fs::read_to_string(&path).map_err(|e| err(&e))?;
-        labels::parse(&text).map_err(|e| err(&e))
+        let text = std::fs::read_to_string(&path).map_err(at(&path))?;
+        labels::parse(&text).map_err(at(&path))
     }
 
     /// Save the file, whole or not at all: labels learned from play can't

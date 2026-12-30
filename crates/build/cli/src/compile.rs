@@ -17,7 +17,7 @@
 //! lib/module/    hoist-module's source, which each build compiles
 //! ```
 
-use crate::consoles;
+use crate::{at, consoles};
 use hoist_toolchain::{Console, Files, Generated};
 use hoist_util::json;
 use std::collections::BTreeSet;
@@ -69,7 +69,7 @@ fn parts(files: &[Files], size: u64) -> Result<Vec<Part<'_>>, String> {
         while !left.is_empty() {
             let (mut n, mut bytes) = (0, 0);
             for (path, _) in left {
-                let file = std::fs::metadata(path).map_err(|e| failed(path, e))?.len();
+                let file = std::fs::metadata(path).map_err(at(path))?.len();
                 if n > 0 && bytes + file > size {
                     break;
                 }
@@ -149,12 +149,8 @@ fn on_each_cpu(n: usize, f: impl Fn(usize) -> Result<(), String> + Sync) -> Resu
     failed.into_inner().unwrap().map_or(Ok(()), Err)
 }
 
-fn failed(path: &Path, e: std::io::Error) -> String {
-    format!("{}: {e}", path.display())
-}
-
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    std::fs::write(path, bytes).map_err(|e| failed(path, e))
+    std::fs::write(path, bytes).map_err(at(path))
 }
 
 /// What compiles modules.
@@ -267,9 +263,9 @@ impl Compiler {
     ) -> Result<(), String> {
         let dir = &work.join("hoist-game");
         if dir.exists() {
-            std::fs::remove_dir_all(dir).map_err(|e| failed(dir, e))?;
+            std::fs::remove_dir_all(dir).map_err(at(dir))?;
         }
-        std::fs::create_dir_all(dir).map_err(|e| failed(dir, e))?;
+        std::fs::create_dir_all(dir).map_err(at(dir))?;
         let library = |name: &str| dir.join(format!("lib{name}.rlib"));
 
         // The ROM, once: its own crate, as the code reads it too.
@@ -322,7 +318,7 @@ impl Compiler {
         })?;
 
         let root = generated.join("root.rs");
-        let root = std::fs::read_to_string(&root).map_err(|e| failed(&root, e))?;
+        let root = std::fs::read_to_string(&root).map_err(at(&root))?;
         write(
             &dir.join("game.rs"),
             linked(&root, &program.files, &parts).as_bytes(),
@@ -403,10 +399,9 @@ fn libraries(messages: &str) -> Result<Vec<PathBuf>, String> {
 
 /// The files in `dir`, not the folders, sorted.
 fn files(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let err = |e: std::io::Error| format!("{}: {e}", dir.display());
     let mut found = Vec::new();
-    for item in std::fs::read_dir(dir).map_err(err)? {
-        let path = item.map_err(err)?.path();
+    for item in std::fs::read_dir(dir).map_err(at(dir))? {
+        let path = item.map_err(at(dir))?.path();
         if path.is_file() {
             found.push(path);
         }

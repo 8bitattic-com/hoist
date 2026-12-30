@@ -107,11 +107,25 @@ fn main() -> ExitCode {
     }
 }
 
+/// What makes an error say which file or folder it is about.
+fn at<E: std::fmt::Display>(path: impl AsRef<Path>) -> impl Fn(E) -> String {
+    move |e| format!("{}: {e}", path.as_ref().display())
+}
+
+/// Say that `file` is refused, and why. Returns that for `--json`.
+fn refused(file: &Path, e: String) -> Value {
+    eprintln!("refused: {}: {e}", file.display());
+    Value::object([
+        ("file", file.display().to_string().into()),
+        ("error", e.into()),
+    ])
+}
+
 /// Read a ROM, or a game a console reads itself (a disc's cue sheet, or a
 /// playlist of several), with the firmware (BIOS) at `bios`.
 fn read_rom(path: &str, bios: Option<&str>) -> Result<Rom, String> {
     let firmware = match bios {
-        Some(b) => Some(std::fs::read(b).map_err(|e| format!("{b}: {e}"))?),
+        Some(b) => Some(std::fs::read(b).map_err(at(b))?),
         None => None,
     };
     for c in consoles::ALL {
@@ -120,9 +134,7 @@ fn read_rom(path: &str, bios: Option<&str>) -> Result<Rom, String> {
             return Ok(Rom::with_data(bytes, data));
         }
     }
-    Ok(Rom::new(
-        std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
-    ))
+    Ok(Rom::new(std::fs::read(path).map_err(at(path))?))
 }
 
 /// Take the option `name` and its value out of `args`.
@@ -259,7 +271,7 @@ impl Work {
     /// The caller's folder, which is kept. Builds in different folders run
     /// at the same time.
     fn kept(dir: &str) -> Result<Work, String> {
-        let dir = std::path::absolute(dir).map_err(|e| format!("{dir}: {e}"))?;
+        let dir = std::path::absolute(dir).map_err(at(dir))?;
         let lock = lock::dir(&dir, || {
             eprintln!("waiting for another build in this folder to finish");
         })?;
@@ -285,7 +297,7 @@ impl Work {
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(format!("{}: {e}", dir.display())),
+                Err(e) => return Err(at(&dir)(e)),
             }
         }
         unreachable!()
@@ -324,7 +336,7 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
     };
     let gen_dir = work.dir.join("hoist-gen");
     if gen_dir.exists() {
-        std::fs::remove_dir_all(&gen_dir).map_err(|e| format!("{}: {e}", gen_dir.display()))?;
+        std::fs::remove_dir_all(&gen_dir).map_err(at(&gen_dir))?;
     }
     let program = generate_program(console, rom.bytes(), &entry, &gen_dir)?;
     hoist_toolchain::write_runtime(console, &gen_dir)?;
@@ -434,14 +446,13 @@ fn add_cmd(args: &[String]) -> Result<ExitCode, String> {
 
 /// Code locations from a hoist-labels file, which must be for this ROM.
 fn read_code_labels(path: &str, rom: &Rom, console: &dyn Console) -> Result<Vec<Loc>, String> {
-    let err = |e: &dyn std::fmt::Display| format!("{path}: {e}");
-    let text = std::fs::read_to_string(path).map_err(|e| err(&e))?;
-    let f = labels::parse(&text).map_err(|e| err(&e))?;
+    let text = std::fs::read_to_string(path).map_err(at(path))?;
+    let f = labels::parse(&text).map_err(at(path))?;
     if f.platform.as_deref().is_some_and(|p| p != console.id()) {
-        return Err(err(&"labels for another console"));
+        return Err(at(path)("labels for another console"));
     }
     if f.game.as_ref().is_some_and(|g| !rom.is(&g.sha1, None)) {
-        return Err(err(&"labels for another ROM"));
+        return Err(at(path)("labels for another ROM"));
     }
     Ok(f.labels.iter().map(|l| l.loc).collect())
 }

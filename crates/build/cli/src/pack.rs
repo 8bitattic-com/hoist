@@ -1,7 +1,7 @@
 //! `hoist pack` and `hoist unpack`: a game's discs in hoist's own format
 //! ([`hoist_disc`]), and back.
 
-use crate::{consoles, flag, game_path, library, option, rom_arg};
+use crate::{at, consoles, flag, game_path, library, option, rom_arg};
 use hoist_disc::{Game, Index, data_name};
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
@@ -15,12 +15,8 @@ fn folder(out: Option<String>, beside: &Path) -> Result<PathBuf, String> {
     let Some(dir) = out else {
         return Ok(beside.parent().unwrap_or(Path::new("")).to_path_buf());
     };
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
+    std::fs::create_dir_all(&dir).map_err(at(&dir))?;
     Ok(dir.into())
-}
-
-fn at(path: &Path) -> impl Fn(std::io::Error) -> String {
-    move |e| format!("{}: {e}", path.display())
 }
 
 /// A file written under another name until it is whole.
@@ -120,8 +116,7 @@ pub fn unpack(args: &[String]) -> Result<ExitCode, String> {
     let mut args = args.to_vec();
     let out = option(&mut args, "-o")?;
     let path = PathBuf::from(rom_arg(args)?);
-    let index = Index::read(&std::fs::read(&path).map_err(at(&path))?)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let index = Index::read(&std::fs::read(&path).map_err(at(&path))?).map_err(at(&path))?;
     let dir = folder(out, &path)?;
     let mut data = Vec::new();
     for (name, size) in &index.files {

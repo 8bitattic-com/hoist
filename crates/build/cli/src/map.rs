@@ -1,7 +1,7 @@
 //! `hoist map`: merge recordings of a game's disc reads into its disc map
 //! ([`hoist_disc::map`]), which players load ahead by.
 
-use crate::{flag, learn, library, lock, rom_arg};
+use crate::{at, flag, learn, library, lock, rom_arg};
 use hoist_disc::Index;
 use hoist_disc::map::{Added, Map};
 use hoist_util::json::Value;
@@ -19,9 +19,8 @@ pub fn map(args: &[String]) -> Result<ExitCode, String> {
         .pop()
         .ok_or("missing the packed game's index and the folder of recordings")?;
     let index_path = PathBuf::from(rom_arg(args)?);
-    let named = |path: &Path, e: String| format!("{}: {e}", path.display());
-    let index = std::fs::read(&index_path).map_err(|e| named(&index_path, e.to_string()))?;
-    let index = Index::read(&index).map_err(|e| named(&index_path, e))?;
+    let index = std::fs::read(&index_path).map_err(at(&index_path))?;
+    let index = Index::read(&index).map_err(at(&index_path))?;
     let found = learn::json_files(Path::new(&dir))?;
 
     let folder = index_path.parent().filter(|d| !d.as_os_str().is_empty());
@@ -30,9 +29,9 @@ pub fn map(args: &[String]) -> Result<ExitCode, String> {
     })?;
     let path = index_path.with_extension("discmap");
     let mut map = match std::fs::read_to_string(&path) {
-        Ok(text) => Map::read(&text, &index).map_err(|e| named(&path, e))?,
+        Ok(text) => Map::read(&text, &index).map_err(at(&path))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(&index),
-        Err(e) => return Err(named(&path, e.to_string())),
+        Err(e) => return Err(at(&path)(e)),
     };
     let (mut used, mut refused) = (Vec::new(), Vec::new());
     let (mut new, mut others) = (0u32, 0u32);
@@ -44,17 +43,11 @@ pub fn map(args: &[String]) -> Result<ExitCode, String> {
                 new += (added == Added::Yes) as u32;
                 used.push(file);
             }
-            Err(e) => {
-                eprintln!("refused: {}", named(&file, e.clone()));
-                refused.push(Value::object([
-                    ("file", Value::from(file.display().to_string())),
-                    ("error", e.into()),
-                ]));
-            }
+            Err(e) => refused.push(crate::refused(&file, e)),
         }
     }
     if new > 0 {
-        library::replace(&path, &map.write()).map_err(|e| named(&path, e.to_string()))?;
+        library::replace(&path, &map.write()).map_err(at(&path))?;
         eprintln!("wrote {}", path.display());
     }
     eprintln!(
@@ -70,7 +63,7 @@ pub fn map(args: &[String]) -> Result<ExitCode, String> {
     // Only now that the map has what they say.
     for file in &used {
         if delete {
-            std::fs::remove_file(file).map_err(|e| named(file, e.to_string()))?;
+            std::fs::remove_file(file).map_err(at(file))?;
         }
         if !json {
             println!("{}", file.display());
