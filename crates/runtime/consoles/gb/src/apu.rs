@@ -1,8 +1,8 @@
 //! Audio processing unit: two square channels (one with sweep), a wave
 //! channel and a noise channel, mixed to interleaved stereo `f32`.
 
-use hoist_sound::Output;
 pub use hoist_sound::SAMPLE_RATE;
+use hoist_sound::{Length, Output, advance};
 
 const CPU_HZ: u32 = 4_194_304;
 /// Normal-speed cycles between frame sequencer steps: one fall of the DIV
@@ -32,68 +32,6 @@ const DUTY_HOLDS: [[u8; 8]; 4] = {
     }
     holds
 };
-
-/// Run a channel timer that counts down `timer` cycles, then reloads with
-/// `period`, for `cycles` cycles. Returns how many times it expired and the new
-/// timer, in constant time. Same result as stepping cycle by cycle.
-fn advance(timer: u32, period: u32, cycles: u32) -> (u32, u32) {
-    if timer > cycles {
-        return (0, timer - cycles);
-    }
-    let rest = cycles - timer;
-    let period = period.max(1);
-    (1 + rest / period, period - rest % period)
-}
-
-/// A channel's length counter, which switches the channel off when it runs out.
-#[derive(Default, Clone, Copy)]
-struct Length {
-    counter: u16,
-    enabled: bool,
-}
-
-impl Length {
-    /// Clock it; returns false when it switches the channel off.
-    fn clock(&mut self) -> bool {
-        if self.enabled && self.counter > 0 {
-            self.counter -= 1;
-            return self.counter != 0;
-        }
-        true
-    }
-
-    /// A write to NRx4: enable or disable the counter, and trigger the
-    /// channel if bit 7 is set (`trigger` returns whether it is now on).
-    /// When the frame sequencer's next step won't clock lengths, enabling the
-    /// counter clocks it once at once, and a trigger that reloads it loads
-    /// one less. Returns whether the channel is still on.
-    fn write(
-        &mut self,
-        v: u8,
-        max: u16,
-        next_clocks_length: bool,
-        on: bool,
-        trigger: impl FnOnce() -> bool,
-    ) -> bool {
-        let was_enabled = self.enabled;
-        self.enabled = v & 0x40 != 0;
-        let extra = !next_clocks_length && self.enabled;
-        let mut on = on;
-        if extra && !was_enabled && self.counter > 0 {
-            self.counter -= 1;
-            if self.counter == 0 && v & 0x80 == 0 {
-                on = false;
-            }
-        }
-        if v & 0x80 != 0 {
-            on = trigger();
-            if self.counter == 0 {
-                self.counter = if extra { max - 1 } else { max };
-            }
-        }
-        on
-    }
-}
 
 #[derive(Default)]
 struct Envelope {
@@ -207,11 +145,6 @@ impl Square {
             0
         })
     }
-    fn clock_length(&mut self) {
-        if !self.length.clock() {
-            self.enabled = false;
-        }
-    }
     fn sweep_calc(&mut self) -> u16 {
         let delta = self.shadow_freq >> self.sweep_shift;
         let f = if self.sweep_down {
@@ -261,11 +194,13 @@ impl Square {
     }
     fn write_nrx4(&mut self, v: u8, next_clocks_length: bool, sweep: bool) {
         self.freq = (self.freq & 0xFF) | (((v & 7) as u16) << 8);
-        let mut length = self.length;
-        self.enabled = length.write(v, 64, next_clocks_length, self.enabled, || {
-            self.trigger(sweep)
-        });
-        self.length = length;
+        let trigger = v & 0x80 != 0;
+        self.enabled &= self
+            .length
+            .write(v & 0x40 != 0, trigger, 64, next_clocks_length);
+        if trigger {
+            self.enabled = self.trigger(sweep);
+        }
     }
     fn trigger(&mut self, sweep: bool) -> bool {
         self.timer = self.period();
@@ -339,20 +274,17 @@ impl Wave {
             _ => self.buffer >> 2,
         })
     }
-    fn clock_length(&mut self) {
-        if !self.length.clock() {
-            self.enabled = false;
-        }
-    }
     fn write_nrx4(&mut self, v: u8, next_clocks_length: bool) {
         self.freq = (self.freq & 0xFF) | (((v & 7) as u16) << 8);
-        let mut length = self.length;
-        self.enabled = length.write(v, 256, next_clocks_length, self.enabled, || {
+        let trigger = v & 0x80 != 0;
+        self.enabled &= self
+            .length
+            .write(v & 0x40 != 0, trigger, 256, next_clocks_length);
+        if trigger {
             self.timer = self.period() + 6;
             self.pos = 0;
-            self.dac
-        });
-        self.length = length;
+            self.enabled = self.dac;
+        }
     }
 }
 
@@ -421,11 +353,6 @@ impl Noise {
             0
         })
     }
-    fn clock_length(&mut self) {
-        if !self.length.clock() {
-            self.enabled = false;
-        }
-    }
     fn write_envelope(&mut self, v: u8) {
         self.env.write(v, self.enabled);
         if !self.env.dac_on() {
@@ -433,14 +360,16 @@ impl Noise {
         }
     }
     fn write_nrx4(&mut self, v: u8, next_clocks_length: bool) {
-        let mut length = self.length;
-        self.enabled = length.write(v, 64, next_clocks_length, self.enabled, || {
+        let trigger = v & 0x80 != 0;
+        self.enabled &= self
+            .length
+            .write(v & 0x40 != 0, trigger, 64, next_clocks_length);
+        if trigger {
             self.timer = self.period();
             self.env.trigger();
             self.lfsr = 0x7FFF;
-            self.env.dac_on()
-        });
-        self.length = length;
+            self.enabled = self.env.dac_on();
+        }
     }
 }
 
@@ -679,10 +608,10 @@ impl Apu {
     fn clock_sequencer(&mut self) {
         let s = self.seq_step;
         if s.is_multiple_of(2) {
-            self.ch1.clock_length();
-            self.ch2.clock_length();
-            self.ch3.clock_length();
-            self.ch4.clock_length();
+            self.ch1.enabled &= self.ch1.length.clock();
+            self.ch2.enabled &= self.ch2.length.clock();
+            self.ch3.enabled &= self.ch3.length.clock();
+            self.ch4.enabled &= self.ch4.length.clock();
         }
         if s == 2 || s == 6 {
             self.ch1.clock_sweep();
