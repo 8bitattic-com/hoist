@@ -22,7 +22,8 @@ cd docs && pnpm install && pnpm build       # the documentation site; do it befo
   (`.labels`, `.pages`), packed discs, misses files or recordings of disc reads.
   This repository is public.
 - Build crates may use runtime crates, never the other way round.
-- Nothing is specific to one game. Every optimisation is a generic pass.
+- Nothing is specific to one game. Every optimisation is a generic pass. Only what a
+  dump doesn't say, such as the kind of save its cartridge has, may be looked up by game.
 - Compiled code must do exactly what the interpreter does, cycles included.
 - `main` has a linear history: rebase and fast-forward, no merge commits.
 - When behaviour changes, update its page in `docs/src/content/docs/`.

@@ -19,6 +19,7 @@ support is on the [console page](../playstation.md).
 | Porsche Challenge (Europe) | ❓ | |
 | Rayman | ▶️ | 2026-12-20 |
 | Spyro the Dragon | ▶️ | 2026-12-21 |
+| Spyro: Year of the Dragon (Europe) | ▶️ | 2026-12-30 |
 | Tomb Raider | ▶️ | 2026-12-20 |
 
 </div>

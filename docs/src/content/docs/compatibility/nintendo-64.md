@@ -8,8 +8,7 @@ sidebar:
 NTSC and PAL, by the cart's region, with every game given the Expansion
 Pak's 8 MiB. ROMs in any byte order (`.z64`, `.v64`, `.n64`) build into a
 module holding the console's own order. Super Mario 64, Ocarina of Time,
-GoldenEye and Banjo-Kazooie start and run. Banjo-Kazooie's intro misses
-some triangles, and GoldenEye's Nintendo logo is ragged.
+GoldenEye and Banjo-Kazooie start and run.
 
 A game is slow until its code has been
 [learned from play](../guides/playing.md#misses): on one thread of a desktop PC
