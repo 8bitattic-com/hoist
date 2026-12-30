@@ -46,11 +46,19 @@ const REWRITTEN: &[(&str, usize)] = &[
     ("snes/cputest-full.sfc", 2),
 ];
 
+/// The ROM that has Pause pressed, every other frame.
+const PAUSED: &str = "sms/ports and Pause";
+const PAUSE: u32 = 0x40;
+
 /// Compare `rom`'s two runs.
 fn compare(rom: &Rom) -> Result<(), String> {
     let mut interpreted = (rom.start)(false)?;
     let mut compiled = (rom.start)(true)?;
     for f in 0..rom.frames {
+        if rom.name == PAUSED {
+            interpreted.set_buttons(0, PAUSE * (f & 1));
+            compiled.set_buttons(0, PAUSE * (f & 1));
+        }
         let (a, b) = (interpreted.run_frame(), compiled.run_frame());
         if a != b {
             return Err(format!("frame {f}: {a:?}, compiled {b:?}"));

@@ -84,11 +84,18 @@ impl Ctx<'_> {
     }
 
     /// Read a port, in a machine cycle that starts `at` cycles into the
-    /// instruction.
+    /// instruction. If that lets go of the interrupt line, the next interrupt
+    /// can come before what the budget was for: return to the dispatcher
+    /// after this instruction.
     #[inline(never)]
     pub fn port_in(&mut self, port: u32, at: u32) -> u32 {
         self.sync_at(at + PORT_MOVES);
-        self.m.port_in(port) as u32
+        let held = self.m.vdp.interrupt();
+        let v = self.m.port_in(port) as u32;
+        if held && !self.m.vdp.interrupt() {
+            self.budget = 0;
+        }
+        v
     }
 
     /// Write a port; see [`Ctx::port_in`]. That may change when the hardware
