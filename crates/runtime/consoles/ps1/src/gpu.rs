@@ -116,16 +116,31 @@ impl Covered {
 use crate::draw::{self, Mode, Paint, VRAM_H, VRAM_W, Varying, Vertex, Vram};
 use video::Timing;
 
-enum Transfer {
-    None,
-    /// CPU to VRAM: the rectangle, and how many pixels are written.
-    Upload {
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-        n: u32,
-    },
+/// A rectangle of VRAM, which goes round its sides.
+#[derive(Clone, Copy)]
+struct Area {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+impl Area {
+    /// From a command's words for its place and its size, where 0 is all of
+    /// VRAM's.
+    fn new(at: u32, size: u32) -> Area {
+        Area {
+            x: at & 0x3FF,
+            y: at >> 16 & 0x1FF,
+            w: (size.wrapping_sub(1) & 0x3FF) + 1,
+            h: ((size >> 16).wrapping_sub(1) & 0x1FF) + 1,
+        }
+    }
+
+    /// Where pixel `i` of line `j` is in VRAM.
+    fn at(self, i: u32, j: u32) -> usize {
+        (self.y + j) as usize % VRAM_H * VRAM_W + (self.x + i) as usize % VRAM_W
+    }
 }
 
 pub struct Gpu {
@@ -151,8 +166,8 @@ pub struct Gpu {
     pub irq: bool,
     // Command input.
     fifo: Vec<u32>,
-    transfer: Transfer,
-    polyline: bool,
+    /// CPU to VRAM: where to, and how many pixels are written.
+    upload: Option<(Area, u32)>,
     /// VRAM to CPU: halfwords still to read.
     download: std::collections::VecDeque<u16>,
     read_latch: u32,
@@ -169,7 +184,7 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new(timing: Timing) -> Gpu {
-        let mut g = Gpu {
+        Gpu {
             timing,
             // Made on the heap: it is too large for a stack.
             vram: vec![0; VRAM_W * VRAM_H].try_into().expect("VRAM's size"),
@@ -190,8 +205,7 @@ impl Gpu {
             dma_dir: 0,
             irq: false,
             fifo: Vec::new(),
-            transfer: Transfer::None,
-            polyline: false,
+            upload: None,
             download: Default::default(),
             read_latch: 0,
             vblank_frame: 0,
@@ -199,11 +213,11 @@ impl Gpu {
             frame: vec![0; 320 * 240 * 4],
             frame_w: 320,
             frame_h: 240,
-        };
-        g.reset();
-        g
+        }
     }
 
+    /// `GP1(00h)`: the registers as [`Gpu::new`] has them, but for whether
+    /// textures may be disabled.
     fn reset(&mut self) {
         self.texpage = 0;
         self.window = 0;
@@ -225,9 +239,8 @@ impl Gpu {
     /// Drop the command being given, and any transfer to or from VRAM.
     fn end_commands(&mut self) {
         self.fifo.clear();
-        self.transfer = Transfer::None;
+        self.upload = None;
         self.download.clear();
-        self.polyline = false;
     }
 
     // ---- Timing ----
@@ -481,22 +494,12 @@ impl Gpu {
     }
 
     pub fn gp0(&mut self, w: u32) {
-        if let Transfer::Upload { x, y, w: tw, h, n } = self.transfer {
-            for (k, half) in [w as u16, (w >> 16) as u16].into_iter().enumerate() {
-                let i = n + k as u32;
-                if i >= tw * h {
-                    break;
-                }
-                let px = ((x + i % tw) as usize) % VRAM_W;
-                let py = ((y + i / tw) as usize) % VRAM_H;
-                self.put(px, py, half);
+        if let Some((area, n)) = self.upload {
+            let pixels = area.w * area.h;
+            for (n, half) in (n..pixels).zip([w as u16, (w >> 16) as u16]) {
+                self.put(area.at(n % area.w, n / area.w), half);
             }
-            let n = n + 2;
-            self.transfer = if n >= tw * h {
-                Transfer::None
-            } else {
-                Transfer::Upload { x, y, w: tw, h, n }
-            };
+            self.upload = (n + 2 < pixels).then_some((area, n + 2));
             return;
         }
         self.fifo.push(w);
@@ -526,23 +529,13 @@ impl Gpu {
             0x40..=0x5F => self.polyline(c),
             0x60..=0x7F => self.rectangle(c),
             0x80..=0x9F => self.copy(c),
-            0xA0..=0xBF => {
-                let (x, y) = (c[1] & 0x3FF, (c[1] >> 16) & 0x1FF);
-                let w = ((c[2] & 0xFFFF).wrapping_sub(1) & 0x3FF) + 1;
-                let h = (((c[2] >> 16) & 0xFFFF).wrapping_sub(1) & 0x1FF) + 1;
-                self.transfer = Transfer::Upload { x, y, w, h, n: 0 };
-            }
+            0xA0..=0xBF => self.upload = Some((Area::new(c[1], c[2]), 0)),
             0xC0..=0xDF => {
-                let (x, y) = (c[1] & 0x3FF, (c[1] >> 16) & 0x1FF);
-                let w = ((c[2] & 0xFFFF).wrapping_sub(1) & 0x3FF) + 1;
-                let h = (((c[2] >> 16) & 0xFFFF).wrapping_sub(1) & 0x1FF) + 1;
+                let area = Area::new(c[1], c[2]);
                 self.download.clear();
-                for j in 0..h {
-                    for i in 0..w {
-                        let px = (x + i) as usize % VRAM_W;
-                        let py = (y + j) as usize % VRAM_H;
-                        self.download.push_back(self.vram[py * VRAM_W + px]);
-                    }
+                for j in 0..area.h {
+                    let line = (0..area.w).map(|i| self.vram[area.at(i, j)]);
+                    self.download.extend(line);
                 }
                 if self.download.len() % 2 == 1 {
                     self.download.push_back(0);
@@ -561,20 +554,10 @@ impl Gpu {
             }
             0xE2 => self.window = c[0] & 0xF_FFFF,
             0xE3 => {
-                self.area = (
-                    (c[0] & 0x3FF) as i32,
-                    ((c[0] >> 10) & 0x1FF) as i32,
-                    self.area.2,
-                    self.area.3,
-                )
+                (self.area.0, self.area.1) = corner(c[0]);
             }
             0xE4 => {
-                self.area = (
-                    self.area.0,
-                    self.area.1,
-                    (c[0] & 0x3FF) as i32,
-                    ((c[0] >> 10) & 0x1FF) as i32,
-                )
+                (self.area.2, self.area.3) = corner(c[0]);
             }
             0xE5 => {
                 let sx = ((c[0] & 0x7FF) << 21) as i32 >> 21;
@@ -589,8 +572,8 @@ impl Gpu {
         }
     }
 
-    fn put(&mut self, x: usize, y: usize, v: u16) {
-        let i = y * VRAM_W + x;
+    /// Write pixel `i` of VRAM, as the mask bit's settings have it.
+    fn put(&mut self, i: usize, v: u16) {
         if self.mask_check && self.vram[i] & 0x8000 != 0 {
             return;
         }
@@ -614,18 +597,14 @@ impl Gpu {
     }
 
     fn copy(&mut self, c: &[u32]) {
-        let (sx, sy) = (c[1] & 0x3FF, (c[1] >> 16) & 0x1FF);
-        let (dx, dy) = (c[2] & 0x3FF, (c[2] >> 16) & 0x1FF);
-        let w = ((c[3] & 0xFFFF).wrapping_sub(1) & 0x3FF) + 1;
-        let h = (((c[3] >> 16) & 0xFFFF).wrapping_sub(1) & 0x1FF) + 1;
-        for j in 0..h {
-            let row: Vec<u16> = (0..w)
-                .map(|i| {
-                    self.vram[((sy + j) as usize % VRAM_H) * VRAM_W + (sx + i) as usize % VRAM_W]
-                })
-                .collect();
-            for (i, v) in row.into_iter().enumerate() {
-                self.put((dx as usize + i) % VRAM_W, (dy + j) as usize % VRAM_H, v);
+        let (from, to) = (Area::new(c[1], c[3]), Area::new(c[2], c[3]));
+        // A line is read before it is written.
+        let mut line = Vec::with_capacity(from.w as usize);
+        for j in 0..from.h {
+            line.clear();
+            line.extend((0..from.w).map(|i| self.vram[from.at(i, j)]));
+            for (i, &v) in (0..).zip(&line) {
+                self.put(to.at(i, j), v);
             }
         }
     }
@@ -843,6 +822,11 @@ fn rgba_from_24(row: &[u16], out: &mut [u8]) {
         let ([r0, g0], [b0, r1], [g1, b1]) = (a.to_le_bytes(), b.to_le_bytes(), c.to_le_bytes());
         *out = [r0, g0, b0, 0xFF, r1, g1, b1, 0xFF];
     }
+}
+
+/// A corner of the drawing area, from its command.
+fn corner(c: u32) -> (i32, i32) {
+    ((c & 0x3FF) as i32, (c >> 10 & 0x1FF) as i32)
 }
 
 /// A 24-bit colour as a 15-bit one.

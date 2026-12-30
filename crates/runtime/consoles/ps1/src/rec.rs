@@ -262,19 +262,11 @@ impl Compiled {
         loop {
             let m = &mut ps1.machine;
             if m.clock >= m.budget || m.replan || m.code.hit {
-                m.replan = false;
                 m.code.hit = false;
-                m.sync();
-                if m.media_wait() {
-                    return Ok(Progress::Media);
+                match cpu::hardware(&mut self.regs, m, self.pc) {
+                    Ok(next) => (m.budget, self.pc) = next,
+                    Err(progress) => return Ok(progress),
                 }
-                if m.frame_done {
-                    return Ok(Progress::Frame);
-                }
-                if let Some(pc) = cpu::interrupt(&mut self.regs, m, self.pc) {
-                    self.pc = pc;
-                }
-                m.budget = m.due();
             }
             if self.regs.get(isa::SR) & isa::sr::ISC != 0 {
                 self.interpret_isolated(ps1)?;

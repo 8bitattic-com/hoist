@@ -67,8 +67,14 @@ fn whole(n: u32) -> u32 {
 /// Whether the CPU's address `addr` is RAM, which shows four times over at
 /// the bottom of each segment.
 #[inline(always)]
-pub(crate) fn is_ram(addr: u32) -> bool {
+pub fn is_ram(addr: u32) -> bool {
     addr & 0x1F80_0000 == 0
+}
+
+/// Whether it is the BIOS's ROM.
+#[inline(always)]
+pub fn is_bios(addr: u32) -> bool {
+    (0x1FC0_0000..0x1FC8_0000).contains(&(addr & 0x1FFF_FFFF))
 }
 
 /// Whether it is the scratchpad.
@@ -340,11 +346,10 @@ impl Machine {
 
     /// Read without side effects or cost (for lifting code).
     pub fn peek(&self, addr: u32) -> u8 {
-        let p = addr & 0x1FFF_FFFF;
         if is_ram(addr) {
-            self.ram[p as usize & (RAM_SIZE - 1)]
-        } else if (0x1FC0_0000..0x1FC8_0000).contains(&p) {
-            self.bios[(p - 0x1FC0_0000) as usize]
+            self.ram[addr as usize & (RAM_SIZE - 1)]
+        } else if is_bios(addr) {
+            self.bios[addr as usize & (BIOS_SIZE - 1)]
         } else {
             0
         }
@@ -361,11 +366,11 @@ impl Machine {
         if addr >= 0xFFFE_0000 {
             return self.cache_control;
         }
-        let p = addr & 0x1FFF_FFFF;
-        if (0x1FC0_0000..0x1FC8_0000).contains(&p) {
+        if is_bios(addr) {
             self.clock += BIOS_LOAD;
-            return load(&self.bios, p, size);
+            return load(&self.bios, addr, size);
         }
+        let p = addr & 0x1FFF_FFFF;
         if (0x1F80_1000..0x1F80_3000).contains(&p) {
             self.clock += IO_LOAD;
             self.sync_for(p);
@@ -504,13 +509,7 @@ impl Machine {
                 let irq = self.timers.write(self.clock, p, v);
                 self.raise(irq);
             }
-            0x1F80_1810 => {
-                let before = self.gpu.irq;
-                self.gpu.gp0(v);
-                if self.gpu.irq && !before {
-                    self.raise(irq::GPU);
-                }
-            }
+            0x1F80_1810 => self.gp0(v),
             0x1F80_1814 => self.gpu.gp1(v),
             0x1F80_1820 => {
                 self.mdec.write(self.clock, v);
@@ -573,16 +572,14 @@ impl Machine {
                 // 30 are kept, and it always runs backwards, as one block,
                 // whatever the other bits say.
                 self.dma.chcr[6] = v & (1 << 30 | 1 << 28 | 1 << 24) | 2;
-                let start = v & (1 << 24) != 0 && v & (1 << 28) != 0;
-                if start && self.dma.dpcr & (8 << 24) != 0 {
+                if v & (1 << 28) != 0 && self.dma_on(6) {
                     self.run_dma(6);
                 }
             }
             (c, 8) => {
                 self.dma.chcr[c] = v;
-                let mode = (v >> 9) & 3;
-                let start = v & (1 << 24) != 0 && (mode != 0 || v & (1 << 28) != 0);
-                if start && self.dma.dpcr & (8 << (c * 4)) != 0 {
+                let by_hand = (v >> 9) & 3 == 0;
+                if (!by_hand || v & (1 << 28) != 0) && self.dma_on(c) {
                     self.run_dma(c);
                 }
             }

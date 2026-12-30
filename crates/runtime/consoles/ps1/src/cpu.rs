@@ -3,6 +3,7 @@
 //! (`PS-X EXE`) straight into RAM for tests.
 
 use crate::machine::{Machine, RAM_SIZE};
+pub use crate::machine::{is_bios, is_ram};
 use hoist_core::loc::LocHash;
 use hoist_core::ram_code::{PAGE, PageLog};
 use hoist_core::{Loc, Misses, RAM_SPACE};
@@ -23,15 +24,6 @@ pub fn fetch_cost(pc: u32) -> u32 {
         (5, false) => 4,
         _ => 0,
     }
-}
-
-pub fn is_bios(pc: u32) -> bool {
-    (0x1FC0_0000..0x1FC8_0000).contains(&(pc & 0x1FFF_FFFF))
-}
-
-/// Whether `pc` runs from RAM.
-pub fn is_ram(pc: u32) -> bool {
-    pc & 0x1FFF_FFFF < (RAM_SIZE * 4) as u32
 }
 
 /// Lift the instruction at `pc`, with what fetching it costs.
@@ -74,6 +66,22 @@ pub fn interrupt(regs: &mut impl RegFile, m: &mut Machine, pc: u32) -> Option<u3
     regs.set(isa::CAUSE, isa::raise_cause(cause, isa::exc::INTERRUPT));
     regs.set(isa::SR, isa::enter_exception(sr));
     Some(isa::vector(sr))
+}
+
+/// Catch the hardware up, before the instruction at `pc`, and take an
+/// interrupt if one is due. Returns the clock it next needs a look at, and
+/// where the CPU goes on; or, as the error, why it doesn't.
+pub fn hardware(regs: &mut impl RegFile, m: &mut Machine, pc: u32) -> Result<(u64, u32), Progress> {
+    m.replan = false;
+    m.sync();
+    if m.media_wait() {
+        return Err(Progress::Media);
+    }
+    if m.frame_done {
+        return Err(Progress::Frame);
+    }
+    let pc = interrupt(regs, m, pc).unwrap_or(pc);
+    Ok((m.due(), pc))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,18 +291,10 @@ impl Ps1 {
         let mut budget = 0;
         loop {
             if self.machine.clock >= budget || self.machine.replan {
-                self.machine.replan = false;
-                self.machine.sync();
-                if self.machine.media_wait() {
-                    return Ok(Progress::Media);
+                match hardware(&mut self.regs, &mut self.machine, self.pc) {
+                    Ok(next) => (budget, self.pc) = next,
+                    Err(progress) => return Ok(progress),
                 }
-                if self.machine.frame_done {
-                    return Ok(Progress::Frame);
-                }
-                if let Some(pc) = interrupt(&mut self.regs, &mut self.machine, self.pc) {
-                    self.pc = pc;
-                }
-                budget = self.machine.due();
             }
             self.step()?;
         }
