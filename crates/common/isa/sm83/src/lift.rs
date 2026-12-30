@@ -339,6 +339,10 @@ impl Cx<'_> {
     fn finish(self, cycles: u32, asm: String, exit: Exit) -> Inst {
         self.b.finish(self.addr, self.len, cycles, asm, exit)
     }
+
+    fn next(self, cycles: u32, asm: impl Into<String>) -> Inst {
+        self.finish(cycles, asm.into(), Exit::Next)
+    }
 }
 
 fn hex8(v: u8) -> String {
@@ -369,14 +373,14 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8) -> Inst {
     match x {
         0 => match z {
             0 => match y {
-                0 => cx.finish(4, "nop".into(), Exit::Next),
+                0 => cx.next(4, "nop"),
                 1 => {
                     // LD (a16),SP
                     let a = cx.imm16();
                     let at = cx.b.konst(a as u32);
                     let sp = cx.b.get(SP);
                     cx.store16(at, sp);
-                    cx.finish(20, format!("ld ({}),sp", hex16(a)), Exit::Next)
+                    cx.next(20, format!("ld ({}),sp", hex16(a)))
                 }
                 2 => {
                     let _ = cx.imm8(); // STOP is two bytes
@@ -420,7 +424,7 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8) -> Inst {
                     let n = cx.imm16();
                     let t = cx.b.konst(n as u32);
                     cx.set16(rp, t);
-                    cx.finish(12, format!("ld {},{}", rp.name(), hex16(n)), Exit::Next)
+                    cx.next(12, format!("ld {},{}", rp.name(), hex16(n)))
                 } else {
                     // ADD HL,rp
                     let hl = cx.hl();
@@ -433,7 +437,7 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8) -> Inst {
                     let c = cx.b.bin_k(BinOp::GtU, r, 0xFFFF);
                     cx.set16(Pair::Hl, r);
                     cx.flags(None, Some(0), Some(h), Some(c));
-                    cx.finish(8, format!("add hl,{}", rp.name()), Exit::Next)
+                    cx.next(8, format!("add hl,{}", rp.name()))
                 }
             }
             2 => {
@@ -456,11 +460,11 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8) -> Inst {
                 if q == 0 {
                     let a = cx.b.get(A);
                     cx.b.store(addr_t, a);
-                    cx.finish(8, format!("ld {name},a"), Exit::Next)
+                    cx.next(8, format!("ld {name},a"))
                 } else {
                     let v = cx.b.load(addr_t);
                     cx.b.set(A, v);
-                    cx.finish(8, format!("ld a,{name}"), Exit::Next)
+                    cx.next(8, format!("ld a,{name}"))
                 }
             }
             3 => {
@@ -474,10 +478,9 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8) -> Inst {
                 };
                 let r = cx.b.and_k(r, 0xFFFF);
                 cx.set16(rp, r);
-                cx.finish(
+                cx.next(
                     8,
                     format!("{} {}", if q == 0 { "inc" } else { "dec" }, rp.name()),
-                    Exit::Next,
                 )
             }
             4 | 5 => {
@@ -496,14 +499,13 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8) -> Inst {
                 cx.write_r8(y, r);
                 cx.flags(Some(zf), Some((z == 5) as u32), Some(h), None);
                 let cyc = if y == 6 { 12 } else { 4 };
-                cx.finish(
+                cx.next(
                     cyc,
                     format!(
                         "{} {}",
                         if z == 4 { "inc" } else { "dec" },
                         R8_NAMES[y as usize]
                     ),
-                    Exit::Next,
                 )
             }
             6 => {
@@ -512,11 +514,7 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8) -> Inst {
                 let t = cx.b.konst(n as u32);
                 cx.write_r8(y, t);
                 let cyc = if y == 6 { 12 } else { 8 };
-                cx.finish(
-                    cyc,
-                    format!("ld {},{}", R8_NAMES[y as usize], hex8(n)),
-                    Exit::Next,
-                )
+                cx.next(cyc, format!("ld {},{}", R8_NAMES[y as usize], hex8(n)))
             }
             _ => lift_acc_misc(cx, y),
         },
@@ -528,20 +526,18 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8) -> Inst {
             let v = cx.read_r8(z);
             cx.write_r8(y, v);
             let cyc = if y == 6 || z == 6 { 8 } else { 4 };
-            cx.finish(
+            cx.next(
                 cyc,
                 format!("ld {},{}", R8_NAMES[y as usize], R8_NAMES[z as usize]),
-                Exit::Next,
             )
         }
         2 => {
             let v = cx.read_r8(z);
             cx.alu(y, v);
             let cyc = if z == 6 { 8 } else { 4 };
-            cx.finish(
+            cx.next(
                 cyc,
                 format!("{} a,{}", ALU_NAMES[y as usize], R8_NAMES[z as usize]),
-                Exit::Next,
             )
         }
         _ => lift_x3(cx, op, y, z, p, q),
@@ -609,7 +605,7 @@ fn lift_acc_misc(mut cx: Cx<'_>, y: u8) -> Inst {
             cx.flags(None, Some(0), Some(zero), Some(nc));
         }
     }
-    cx.finish(4, names[y as usize].into(), Exit::Next)
+    cx.next(4, names[y as usize])
 }
 
 fn lift_x3(mut cx: Cx<'_>, op: u8, y: u8, z: u8, p: u8, q: u8) -> Inst {
@@ -637,14 +633,14 @@ fn lift_x3(mut cx: Cx<'_>, op: u8, y: u8, z: u8, p: u8, q: u8) -> Inst {
                 let at = cx.b.konst(0xFF00 | n as u32);
                 let a = cx.b.get(A);
                 cx.b.store(at, a);
-                cx.finish(12, format!("ldh ({}),a", hex8(n)), Exit::Next)
+                cx.next(12, format!("ldh ({}),a", hex8(n)))
             }
             5 => {
                 // ADD SP,e8
                 let e = cx.imm8();
                 let r = sp_plus(&mut cx, e);
                 cx.b.set(SP, r);
-                cx.finish(16, format!("add sp,{}", e as i8), Exit::Next)
+                cx.next(16, format!("add sp,{}", e as i8))
             }
             6 => {
                 // LDH A,(a8)
@@ -652,14 +648,14 @@ fn lift_x3(mut cx: Cx<'_>, op: u8, y: u8, z: u8, p: u8, q: u8) -> Inst {
                 let at = cx.b.konst(0xFF00 | n as u32);
                 let v = cx.b.load(at);
                 cx.b.set(A, v);
-                cx.finish(12, format!("ldh a,({})", hex8(n)), Exit::Next)
+                cx.next(12, format!("ldh a,({})", hex8(n)))
             }
             _ => {
                 // LD HL,SP+e8
                 let e = cx.imm8();
                 let r = sp_plus(&mut cx, e);
                 cx.set16(Pair::Hl, r);
-                cx.finish(12, format!("ld hl,sp{:+}", e as i8), Exit::Next)
+                cx.next(12, format!("ld hl,sp{:+}", e as i8))
             }
         },
         1 => {
@@ -668,48 +664,30 @@ fn lift_x3(mut cx: Cx<'_>, op: u8, y: u8, z: u8, p: u8, q: u8) -> Inst {
                 let rp = Pair::rp2(p);
                 let v = cx.pop16();
                 cx.set16(rp, v);
-                cx.finish(12, format!("pop {}", rp.name()), Exit::Next)
+                cx.next(12, format!("pop {}", rp.name()))
             } else {
                 match p {
                     0 => {
-                        let t = cx.pop16();
-                        cx.finish(
-                            16,
-                            "ret".into(),
-                            Exit::Jump {
-                                target: t,
-                                kind: JumpKind::Return,
-                            },
-                        )
+                        let target = cx.pop16();
+                        let kind = JumpKind::Return;
+                        cx.finish(16, "ret".into(), Exit::Jump { target, kind })
                     }
                     1 => {
-                        let t = cx.pop16();
+                        let target = cx.pop16();
                         cx.b.set_const(IME, 1);
                         cx.b.set_const(IME_PENDING, 0);
-                        cx.finish(
-                            16,
-                            "reti".into(),
-                            Exit::Jump {
-                                target: t,
-                                kind: JumpKind::ReturnFromInterrupt,
-                            },
-                        )
+                        let kind = JumpKind::ReturnFromInterrupt;
+                        cx.finish(16, "reti".into(), Exit::Jump { target, kind })
                     }
                     2 => {
-                        let t = cx.hl();
-                        cx.finish(
-                            4,
-                            "jp hl".into(),
-                            Exit::Jump {
-                                target: t,
-                                kind: JumpKind::Jump,
-                            },
-                        )
+                        let target = cx.hl();
+                        let kind = JumpKind::Jump;
+                        cx.finish(4, "jp hl".into(), Exit::Jump { target, kind })
                     }
                     _ => {
                         let hl = cx.hl();
                         cx.b.set(SP, hl);
-                        cx.finish(8, "ld sp,hl".into(), Exit::Next)
+                        cx.next(8, "ld sp,hl")
                     }
                 }
             }
@@ -739,11 +717,11 @@ fn lift_x3(mut cx: Cx<'_>, op: u8, y: u8, z: u8, p: u8, q: u8) -> Inst {
                 if y == 4 {
                     let a = cx.b.get(A);
                     cx.b.store(at, a);
-                    cx.finish(8, "ld (c),a".into(), Exit::Next)
+                    cx.next(8, "ld (c),a")
                 } else {
                     let v = cx.b.load(at);
                     cx.b.set(A, v);
-                    cx.finish(8, "ld a,(c)".into(), Exit::Next)
+                    cx.next(8, "ld a,(c)")
                 }
             }
             _ => {
@@ -753,11 +731,11 @@ fn lift_x3(mut cx: Cx<'_>, op: u8, y: u8, z: u8, p: u8, q: u8) -> Inst {
                 if y == 5 {
                     let v = cx.b.get(A);
                     cx.b.store(at, v);
-                    cx.finish(16, format!("ld ({}),a", hex16(a)), Exit::Next)
+                    cx.next(16, format!("ld ({}),a", hex16(a)))
                 } else {
                     let v = cx.b.load(at);
                     cx.b.set(A, v);
-                    cx.finish(16, format!("ld a,({})", hex16(a)), Exit::Next)
+                    cx.next(16, format!("ld a,({})", hex16(a)))
                 }
             }
         },
@@ -770,11 +748,11 @@ fn lift_x3(mut cx: Cx<'_>, op: u8, y: u8, z: u8, p: u8, q: u8) -> Inst {
             6 => {
                 cx.b.set_const(IME, 0);
                 cx.b.set_const(IME_PENDING, 0);
-                cx.finish(4, "di".into(), Exit::Next)
+                cx.next(4, "di")
             }
             7 => {
                 cx.b.set_const(IME_PENDING, 1);
-                cx.finish(4, "ei".into(), Exit::Next)
+                cx.next(4, "ei")
             }
             _ => illegal(cx, op),
         },
@@ -808,7 +786,7 @@ fn lift_x3(mut cx: Cx<'_>, op: u8, y: u8, z: u8, p: u8, q: u8) -> Inst {
                 let rp = Pair::rp2(p);
                 let v = cx.get16(rp);
                 cx.push16(v);
-                cx.finish(16, format!("push {}", rp.name()), Exit::Next)
+                cx.next(16, format!("push {}", rp.name()))
             } else if p == 0 {
                 let a = cx.imm16();
                 let ret = cx.next_pc();
@@ -824,11 +802,7 @@ fn lift_x3(mut cx: Cx<'_>, op: u8, y: u8, z: u8, p: u8, q: u8) -> Inst {
             let n = cx.imm8();
             let v = cx.b.konst(n as u32);
             cx.alu(y, v);
-            cx.finish(
-                8,
-                format!("{} a,{}", ALU_NAMES[y as usize], hex8(n)),
-                Exit::Next,
-            )
+            cx.next(8, format!("{} a,{}", ALU_NAMES[y as usize], hex8(n)))
         }
         _ => {
             // RST
@@ -876,10 +850,9 @@ fn lift_cb(mut cx: Cx<'_>) -> Inst {
             let r = cx.rot(y, v, true);
             cx.write_r8(z, r);
             let names = ["rlc", "rrc", "rl", "rr", "sla", "sra", "swap", "srl"];
-            cx.finish(
+            cx.next(
                 if mem { 16 } else { 8 },
                 format!("{} {rn}", names[y as usize]),
-                Exit::Next,
             )
         }
         1 => {
@@ -888,29 +861,17 @@ fn lift_cb(mut cx: Cx<'_>) -> Inst {
             let zf = cx.b.is_zero(s);
             let one = cx.b.konst(1);
             cx.flags(Some(zf), Some(0), Some(one), None);
-            cx.finish(
-                if mem { 12 } else { 8 },
-                format!("bit {y},{rn}"),
-                Exit::Next,
-            )
+            cx.next(if mem { 12 } else { 8 }, format!("bit {y},{rn}"))
         }
         2 => {
             let r = cx.b.and_k(v, !(1u32 << y) & 0xFF);
             cx.write_r8(z, r);
-            cx.finish(
-                if mem { 16 } else { 8 },
-                format!("res {y},{rn}"),
-                Exit::Next,
-            )
+            cx.next(if mem { 16 } else { 8 }, format!("res {y},{rn}"))
         }
         _ => {
             let r = cx.b.bin_k(BinOp::Or, v, 1 << y);
             cx.write_r8(z, r);
-            cx.finish(
-                if mem { 16 } else { 8 },
-                format!("set {y},{rn}"),
-                Exit::Next,
-            )
+            cx.next(if mem { 16 } else { 8 }, format!("set {y},{rn}"))
         }
     }
 }

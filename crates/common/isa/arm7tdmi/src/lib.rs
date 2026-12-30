@@ -168,5 +168,9 @@ pub const NAMES: [&str; 16] = [
     "pc",
 ];
 
+const fn bit(w: u32, n: u32) -> bool {
+    w >> n & 1 != 0
+}
+
 #[cfg(test)]
 mod tests;

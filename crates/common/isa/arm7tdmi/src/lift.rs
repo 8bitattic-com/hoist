@@ -16,10 +16,6 @@ const fn sext(v: u32, bits: u32) -> u32 {
     (((v << (32 - bits)) as i32) >> (32 - bits)) as u32
 }
 
-const fn bit(w: u32, n: u32) -> bool {
-    w >> n & 1 != 0
-}
-
 /// The bits a status register has. The rest read as 0.
 const PSR_BITS: u32 = 0xF000_00FF;
 
@@ -568,16 +564,19 @@ impl Lift {
     }
 
     /// Load or store the registers in `list` (a bit each) from the address
-    /// `start` on. `base` is the base register, and `end` what it is written
-    /// back as, if it is. `user` moves user mode's registers.
+    /// `start` on. `writeback` is the base register and what it is written
+    /// back as, if it is. `special` (`^`) moves user mode's registers, or,
+    /// loading the program counter too, ends an exception.
     fn block(
         &mut self,
         load: bool,
         list: u32,
         start: Temp,
         writeback: Option<(u32, Temp)>,
-        user: bool,
+        special: bool,
     ) {
+        let restore = special && load && bit(list, 15);
+        let user = special && !restore;
         // An empty list moves the program counter alone.
         let list = if list & 0xFFFF == 0 { 1 << 15 } else { list };
         let lowest = list.trailing_zeros();
@@ -630,8 +629,10 @@ impl Lift {
             return;
         }
         self.idle(1);
-        if let Some(pc) = pc {
-            self.jump_here(pc, JumpKind::Return);
+        match pc {
+            Some(pc) if restore => self.restore(pc),
+            Some(pc) => self.jump_here(pc, JumpKind::Return),
+            None => {}
         }
     }
 
@@ -673,6 +674,15 @@ impl Lift {
         self.b.begin_if(here);
         self.b.set(gpr(r), v);
         self.b.end_if();
+    }
+}
+
+/// What the single transfer or swap `w` moves.
+fn byte_or_word(w: u32) -> (Load, Size) {
+    if bit(w, 22) {
+        (Load::Byte, Size::Byte)
+    } else {
+        (Load::Word, Size::Word)
     }
 }
 
@@ -836,17 +846,11 @@ impl Lift {
                     // SWP: the write holds the bus from the read on.
                     let at = self.get(rn);
                     let src = self.get_ahead(rm, 4);
-                    if bit(w, 22) {
-                        let v = self.load(at, Load::Byte);
-                        self.b.store_sized(at, src, Size::Byte);
-                        self.idle(1);
-                        self.set(rd, v, JumpKind::Jump);
-                    } else {
-                        let v = self.load(at, Load::Word);
-                        self.b.store_sized(at, src, Size::Word);
-                        self.idle(1);
-                        self.set(rd, v, JumpKind::Jump);
-                    }
+                    let (how, size) = byte_or_word(w);
+                    let v = self.load(at, how);
+                    self.b.store_sized(at, src, size);
+                    self.idle(1);
+                    self.set(rd, v, JumpKind::Jump);
                 }
                 sh => {
                     let offset = if bit(w, 22) {
@@ -875,11 +879,7 @@ impl Lift {
                 } else {
                     self.b.konst(w & 0xFFF)
                 };
-                let (how, size) = if bit(w, 22) {
-                    (Load::Byte, Size::Byte)
-                } else {
-                    (Load::Word, Size::Word)
-                };
+                let (how, size) = byte_or_word(w);
                 self.transfer(w, offset, bit(w, 20).then_some(how), size);
             }
             4 => {
@@ -903,12 +903,7 @@ impl Lift {
                 };
                 let load = bit(w, 20);
                 let writeback = (bit(w, 21) && rn != 15).then_some((rn, end));
-                let special = bit(w, 22);
-                if special && load && bit(list, 15) {
-                    self.block_restore(list, start, writeback);
-                } else {
-                    self.block(load, list, start, writeback, special);
-                }
+                self.block(load, list, start, writeback, bit(w, 22));
             }
             7 if bit(w, 24) => self.exception(mode::SUPERVISOR, vector::SWI),
             // No coprocessors.
@@ -1083,29 +1078,6 @@ impl Lift {
                 }
             }
         }
-    }
-
-    /// Load registers and the program counter, ending an exception.
-    fn block_restore(&mut self, list: u32, start: Temp, writeback: Option<(u32, Temp)>) {
-        if let Some((base, to)) = writeback {
-            self.b.set(gpr(base), to);
-        }
-        let mut at = start;
-        let mut v = start;
-        for (i, r) in (0..16).filter(|&r| bit(list, r)).enumerate() {
-            v = if i == 0 {
-                self.b.load_sized(at, Size::Word)
-            } else {
-                self.b.call(LOAD_NEXT, &[at])
-            };
-            if r != 15 {
-                self.b.set(gpr(r), v);
-            }
-            at = self.b.add_k(at, 4);
-        }
-        self.idle(1);
-        // The last one loaded.
-        self.restore(v);
     }
 
     // ---- Thumb ----

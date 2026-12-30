@@ -75,6 +75,26 @@ fn size_of(op: u32) -> Option<Size> {
     [Some(Size::Byte), Some(Size::Half), Some(Size::Word), None][(op >> 6 & 3) as usize]
 }
 
+/// The size of instructions with one bit for it.
+fn word_or_long(long: bool) -> Size {
+    if long { Size::Word } else { Size::Half }
+}
+
+/// To `target` when `cond`, for `taken_cycles` more.
+fn jump_if(cond: Temp, target: Temp, taken_cycles: u32) -> Exit {
+    Exit::Branch {
+        cond,
+        target,
+        kind: JumpKind::Jump,
+        taken_cycles,
+    }
+}
+
+/// The name of register `n`: the data registers, then the address registers.
+fn name(n: u32) -> String {
+    format!("{}{}", if n < 8 { 'd' } else { 'a' }, n & 7)
+}
+
 const CONDITIONS: [&str; 16] = [
     "t", "f", "hi", "ls", "cc", "cs", "ne", "eq", "vc", "vs", "pl", "mi", "ge", "lt", "gt", "le",
 ];
@@ -318,6 +338,17 @@ impl<'f> Lifter<'f> {
         }
     }
 
+    /// The address of an operand that must be memory at one.
+    fn control(&mut self, mode: u32, reg: u32) -> Option<(Temp, String)> {
+        if !allowed(mode, reg, CONTROL_ANY) {
+            return None;
+        }
+        match self.operand(mode, reg, Size::Word, false) {
+            (Ea::Memory(at), s) => Some((at, s)),
+            _ => None,
+        }
+    }
+
     fn immediate(&mut self, size: Size) -> (Temp, String) {
         let v = match size {
             Size::Word => self.long(),
@@ -484,35 +515,22 @@ impl<'f> Lifter<'f> {
 
     /// Whether condition `cc` holds.
     fn condition(&mut self, cc: u32) -> Temp {
-        let (c, z, v, n) = (FC, FZ, FV, FN);
         let t = match cc >> 1 {
             0 => return self.b.konst((cc == 0) as u32),
             1 => {
-                let (c, z) = (self.get(c), self.get(z));
+                let (c, z) = (self.get(FC), self.get(FZ));
                 let ls = self.b.or(c, z);
                 self.b.not1(ls)
             }
-            2 => {
-                let c = self.get(c);
-                self.b.not1(c)
-            }
-            3 => {
-                let z = self.get(z);
-                self.b.not1(z)
-            }
-            4 => {
-                let v = self.get(v);
-                self.b.not1(v)
-            }
-            5 => {
-                let n = self.get(n);
-                self.b.not1(n)
+            k @ 2..=5 => {
+                let f = self.get([FC, FZ, FV, FN][k as usize - 2]);
+                self.b.not1(f)
             }
             _ => {
-                let (n, v) = (self.get(n), self.get(v));
+                let (n, v) = (self.get(FN), self.get(FV));
                 let mut lt = self.b.xor(n, v);
                 if cc >> 1 == 7 {
-                    let z = self.get(z);
+                    let z = self.get(FZ);
                     lt = self.b.or(lt, z);
                 }
                 self.b.not1(lt)
@@ -625,12 +643,7 @@ impl<'f> Lifter<'f> {
         let s = self.b.and_k(old, sys::S);
         let user = self.b.is_zero(s);
         let target = self.raise(user, PRIVILEGE, self.addr, true);
-        Exit::Branch {
-            cond: user,
-            target,
-            kind: JumpKind::Jump,
-            taken_cycles: EXCEPTION.saturating_sub(self.time),
-        }
+        jump_if(user, target, EXCEPTION.saturating_sub(self.time))
     }
 
     /// An opcode that is an exception.
@@ -758,11 +771,7 @@ impl<'f> Lifter<'f> {
 
     fn movep(&mut self, op: u32) -> Exit {
         let (n, reg) = (op >> 9 & 7, op & 7);
-        let size = if op & 0x40 != 0 {
-            Size::Word
-        } else {
-            Size::Half
-        };
+        let size = word_or_long(op & 0x40 != 0);
         let to_memory = op & 0x80 != 0;
         let (ea, s) = self.operand(5, reg, size, false);
         let Ea::Memory(at) = ea else {
@@ -894,11 +903,7 @@ impl<'f> Lifter<'f> {
         let (mode, reg) = (op >> 3 & 7, op & 7);
         if op & 0x1C0 == 0x1C0 {
             // LEA
-            if !allowed(mode, reg, CONTROL_ANY) {
-                return None;
-            }
-            let (ea, s) = self.operand(mode, reg, Size::Word, false);
-            let Ea::Memory(at) = ea else { return None };
+            let (at, s) = self.control(mode, reg)?;
             self.asm = format!("lea {s},a{}", op >> 9 & 7);
             self.set(a(op >> 9 & 7), at);
             self.fetch_next();
@@ -979,9 +984,8 @@ impl<'f> Lifter<'f> {
                 self.fetch_next();
                 Some(Exit::Next)
             }
-            0o41 if allowed(mode, reg, CONTROL_ANY) => {
-                let (ea, s) = self.operand(mode, reg, Size::Word, false);
-                let Ea::Memory(at) = ea else { return None };
+            0o41 => {
+                let (at, s) = self.control(mode, reg)?;
                 self.asm = format!("pea {s}");
                 // An absolute address is pushed before the last fetch.
                 let absolute = mode == 7 && reg < 2;
@@ -998,11 +1002,7 @@ impl<'f> Lifter<'f> {
                 Some(Exit::Next)
             }
             0o42 | 0o43 if mode == 0 => {
-                let size = if op & 0x40 != 0 {
-                    Size::Word
-                } else {
-                    Size::Half
-                };
+                let size = word_or_long(op & 0x40 != 0);
                 self.asm = format!("ext{} d{reg}", suffix(size));
                 let half = if size == Size::Word {
                     Size::Half
@@ -1045,10 +1045,9 @@ impl<'f> Lifter<'f> {
                 Some(Exit::Next)
             }
             0o71 => self.system(op),
-            0o72 | 0o73 if allowed(mode, reg, CONTROL_ANY) => {
+            0o72 | 0o73 => {
                 let call = op & 0x40 == 0;
-                let (ea, s) = self.operand(mode, reg, Size::Word, false);
-                let Ea::Memory(at) = ea else { return None };
+                let (at, s) = self.control(mode, reg)?;
                 self.asm = format!("{} {s}", if call { "jsr" } else { "jmp" });
                 // The last extension word is not replaced.
                 match (mode, reg) {
@@ -1154,21 +1153,12 @@ impl<'f> Lifter<'f> {
         let extra = self.b.shl_k(extra, 1);
         self.set(EXTRA, extra);
         let target = self.raise(trap, CHK, self.pc, false);
-        Some(Exit::Branch {
-            cond: trap,
-            target,
-            kind: JumpKind::Jump,
-            taken_cycles: 28,
-        })
+        Some(jump_if(trap, target, 28))
     }
 
     fn movem(&mut self, op: u32) -> Option<Exit> {
         let (mode, reg) = (op >> 3 & 7, op & 7);
-        let size = if op & 0x40 != 0 {
-            Size::Word
-        } else {
-            Size::Half
-        };
+        let size = word_or_long(op & 0x40 != 0);
         let to_registers = op & 0x400 != 0;
         let ok = if to_registers {
             allowed(mode, reg, CONTROL_ANY) || mode == 3
@@ -1182,10 +1172,7 @@ impl<'f> Lifter<'f> {
         // The list is the other way round for -(An).
         let has = |n: u32| list >> if mode == 4 { 15 - n } else { n } & 1 != 0;
         let all: Vec<u32> = (0..16).filter(|&n| has(n)).collect();
-        let names: Vec<String> = all
-            .iter()
-            .map(|&n| format!("{}{}", if n < 8 { 'd' } else { 'a' }, n & 7))
-            .collect();
+        let names: Vec<String> = all.iter().map(|&n| name(n)).collect();
         let names = names.join("/");
         let (at, s) = if mode == 3 || mode == 4 {
             let at = self.get(a(reg));
@@ -1196,9 +1183,7 @@ impl<'f> Lifter<'f> {
             };
             (at, s)
         } else {
-            let (ea, s) = self.operand(mode, reg, size, false);
-            let Ea::Memory(at) = ea else { return None };
-            (at, s)
+            self.control(mode, reg)?
         };
         let step = size.bytes();
         if to_registers {
@@ -1346,12 +1331,7 @@ impl<'f> Lifter<'f> {
                 self.fetch_next();
                 let v = self.get(FV);
                 let target = self.raise(v, TRAPV, self.pc, false);
-                Some(Exit::Branch {
-                    cond: v,
-                    target,
-                    kind: JumpKind::Jump,
-                    taken_cycles: EXCEPTION - 4,
-                })
+                Some(jump_if(v, target, EXCEPTION - 4))
             }
             0x37 => {
                 self.asm = "rtr".into();
@@ -1443,12 +1423,7 @@ impl<'f> Lifter<'f> {
         let extra = self.b.select(taken, zero, extra);
         self.set(EXTRA, extra);
         let target = self.b.konst(to);
-        Exit::Branch {
-            cond: taken,
-            target,
-            kind: JumpKind::Jump,
-            taken_cycles: 0,
-        }
+        jump_if(taken, target, 0)
     }
 
     /// `BRA`, `BSR` and `Bcc`.
@@ -1492,24 +1467,14 @@ impl<'f> Lifter<'f> {
                 let cond = self.condition(cc);
                 if short {
                     self.time = 8;
-                    return Exit::Branch {
-                        cond,
-                        target,
-                        kind: JumpKind::Jump,
-                        taken_cycles: 2,
-                    };
+                    return jump_if(cond, target, 2);
                 }
                 // Not taking a long branch costs 2 cycles more than taking it.
                 self.time = 10;
                 let not = self.b.not1(cond);
                 let extra = self.b.shl_k(not, 1);
                 self.set(EXTRA, extra);
-                Exit::Branch {
-                    cond,
-                    target,
-                    kind: JumpKind::Jump,
-                    taken_cycles: 0,
-                }
+                jump_if(cond, target, 0)
             }
         }
     }
@@ -1539,8 +1504,7 @@ impl<'f> Lifter<'f> {
                         (Size::Half, _) => (a(n), a(reg)),
                         _ => (d(n), a(reg)),
                     };
-                    let name = |r: Reg| format!("{}{}", if r.0 < 8 { 'd' } else { 'a' }, r.0 & 7);
-                    self.asm = format!("exg {},{}", name(x), name(y));
+                    self.asm = format!("exg {},{}", name(x.0 as u32), name(y.0 as u32));
                     let (p, q) = (self.get(x), self.get(y));
                     self.set(x, q);
                     self.set(y, p);
@@ -1737,12 +1701,7 @@ impl<'f> Lifter<'f> {
         }
         self.set(FC, none);
         let target = self.raise(zero, ZERO_DIVIDE, self.pc, false);
-        Exit::Branch {
-            cond: zero,
-            target,
-            kind: JumpKind::Jump,
-            taken_cycles: EXCEPTION,
-        }
+        jump_if(zero, target, EXCEPTION)
     }
 
     /// `ADD`, `SUB` and their forms for address registers and with X.
@@ -1751,11 +1710,7 @@ impl<'f> Lifter<'f> {
         let sub = op >> 12 == 9;
         let name = if sub { "sub" } else { "add" };
         let Some(size) = size_of(op) else {
-            let size = if op & 0x100 != 0 {
-                Size::Word
-            } else {
-                Size::Half
-            };
+            let size = word_or_long(op & 0x100 != 0);
             if !allowed(mode, reg, ANY) {
                 return None;
             }
@@ -1787,11 +1742,7 @@ impl<'f> Lifter<'f> {
     fn compare(&mut self, op: u32) -> Option<Exit> {
         let (mode, reg, n) = (op >> 3 & 7, op & 7, op >> 9 & 7);
         let Some(size) = size_of(op) else {
-            let size = if op & 0x100 != 0 {
-                Size::Word
-            } else {
-                Size::Half
-            };
+            let size = word_or_long(op & 0x100 != 0);
             if !allowed(mode, reg, ANY) {
                 return None;
             }

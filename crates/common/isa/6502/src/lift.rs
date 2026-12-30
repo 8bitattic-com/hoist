@@ -23,6 +23,16 @@ enum Mode {
     Rel,
 }
 
+impl Mode {
+    /// The index register of the modes with `,x` or `,y`, and its name.
+    fn index(self) -> (Reg, &'static str) {
+        match self {
+            Mode::Zpx | Mode::Abx => (X, "x"),
+            _ => (Y, "y"),
+        }
+    }
+}
+
 #[rustfmt::skip]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mn {
@@ -35,6 +45,14 @@ enum Mn {
 impl Mn {
     fn name(self) -> String {
         format!("{self:?}").to_lowercase()
+    }
+    /// The register that loads, stores and compares are of.
+    fn register(self) -> Reg {
+        match self {
+            Mn::Ldx | Mn::Stx | Mn::Cpx => X,
+            Mn::Ldy | Mn::Sty | Mn::Cpy => Y,
+            _ => A,
+        }
     }
     fn is_store(self) -> bool {
         matches!(self, Mn::Sta | Mn::Stx | Mn::Sty)
@@ -236,13 +254,9 @@ impl Cx<'_> {
         (self.addr + self.len) & 0xFFFF
     }
 
-    fn load8(&mut self, addr: Temp) -> Temp {
-        self.b.load(addr)
-    }
-
     fn load8_at(&mut self, addr: u32) -> Temp {
         let a = self.b.konst(addr);
-        self.load8(a)
+        self.b.load(a)
     }
 
     /// Set N and Z from the low 8 bits of `v`.
@@ -269,7 +283,7 @@ impl Cx<'_> {
         let s = self.b.and_k(s, 0xFF);
         self.b.set(S, s);
         let a = self.b.bin_k(BinOp::Or, s, 0x100);
-        self.load8(a)
+        self.b.load(a)
     }
 
     fn pack_p(&mut self, b_flag: bool) -> Temp {
@@ -317,11 +331,7 @@ impl Cx<'_> {
             }
             Mode::Zpx | Mode::Zpy => {
                 let (zt, z) = self.data8();
-                let (r, n) = if mode == Mode::Zpx {
-                    (X, "x")
-                } else {
-                    (Y, "y")
-                };
+                let (r, n) = mode.index();
                 let i = self.b.get(r);
                 let a = self.b.add(i, zt);
                 (self.b.and_k(a, 0xFF), format!("${z:02x},{n}"))
@@ -332,11 +342,7 @@ impl Cx<'_> {
             }
             Mode::Abx | Mode::Aby => {
                 let (base, lo, a) = self.data16();
-                let (r, n) = if mode == Mode::Abx {
-                    (X, "x")
-                } else {
-                    (Y, "y")
-                };
+                let (r, n) = mode.index();
                 let base_lo = if self.live {
                     lo
                 } else {
@@ -352,18 +358,18 @@ impl Cx<'_> {
                 let x = self.b.get(X);
                 let p = self.b.add(x, zt);
                 let p = self.b.and_k(p, 0xFF);
-                let lo = self.load8(p);
+                let lo = self.b.load(p);
                 let p1 = self.b.add_k(p, 1);
                 let p1 = self.b.and_k(p1, 0xFF);
-                let hi = self.load8(p1);
+                let hi = self.b.load(p1);
                 (self.word(lo, hi), format!("(${z:02x},x)"))
             }
             Mode::Izy => {
                 let (zt, z) = self.data8();
-                let lo = self.load8(zt);
+                let lo = self.b.load(zt);
                 let z1 = self.b.add_k(zt, 1);
                 let z1 = self.b.and_k(z1, 0xFF);
-                let hi = self.load8(z1);
+                let hi = self.b.load(z1);
                 let base = self.word(lo, hi);
                 (self.indexed(base, lo, Y, penalty), format!("(${z:02x}),y"))
             }
@@ -382,7 +388,7 @@ impl Cx<'_> {
             }
             _ => {
                 let (a, text) = self.address(mode, true);
-                (self.load8(a), text)
+                (self.b.load(a), text)
             }
         }
     }
@@ -453,23 +459,15 @@ impl Cx<'_> {
     }
 }
 
-/// How many leading bytes of the instruction with opcode `op` a live lift
-/// ([`lift`] with `live`) still compiles in: the opcode, plus the operand of
-/// branches and `jmp (ind)`. The rest are read when the instruction runs.
-pub(crate) fn fixed_len(op: u8) -> u32 {
+/// How many leading bytes of the instruction with opcode `op`
+/// [`crate::lift_live`] still compiles in: the opcode, plus the operand of
+/// branches, `brk` and `jmp (ind)`. The rest are read when the instruction
+/// runs.
+pub fn fixed_len(op: u8) -> u32 {
     match decode(op) {
-        Some((Mn::Jmp, Mode::Ind)) | Some((Mn::Brk, _)) => 1 + operand_len(op),
-        Some((_, Mode::Rel)) => 2,
+        Some((_, Mode::Ind)) => 3,
+        Some((_, Mode::Rel)) | Some((Mn::Brk, _)) => 2,
         _ => 1,
-    }
-}
-
-fn operand_len(op: u8) -> u32 {
-    match decode(op) {
-        Some((Mn::Brk, _)) => 1,
-        Some((_, Mode::Imp | Mode::Acc)) | None => 0,
-        Some((_, Mode::Abs | Mode::Abx | Mode::Aby | Mode::Ind)) => 2,
-        Some(_) => 1,
     }
 }
 
@@ -506,12 +504,7 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8, live: bool) -> I
             let (m, text) = cx.operand(mode);
             match mn {
                 Mn::Lda | Mn::Ldx | Mn::Ldy => {
-                    let r = match mn {
-                        Mn::Lda => A,
-                        Mn::Ldx => X,
-                        _ => Y,
-                    };
-                    cx.b.set(r, m);
+                    cx.b.set(mn.register(), m);
                     cx.nz(m);
                 }
                 Mn::Ora | Mn::And | Mn::Eor => {
@@ -530,9 +523,7 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8, live: bool) -> I
                     let inv = cx.b.bin_k(BinOp::Xor, m, 0xFF);
                     cx.adc(inv);
                 }
-                Mn::Cmp => cx.compare(A, m),
-                Mn::Cpx => cx.compare(X, m),
-                Mn::Cpy => cx.compare(Y, m),
+                Mn::Cmp | Mn::Cpx | Mn::Cpy => cx.compare(mn.register(), m),
                 Mn::Bit => {
                     let a = cx.b.get(A);
                     let r = cx.b.and(a, m);
@@ -551,12 +542,7 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8, live: bool) -> I
         // ---- stores ----
         Mn::Sta | Mn::Stx | Mn::Sty => {
             let (a, text) = cx.address(mode, false);
-            let r = match mn {
-                Mn::Sta => A,
-                Mn::Stx => X,
-                _ => Y,
-            };
-            let v = cx.b.get(r);
+            let v = cx.b.get(mn.register());
             cx.b.store(a, v);
             format!("{name} {text}")
         }
@@ -570,7 +556,7 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8, live: bool) -> I
                 format!("{name} a")
             } else {
                 let (a, text) = cx.address(mode, false);
-                let v = cx.load8(a);
+                let v = cx.b.load(a);
                 // The 6502 writes the unmodified value back first; that only
                 // matters to I/O registers, which the console sees as two writes.
                 cx.b.store(a, v);
@@ -677,30 +663,23 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8, live: bool) -> I
             format!("{name} ${target:04x}")
         }
         Mn::Jmp => {
-            if mode == Mode::Abs && cx.live {
-                // A patched jump in RAM: the target is read when it runs.
-                let (target, _, p) = cx.data16();
-                exit = Exit::Jump {
-                    target,
-                    kind: JumpKind::Jump,
-                };
-                return cx.finish(base, format!("jmp ${p:04x}"), exit);
-            }
-            let p = cx.imm16() as u32;
-            if mode == Mode::Abs {
-                exit = cx.b.jump_to(p, JumpKind::Jump);
-                format!("jmp ${p:04x}")
-            } else {
+            let (target, text) = if mode == Mode::Ind {
                 // The high byte comes from the same page: ($10ff) reads $10ff and $1000.
+                let p = cx.imm16() as u32;
                 let lo = cx.load8_at(p);
                 let hi = cx.load8_at((p & 0xFF00) | ((p + 1) & 0xFF));
-                let target = cx.word(lo, hi);
-                exit = Exit::Jump {
-                    target,
-                    kind: JumpKind::Jump,
-                };
-                format!("jmp (${p:04x})")
-            }
+                (cx.word(lo, hi), format!("(${p:04x})"))
+            } else if cx.live {
+                // A patched jump in RAM: the target is read when it runs.
+                let (target, _, p) = cx.data16();
+                (target, format!("${p:04x}"))
+            } else {
+                let p = cx.imm16();
+                (cx.b.konst(p as u32), format!("${p:04x}"))
+            };
+            let kind = JumpKind::Jump;
+            exit = Exit::Jump { target, kind };
+            format!("{name} {text}")
         }
         Mn::Jsr => {
             let (target, _, t) = cx.data16();
@@ -710,14 +689,13 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8, live: bool) -> I
             cx.push(hi);
             let lo = cx.b.konst(pushed & 0xFF);
             cx.push(lo);
-            exit = if cx.live {
-                Exit::Jump {
-                    target,
-                    kind: JumpKind::Call { ret },
-                }
+            let target = if cx.live {
+                target
             } else {
-                cx.b.jump_to(t as u32, JumpKind::Call { ret })
+                cx.b.konst(t as u32)
             };
+            let kind = JumpKind::Call { ret };
+            exit = Exit::Jump { target, kind };
             format!("jsr ${t:04x}")
         }
         Mn::Rts => {
@@ -726,10 +704,8 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8, live: bool) -> I
             let w = cx.word(lo, hi);
             let w = cx.b.add_k(w, 1);
             let target = cx.b.and_k(w, 0xFFFF);
-            exit = Exit::Jump {
-                target,
-                kind: JumpKind::Return,
-            };
+            let kind = JumpKind::Return;
+            exit = Exit::Jump { target, kind };
             name
         }
         Mn::Rti => {
@@ -738,10 +714,8 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8, live: bool) -> I
             let lo = cx.pull();
             let hi = cx.pull();
             let target = cx.word(lo, hi);
-            exit = Exit::Jump {
-                target,
-                kind: JumpKind::ReturnFromInterrupt,
-            };
+            let kind = JumpKind::ReturnFromInterrupt;
+            exit = Exit::Jump { target, kind };
             name
         }
         Mn::Brk => {
@@ -758,10 +732,8 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8, live: bool) -> I
             let lo = cx.load8_at(crate::IRQ_VECTOR as u32);
             let hi = cx.load8_at(crate::IRQ_VECTOR as u32 + 1);
             let target = cx.word(lo, hi);
-            exit = Exit::Jump {
-                target,
-                kind: JumpKind::Call { ret },
-            };
+            let kind = JumpKind::Call { ret };
+            exit = Exit::Jump { target, kind };
             format!("brk #${pad:02x}")
         }
     };

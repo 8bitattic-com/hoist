@@ -18,6 +18,8 @@ mod lift;
 
 use hoist_ir::{Inst, Isa, Reg, RegInfo};
 
+pub use lift::fixed_len;
+
 pub const A: Reg = Reg(0);
 pub const X: Reg = Reg(1);
 pub const Y: Reg = Reg(2);
@@ -72,11 +74,6 @@ impl Isa for Mos6502 {
 /// first [`fixed_len`] bytes are compiled in and need guarding.
 pub fn lift_live(addr: u32, fetch: &mut dyn FnMut(u32) -> u8) -> Inst {
     lift::lift(addr & 0xFFFF, fetch, true)
-}
-
-/// See [`lift_live`].
-pub fn fixed_len(opcode: u8) -> u32 {
-    lift::fixed_len(opcode)
 }
 
 /// Pack flags into P (`NV1BDIZC`) as an interrupt pushes it, with B clear.

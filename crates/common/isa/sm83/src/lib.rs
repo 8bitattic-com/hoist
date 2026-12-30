@@ -11,7 +11,7 @@
 
 mod lift;
 
-use hoist_ir::{Inst, Isa, Reg, RegInfo};
+use hoist_ir::{Exit, Inst, Isa, JumpKind, Op, Reg, RegInfo};
 
 pub const A: Reg = Reg(0);
 pub const B: Reg = Reg(1);
@@ -66,11 +66,15 @@ pub const INTERRUPT_CYCLES: u32 = 20;
 /// Pushes (`PUSH`, `CALL`, `RST`) and a taken `RET cc` spend a machine
 /// cycle on their own before the stack.
 pub fn first_access(inst: &Inst) -> u32 {
-    let a = inst.asm.as_str();
-    let waits = a.starts_with("push")
-        || a.starts_with("call")
-        || a.starts_with("rst")
-        || a.starts_with("ret ");
+    let waits = match inst.exit {
+        Exit::Branch { kind, .. } => matches!(kind, JumpKind::Call { .. } | JumpKind::Return),
+        Exit::Jump { kind, .. } => matches!(kind, JumpKind::Call { .. }),
+        // `PUSH` alone stores and then moves SP.
+        _ => {
+            matches!(inst.ops.last(), Some(Op::Set { reg: SP, .. }))
+                && inst.ops.iter().any(|op| matches!(op, Op::Store { .. }))
+        }
+    };
     4 * (inst.len + waits as u32)
 }
 
@@ -94,7 +98,6 @@ impl Isa for Sm83 {
 mod tests {
     use super::*;
     use hoist_interp::{Bus, Registers, Scratch, execute};
-    use hoist_ir::Exit;
 
     struct Ram(Vec<u8>);
     impl Bus for Ram {
@@ -140,6 +143,20 @@ mod tests {
                     "{op:02x}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn pushes_and_conditional_returns_wait() {
+        for op in 0..=255u8 {
+            let inst = Sm83.lift(0, &mut |a| if a == 0 { op } else { 0 });
+            let waits = matches!(
+                op,
+                0xC0 | 0xC8 | 0xD0 | 0xD8 // ret cc
+                    | 0xC4 | 0xCC | 0xD4 | 0xDC | 0xCD // call
+                    | 0xC5 | 0xD5 | 0xE5 | 0xF5 // push
+            ) || op & 0xC7 == 0xC7; // rst
+            assert_eq!(first_access(&inst) == 4 * inst.len + 4, waits, "{op:02x}");
         }
     }
 

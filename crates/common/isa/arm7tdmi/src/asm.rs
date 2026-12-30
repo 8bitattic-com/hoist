@@ -1,6 +1,6 @@
 //! Assembly text, for the comments in generated code.
 
-use crate::NAMES;
+use crate::{NAMES, bit};
 
 const CONDITIONS: [&str; 16] = [
     "eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "", "nv",
@@ -13,10 +13,6 @@ const ALU: [&str; 16] = [
 
 fn reg(w: u32, at: u32) -> &'static str {
     NAMES[(w >> at & 15) as usize]
-}
-
-const fn bit(w: u32, n: u32) -> bool {
-    w >> n & 1 != 0
 }
 
 /// The registers in `list`, a bit each.
