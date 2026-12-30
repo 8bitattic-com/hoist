@@ -106,7 +106,10 @@ reports); VRAM fills, copies, uploads and downloads. The display has every
 width, 480i, and 24-bit colour, and shows as much of each line and as many
 lines as the game's display ranges cover. The frame is as tall as what they
 covered over the last second or two, so it keeps its size when a game's
-pictures differ, as those of the European Spyro: Year of the Dragon do.
+pictures differ, as those of the European Spyro: Year of the Dragon do. While
+they take turns, lines that only some of them reach keep what they showed. If
+all of them are up to 8 lines too many for a television, the frame leaves the
+first and last few out.
 
 Not implemented:
 

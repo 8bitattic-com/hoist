@@ -77,8 +77,34 @@ struct Covered {
     count: u32,
     /// What the last frame showed: its lines, and its size.
     shown: ((u32, u32), u32, u32),
-    /// Pictures since the last that reached all of it.
+    /// The frame's top and bottom.
+    edges: [Edge; 2],
+}
+
+/// The top or the bottom of the frame, which not every picture reaches.
+#[derive(Default)]
+struct Edge {
+    /// Pictures since the last that reached it.
     short: u32,
+    /// One reached it again after others that didn't: they take turns.
+    turns: bool,
+}
+
+impl Edge {
+    /// Whether the lines from here to a picture keep what they showed, which
+    /// they do for a quarter of a second if pictures take turns to reach here,
+    /// so that they don't flicker. They may be about to, at first: a few
+    /// pictures of an old scene's lines are too short to notice.
+    fn keeps(&mut self, reached: bool, second: u32) -> bool {
+        if reached {
+            self.turns |= self.short > 0;
+            self.short = 0;
+            return true;
+        }
+        self.short += 1;
+        self.turns &= self.short <= second / 4;
+        self.turns || self.short <= 3
+    }
 }
 
 impl Covered {
@@ -92,24 +118,41 @@ impl Covered {
         self.count += 1;
         let now = self.now.map_or(lines, |n| both(n, lines));
         let all = self.before.map_or(now, |b| both(b, now));
-        if all.1 - all.0 > most {
+        let over = (all.1 - all.0).saturating_sub(most);
+        if over > 8 {
             // The picture has moved too far to show both places.
             *self = Covered::default();
             self.now = Some(lines);
             return lines;
         }
         self.now = Some(now);
-        all
+        // Or a little too far: without the first and last few lines.
+        let top = all.0 + over / 2;
+        (top, all.1.min(top + most))
     }
 
-    /// Whether the lines a picture of `lines` doesn't reach keep what they
-    /// showed, in a frame of the lines `shown`, `w` by `h`: for a quarter of
-    /// a second, so that they don't flicker when every other picture has them.
-    fn keeps(&mut self, lines: (u32, u32), shown: ((u32, u32), u32, u32), second: u32) -> bool {
-        let same = self.shown == shown;
-        self.shown = shown;
-        self.short = if lines == shown.0 { 0 } else { self.short + 1 };
-        same && self.short <= second / 4
+    /// Whether the lines above and below a picture of `lines` keep what they
+    /// showed, in a frame of the lines `shown`, `w` by `h`.
+    fn keeps(
+        &mut self,
+        lines: (u32, u32),
+        shown: ((u32, u32), u32, u32),
+        second: u32,
+    ) -> [bool; 2] {
+        let last = std::mem::replace(&mut self.shown, shown);
+        let ((top, bottom), ..) = shown;
+        for (edge, moved) in [last.0.0 != top, last.0.1 != bottom]
+            .into_iter()
+            .enumerate()
+        {
+            if moved {
+                self.edges[edge] = Edge::default();
+            }
+        }
+        let [above, below] = &mut self.edges;
+        let above = above.keeps(lines.0 <= top, second);
+        let below = below.keeps(lines.1 >= bottom, second);
+        [above, below].map(|keeps| keeps && last == shown)
     }
 }
 
@@ -358,8 +401,7 @@ impl Gpu {
     }
 
     /// Copy the shown part of VRAM to the frame, which covers what pictures
-    /// have of late, black where they
-    /// no longer reach.
+    /// have of late, black where they no longer reach.
     fn present(&mut self) {
         let (w, picture) = self.display_size();
         let lines = self.display_lines();
@@ -373,17 +415,22 @@ impl Gpu {
         let reached = (top, top + lines);
         let shown = self.covered.with(reached, second, self.timing.visible);
         let h = (shown.1 - shown.0) * scale;
-        let keeps = self.covered.keeps(reached, (shown, w, h), second);
+        let [keeps_above, keeps_below] = self.covered.keeps(reached, (shown, w, h), second);
         self.frame_w = w;
         self.frame_h = h;
         self.frame.resize((w * h * 4) as usize, 0);
         let stride = w as usize * 4;
-        let above = ((top - shown.0) * scale) as usize * stride;
+        // The picture's lines that the frame has.
+        let [start, end] = [reached.0, reached.1].map(|line| line.clamp(shown.0, shown.1));
+        let above = ((start - shown.0) * scale) as usize * stride;
         let (above, rest) = self.frame.split_at_mut(above);
-        let (frame, below) = rest.split_at_mut(picture as usize * stride);
+        let (frame, below) = rest.split_at_mut(((end - start) * scale) as usize * stride);
+        let first = (start.saturating_sub(top) * scale) as usize;
         let black = |rows: &mut [u8]| rows.as_chunks_mut().0.fill([0, 0, 0, 0xFF]);
-        if !keeps {
+        if !keeps_above {
             black(above);
+        }
+        if !keeps_below {
             black(below);
         }
         if self.display_off {
@@ -396,7 +443,7 @@ impl Gpu {
         let from = self.display_x as usize;
         let mut round = Vec::new();
         for (y, out) in frame.chunks_exact_mut(stride).enumerate() {
-            let vy = (self.display_y as usize + y) % VRAM_H;
+            let vy = (self.display_y as usize + first + y) % VRAM_H;
             let row = &self.vram[vy * VRAM_W..(vy + 1) * VRAM_W];
             let shown = match row.get(from..from + len) {
                 Some(shown) => shown,
@@ -972,6 +1019,64 @@ mod tests {
         assert_eq!(show(41, 281), (240, 0, 240));
         // Too far apart to show both.
         assert_eq!(show(100, 340), (240, 0, 240));
+    }
+
+    /// Show each of `ranges` with every line lit, and return the size of the
+    /// frame and which of its lines are lit, from and to.
+    fn lit(g: &mut Gpu, ranges: &[(u32, u32)]) -> Vec<(u32, u32, u32)> {
+        g.vram.fill(0x7FFF);
+        g.gp1(0x0300_0000);
+        let mut show = |&(top, bottom): &(u32, u32)| {
+            g.gp1(0x0700_0000 | bottom << 10 | top);
+            g.present();
+            let (frame, w, h) = g.frame();
+            let lit = |y: &u32| frame[(y * w * 4) as usize] != 0;
+            let (first, last) = ((0..h).find(lit), (0..h).rfind(lit));
+            let (first, last) = (first.unwrap(), last.unwrap() + 1);
+            assert!((first..last).all(|y| lit(&y)));
+            (h, first, last)
+        };
+        ranges.iter().map(&mut show).collect()
+    }
+
+    #[test]
+    fn a_picture_that_gets_shorter_leaves_no_strip() {
+        let ranges = [vec![(39, 295); 100], vec![(39, 279); 101]].concat();
+        let seen = lit(&mut Gpu::new(video::PAL), &ranges);
+        // Kept while it may be one of two that take turns, then black.
+        assert_eq!(seen[100..103], [(256, 0, 256); 3]);
+        assert_eq!(seen[103], (256, 0, 240));
+        assert_eq!(seen[200], (240, 0, 240));
+        // Two that take turns every 6 pictures.
+        let turn = [[(39, 295); 6], [(39, 279); 6]].concat();
+        let seen = lit(&mut Gpu::new(video::PAL), &turn.repeat(20));
+        assert!(seen[12..].iter().all(|&s| s == (256, 0, 256)));
+    }
+
+    #[test]
+    fn pictures_that_reach_past_each_other_keep_the_frame_steady() {
+        // One reaches further up and the other further down.
+        let turns = [(16, 250), (20, 256)].repeat(100);
+        let seen = lit(&mut Gpu::new(video::NTSC), &turns);
+        assert!(seen[2..].iter().all(|&s| s == (240, 0, 240)), "{seen:?}");
+        // Both together are two lines more than a television has.
+        let turns = [(16, 256), (34, 258)].repeat(100);
+        let seen = lit(&mut Gpu::new(video::NTSC), &turns);
+        assert!(seen[2..].iter().all(|&s| s == (240, 0, 240)), "{seen:?}");
+        // With two lines of the picture for each of the television's.
+        let mut g = Gpu::new(video::NTSC);
+        g.gp1(0x0800_0024);
+        let seen = lit(&mut g, &turns);
+        assert!(seen[2..].iter().all(|&s| s == (480, 0, 480)), "{seen:?}");
+        // One of a line, which the frame leaves out.
+        for line in [16, 263] {
+            g.gp1(0x0700_0000 | (line + 1) << 10 | line);
+            g.present();
+            g.gp1(0x0700_0000 | (280 - line) << 10 | 20);
+            g.present();
+            g.gp1(0x0700_0000 | (line + 1) << 10 | line);
+            g.present();
+        }
     }
 
     /// Each pixel of the picture worked out on its own.
