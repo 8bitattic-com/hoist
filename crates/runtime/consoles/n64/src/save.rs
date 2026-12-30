@@ -38,9 +38,9 @@ const GAMES: [(SaveKind, &str); 6] = [
         EEPROM_4K,
         "CLB NAB NAD NAG NB6 NBC NBD NBH NBK NBM NBN NBV NCG NCH NCR NCT NCU NCX NDQ NDR NDU \
          NDY NEA NER NF2 NFG NFH NFW NFX NFY NGE NGL NGU NGV NHA NHF NHP NIC NIJ NIR NJK NJM \
-         NK2 NKA NKI NKT NLB NLL NLR NMG NMI NML NMO NMR NMS NMU NMW NMZ NN6 NNA NOS NP2 NPG \
-         NPT NPW NPY NRA NRC NRS NS3 NS6 NSA NSC NSM NSN NSS NSU NSV NSW NT6 NTB NTC NTJ NTM \
-         NTN NTP NTR NTW NTX NVL NVY NWC NWQ NWR NWU NXO NYK",
+         NK2 NKA NKI NKT NLB NLL NLR NMG NMI NML NMO NMR NMS NMU NMW NMZ NN6 NNA NO2 NOS NP2 \
+         NPG NPT NPW NPY NRA NRC NRS NS3 NS6 NSA NSC NSM NSN NSS NSU NSV NSW NT6 NTB NTC NTJ \
+         NTM NTN NTP NTR NTW NTX NVL NVY NWC NWQ NWR NWU NXO NYK",
     ),
     (
         EEPROM_16K,
@@ -355,6 +355,7 @@ mod tests {
     #[test]
     fn a_games_code_says_what_it_saves_in() {
         assert_eq!(kind(b"NSME", 0), Some(EEPROM_4K));
+        assert_eq!(kind(b"NO2J", 0), Some(EEPROM_4K));
         assert_eq!(kind(b"NYSP", 0), Some(EEPROM_16K));
         assert_eq!(kind(b"CZLE", 2), Some(SRAM));
         assert_eq!(kind(b"CDZJ", 0), Some(SaveKind::Sram(0x1_8000)));
