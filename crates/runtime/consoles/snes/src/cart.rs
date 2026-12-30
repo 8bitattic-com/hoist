@@ -269,9 +269,16 @@ impl Cartridge {
         let offset = match self.header.mapping {
             // Banks $70-$7D and $F0-$FF, lower half.
             Mapping::LoRom if a < 0x8000 && bank & 0x7F >= 0x70 => ((bank & 0x7F) - 0x70) << 15 | a,
-            // Banks $20-$3F and $A0-$BF, $6000-$7FFF.
+            // $6000-$7FFF of banks $20-$3F and $A0-$BF, and on boards with two
+            // ROMs, of $10-$1F and $90-$9F. Nothing says which board it is, and
+            // others have nothing there. ExHiROM's one board with save RAM, Tales
+            // of Phantasia's, has it in banks $80-$BF.
             Mapping::HiRom | Mapping::ExHiRom
-                if (0x6000..0x8000).contains(&a) && (0x20..0x40).contains(&(bank & 0x7F)) =>
+                if (0x6000..0x8000).contains(&a)
+                    && match self.header.mapping {
+                        Mapping::ExHiRom => (0x80..0xC0).contains(&bank),
+                        _ => (0x10..0x40).contains(&(bank & 0x7F)),
+                    } =>
             {
                 (bank & 0x1F) << 13 | (a & 0x1FFF)
             }
@@ -343,6 +350,14 @@ mod tests {
         assert_eq!(hi.rom_offset(0x01_8345), Some(0x1_8345));
         assert_eq!(hi.sram_offset(0x30_6001), Some(1));
         assert_eq!(hi.sram_offset(0x30_8001), None);
+        assert_eq!(hi.sram_offset(0x91_6001), Some(1));
+        assert_eq!(hi.sram_offset(0x00_6001), None);
+        // Tales of Phantasia's board.
+        let ex = Cartridge::new(&image(0x60_0000, 0x40_FFC0, 0x35, 3)).unwrap();
+        assert_eq!(ex.header.mapping, Mapping::ExHiRom);
+        assert_eq!(ex.sram_offset(0x80_6001), Some(1));
+        assert_eq!(ex.sram_offset(0xBF_7FFF), Some(0x1FFF));
+        assert_eq!(ex.sram_offset(0x30_6001), None);
     }
 
     #[test]
