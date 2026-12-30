@@ -44,6 +44,6 @@ commit. Its README says how.
 | Labels and libraries | [4](docs/decisions/0004-one-labels-format.md), [12](docs/decisions/0012-libraries-outside-the-repository.md) |
 | Module interface, threads, GPU | [7](docs/decisions/0007-require-shared-memory.md), [8](docs/decisions/0008-one-module-interface.md), [9](docs/decisions/0009-one-module-per-game.md), [11](docs/decisions/0011-nintendo-64-rdp-in-software.md) |
 | Console models and memory, Nintendo 64 | [5](docs/decisions/0005-one-model-of-each-console.md), [6](docs/decisions/0006-nintendo-64-low-level.md), [11](docs/decisions/0011-nintendo-64-rdp-in-software.md), [19](docs/decisions/0019-64-kib-for-every-mmc5-game.md) |
-| Discs | [14](docs/decisions/0014-one-disc-format.md) |
+| Discs | [14](docs/decisions/0014-one-disc-format.md), [22](docs/decisions/0022-refuse-libcrypt-discs-without-their-sbi.md) |
 | PlayStation sound and drive timing | [21](docs/decisions/0021-play-the-reverb-on-while-it-is-off.md) |
 | Tests | [15](docs/decisions/0015-same-tests-everywhere.md) |

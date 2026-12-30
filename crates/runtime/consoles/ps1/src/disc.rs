@@ -69,6 +69,9 @@ pub struct DiscInfo {
     pub sectors: u32,
     /// Gaps not in the image, in order.
     pub gaps: Vec<Gap>,
+    /// Sectors whose subchannel Q fails its checksum, in order: LibCrypt
+    /// keeps a protected game's key in which ones do.
+    pub bad_q: Vec<u32>,
     pub files: Vec<MediaFile>,
     /// Which region's console the disc is licensed for, as the drive reports
     /// it: `SCEA` (America), `SCEE` (Europe) or `SCEI` (Japan).
@@ -111,8 +114,13 @@ impl DiscInfo {
             .unwrap_or(&self.tracks[0])
     }
 
-    /// The subchannel Q position at `lba`.
-    pub fn position(&self, lba: u32) -> Position {
+    /// The position the drive has from subchannel Q with the head at `lba`:
+    /// that of the last sector up to there whose Q passes its checksum, as
+    /// the drive ignores the others.
+    pub fn position(&self, mut lba: u32) -> Position {
+        while lba > 0 && self.bad_q.binary_search(&lba).is_ok() {
+            lba -= 1;
+        }
         let t = self.track_at(lba);
         Position {
             track: t.number,
@@ -134,6 +142,10 @@ impl DiscInfo {
                         .map(|g| Value::Array(vec![g.at.into(), g.len.into()]))
                         .collect(),
                 ),
+            ),
+            (
+                "bad_q",
+                Value::Array(self.bad_q.iter().map(|&s| s.into()).collect()),
             ),
             ("licence", self.licence.as_str().into()),
             (
@@ -213,10 +225,19 @@ impl DiscInfo {
                 })
                 .collect::<Option<Vec<_>>>()?,
         };
+        let bad_q = match v.get("bad_q") {
+            None => Vec::new(),
+            Some(s) => s
+                .as_array()?
+                .iter()
+                .map(|s| Some(s.as_u64()? as u32))
+                .collect::<Option<Vec<_>>>()?,
+        };
         Some(DiscInfo {
             tracks,
             sectors: num(v, "sectors")? as u32,
             gaps,
+            bad_q,
             files,
             licence: v.get("licence")?.as_str()?.to_string(),
         })
@@ -468,6 +489,7 @@ mod tests {
                 ],
                 sectors: 2000,
                 gaps: vec![],
+                bad_q: vec![1200, 1201],
                 files: vec![MediaFile {
                     name: "a.bin".into(),
                     size: 2000 * SECTOR as u64,
@@ -489,6 +511,31 @@ mod tests {
         assert_eq!((p.track, p.index, p.relative), (2, 1, (0, 1, 0)));
     }
 
+    /// LibCrypt: the drive keeps the position of the last sector whose Q
+    /// passes its checksum.
+    #[test]
+    fn positions_skip_sectors_with_a_bad_q() {
+        let info = DiscInfo {
+            tracks: vec![Track {
+                number: 1,
+                audio: false,
+                pregap: 0,
+                start: 0,
+            }],
+            sectors: 100,
+            gaps: vec![],
+            bad_q: vec![0, 20, 25, 26],
+            files: vec![],
+            licence: String::new(),
+        };
+        let at = |lba| {
+            let (m, s, f) = info.position(lba).absolute;
+            lba_of_msf(m, s, f) - LEAD_IN
+        };
+        let seen: Vec<u32> = [0, 19, 20, 21, 24, 25, 26, 27].map(at).to_vec();
+        assert_eq!(seen, vec![0, 19, 19, 21, 24, 24, 24, 27]);
+    }
+
     #[test]
     fn host_supplies_sectors() {
         let mut d = Disc {
@@ -502,6 +549,7 @@ mod tests {
                 }],
                 sectors: 100,
                 gaps: vec![],
+                bad_q: vec![],
                 files: vec![],
                 licence: "SCEA".into(),
             },
@@ -526,6 +574,7 @@ mod tests {
             }],
             sectors,
             gaps: vec![],
+            bad_q: vec![],
             files: vec![],
             licence: "SCEE".into(),
         };

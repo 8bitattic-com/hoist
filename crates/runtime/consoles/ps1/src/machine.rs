@@ -1186,6 +1186,7 @@ mod tests {
             }],
             sectors,
             gaps: vec![],
+            bad_q: vec![],
             files: vec![],
             licence: String::new(),
         }

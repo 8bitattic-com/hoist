@@ -3,6 +3,7 @@
 //! data track, and what it says about the game (its boot program, its
 //! licence region).
 
+use crate::libcrypt;
 use hoist_ps1::cpu::Exe;
 use hoist_ps1::disc::{DiscInfo, Gap, LEAD_IN, MediaFile, SECTOR, Track};
 use std::path::{Path, PathBuf};
@@ -54,7 +55,8 @@ fn sectors_of(msf: &str) -> Option<u32> {
     }
 }
 
-/// A disc's table of contents and the files making up its image, from a cue sheet.
+/// A disc's table of contents and the files making up its image, from a cue
+/// sheet, and what an `.sbi` file beside it adds.
 pub fn read_cue(path: &Path) -> Result<(DiscInfo, Vec<u8>), String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     let text = std::fs::read_to_string(path).map_err(|e| err(&e))?;
@@ -186,9 +188,11 @@ pub fn read_cue(path: &Path) -> Result<(DiscInfo, Vec<u8>), String> {
         tracks,
         sectors: on_disc(&gaps, image),
         gaps,
+        bad_q: Vec::new(),
         files,
         licence: String::new(),
     };
+    info.bad_q = libcrypt::read_sbi(path, info.sectors)?;
     info.licence = licence(&data)?;
     Ok((info, data))
 }

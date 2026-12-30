@@ -152,10 +152,13 @@ impl Writer {
                 ]);
                 0x4A00_0000 | v & 0x1F_FFC0 | function
             }
-            // Rarely: syscall, break, and mfc0 of the status register.
+            // Rarely: syscall, break, mtc0 and mfc0 of the breakpoint
+            // registers, and mfc0 of the status register.
             _ => match v % 8 {
                 0 => 0x0C,
                 1 => 0x0D,
+                2..4 => 0x4080_0000 | rt << 16 | self.random.pick(&[3, 5, 7, 9, 11]) << 11,
+                4..6 => 0x4000_0000 | rd << 16 | self.random.pick(&[3, 5, 7, 9, 11]) << 11,
                 _ => 0x4000_0000 | rd << 16 | 12 << 11,
             },
         }
@@ -460,6 +463,7 @@ pub fn image(bios: Vec<u8>) -> Vec<u8> {
         }],
         sectors: SECTORS,
         gaps: vec![],
+        bad_q: vec![],
         files: vec![],
         licence: String::new(),
     };

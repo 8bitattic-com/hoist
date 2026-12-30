@@ -31,7 +31,7 @@ use hoist_ir::Size;
 use hoist_isa_r3000 as isa;
 
 /// Length of the register array compiled code is passed.
-pub const SLOTS: usize = 40;
+pub const SLOTS: usize = 44;
 
 /// Low bit of a returned `pc`: the instruction there is illegal.
 pub const ILLEGAL: u32 = 1;

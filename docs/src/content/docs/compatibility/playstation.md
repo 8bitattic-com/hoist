@@ -32,6 +32,13 @@ Opening the lid stops the drive with an error, the status shows it open
 until the game asks with it closed, and commands that need a disc fail
 while it is open. The lid can also be left open.
 
+European games with LibCrypt copy protection keep a key in sectors whose
+subchannel position fails its checksum. The drive ignores those and goes on
+reporting the last good position, as a console's does. Which sectors they are
+comes from the disc's `.sbi` file: see
+[Copy-protected games](../guides/building.md#copy-protected-games). Spyro:
+Year of the Dragon reads its key right.
+
 The build refuses a disc whose tracks aren't raw 2352-byte sectors, whose
 first track isn't data, or whose cue sheet gives a track no `INDEX 01` or a
 place past the end of its file.
@@ -43,7 +50,6 @@ Not implemented:
 | Indexes after `INDEX 01` | Not done yet. The subchannel reports index 1 to the end of the track |
 | A `PREGAP` on the first track other than the 2-second lead-in | It would move the file system: the cue sheet is refused |
 | Japanese discs on a US BIOS | The drive reports the disc's region from its licence text, so a US BIOS such as SCPH-1001 refuses them. A Japanese BIOS should work; untested |
-| Sub-channel data (LibCrypt) | Not done yet. European games protected by it (from 1998 on) fail its checks |
 | Reading sectors without pausing | While the host reads sectors, a frame pauses part way. Emulated timing is unaffected, but play can stutter |
 
 ## CPU
@@ -68,7 +74,7 @@ Not implemented:
 | Bus errors | Not done yet. Unmapped reads give all ones |
 | Reset | Reset is a power-on with the first disc in: only the memory cards are kept |
 | Multiply and divide stalling only when read; wait states from the memory control registers | Multiply and divide stall up front for their full time, and wait states are fixed |
-| COP0 breakpoints and the coprocessor-usable bits | Not done yet. A coprocessor works with its bit clear, with no coprocessor-unusable exception; games keep the ones they use on |
+| COP0 breakpoints and the coprocessor-usable bits | Not done yet. The breakpoint registers keep what is written, but nothing stops on them. A coprocessor works with its bit clear, with no coprocessor-unusable exception; games keep the ones they use on |
 
 ## GTE
 

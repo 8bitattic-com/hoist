@@ -65,6 +65,11 @@ pub trait Console: Sync {
     fn load(&self, _path: &Path, _firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
         None
     }
+    /// What the game at `path`, read as the image `rom`, still needs for its
+    /// module to work, as an error: `hoist build` makes none without it.
+    fn ready(&self, _path: &Path, _rom: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
     /// The discs of the game at `path`, a form [`Console::load`] reads, to
     /// pack in hoist's disc format. It needs no firmware. `None` when `path`
     /// is not a game on discs.

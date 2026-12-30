@@ -449,6 +449,9 @@ fn ops(b: &mut Builder, pc: u32, w: u32) -> (Flow, u32) {
     (flow, extra)
 }
 
+/// The bits of `DCIC` that can be written.
+const DCIC_WRITABLE: u32 = 0xFF80_F03F;
+
 fn cop0(b: &mut Builder, w: u32, rs: u32, rt: u32, rd: u32) -> Flow {
     if w & (1 << 25) != 0 {
         // Only RFE does anything: the TLB's commands, and the other
@@ -468,13 +471,17 @@ fn cop0(b: &mut Builder, w: u32, rs: u32, rt: u32, rd: u32) -> Flow {
     match rs {
         0x00 => {
             let v = match rd {
+                3 => b.get(BPC),
+                5 => b.get(BDA),
+                7 => b.get(DCIC),
                 8 => b.get(BADV),
+                9 => b.get(BDAM),
+                11 => b.get(BPCM),
                 12 => b.get(SR),
                 13 => b.get(CAUSE),
                 14 => b.get(EPC),
                 // Processor id: an R3000A.
                 15 => b.konst(2),
-                // Breakpoint registers read as 0.
                 _ => b.konst(0),
             };
             set(b, rt, v);
@@ -483,6 +490,14 @@ fn cop0(b: &mut Builder, w: u32, rs: u32, rt: u32, rd: u32) -> Flow {
         0x04 => {
             let v = get(b, rt);
             match rd {
+                3 => b.set(BPC, v),
+                5 => b.set(BDA, v),
+                7 => {
+                    let v = b.and_k(v, DCIC_WRITABLE);
+                    b.set(DCIC, v);
+                }
+                9 => b.set(BDAM, v),
+                11 => b.set(BPCM, v),
                 12 => b.set(SR, v),
                 13 => {
                     // Only the software interrupt bits can be written.
@@ -492,7 +507,7 @@ fn cop0(b: &mut Builder, w: u32, rs: u32, rt: u32, rd: u32) -> Flow {
                     let n = b.or(c, v);
                     b.set(CAUSE, n);
                 }
-                // The rest (breakpoints) are not used by games.
+                // The rest are read-only, or not there.
                 _ => {}
             }
             Flow::Next

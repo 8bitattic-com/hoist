@@ -27,6 +27,7 @@ say why, and what was turned down.
 | [19](0019-64-kib-for-every-mmc5-game.md) | Give every MMC5 game 64 KiB of RAM | Accepted |
 | [20](0020-interpret-sound-processors.md) | Interpret the sound processors | Accepted |
 | [21](0021-play-the-reverb-on-while-it-is-off.md) | Play the PlayStation's reverb buffer on while the reverb is off | Accepted |
+| [22](0022-refuse-libcrypt-discs-without-their-sbi.md) | Refuse to build a LibCrypt game without its `.sbi` | Accepted |
 
 ## Adding one
 

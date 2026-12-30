@@ -116,6 +116,27 @@ cargo run --release -p hoist-cli -- build --bios SCPH-7502.BIN game.m3u
 The game's files have the playlist's name, so this one's module is
 `game.wasm`.
 
+### Copy-protected games
+
+Many European games from late 1998 on have a copy protection, LibCrypt, which
+a `.bin` file doesn't hold. The game checks it as it runs, and crashes or stops
+without it. Such a disc needs its `.sbi` file too, beside its cue sheet with
+the same name, and `hoist build` stops with an error when it isn't there:
+
+```text
+game (Disc 1).cue
+game (Disc 1).bin
+game (Disc 1).sbi
+```
+
+Each disc has its own, which the module embeds.
+[redump.org](http://redump.org/) has one on the page of each protected disc.
+`hoist info` says whether a game needs one.
+
+SLES-02402 (Mánager de Liga) and SLES-03189 (102 Dalmatians) were sold both
+with the protection and without, so for these two a missing `.sbi` isn't an
+error.
+
 ### Packing discs
 
 `hoist pack` stores a game's discs in hoist's own [format](../reference/disc-format.md),

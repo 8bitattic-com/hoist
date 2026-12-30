@@ -1099,6 +1099,7 @@ mod tests {
             }],
             sectors: 100,
             gaps: vec![],
+            bad_q: vec![],
             files: vec![],
             licence: "SCEE".into(),
         };
@@ -1143,6 +1144,29 @@ mod tests {
         cd.index = 0;
         cd.write(at, 1, cmd);
         answers(cd, until, disc, discs)
+    }
+
+    /// How LibCrypt games read their key: a seek onto a sector whose Q fails
+    /// its checksum leaves the position of the one before.
+    #[test]
+    fn a_seek_onto_a_bad_q_reports_the_sector_before() {
+        let mut discs = two_discs();
+        discs.infos[0].bad_q = vec![50];
+        let (d, ds) = (&mut discs.disc(0), &discs);
+        for (frame, reported) in [(0x49, 0x49), (0x50, 0x49), (0x51, 0x51)] {
+            let mut cd = Cdrom::new();
+            cd.irq_enable = 0x1F;
+            for x in [0x00, 0x02, frame] {
+                cd.write(0, 2, x);
+            }
+            ask(&mut cd, 0, 0x02, 100_000, d, ds);
+            let found = 40_000_000;
+            let got = ask(&mut cd, 100_000, 0x15, found, d, ds);
+            assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), vec![3, 2]);
+            let got = ask(&mut cd, found, 0x11, found + 100_000, d, ds);
+            let place = vec![0x01, 0x01, 0x00, 0x00, reported, 0x00, 0x02, reported];
+            assert_eq!(got, vec![(3, place)]);
+        }
     }
 
     #[test]
@@ -1464,6 +1488,7 @@ mod tests {
             }],
             sectors: 100,
             gaps: vec![],
+            bad_q: vec![],
             files: vec![],
             licence: String::new(),
         };

@@ -49,9 +49,17 @@ pub const CAUSE: Reg = Reg(35);
 pub const EPC: Reg = Reg(36);
 /// Coprocessor 0 register 8: the bad address of an address error.
 pub const BADV: Reg = Reg(37);
+/// Coprocessor 0's breakpoint registers: code and data addresses, their
+/// masks, and what stops on them (nothing does here). LibCrypt keeps its key
+/// and its place in them.
+pub const BPC: Reg = Reg(38);
+pub const BDA: Reg = Reg(39);
+pub const DCIC: Reg = Reg(40);
+pub const BDAM: Reg = Reg(41);
+pub const BPCM: Reg = Reg(42);
 
 /// Number of registers.
-pub const COUNT: usize = 38;
+pub const COUNT: usize = 43;
 
 pub const REGISTERS: &[RegInfo] = &[RegInfo { bits: 32 }; COUNT];
 

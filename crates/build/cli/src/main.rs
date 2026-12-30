@@ -69,7 +69,9 @@ A new game has no library yet: learn and add make it.
 
 A PlayStation game is its disc's cue sheet (.cue) and needs the console's
 BIOS (--bios). A game on several discs is an .m3u playlist: a text file
-with the name of each disc's cue sheet, in order, one to a line.
+with the name of each disc's cue sheet, in order, one to a line. European
+discs with LibCrypt copy protection need their .sbi file too, beside the
+cue sheet with the same name.
 
 A Game Boy Advance game needs the console's BIOS (--bios) too.
 ";
@@ -188,7 +190,10 @@ fn info(args: &[String]) -> Result<ExitCode, String> {
         return Ok(ExitCode::from(1));
     };
     println!("Console   {}", console.name());
-    let inspection = console.inspect(rom.bytes());
+    let mut inspection = console.inspect(rom.bytes());
+    if let Err(e) = console.ready(Path::new(&rom_path), rom.bytes()) {
+        inspection.problems.push(e);
+    }
     for f in &inspection.header {
         println!("  {:<16} {}", f.label, f.value);
     }
@@ -307,6 +312,7 @@ fn build(args: &[String]) -> Result<ExitCode, String> {
     let rom_path = rom_arg(args)?;
     let rom = read_rom(&rom_path, bios.as_deref())?;
     let (entry, console) = open(&rom, &rom_path)?;
+    console.ready(Path::new(&rom_path), rom.bytes())?;
     let out = match out {
         Some(out) => PathBuf::from(out),
         None => library::beside(&game_path(&rom_path)?, "wasm"),

@@ -5,7 +5,7 @@
 //! sheets. A module embeds the pack without the sectors, which the host
 //! supplies.
 
-use crate::{codegen, disc, discovery};
+use crate::{codegen, disc, discovery, libcrypt};
 use hoist_core::files::CodePage;
 use hoist_disc::Disc;
 use hoist_discovery::play::{Play, RamImage};
@@ -146,6 +146,10 @@ impl Console for Ps1Console {
                 "Tracks",
                 format!("{} ({audio} audio)", info.tracks.len()),
             ));
+            if !info.bad_q.is_empty() {
+                let marked = format!("{} sectors marked by its .sbi", info.bad_q.len());
+                header.push(HeaderField::new("LibCrypt", marked));
+            }
         }
         if pack.bios.is_empty() {
             problems.push(NO_BIOS.into());
@@ -176,6 +180,28 @@ impl Console for Ps1Console {
             let start = pack.len() - size;
             Ok((pack, start..start + size))
         })())
+    }
+
+    /// A disc protected by LibCrypt needs its `.sbi`: without it the game
+    /// runs, then crashes or stops where it checks.
+    fn ready(&self, path: &Path, rom: &[u8]) -> Result<(), String> {
+        let Some(cues) = disc::cue_sheets(path) else {
+            return Ok(());
+        };
+        let (pack, data) = BootPack::read(rom)?;
+        for (n, (cue, info)) in cues?.iter().zip(&pack.discs).enumerate() {
+            if !info.bad_q.is_empty() {
+                continue;
+            }
+            let boot = disc::boot_path(disc_image(&pack.discs, data, n));
+            if let Some(serial) = boot.and_then(|b| libcrypt::protected(&b)) {
+                return Err(format!(
+                    "{serial} is copy protected (LibCrypt), and doesn't work without its .sbi file: add {}",
+                    libcrypt::sbi_path(cue).display()
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn discs(&self, path: &Path) -> Option<Result<Vec<Disc>, String>> {
@@ -246,5 +272,90 @@ impl Console for Ps1Console {
         let mut images = programs(&pack, data);
         images.extend(plan.images.iter().cloned());
         codegen::generate(&pack.bios, &images, &plan.map, dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A disc's image with a `SYSTEM.CNF` that names its boot program.
+    fn image(boot: &str) -> Vec<u8> {
+        let mut data = vec![0; 20_000 * SECTOR];
+        let mut put = |sector: usize, at: usize, bytes: &[u8]| {
+            let at = sector * SECTOR + 24 + at;
+            data[at..at + bytes.len()].copy_from_slice(bytes);
+        };
+        let cnf = format!("BOOT = cdrom:\\{boot};1\r\n");
+        let place = |record: usize, sector: u32, size: u32| {
+            [
+                (record + 2, sector.to_le_bytes()),
+                (record + 10, size.to_le_bytes()),
+            ]
+        };
+        put(4, 0, b"Licensed by Sony Computer Entertainment Europe");
+        put(16, 1, b"CD001");
+        for (at, bytes) in place(156, 18, 2048) {
+            put(16, at, &bytes);
+        }
+        put(18, 0, &[33 + 12]);
+        put(18, 32, b"\x0CSYSTEM.CNF;1");
+        for (at, bytes) in place(0, 19, cnf.len() as u32) {
+            put(18, at, &bytes);
+        }
+        put(19, 0, cnf.as_bytes());
+        data
+    }
+
+    #[test]
+    fn a_protected_disc_needs_its_sbi() {
+        let dir = std::env::temp_dir().join(format!("hoist-sbi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let disc = |name: &str, boot: &str| {
+            std::fs::write(dir.join(format!("{name}.bin")), image(boot)).unwrap();
+            let cue = dir.join(format!("{name}.cue"));
+            let sheet =
+                format!("FILE \"{name}.bin\" BINARY\n TRACK 01 MODE2/2352\n INDEX 01 00:00:00\n");
+            std::fs::write(&cue, sheet).unwrap();
+            cue
+        };
+        let read = |path: &Path| Ps1Console.load(path, Some(&[1])).unwrap().unwrap();
+        let ready = |path: &Path| Ps1Console.ready(path, &read(path).0);
+
+        let plain = disc("plain", "SLES_013.70");
+        assert_eq!(ready(&plain), Ok(()));
+
+        // Each disc of a game has its own.
+        let discs = [disc("a", "SLES_020.80"), disc("b", "SLES_120.80")];
+        let game = dir.join("game.m3u");
+        std::fs::write(&game, "a.cue\nb.cue\n").unwrap();
+        let before = read(&game);
+        let sbi = |name: &str| dir.join(name).display().to_string();
+        let needs = |serial: &str, file: &str| {
+            let e = ready(&game).unwrap_err();
+            assert!(e.contains(serial) && e.ends_with(&sbi(file)), "{e}");
+        };
+        needs("SLES-02080", "a.sbi");
+        let key = b"SBI\0\x03\x08\x05\x02\x03\x06\x05";
+        std::fs::write(sbi("a.sbi"), key).unwrap();
+        needs("SLES-12080", "b.sbi");
+        std::fs::write(sbi("b.SBI"), key).unwrap();
+        assert_eq!(ready(&game), Ok(()));
+
+        // The module has them, and the game's own bytes are the same.
+        let after = read(&game);
+        assert_eq!(before.0[before.1], after.0[after.1.clone()]);
+        let embedded = Ps1Console.embedded(&after.0).unwrap();
+        for d in BootPack::read(&embedded).unwrap().0.discs {
+            assert_eq!(d.bad_q, vec![13_955]);
+        }
+
+        // A file that isn't one, or is another disc's, is refused.
+        let refused = || Ps1Console.load(&discs[0], Some(&[1])).unwrap().is_err();
+        std::fs::write(sbi("a.sbi"), b"SBI").unwrap();
+        assert!(refused());
+        std::fs::write(sbi("a.sbi"), b"SBI\0\x70\x00\x00\x02\x03\x06\x05").unwrap();
+        assert!(refused());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

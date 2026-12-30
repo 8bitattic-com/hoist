@@ -296,6 +296,27 @@ fn cop0_moves() {
     assert_eq!(c.reg(10), 2);
 }
 
+/// The breakpoint registers keep what is written, as LibCrypt needs.
+#[test]
+fn breakpoint_registers_are_storage() {
+    for (n, kept) in [
+        (3, !0),
+        (5, !0),
+        (6, 0),
+        (7, 0xFF80_F03F),
+        (9, !0),
+        (11, !0),
+    ] {
+        let mut c = Cpu::new(&[
+            0x4080_0000 | 8 << 16 | n << 11, // mtc0 t0, $n
+            0x4000_0000 | 9 << 16 | n << 11, // mfc0 t1, $n
+        ]);
+        c.set(8, 0xFFFF_FFFF);
+        c.run(2);
+        assert_eq!(c.reg(9), kept, "${n}");
+    }
+}
+
 #[test]
 fn disassembles() {
     assert_eq!(decode_asm(0, 0), "nop");
