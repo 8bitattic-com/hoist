@@ -15,7 +15,7 @@
 //! until the game asks for the status with the lid closed. A disc put in
 //! spins up before it can be read.
 
-use crate::disc::{self, Disc, Discs, SECTOR, bcd, from_bcd};
+use crate::disc::{self, Disc, DiscInfo, Discs, SECTOR, bcd, from_bcd};
 use crate::machine::CLOCK_HZ;
 use std::collections::VecDeque;
 
@@ -230,8 +230,13 @@ impl Cdrom {
         matches!(self.drive, Drive::Seeking(_)).then_some(self.pos)
     }
 
+    /// Whether the mode is double speed.
+    fn double(&self) -> bool {
+        self.mode & 0x80 != 0
+    }
+
     fn sector_time(&self) -> u64 {
-        if self.mode & 0x80 != 0 {
+        if self.double() {
             SECTOR_TIME / 2
         } else {
             SECTOR_TIME
@@ -335,16 +340,12 @@ impl Cdrom {
     /// Set the mode. A spinning disc takes a while to change speed, which
     /// holds up the sectors.
     fn set_mode(&mut self, now: u64, mode: u8) {
-        let changed = (self.mode ^ mode) & 0x80 != 0;
+        let was_double = self.double();
         self.mode = mode;
-        if !changed || !self.motor {
+        if self.double() == was_double || !self.motor {
             return;
         }
-        let change = if mode & 0x80 != 0 {
-            SPEED_UP
-        } else {
-            SLOW_DOWN
-        };
+        let change = if self.double() { SPEED_UP } else { SLOW_DOWN };
         if now < self.speed_at {
             self.speed_at = (now + change).max(self.speed_from + SPEED_AND_BACK);
         } else {
@@ -507,11 +508,7 @@ impl Cdrom {
         let ahead = if self.drive == Drive::Reading { 2 } else { 0 };
         let passed = (now + sector).saturating_sub(self.drive_at);
         let round = (turn(self.pos) - ahead) as u64 * sector;
-        let least = if self.mode & 0x80 != 0 {
-            1_000_000
-        } else {
-            2_000_000
-        };
+        let least = if self.double() { 1_000_000 } else { 2_000_000 };
         round.saturating_sub(passed).max(least)
     }
 
@@ -519,11 +516,7 @@ impl Cdrom {
     /// start, where a turn is short, and at double speed.
     fn stopping(&self) -> u64 {
         let ms = 91 + 318 * 9_000 / turn_1000(self.pos);
-        let ms = if self.mode & 0x80 != 0 {
-            ms * 1864 / 1000
-        } else {
-            ms
-        };
+        let ms = if self.double() { ms * 1864 / 1000 } else { ms };
         CLOCK_HZ * ms / 1000
     }
 
@@ -550,7 +543,7 @@ impl Cdrom {
                 }
                 Some(false)
             }
-            Drive::Reading => {
+            Drive::Reading | Drive::Playing => {
                 let Some(d) = disc.as_mut() else {
                     self.drive = Drive::Idle;
                     return Some(false);
@@ -558,81 +551,82 @@ impl Cdrom {
                 if self.pos >= d.info.sectors {
                     return Some(self.end_of_disc());
                 }
-                let s: Box<[u8]> = d.sector(self.pos)?.into();
+                let at = self.pos;
+                let s: Box<[u8]> = d.sector(at)?.into();
                 self.pos += 1;
                 self.drive_at = now + self.sector_time();
-                self.last_header.copy_from_slice(&s[12..20]);
-                let sub = &s[16..20];
-                let audio_sector = sub[2] & 0x04 != 0 && s[15] == 2;
-                if self.mode & 0x40 != 0 && audio_sector {
-                    let matches = self.mode & 0x08 == 0
-                        || (sub[0] == self.filter.0 && sub[1] == self.filter.1);
-                    if matches && !self.muted {
-                        self.decode_xa(&s);
-                    }
-                    return Some(false);
-                }
-                if self.mode & 0x08 != 0 && sub[2] & 0x40 != 0 && audio_sector {
-                    return Some(false);
-                }
-                Some(self.raise(1, vec![self.stat()], Some(s)))
-            }
-            Drive::Playing => {
-                let Some(d) = disc.as_mut() else {
-                    self.drive = Drive::Idle;
-                    return Some(false);
-                };
-                if self.pos >= d.info.sectors {
-                    return Some(self.end_of_disc());
-                }
-                let track = d.info.track_at(self.pos).clone();
-                let s: Box<[u8]> = d.sector(self.pos)?.into();
-                let next_track = d.info.track_at(self.pos + 1).number != track.number;
-                self.pos += 1;
-                self.drive_at = now + self.sector_time();
-                let right = self.peak & 0x8000 == 0;
-                let mut peak = 0u16;
-                if track.audio {
-                    for f in s.as_chunks::<4>().0 {
-                        let l = i16::from_le_bytes([f[0], f[1]]);
-                        let r = i16::from_le_bytes([f[2], f[3]]);
-                        peak = peak.max(if right { r } else { l }.unsigned_abs().min(0x7FFF));
-                        if !self.muted {
-                            self.push_audio(l as i32, r as i32);
-                        }
-                    }
-                }
-                self.peak = peak | (right as u16) << 15;
-                if self.mode & 0x02 != 0 && next_track {
-                    // Auto-pause at the end of the track.
-                    self.drive = Drive::Idle;
-                    return Some(self.raise(4, vec![self.stat()], None));
-                }
-                // Every tenth sector, the sector's subchannel: its absolute
-                // time on frames 0, 20, 40 and 60, its time in the track
-                // (seconds flagged with bit 7) on 10, 30, 50 and 70.
-                let p = d.info.position(self.pos - 1);
-                if self.mode & 0x04 != 0 && p.absolute.2 % 10 == 0 {
-                    let (m, sec, f) = if p.absolute.2 % 20 == 0 {
-                        (p.absolute.0, bcd(p.absolute.1), p.absolute.2)
-                    } else {
-                        (p.relative.0, bcd(p.relative.1) | 0x80, p.relative.2)
-                    };
-                    let resp = vec![
-                        self.stat(),
-                        bcd(p.track),
-                        bcd(p.index),
-                        bcd(m),
-                        sec,
-                        bcd(f),
-                        self.peak as u8,
-                        (self.peak >> 8) as u8,
-                    ];
-                    return Some(self.raise(1, resp, None));
-                }
-                Some(false)
+                Some(match self.drive {
+                    Drive::Reading => self.read_sector(s),
+                    _ => self.play_sector(&s, at, &d.info),
+                })
             }
         }
+    }
+
+    /// Sector `s` was read: sound for the drive to play, or data for the CPU.
+    /// Returns whether that interrupts.
+    fn read_sector(&mut self, s: Box<[u8]>) -> bool {
+        self.last_header.copy_from_slice(&s[12..20]);
+        let sub = &s[16..20];
+        let audio_sector = sub[2] & 0x04 != 0 && s[15] == 2;
+        if self.mode & 0x40 != 0 && audio_sector {
+            let matches =
+                self.mode & 0x08 == 0 || (sub[0] == self.filter.0 && sub[1] == self.filter.1);
+            if matches && !self.muted {
+                self.decode_xa(&s);
+            }
+            return false;
+        }
+        if self.mode & 0x08 != 0 && sub[2] & 0x40 != 0 && audio_sector {
+            return false;
+        }
+        self.raise(1, vec![self.stat()], Some(s))
+    }
+
+    /// Play sector `s`, at `lba`. Returns whether that interrupts.
+    fn play_sector(&mut self, s: &[u8], lba: u32, disc: &DiscInfo) -> bool {
+        let track = disc.track_at(lba);
+        let right = self.peak & 0x8000 == 0;
+        let mut peak = 0u16;
+        if track.audio {
+            for f in s.as_chunks::<4>().0 {
+                let l = i16::from_le_bytes([f[0], f[1]]);
+                let r = i16::from_le_bytes([f[2], f[3]]);
+                peak = peak.max(if right { r } else { l }.unsigned_abs().min(0x7FFF));
+                if !self.muted {
+                    self.push_audio(l as i32, r as i32);
+                }
+            }
+        }
+        self.peak = peak | (right as u16) << 15;
+        if self.mode & 0x02 != 0 && disc.track_at(lba + 1).number != track.number {
+            // Auto-pause at the end of the track.
+            self.drive = Drive::Idle;
+            return self.raise(4, vec![self.stat()], None);
+        }
+        // Every tenth sector, the sector's subchannel: its absolute
+        // time on frames 0, 20, 40 and 60, its time in the track
+        // (seconds flagged with bit 7) on 10, 30, 50 and 70.
+        let p = disc.position(lba);
+        if self.mode & 0x04 == 0 || !p.absolute.2.is_multiple_of(10) {
+            return false;
+        }
+        let (m, sec, f) = if p.absolute.2.is_multiple_of(20) {
+            (p.absolute.0, bcd(p.absolute.1), p.absolute.2)
+        } else {
+            (p.relative.0, bcd(p.relative.1) | 0x80, p.relative.2)
+        };
+        let resp = vec![
+            self.stat(),
+            bcd(p.track),
+            bcd(p.index),
+            bcd(m),
+            sec,
+            bcd(f),
+            self.peak as u8,
+            (self.peak >> 8) as u8,
+        ];
+        self.raise(1, resp, None)
     }
 
     /// Reading or playing ran off the end of the disc, which stops it.
@@ -826,7 +820,7 @@ impl Cdrom {
             0x0A => {
                 // The head goes back to the start of the disc, at single speed.
                 let stopped = !self.motor;
-                let slowing = if self.mode & 0x80 != 0 { SLOW_DOWN } else { 0 };
+                let slowing = if self.double() { SLOW_DOWN } else { 0 };
                 let head = self.head(now);
                 self.drive = Drive::Idle;
                 self.mode = 0x20;
