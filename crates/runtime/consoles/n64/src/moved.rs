@@ -161,12 +161,19 @@ fn read(rdram: &[u8], addr: u32) -> Option<u32> {
     Some(u32::from_be_bytes(rdram[p..p + 4].try_into().ok()?))
 }
 
-/// Whether RDRAM holds `b` moved by `delta`.
+/// Whether code compiled at `base` can run moved by `delta`: a jump keeps the
+/// top four bits of the address it is at, so not in another such part.
+pub fn may_move(base: u32, delta: u32) -> bool {
+    (base ^ base.wrapping_add(delta)) >> 28 == 0
+}
+
+/// Whether RDRAM holds `b` moved by `delta`, where it can run.
 fn holds(b: &Block, delta: u32, rdram: &[u8]) -> bool {
-    b.words.iter().all(|&(i, w, kind, addr)| {
-        let at = b.base.wrapping_add(i as u32 * 4).wrapping_add(delta);
-        read(rdram, at) == Some(Block::moved(kind, addr).word(w, delta))
-    })
+    may_move(b.base, delta)
+        && b.words.iter().all(|&(i, w, kind, addr)| {
+            let at = b.base.wrapping_add(i as u32 * 4).wrapping_add(delta);
+            read(rdram, at) == Some(Block::moved(kind, addr).word(w, delta))
+        })
 }
 
 impl Found {
@@ -422,6 +429,20 @@ mod tests {
         // Not relocated as the block says: not the block.
         put(&mut rdram, at + 4, &[0x2508_0100]);
         assert_eq!(found.at(&code, &rdram, &mut watch, at), None);
+    }
+
+    #[test]
+    fn a_block_isnt_found_where_its_jumps_go_elsewhere() {
+        // j 8000_0400; nop: from KSEG1, it goes to A000_0400.
+        const CODE: Words = &[(0, 0x0800_0100, 0, 0), (1, 0, 0, 0)];
+        let code = code(&[(CODE, &[0])]);
+        let mut rdram = vec![0u8; RDRAM_SIZE];
+        let mut watch = CodeWatch::default();
+        let mut found = Found::new(&code);
+        put(&mut rdram, 0x8010_0000, &[0x0800_0100, 0]);
+        let mut at = |pc| found.at(&code, &rdram, &mut watch, pc);
+        assert_eq!(at(0xA010_0000), None);
+        assert_eq!(at(0x8010_0000), Some((0, 0)));
     }
 
     #[test]

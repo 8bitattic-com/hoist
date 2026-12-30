@@ -22,7 +22,7 @@ use hoist_ir::Inst;
 use hoist_isa_vr4300::{self as isa, Moved};
 use hoist_n64::code::mapped;
 use hoist_n64::cpu::is_idle_loop;
-use hoist_n64::moved::{KEY_WORDS, key};
+use hoist_n64::moved::{KEY_WORDS, key, may_move};
 use std::collections::{BTreeMap, HashMap};
 
 /// How far from a block an address may be and still move with it.
@@ -46,7 +46,8 @@ impl Block {
     /// Whether `other` is this block moved by some distance.
     fn moves_to(&self, other: &Block) -> bool {
         let delta = other.base.wrapping_sub(self.base);
-        self.words.len() == other.words.len()
+        may_move(self.base, delta)
+            && self.words.len() == other.words.len()
             && self
                 .words
                 .iter()
@@ -264,6 +265,22 @@ mod tests {
         // Where it was compiled, each word stays as it is.
         for (a, f) in &m {
             assert_eq!(f.word(words[a], 0), words[a]);
+        }
+    }
+
+    /// Its jumps out go elsewhere, so it is compiled for both.
+    #[test]
+    fn code_run_uncached_too_is_another_block() {
+        // j 8000_0400, or A000_0400; nop.
+        let image = |base: u32| RamImage {
+            base,
+            bytes: vec![0x08, 0, 1, 0, 0, 0, 0, 0],
+            ran: vec![base],
+        };
+        for (at, count) in [(0xA010_0000, 2), (0x8020_0000, 1)] {
+            let images = [image(0x8010_0000), image(at)];
+            let map = crate::discovery::discover(&images, &[]);
+            assert_eq!(blocks(&images, &map).len(), count);
         }
     }
 

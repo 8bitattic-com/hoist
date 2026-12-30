@@ -225,7 +225,8 @@ the module meets code it has no page for, it looks the words there up in an
 index of the blocks, ignoring the fields that move, then checks every word
 of the block against memory as it would be moved that far. A block runs
 only where memory holds exactly its words, moved; a wrong guess only leaves
-code on the interpreter.
+code on the interpreter. Code run from both cached and uncached addresses is
+compiled for each, as its jumps to code elsewhere differ.
 
 The RSP's microcode is compiled the same way, with IMEM as one page. Modules
 keep a copy of IMEM for each set of microcode their interpreter ran (a graphics
