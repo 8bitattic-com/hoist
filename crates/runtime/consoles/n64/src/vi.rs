@@ -11,11 +11,12 @@
 //! which `vi.wgsl` turns into the same picture.
 
 use crate::cart::Region;
+use crate::machine::CPU_HZ;
 use hoist_core::gpu::{self, Batch, Ring};
 
 /// The VI's clock, which counts out lines.
-pub const NTSC_HZ: u64 = 48_681_812;
-pub const PAL_HZ: u64 = 49_656_530;
+const NTSC_HZ: u64 = 48_681_812;
+const PAL_HZ: u64 = 49_656_530;
 
 pub const CONTROL: usize = 0;
 pub const ORIGIN: usize = 1;
@@ -52,7 +53,7 @@ const MASKS: [u32; 14] = [
 
 pub struct Vi {
     pub regs: [u32; 14],
-    pub region: Region,
+    region: Region,
     /// The CPU clock the current field started at.
     field_start: u64,
     /// The field: odd fields of an interlaced picture start half a line later.
@@ -125,7 +126,8 @@ impl Vi {
         }
     }
 
-    fn hz(&self) -> u64 {
+    /// The VI clock's rate.
+    pub fn hz(&self) -> u64 {
         match self.region {
             Region::Ntsc => NTSC_HZ,
             Region::Pal => PAL_HZ,
@@ -149,7 +151,7 @@ impl Vi {
     }
 
     /// CPU cycles a line takes.
-    pub fn line_cycles(&self, cpu_hz: u64) -> u64 {
+    pub fn line_cycles(&self) -> u64 {
         let h = match self.regs[H_SYNC] & 0xFFF {
             v if v >= 64 => v as u64 + 1,
             _ => match self.region {
@@ -157,22 +159,22 @@ impl Vi {
                 Region::Pal => 3178,
             },
         };
-        h * cpu_hz / self.hz()
+        h * CPU_HZ / self.hz()
     }
 
     /// CPU cycles a field takes.
-    pub fn field_cycles(&self, cpu_hz: u64) -> u64 {
-        self.line_cycles(cpu_hz) * self.lines() as u64
+    pub fn field_cycles(&self) -> u64 {
+        self.line_cycles() * self.lines() as u64
     }
 
     /// The line the beam is on at `clock`.
-    fn line(&self, clock: u64, cpu_hz: u64) -> u32 {
-        (((clock - self.field_start) / self.line_cycles(cpu_hz)) as u32).min(self.lines() - 1)
+    fn line(&self, clock: u64) -> u32 {
+        (((clock - self.field_start) / self.line_cycles()) as u32).min(self.lines() - 1)
     }
 
     /// `V_CURRENT` at `clock`: the half-line, with the field in bit 0 when interlaced.
-    pub fn v_current(&self, clock: u64, cpu_hz: u64) -> u32 {
-        (self.line(clock, cpu_hz) << 1) | (self.field & self.interlaced() as u32)
+    pub fn v_current(&self, clock: u64) -> u32 {
+        (self.line(clock) << 1) | (self.field & self.interlaced() as u32)
     }
 
     fn interlaced(&self) -> bool {
@@ -180,19 +182,19 @@ impl Vi {
     }
 
     /// The clock of the next VI interrupt after `clock`, at the line `V_INTR` names.
-    pub fn intr_due(&self, clock: u64, cpu_hz: u64) -> u64 {
+    pub fn intr_due(&self, clock: u64) -> u64 {
         let target = (self.regs[V_INTR] >> 1).min(self.lines() - 1) as u64;
-        let at = self.field_start + target * self.line_cycles(cpu_hz);
+        let at = self.field_start + target * self.line_cycles();
         if at > clock {
             at
         } else {
-            self.field_due(cpu_hz) + target * self.line_cycles(cpu_hz)
+            self.field_due() + target * self.line_cycles()
         }
     }
 
     /// The clock the current field ends at.
-    pub fn field_due(&self, cpu_hz: u64) -> u64 {
-        self.field_start + self.field_cycles(cpu_hz)
+    pub fn field_due(&self) -> u64 {
+        self.field_start + self.field_cycles()
     }
 
     /// Start the next field at `clock`.

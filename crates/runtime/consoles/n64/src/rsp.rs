@@ -14,14 +14,6 @@ use hoist_ir::{Inst, Isa, Size};
 use hoist_isa_rsp::{self as isa, Rsp};
 use std::rc::Rc;
 
-/// What a status write asks of the MI's SP interrupt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Irq {
-    None,
-    Set,
-    Clear,
-}
-
 pub struct Sp {
     pub dmem: Box<[u8; 0x1000]>,
     pub imem: Box<[u8; 0x1000]>,
@@ -100,8 +92,9 @@ impl Sp {
     }
 
     /// Write a register; DMA lengths move the bytes between RDRAM and the
-    /// RSP's memory at once. Returns what to do with the SP interrupt.
-    pub fn write(&mut self, reg: u32, v: u32, rdram: &mut [u8]) -> Irq {
+    /// RSP's memory at once. Returns whether to set or clear the SP interrupt,
+    /// if either.
+    pub fn write(&mut self, reg: u32, v: u32, rdram: &mut [u8]) -> Option<bool> {
         match reg {
             0x00 => self.mem_addr = v & 0x1FF8,
             0x04 => self.dram_addr = v & 0xFF_FFF8,
@@ -111,10 +104,10 @@ impl Sp {
             0x1C => self.semaphore = false,
             _ => {}
         }
-        Irq::None
+        None
     }
 
-    fn write_status(&mut self, v: u32) -> Irq {
+    fn write_status(&mut self, v: u32) -> Option<bool> {
         let mut s = self.status;
         let pair = |s: &mut u32, clear: u32, set: u32, bit: u32| {
             if v & clear != 0 && v & set == 0 {
@@ -140,9 +133,9 @@ impl Sp {
         }
         self.status = s;
         match (v & (1 << 3) != 0, v & (1 << 4) != 0) {
-            (true, false) => Irq::Clear,
-            (false, true) => Irq::Set,
-            _ => Irq::None,
+            (true, false) => Some(false),
+            (false, true) => Some(true),
+            _ => None,
         }
     }
 
@@ -198,7 +191,7 @@ impl Default for Sp {
 /// What running the RSP did that the rest of the console must see.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Events {
-    /// Set or clear the SP interrupt.
+    /// Set or clear the SP interrupt, as [`Sp::write`] says.
     pub sp_irq: Option<bool>,
     /// The RDP reached a full sync.
     pub dp_irq: bool,
@@ -243,11 +236,10 @@ impl Bus for RspBus<'_> {
             },
             isa::COP0_WRITE => {
                 match arg(0) {
-                    n @ 0..=7 => match self.sp.write(n * 4, arg(1), self.rdram) {
-                        Irq::Set => self.events.sp_irq = Some(true),
-                        Irq::Clear => self.events.sp_irq = Some(false),
-                        Irq::None => {}
-                    },
+                    n @ 0..=7 => {
+                        let irq = self.sp.write(n * 4, arg(1), self.rdram);
+                        self.events.sp_irq = irq.or(self.events.sp_irq);
+                    }
                     n => {
                         if self
                             .dp

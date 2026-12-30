@@ -13,7 +13,7 @@ use crate::cop0::{Cop0, status};
 use crate::fpu::Fpu;
 use crate::pi::Pi;
 use crate::rdp::Dp;
-use crate::rsp::{Events, Irq, RspCore, Sp, status as sp_status};
+use crate::rsp::{Events, RspCore, Sp, status as sp_status};
 use crate::save::{Save, SaveKind};
 use crate::si::{self, Si};
 use crate::vi::{self, Vi};
@@ -147,7 +147,7 @@ impl Machine {
             replan: true,
         };
         m.boot();
-        m.vi_intr_due = m.vi.intr_due(0, CPU_HZ);
+        m.vi_intr_due = m.vi.intr_due(0);
         Ok(m)
     }
 
@@ -164,10 +164,6 @@ impl Machine {
         let src = self.rom.get(0x1000..).unwrap_or(&[]);
         let n = src.len().min(0x10_0000).min(RDRAM_SIZE - dst);
         self.rdram[dst..dst + n].copy_from_slice(&src[..n]);
-        let tv = match self.region {
-            Region::Ntsc => 1,
-            Region::Pal => 0,
-        };
         let cic_id: u32 = match self.cic {
             Cic::X102 => 6102,
             Cic::X103 => 6103,
@@ -176,7 +172,7 @@ impl Machine {
         };
         let mem_size_at = if self.cic == Cic::X105 { 0x3F0 } else { 0x318 };
         for (at, v) in [
-            (0x300, tv),
+            (0x300, self.tv_type()),
             (0x304, 0),
             (0x308, 0xB000_0000),
             (0x30C, 0),
@@ -208,17 +204,21 @@ impl Machine {
         self.pi.cart_addr = 0x1000_000C;
     }
 
+    /// The TV type, as the boot numbers it.
+    fn tv_type(&self) -> u32 {
+        match self.region {
+            Region::Ntsc => 1,
+            Region::Pal => 0,
+        }
+    }
+
     /// The registers the boot leaves the game: the stack in DMEM, the
     /// cart type, TV type, reset type, seed and version in s3 to s7.
     pub fn boot_registers(&self) -> [(u32, u64); 6] {
-        let tv = match self.region {
-            Region::Ntsc => 1,
-            Region::Pal => 0,
-        };
         [
             (29, 0xFFFF_FFFF_A400_1FF0),
             (19, 0),
-            (20, tv),
+            (20, self.tv_type() as u64),
             (21, 0),
             (22, self.cic.seed() as u64),
             (23, 0),
@@ -275,7 +275,7 @@ impl Machine {
 
     /// The next clock any device needs a look at.
     pub fn due(&self) -> u64 {
-        let mut t = self.vi.field_due(CPU_HZ).min(self.vi_intr_due);
+        let mut t = self.vi.field_due().min(self.vi_intr_due);
         t = t.min(self.timer_due);
         if let Some(b) = self.pi.busy_until {
             t = t.min(b);
@@ -287,16 +287,9 @@ impl Machine {
             t = t.min(self.clock + RSP_SLICE);
         }
         if let Some(v) = self.ai.until_end() {
-            t = t.min(self.clock + (v * CPU_HZ).div_ceil(self.vi_hz()));
+            t = t.min(self.clock + (v * CPU_HZ).div_ceil(self.vi.hz()));
         }
         t.max(self.clock + 1)
-    }
-
-    fn vi_hz(&self) -> u64 {
-        match self.region {
-            Region::Ntsc => vi::NTSC_HZ,
-            Region::Pal => vi::PAL_HZ,
-        }
     }
 
     /// Run the RSP up to the clock (two thirds of the CPU's).
@@ -321,13 +314,18 @@ impl Machine {
             self.rsp_cycles + ran
         };
         self.sp_written();
-        match events.sp_irq {
+        self.sp_irq(events.sp_irq);
+        if events.dp_irq {
+            self.raise(mi::DP);
+        }
+    }
+
+    /// Set or clear the SP interrupt, if either.
+    fn sp_irq(&mut self, set: Option<bool>) {
+        match set {
             Some(true) => self.raise(mi::SP),
             Some(false) => self.lower(mi::SP),
             None => {}
-        }
-        if events.dp_irq {
-            self.raise(mi::DP);
         }
     }
 
@@ -343,12 +341,12 @@ impl Machine {
         self.run_rsp();
         let clock = self.clock;
         // Audio, in the VI's clock.
-        let vi_now = clock as u128 * self.vi_hz() as u128 / CPU_HZ as u128;
+        let hz = self.vi.hz();
+        let vi_now = clock as u128 * hz as u128 / CPU_HZ as u128;
         let vi_now = vi_now as u64;
         if vi_now > self.ai_vi_clocks {
             let n = vi_now - self.ai_vi_clocks;
             self.ai_vi_clocks = vi_now;
-            let hz = self.vi_hz();
             self.ai.run(n, hz, &self.rdram[..]);
         }
         if std::mem::take(&mut self.ai.irq) {
@@ -359,8 +357,8 @@ impl Machine {
             self.raise(mi::VI);
             self.vi_intr_due = u64::MAX;
         }
-        if self.vi.field_due(CPU_HZ) <= clock {
-            let at = self.vi.field_due(CPU_HZ);
+        if self.vi.field_due() <= clock {
+            let at = self.vi.field_due();
             // What the RDP has queued is drawn by the time a field is shown.
             self.dp.flush(&mut self.rdram[..]);
             self.vi.show(&self.rdram[..]);
@@ -368,7 +366,7 @@ impl Machine {
             self.frame_done = true;
         }
         if self.vi_intr_due == u64::MAX {
-            self.vi_intr_due = self.vi.intr_due(clock, CPU_HZ);
+            self.vi_intr_due = self.vi.intr_due(clock);
         }
         if self.timer_due <= clock {
             self.cop0.timer();
@@ -405,7 +403,7 @@ impl Machine {
             0x0440_0000..=0x0440_0037 => {
                 let i = ((p & 0x3F) >> 2) as usize;
                 if i == vi::V_CURRENT {
-                    self.vi.v_current(clock, CPU_HZ)
+                    self.vi.v_current(clock)
                 } else {
                     self.vi.regs[i]
                 }
@@ -431,11 +429,8 @@ impl Machine {
         self.replan = true;
         match p {
             0x0404_0000..=0x0404_001F => {
-                match self.sp.write(p & 0x1F, v, &mut self.rdram[..]) {
-                    Irq::Set => self.raise(mi::SP),
-                    Irq::Clear => self.lower(mi::SP),
-                    Irq::None => {}
-                }
+                let irq = self.sp.write(p & 0x1F, v, &mut self.rdram[..]);
+                self.sp_irq(irq);
                 self.sp_written();
             }
             0x0408_0000 => self.sp.pc = v & 0xFFC,
@@ -478,7 +473,7 @@ impl Machine {
                     self.lower(mi::VI);
                 } else {
                     self.vi.write(i, v);
-                    self.vi_intr_due = self.vi.intr_due(self.clock, CPU_HZ);
+                    self.vi_intr_due = self.vi.intr_due(self.clock);
                 }
             }
             0x0450_0000..=0x0450_0017 => {

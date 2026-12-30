@@ -3,7 +3,7 @@
 use crate::ai::SAMPLE_RATE;
 use crate::cart::{Header, Region};
 use crate::cpu::N64;
-use crate::machine::{Machine, RDRAM_SIZE};
+use crate::machine::{CPU_HZ, Machine, RDRAM_SIZE};
 use crate::pak;
 use crate::rec::{Compiled, Program};
 use crate::si::{AXES, BUTTONS, PORTS};
@@ -62,8 +62,7 @@ impl GameCore for N64Core {
             video: VideoInfo {
                 width: m.vi.width,
                 height: m.vi.height,
-                fps: crate::machine::CPU_HZ as f64
-                    / m.vi.field_cycles(crate::machine::CPU_HZ) as f64,
+                fps: CPU_HZ as f64 / m.vi.field_cycles() as f64,
             },
             audio: AudioInfo {
                 sample_rate: SAMPLE_RATE,
