@@ -44,6 +44,7 @@ host changes discs with `hoist_media_insert`.
 | `hoist_reset()` | Power-cycle, keeping saves, which controllers are plugged in, and what is held on them |
 | `hoist_run_frame() -> i32` | Advance one video frame; 0 on success, 1 when the game waits for disc sectors (supply them, then call again to finish the frame), below 0 when the game can't go on |
 | `hoist_media_first() -> u32`, `hoist_media_count() -> u32` | The disc sectors the game waits for: the first, and how many from there it would like |
+| `hoist_media_next() -> i32` | Optional. The sector the drive is on its way to, or -1 when it isn't seeking. Ask after each frame: the game will most likely read from there, a PlayStation's in 0.05 to 0.9 seconds, so a host that loads from far away should start now |
 | `hoist_media_buffer(bytes) -> ptr`, `hoist_media_supply(first)` | Fill the buffer with whole sectors from `first`, of the disc in the drive, then hand them over |
 | `hoist_media_disc() -> i32` | The disc in the drive, or that it is closing on, from 0 as in `media.discs`; -1 with the lid open |
 | `hoist_media_insert(disc)` | Change discs: put `disc` in, opening the lid a while first if it is closed, or (-1) open the lid and leave it open |

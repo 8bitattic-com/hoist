@@ -187,6 +187,11 @@ pub trait GameCore {
     fn media_wanted(&self) -> Option<(u32, u32)> {
         None
     }
+    /// The sector the drive is on its way to, while it seeks: the game will
+    /// most likely read from there, so a host can start loading it.
+    fn media_next(&self) -> Option<u32> {
+        None
+    }
     /// The host supplies whole sectors from `first`, of the disc in the
     /// drive ([`GameCore::media_disc`]).
     fn media_supply(&mut self, _first: u32, _data: &[u8]) {}

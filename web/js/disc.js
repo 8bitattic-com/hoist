@@ -112,16 +112,22 @@ class Disc {
   // Up to `count` sectors from `lba`, as many as are in its chunk, if that
   // has been read, or null; reads it if not, and the next chunks either way.
   take(lba, count) {
+    const bytes = this.want(lba);
+    const at = (lba - this.chunks[this.chunkOf(lba)].first) * this.sectorSize;
+    return bytes?.slice(at, at + count * this.sectorSize) ?? null;
+  }
+
+  // Reads the chunk with sector `lba`, and the next ones, unless they are
+  // read already. Returns the first's sectors, or null until they are.
+  want(lba) {
     const i = this.chunkOf(lba);
-    const { first } = this.chunks[i];
     const { bytes } = this.chunk(i);
     let end = i + 1;
     while (end < this.chunks.length && this.chunks[end].first <= lba + DISC_AHEAD) end++;
-    // The game waits: nothing else it asked for before should hold this up.
+    // Nothing the game wanted before should hold this up.
     if (!bytes) this.only(this.chunks.slice(i, end));
     for (let n = i + 1; n < end; n++) this.chunk(n);
-    const at = (lba - first) * this.sectorSize;
-    return bytes?.slice(at, at + count * this.sectorSize) ?? null;
+    return bytes;
   }
 
   // Resolves once the chunk with sector `lba` is read.

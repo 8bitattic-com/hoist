@@ -225,6 +225,11 @@ impl Cdrom {
         s
     }
 
+    /// The sector a seek under way ends at.
+    pub fn seeking_to(&self) -> Option<u32> {
+        matches!(self.drive, Drive::Seeking(_)).then_some(self.pos)
+    }
+
     fn sector_time(&self) -> u64 {
         if self.mode & 0x80 != 0 {
             SECTOR_TIME / 2
@@ -1335,6 +1340,24 @@ mod tests {
         assert_eq!(time(&mut cd, &[], 0x0A, 2), 120);
         time(&mut cd, &[0x80], 0x0E, 3);
         assert_eq!(time(&mut cd, &[], 0x0A, 2), 832);
+    }
+
+    #[test]
+    fn a_seek_says_where_it_goes() {
+        let discs = two_discs();
+        let (d, ds) = (&mut discs.disc(0), &discs);
+        d.as_mut().unwrap().supply(0, &[0; 100 * SECTOR]);
+        for cmd in [0x06, 0x15, 0x16, 0x03] {
+            let mut cd = Cdrom::new();
+            cd.irq_enable = 0x1F;
+            assert_eq!(cd.seeking_to(), None);
+            cd.setloc = Some(90);
+            ask(&mut cd, 0, cmd, ACK_DELAY + 1, d, ds);
+            assert_eq!(cd.seeking_to(), Some(90), "{cmd:x}");
+            // Not once it is there.
+            answers(&mut cd, CLOCK_HZ, d, ds);
+            assert_eq!(cd.seeking_to(), None, "{cmd:x}");
+        }
     }
 
     #[test]

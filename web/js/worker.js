@@ -55,7 +55,7 @@ function hoistWorker() {
     }
     const req = current;
     current = null;
-    const out = { type: "frame", tag: req.tag, rumble: game.rumble(), disc: game.mediaDisc(), saves: [] };
+    const out = { type: "frame", tag: req.tag, rumble: game.rumble(), disc: game.mediaDisc(), seeking: game.mediaNext(), saves: [] };
     for (const slot of slots) {
       if (!game.saveDirty(slot)) continue;
       const data = game.save(slot);

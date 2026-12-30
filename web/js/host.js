@@ -247,6 +247,8 @@ class Session {
       rumble(this.players, msg.rumble);
     }
     this.disc = msg.disc;
+    // Loads what the game will ask for once the drive is there.
+    if (msg.seeking >= 0) this.discs?.[msg.disc]?.want(msg.seeking);
     // The once-a-second report waits until the tab is seen again.
     if (document.hidden) this.store();
     this.pump();

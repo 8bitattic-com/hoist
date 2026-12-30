@@ -174,6 +174,11 @@ class GameModule {
     return this.w.hoist_media_disc ? this.w.hoist_media_disc() : 0;
   }
 
+  // The sector the drive is on its way to, or -1.
+  mediaNext() {
+    return this.w.hoist_media_next?.() ?? -1;
+  }
+
   // Hands over whole sectors from `first`, of the disc in the drive.
   supplyMedia(first, bytes) {
     const p = this.w.hoist_media_buffer(bytes.length);

@@ -200,6 +200,13 @@ pub extern "C" fn hoist_media_count() -> u32 {
     with_core(0, |c| c.media_wanted().map_or(0, |w| w.1))
 }
 
+/// The sector the drive is on its way to, which the game will most likely
+/// read next, or -1 when it isn't seeking.
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_media_next() -> i32 {
+    with_core(-1, |c| c.media_next().map_or(-1, |s| s as i32))
+}
+
 /// A buffer of `bytes` for the host to put sectors in.
 #[unsafe(no_mangle)]
 pub extern "C" fn hoist_media_buffer(bytes: u32) -> *mut u8 {

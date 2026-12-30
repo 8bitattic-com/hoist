@@ -139,6 +139,13 @@ impl GameCore for Ps1Core {
         m.disc.as_ref().and_then(|d| d.wanted())
     }
 
+    fn media_next(&self) -> Option<u32> {
+        let m = &self.ps1.machine;
+        let info = &m.disc.as_ref()?.info;
+        let sector = m.cdrom.seeking_to().filter(|&s| s < info.sectors)?;
+        info.image_sector(sector)
+    }
+
     fn media_supply(&mut self, first: u32, data: &[u8]) {
         if let Some(d) = &mut self.ps1.machine.disc {
             d.supply(first, data);
