@@ -166,7 +166,8 @@ bank tracking, and interrupts in compiled code.
 
 Not tested: the listed PAL games themselves, the older video modes and
 Codemasters' RAM with a real game, and the 240 line picture beyond its size.
-Compiled code is compared with the interpreter on the two test ROMs and on a
-made up game whose code in RAM changes as it runs
+Compiled code is compared with the interpreter on the two test ROMs and on two
+made up games, one whose code in RAM changes as it runs and one that shows when
+it reads a port and is interrupted
 ([how](../guides/tests.md#comparing-compiled-code-with-the-interpreter)), and
 per game with `crates/runtime/module/examples/diff.rs`.

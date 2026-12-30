@@ -220,6 +220,8 @@ fn main() {
         ("snes", "changing code", ram::snes),
         #[cfg(feature = "sms")]
         ("sms", "changing code", ram::sms),
+        #[cfg(feature = "sms")]
+        ("sms", "ports and Pause", ram::sms_ports),
         #[cfg(feature = "genesis")]
         ("genesis", "random instructions", genesis::rom),
         #[cfg(feature = "genesis")]

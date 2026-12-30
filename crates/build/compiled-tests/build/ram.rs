@@ -286,6 +286,43 @@ pub fn sms() -> Vec<u8> {
     rom
 }
 
+/// Reads the line the picture is at, all the time, with and without a prefix
+/// that does nothing but take 4 T-states: in its loop, and at every eighth
+/// line's interrupt. Pause's NMI waits until such an interrupt waits too, and
+/// drops it by reading the VDP's status: the next one comes after `retn`.
+#[cfg(feature = "sms")]
+pub fn sms_ports() -> Vec<u8> {
+    const START: usize = 0x100;
+    let mut code = vec![0x31, 0xF0, 0xDF, 0xED, 0x56]; // ld sp,DFF0; im 1
+    // The VDP's registers: ld a,v; out (BF),a; ld a,80+n; out (BF),a
+    for (n, v) in [(0, 0x14), (1, 0xE0), (10, 7)] {
+        code.extend([0x3E, v, 0xD3, 0xBF, 0x3E, 0x80 | n, 0xD3, 0xBF]);
+    }
+    code.push(0xFB); // ei
+    // in a,(7E); add a,e; rlca; ld e,a; and again with the prefix; jr
+    code.extend([0xDB, 0x7E, 0x83, 0x07, 0x5F]);
+    code.extend([0xDD, 0xDB, 0x7E, 0x83, 0x07, 0x5F, 0x18, 0xF3]);
+
+    let mut rom = vec![0; 0x8000];
+    let start = [&[0xF3][..], &op16(0xC3, START as u32)].concat(); // di; jp
+    place(&mut rom, 0, &start);
+    place(&mut rom, START, &code);
+    // push af; in a,(7E); add a,d; rlca; ld d,a; in a,(BF); pop af; ei; reti
+    let line = [
+        0xF5, 0xDB, 0x7E, 0x82, 0x07, 0x57, 0xDB, 0xBF, 0xF1, 0xFB, 0xED, 0x4D,
+    ];
+    place(&mut rom, 0x38, &line);
+    // push af; ld bc,300; dec bc; ld a,b; or c; jr nz, to the dec;
+    // in a,(BF); pop af; retn
+    let pause = [
+        0xF5, 0x01, 0x00, 0x03, 0x0B, 0x78, 0xB1, 0x20, 0xFB, 0xDB, 0xBF, 0xF1, 0xED, 0x45,
+    ];
+    place(&mut rom, 0x66, &pause);
+    place(&mut rom, 0x7FF0, b"TMR SEGA");
+    rom[0x7FFF] = 0x4C;
+    rom
+}
+
 /// A NES game of two 16 KiB banks on `mapper`. `play` writes what it does, and
 /// its interrupts start with `first`.
 #[cfg(feature = "nes")]

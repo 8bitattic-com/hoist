@@ -40,9 +40,10 @@ const SEAM: u16 = 0x8001;
 const NO_PART: usize = 8;
 
 /// When each port instruction reaches its port, in T-states from its start,
-/// by its text. The operands don't change it.
+/// by its text and length. The operands don't change it, but prefixes that do
+/// nothing else do.
 #[derive(Default)]
-struct PortTimes(RefCell<HashMap<String, u32>>);
+struct PortTimes(RefCell<HashMap<(String, u32), u32>>);
 
 impl PortTimes {
     /// Take note of an instruction, and hand it on.
@@ -54,13 +55,18 @@ impl PortTimes {
             .zip(&timed.accesses)
             .find(|(op, _)| matches!(op, Op::Call { .. }));
         if let Some((_, &at)) = call {
-            self.0.borrow_mut().insert(timed.inst.asm.clone(), at);
+            let key = Self::key(&timed.inst);
+            self.0.borrow_mut().insert(key, at);
         }
         timed.inst
     }
 
     fn of(&self, inst: &Inst) -> u32 {
-        self.0.borrow().get(&inst.asm).copied().unwrap_or(0)
+        self.0.borrow().get(&Self::key(inst)).copied().unwrap_or(0)
+    }
+
+    fn key(inst: &Inst) -> (String, u32) {
+        (inst.asm.clone(), inst.len)
     }
 }
 
