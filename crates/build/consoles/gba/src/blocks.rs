@@ -15,7 +15,7 @@
 //! is known to jump. The rest, such as going on after an interrupt, is the
 //! interpreter's up to the next block.
 
-use hoist_ir::{BinOp, Exit, Inst, Op, Reg, Size, Temp};
+use hoist_ir::{BinOp, Exit, Inst, Op, Reg, Size, Temp, any, sets};
 use hoist_isa_arm7tdmi as isa;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -34,15 +34,6 @@ pub const LOAD_WORD: u16 = 0x105;
 
 /// Instructions in a block, at most: how far the interpreter may have to go.
 const LONGEST: usize = 48;
-
-/// Whether the ops write `r`.
-pub fn sets(ops: &[Op], r: Reg) -> bool {
-    ops.iter().any(|op| match op {
-        Op::Set { reg, .. } => *reg == r,
-        Op::If { ops, .. } => sets(ops, r),
-        _ => false,
-    })
-}
 
 fn width(r: Reg) -> u8 {
     isa::REGISTERS[r.0 as usize].bits
@@ -81,10 +72,8 @@ const FETCH_OPS: usize = 2;
 
 /// Whether the ops leave the bus alone.
 fn quiet(ops: &[Op]) -> bool {
-    ops.iter().all(|op| match op {
-        Op::Load { .. } | Op::Store { .. } | Op::Call { .. } => false,
-        Op::If { ops, .. } => quiet(ops),
-        _ => true,
+    !any(ops, |op| {
+        matches!(op, Op::Load { .. } | Op::Store { .. } | Op::Call { .. })
     })
 }
 
@@ -99,7 +88,7 @@ pub fn merge(insts: &[Inst], entries: &BTreeSet<u32>) -> Vec<Inst> {
             .take(LONGEST - 1)
             .take_while(|w| {
                 w[0].exit == Exit::Next
-                    && !sets(&w[0].ops, isa::I)
+                    && !sets(&w[0].ops, &[isa::I])
                     && w[1].addr == w[0].next_addr()
                     && !entries.contains(&w[1].addr)
                     && w.iter().all(|i| fetched(i).is_some())
@@ -285,7 +274,7 @@ impl Block {
                 {
                     continue;
                 }
-                (_, Op::If { ops, .. }) => self.held.retain(|&r, _| !sets(ops, r)),
+                (_, Op::If { ops, .. }) => self.held.retain(|&r, _| !sets(ops, &[r])),
                 (Op::Const { dst: old, .. }, Op::Const { dst, value }) if single(*old) => {
                     self.is_constant(*dst, *value);
                 }
@@ -449,26 +438,9 @@ fn count(ops: &[Op], weight: u32, defs: &mut [u32]) {
     for op in ops {
         if let Op::If { ops, .. } = op {
             count(ops, 2, defs);
-        } else if let Some(t) = defined(op) {
+        } else if let Some(t) = op.dst() {
             defs[t.0 as usize] += weight;
         }
-    }
-}
-
-/// The temporary an op sets.
-fn defined(op: &Op) -> Option<Temp> {
-    match op {
-        Op::Const { dst, .. }
-        | Op::Const64 { dst, .. }
-        | Op::Get { dst, .. }
-        | Op::Load { dst, .. }
-        | Op::Bin { dst, .. }
-        | Op::Bin64 { dst, .. }
-        | Op::Ext { dst, .. }
-        | Op::Trunc { dst, .. }
-        | Op::Select { dst, .. }
-        | Op::Call { dst, .. } => Some(*dst),
-        Op::Set { .. } | Op::Store { .. } | Op::If { .. } => None,
     }
 }
 
@@ -547,7 +519,7 @@ fn needed(ops: Vec<Op>, over: &mut HashSet<Reg>, used: &mut HashSet<Temp>, top: 
             Op::Call { func, .. } if matches!(*func, RUN | RUN_ON) => over.clear(),
             Op::Call { func, .. } if *func != ROTATE => {}
             op => {
-                if defined(op).is_some_and(|t| !used.contains(&t)) {
+                if op.dst().is_some_and(|t| !used.contains(&t)) {
                     continue;
                 }
                 if let Op::Get { reg, .. } = op {
@@ -555,7 +527,7 @@ fn needed(ops: Vec<Op>, over: &mut HashSet<Reg>, used: &mut HashSet<Temp>, top: 
                 }
             }
         }
-        let dst = defined(&op);
+        let dst = op.dst();
         if let Op::If { cond, .. } = op {
             // The rest are in already.
             used.insert(cond);

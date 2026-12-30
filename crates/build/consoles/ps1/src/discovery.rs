@@ -242,15 +242,8 @@ pub fn discover(bios: &[u8], images: &[RamImage], seeds: &[Loc]) -> CodeMap {
                 .iter()
                 .filter(|(l, _)| l.space == space)
                 .filter(|(l, _)| {
-                    p.lift(**l).is_some_and(|i| {
-                        matches!(
-                            i.exit,
-                            Exit::Jump {
-                                kind: JumpKind::Return,
-                                ..
-                            }
-                        )
-                    })
+                    p.lift(**l)
+                        .is_some_and(|i| i.exit.is_jump(JumpKind::Return))
                 })
                 .map(|(l, len)| at(l.addr + len))
                 .collect();

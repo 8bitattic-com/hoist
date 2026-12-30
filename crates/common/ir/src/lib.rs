@@ -157,6 +157,10 @@ impl Size {
             Size::Dword => 8,
         }
     }
+
+    pub const fn bits(self) -> u32 {
+        self.bytes() * 8
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,6 +241,41 @@ pub enum Op {
     },
 }
 
+impl Op {
+    /// The temporary the op sets.
+    pub fn dst(&self) -> Option<Temp> {
+        match *self {
+            Op::Const { dst, .. }
+            | Op::Const64 { dst, .. }
+            | Op::Get { dst, .. }
+            | Op::Load { dst, .. }
+            | Op::Bin { dst, .. }
+            | Op::Bin64 { dst, .. }
+            | Op::Ext { dst, .. }
+            | Op::Trunc { dst, .. }
+            | Op::Select { dst, .. }
+            | Op::Call { dst, .. } => Some(dst),
+            Op::Set { .. } | Op::Store { .. } | Op::If { .. } => None,
+        }
+    }
+}
+
+/// Whether `is` holds for any of `ops`, or of those inside an [`Op::If`].
+pub fn any(ops: &[Op], is: impl Fn(&Op) -> bool + Copy) -> bool {
+    ops.iter().any(|op| match op {
+        Op::If { ops, .. } => any(ops, is),
+        _ => is(op),
+    })
+}
+
+/// Whether the ops write any of `regs`.
+pub fn sets(ops: &[Op], regs: &[Reg]) -> bool {
+    any(
+        ops,
+        |op| matches!(op, Op::Set { reg, .. } if regs.contains(reg)),
+    )
+}
+
 /// What kind of control transfer an exit is. Code discovery follows calls and
 /// stops at returns, and code generation treats a return from an interrupt
 /// specially; it does not change what the instruction does.
@@ -276,12 +315,9 @@ pub enum Exit {
 }
 
 impl Exit {
-    /// Whether execution can fall through to the next instruction.
-    pub fn falls_through(&self) -> bool {
-        matches!(
-            self,
-            Exit::Next | Exit::Branch { .. } | Exit::Halt | Exit::Stop
-        )
+    /// Whether it always goes to its target, as a `kind`.
+    pub fn is_jump(&self, kind: JumpKind) -> bool {
+        matches!(self, Exit::Jump { kind: k, .. } if *k == kind)
     }
 }
 
@@ -293,7 +329,8 @@ pub struct Inst {
     pub len: u32,
     /// Base cost in the CPU's clock units (T-cycles on the Game Boy).
     pub cycles: u32,
-    /// Assembly text, written into generated code as a comment.
+    /// Assembly text: a comment in generated code, and what tells apart a few
+    /// instructions that builds treat specially.
     pub asm: String,
     pub ops: Vec<Op>,
     pub exit: Exit,

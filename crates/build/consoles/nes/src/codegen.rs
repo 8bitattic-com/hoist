@@ -19,7 +19,7 @@ use hoist_codegen::{Target, Val, reg_name};
 use hoist_discovery::CodeMap;
 use hoist_discovery::RAM_SPACE;
 use hoist_discovery::play::RamRoutine;
-use hoist_ir::{Exit, Inst, JumpKind, Op, RegInfo, Size};
+use hoist_ir::{Inst, JumpKind, RegInfo, Size};
 use hoist_isa_6502 as cpu;
 use hoist_nes::cart::Cartridge;
 use std::collections::BTreeMap;
@@ -54,14 +54,6 @@ impl Target for NesTarget {
     }
 }
 
-fn sets_extra(ops: &[Op]) -> bool {
-    ops.iter().any(|op| match op {
-        Op::Set { reg, .. } => *reg == cpu::EXTRA,
-        Op::If { ops, .. } => sets_extra(ops),
-        _ => false,
-    })
-}
-
 /// `CLI`, `SEI` and `PLP` change the I flag after the interrupt poll.
 fn delays_irq_mask(inst: &Inst) -> bool {
     matches!(inst.asm.as_str(), "cli" | "sei" | "plp")
@@ -69,13 +61,7 @@ fn delays_irq_mask(inst: &Inst) -> bool {
 
 /// `RTI` restores the I flag at once.
 fn restores_flags(inst: &Inst) -> bool {
-    matches!(
-        inst.exit,
-        Exit::Jump {
-            kind: JumpKind::ReturnFromInterrupt,
-            ..
-        }
-    )
+    inst.exit.is_jump(JumpKind::ReturnFromInterrupt)
 }
 
 impl Space for Bank {
@@ -114,7 +100,7 @@ impl Space for Bank {
     }
     fn after(&self, inst: &Inst, out: &mut String) {
         // Page crossings, counted by the ops.
-        if sets_extra(&inst.ops) {
+        if hoist_ir::sets(&inst.ops, &[cpu::EXTRA]) {
             let x = reg_name(cpu::EXTRA);
             let _ = writeln!(out, "                cx.m.cycles += {x} as u64; {x} = 0;");
         }

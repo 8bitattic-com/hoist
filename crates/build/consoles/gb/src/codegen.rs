@@ -18,7 +18,7 @@ use hoist_codegen::{Target, Val, reg_name};
 use hoist_discovery::play::RamRoutine;
 use hoist_discovery::{CodeMap, RAM_SPACE};
 use hoist_gb::header::{Header, Mapper};
-use hoist_ir::{Exit, Inst, Isa, JumpKind, Op, RegInfo, Size};
+use hoist_ir::{Exit, Inst, Isa, JumpKind, RegInfo, Size, sets};
 use hoist_isa_sm83::{self as sm83, Sm83};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,22 +75,13 @@ impl Target for GbTarget<'_> {
 }
 
 fn is_ei(inst: &Inst) -> bool {
-    inst.ops
-        .iter()
-        .any(|op| matches!(op, Op::Set { reg, .. } if *reg == sm83::IME_PENDING))
-        && inst.asm == "ei"
+    sets(&inst.ops, &[sm83::IME_PENDING]) && inst.asm == "ei"
 }
 
 /// Whether the instruction enables interrupts at once (`RETI`): the
 /// dispatcher must check for pending interrupts right after it.
 fn enables_interrupts(inst: &Inst) -> bool {
-    matches!(
-        inst.exit,
-        Exit::Jump {
-            kind: JumpKind::ReturnFromInterrupt,
-            ..
-        }
-    )
+    inst.exit.is_jump(JumpKind::ReturnFromInterrupt)
 }
 
 impl<'a> Space for &'a Bank {

@@ -20,7 +20,7 @@ use hoist_codegen::{Target, Val};
 use hoist_core::ram_code::PAGE;
 use hoist_discovery::play::{self, RamImage};
 use hoist_discovery::{CodeMap, Loc, Platform};
-use hoist_ir::{Inst, Op, Reg, RegInfo, Size};
+use hoist_ir::{Inst, RegInfo, Size, sets};
 use hoist_isa_r3000 as isa;
 use hoist_ps1::rec::SLOTS;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,34 +30,15 @@ struct Bus;
 
 impl Target for Bus {
     fn load(&self, addr: &Val, size: Size) -> String {
-        match size {
-            Size::Byte => format!("cx.load8({addr})"),
-            Size::Half => format!("cx.load16({addr})"),
-            Size::Word => format!("cx.load32({addr})"),
-            Size::Dword => unreachable!("the R3000 has no 64-bit accesses"),
-        }
+        format!("cx.load{}({addr})", size.bits())
     }
     fn store(&self, addr: &Val, value: &Val, size: Size) -> String {
-        match size {
-            Size::Byte => format!("cx.store8({addr}, {value})"),
-            Size::Half => format!("cx.store16({addr}, {value})"),
-            Size::Word => format!("cx.store32({addr}, {value})"),
-            Size::Dword => unreachable!("the R3000 has no 64-bit accesses"),
-        }
+        format!("cx.store{}({addr}, {value})", size.bits())
     }
     fn call(&self, func: u16, args: &[Val]) -> String {
         let arg = |i: usize| args.get(i).map_or("0u32".to_string(), |v| v.to_string());
         format!("cx.gte({func}, {}, {})", arg(0), arg(1))
     }
-}
-
-/// Whether the ops write any of `regs`.
-fn sets(ops: &[Op], regs: &[Reg]) -> bool {
-    ops.iter().any(|op| match op {
-        Op::Set { reg, .. } => regs.contains(reg),
-        Op::If { ops, .. } => sets(ops, regs),
-        _ => false,
-    })
 }
 
 fn changes_mode(inst: &Inst) -> bool {

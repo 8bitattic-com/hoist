@@ -22,7 +22,7 @@ use hoist_codegen::regions::{self, Generated, Space};
 use hoist_codegen::{Target, Val};
 use hoist_discovery::play::RamRoutine;
 use hoist_discovery::{CodeMap, RAM_SPACE};
-use hoist_ir::{Exit, Inst, JumpKind, Op, RegInfo, Size};
+use hoist_ir::{Inst, JumpKind, Op, RegInfo, Size};
 use hoist_isa_z80::{self as z80, IN, OUT, Timed, Z80};
 use hoist_sms::cart::FIXED;
 use hoist_sms::header::Mapper;
@@ -110,14 +110,7 @@ impl Target for SmsTarget {
 /// Whether the dispatcher must look for an interrupt right after `inst`: it
 /// holds one off for just one instruction, or may let one in.
 fn returns(inst: &Inst) -> bool {
-    let ends_interrupt = matches!(
-        inst.exit,
-        Exit::Jump {
-            kind: JumpKind::ReturnFromInterrupt,
-            ..
-        }
-    );
-    ends_interrupt || z80::holds_interrupts(inst)
+    inst.exit.is_jump(JumpKind::ReturnFromInterrupt) || z80::holds_interrupts(inst)
 }
 
 impl Space for Bank<'_> {

@@ -107,24 +107,10 @@ pub fn reg_name(reg: Reg) -> String {
 /// How often each temporary is assigned, and whether only at the top level.
 fn count_defs(ops: &[Op], depth: u32, defs: &mut [(u32, bool)]) {
     for op in ops {
-        let dst = match op {
-            Op::Const { dst, .. }
-            | Op::Const64 { dst, .. }
-            | Op::Bin64 { dst, .. }
-            | Op::Ext { dst, .. }
-            | Op::Trunc { dst, .. }
-            | Op::Get { dst, .. }
-            | Op::Load { dst, .. }
-            | Op::Call { dst, .. }
-            | Op::Bin { dst, .. }
-            | Op::Select { dst, .. } => Some(*dst),
-            Op::If { ops, .. } => {
-                count_defs(ops, depth + 1, defs);
-                None
-            }
-            Op::Set { .. } | Op::Store { .. } => None,
-        };
-        if let Some(d) = dst {
+        if let Op::If { ops, .. } = op {
+            count_defs(ops, depth + 1, defs);
+        }
+        if let Some(d) = op.dst() {
             let e = &mut defs[d.0 as usize];
             e.0 += 1;
             if depth > 0 {

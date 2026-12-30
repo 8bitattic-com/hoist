@@ -7,7 +7,7 @@
 
 use crate::random::Random;
 use hoist_genesis::cpu::lift;
-use hoist_ir::{Exit, Inst, Op};
+use hoist_ir::{Exit, Inst, Op, any, sets};
 use hoist_isa_68000::{A7, OSP, SYS, d};
 
 const BLOCKS: u32 = 800;
@@ -20,20 +20,6 @@ const IN_RAM: u32 = 0xFF_C000;
 struct Writer {
     rom: Vec<u16>,
     random: Random,
-}
-
-fn any(ops: &[Op], is: &impl Fn(&Op) -> bool) -> bool {
-    ops.iter().any(|op| match op {
-        Op::If { ops, .. } => any(ops, is),
-        _ => is(op),
-    })
-}
-
-fn sets(inst: &Inst, reg: hoist_ir::Reg) -> bool {
-    any(
-        &inst.ops,
-        &|op| matches!(op, Op::Set { reg: r, .. } if *r == reg),
-    )
 }
 
 impl Writer {
@@ -74,12 +60,12 @@ impl Writer {
             // Pushes and pops are all that move the stack, which has to stay
             // where a failure can use it.
             let stack = fails
-                || !sets(&inst, A7)
+                || !sets(&inst.ops, &[A7])
                 || name == "pea"
                 || (inst.asm.contains("(a7)+") || inst.asm.contains("-(a7)"))
                     && !inst.asm.ends_with(",a7")
                     && name != "movem";
-            let mode = sets(&inst, SYS) || sets(&inst, OSP);
+            let mode = sets(&inst.ops, &[SYS, OSP]);
             if (inst.exit == Exit::Next && !mode || fails) && stack && ok(&inst) {
                 return words[..inst.len as usize / 2].to_vec();
             }
@@ -95,7 +81,7 @@ impl Writer {
                 top = Some(self.here());
             }
             let looping = top.is_some();
-            let words = self.instruction(|i| !looping || !sets(i, d(7)));
+            let words = self.instruction(|i| !looping || !sets(&i.ops, &[d(7)]));
             if self.random.one_in(4) {
                 // Bcc past it.
                 let condition = 2 + self.random.next() as u16 % 14;
@@ -160,7 +146,7 @@ pub fn rom() -> Vec<u8> {
         subroutines.push(w.here());
         for _ in 0..4 {
             let stores = |op: &Op| matches!(op, Op::Store { .. });
-            let words = w.instruction(|i| !sets(i, A7) && !any(&i.ops, &stores));
+            let words = w.instruction(|i| !sets(&i.ops, &[A7]) && !any(&i.ops, stores));
             w.put(&words);
         }
         w.put(&[0x4E75]); // rts

@@ -13,7 +13,7 @@ use hoist_codegen::regions::{self, Generated, Space};
 use hoist_codegen::{Target, Val};
 use hoist_discovery::play::{self, RamImage};
 use hoist_discovery::{CodeMap, Loc, Platform};
-use hoist_ir::{Exit, Inst, Op, RegInfo, Size};
+use hoist_ir::{Exit, Inst, Op, RegInfo, Size, any};
 use hoist_isa_rsp as rsp;
 use hoist_isa_vr4300::{self as isa, Moved};
 use hoist_n64::code::{IMEM_BASE, mapped};
@@ -28,20 +28,10 @@ struct Bus;
 
 impl Target for Bus {
     fn load(&self, addr: &Val, size: Size) -> String {
-        match size {
-            Size::Byte => format!("cx.load8({addr})"),
-            Size::Half => format!("cx.load16({addr})"),
-            Size::Word => format!("cx.load32({addr})"),
-            Size::Dword => format!("cx.load64({addr})"),
-        }
+        format!("cx.load{}({addr})", size.bits())
     }
     fn store(&self, addr: &Val, value: &Val, size: Size) -> String {
-        match size {
-            Size::Byte => format!("cx.store8({addr}, {value})"),
-            Size::Half => format!("cx.store16({addr}, {value})"),
-            Size::Word => format!("cx.store32({addr}, {value})"),
-            Size::Dword => format!("cx.store64({addr}, {value})"),
-        }
+        format!("cx.store{}({addr}, {value})", size.bits())
     }
     fn call(&self, func: u16, args: &[Val]) -> String {
         // The FPU's functions reach nothing else: they are called directly,
@@ -75,26 +65,20 @@ impl Target for Bus {
     }
 }
 
+/// Whether the ops call a function `is` holds for.
+fn calls(ops: &[Op], is: impl Fn(u16) -> bool + Copy) -> bool {
+    any(ops, |op| matches!(op, Op::Call { func, .. } if is(*func)))
+}
+
 /// Whether the ops call a function that can make an interrupt due or
 /// change where the CPU goes: writes to coprocessor 0, TLB commands,
 /// exceptions and `ERET`.
 fn changes_mode(ops: &[Op]) -> bool {
-    ops.iter().any(|op| match op {
-        Op::Call { func, .. } => matches!(
-            *func,
+    calls(ops, |func| {
+        matches!(
+            func,
             isa::COP0_WRITE | isa::TLB | isa::EXCEPTION | isa::ERET
-        ),
-        Op::If { ops, .. } => changes_mode(ops),
-        _ => false,
-    })
-}
-
-/// Whether the ops use the FPU.
-fn uses_fpu(ops: &[Op]) -> bool {
-    ops.iter().any(|op| match op {
-        Op::Call { func, .. } => isa::is_fpu_call(*func),
-        Op::If { ops, .. } => uses_fpu(ops),
-        _ => false,
+        )
     })
 }
 
@@ -127,7 +111,7 @@ impl Space for Code {
     fn enter(&self, run: &[Inst]) -> Option<String> {
         let fpu: Vec<String> = run
             .iter()
-            .filter(|i| uses_fpu(&i.ops))
+            .filter(|i| calls(&i.ops, isa::is_fpu_call))
             .map(|i| format!("{:#x}", i.addr))
             .collect();
         // While the FPU is unusable the interpreter raises the exception:
@@ -158,18 +142,10 @@ struct RspBus;
 
 impl Target for RspBus {
     fn load(&self, addr: &Val, size: Size) -> String {
-        match size {
-            Size::Byte => format!("cx.load8({addr})"),
-            Size::Half => format!("cx.load16({addr})"),
-            Size::Word | Size::Dword => format!("cx.load32({addr})"),
-        }
+        format!("cx.load{}({addr})", size.bits())
     }
     fn store(&self, addr: &Val, value: &Val, size: Size) -> String {
-        match size {
-            Size::Byte => format!("cx.store8({addr}, {value})"),
-            Size::Half => format!("cx.store16({addr}, {value})"),
-            Size::Word | Size::Dword => format!("cx.store32({addr}, {value})"),
-        }
+        format!("cx.store{}({addr}, {value})", size.bits())
     }
     fn call(&self, func: u16, args: &[Val]) -> String {
         match (func, args) {
@@ -190,11 +166,7 @@ impl Target for RspBus {
 /// Whether the ops can halt the RSP or load IMEM: writes to the SP's or
 /// DP's registers, and a `BREAK` in a delay slot.
 fn can_halt(ops: &[Op]) -> bool {
-    ops.iter().any(|op| match op {
-        Op::Call { func, .. } => matches!(*func, rsp::COP0_WRITE | rsp::BREAK),
-        Op::If { ops, .. } => can_halt(ops),
-        _ => false,
-    })
+    calls(ops, |func| matches!(func, rsp::COP0_WRITE | rsp::BREAK))
 }
 
 struct Microcode;

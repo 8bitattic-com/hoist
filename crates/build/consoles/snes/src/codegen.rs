@@ -19,7 +19,7 @@ use hoist_codegen::regions::{self, Generated, Space};
 use hoist_codegen::{Target, Val, reg_name};
 use hoist_discovery::play::RamRoutine;
 use hoist_discovery::{CodeMap, RAM_SPACE};
-use hoist_ir::{Exit, Inst, Op, Reg, RegInfo, Size};
+use hoist_ir::{Exit, Inst, RegInfo, Size, sets};
 use hoist_isa_65816::{self as isa, Mode};
 use hoist_snes::cart::Cartridge;
 use hoist_snes::cpu;
@@ -51,15 +51,6 @@ impl Target for Bus {
             None => format!("cx.write({addr}, {value})"),
         }
     }
-}
-
-/// Whether the ops write any of `regs`.
-fn sets(ops: &[Op], regs: &[Reg]) -> bool {
-    ops.iter().any(|op| match op {
-        Op::Set { reg, .. } => regs.contains(reg),
-        Op::If { ops, .. } => sets(ops, regs),
-        _ => false,
-    })
 }
 
 /// Whether the instruction may change the mode, which picks the code that

@@ -19,7 +19,7 @@ use hoist_discovery::play::RamRoutine;
 use hoist_discovery::{CodeMap, RAM_SPACE};
 use hoist_genesis::cart::Cartridge;
 use hoist_genesis::cpu::{self, CYCLE};
-use hoist_ir::{Exit, Inst, Op, Reg, RegInfo, Size};
+use hoist_ir::{Exit, Inst, RegInfo, Size, sets};
 use hoist_isa_68000 as isa;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -63,30 +63,19 @@ impl Target for Bus {
     fn load(&self, addr: &Val, size: Size) -> String {
         match size {
             Size::Byte => format!("cx.read8({addr})"),
-            Size::Half => self.even(addr, |a| format!("cx.read16({a})")),
-            _ => self.even(addr, |a| format!("cx.read32({a})")),
+            _ => self.even(addr, |a| format!("cx.read{}({a})", size.bits())),
         }
     }
     fn store(&self, addr: &Val, value: &Val, size: Size) -> String {
         match size {
             Size::Byte => format!("cx.write8({addr}, {value})"),
-            Size::Half => self.even(addr, |a| format!("cx.write16({a}, {value})")),
-            _ => self.even(addr, |a| format!("cx.write32({a}, {value})")),
+            _ => self.even(addr, |a| format!("cx.write{}({a}, {value})", size.bits())),
         }
     }
     fn call(&self, func: u16, args: &[Val]) -> String {
         let args: Vec<String> = args.iter().map(Val::to_string).collect();
         format!("cpu_function({func}, &[{}])", args.join(", "))
     }
-}
-
-/// Whether the ops write `reg`.
-fn sets(ops: &[Op], reg: Reg) -> bool {
-    ops.iter().any(|op| match op {
-        Op::Set { reg: r, .. } => *r == reg,
-        Op::If { ops, .. } => sets(ops, reg),
-        _ => false,
-    })
 }
 
 impl Space for Code {
@@ -127,7 +116,7 @@ impl Space for Code {
     }
     fn after(&self, inst: &Inst, out: &mut String) {
         // Cycles that depend on data, counted by the ops.
-        if sets(&inst.ops, isa::EXTRA) {
+        if sets(&inst.ops, &[isa::EXTRA]) {
             let x = reg_name(isa::EXTRA);
             let _ = writeln!(
                 out,
@@ -142,10 +131,10 @@ impl Space for Code {
         }
     }
     fn leave(&self, inst: &Inst) -> Option<String> {
-        sets(&inst.ops, isa::SYS).then(|| "                break 'run pc;\n".to_string())
+        sets(&inst.ops, &[isa::SYS]).then(|| "                break 'run pc;\n".to_string())
     }
     fn may_fall(&self, inst: &Inst) -> bool {
-        !sets(&inst.ops, isa::SYS)
+        !sets(&inst.ops, &[isa::SYS])
     }
 }
 

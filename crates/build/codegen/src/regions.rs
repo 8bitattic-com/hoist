@@ -210,15 +210,6 @@ enum Tail {
     Fall,
 }
 
-/// Whether the ops write memory.
-fn stores(ops: &[Op]) -> bool {
-    ops.iter().any(|op| match op {
-        Op::Store { .. } => true,
-        Op::If { ops, .. } => stores(ops),
-        _ => false,
-    })
-}
-
 struct Emitter<'a, S: Space> {
     space: &'a S,
     /// The routine's name ([`Space::ram_target`]) when compiling code copied
@@ -242,7 +233,9 @@ impl<S: Space> Emitter<'_, S> {
     /// Whether the routine must be checked against RAM again after the
     /// instruction, as it may have changed it.
     fn checks_again(&self, inst: &Inst) -> bool {
-        self.ram.is_some() && stores(&inst.ops) && self.ram_target(inst).is_none()
+        self.ram.is_some()
+            && hoist_ir::any(&inst.ops, |op| matches!(op, Op::Store { .. }))
+            && self.ram_target(inst).is_none()
     }
 
     /// What a region's `match` looks at.

@@ -24,7 +24,7 @@ use hoist_core::pages::PAGE;
 use hoist_discovery::play::{RamImage, RamRoutine};
 use hoist_discovery::{CodeMap, Loc, Platform};
 use hoist_gba::rec::{KNOWN_WORDS, SEGMENT, SLOTS, known_at};
-use hoist_ir::{Exit, Inst, RegInfo, Size};
+use hoist_ir::{Exit, Inst, RegInfo, Size, sets};
 use hoist_isa_arm7tdmi as isa;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -37,20 +37,10 @@ struct Bus {
 
 impl Target for Bus {
     fn load(&self, addr: &Val, size: Size) -> String {
-        match size {
-            Size::Byte => format!("cx.cx_load8({addr})"),
-            Size::Half => format!("cx.cx_load16({addr})"),
-            Size::Word => format!("cx.cx_load32({addr})"),
-            Size::Dword => unreachable!("the ARM7TDMI has no 64-bit accesses"),
-        }
+        format!("cx.cx_load{}({addr})", size.bits())
     }
     fn store(&self, addr: &Val, value: &Val, size: Size) -> String {
-        match size {
-            Size::Byte => format!("cx.cx_store8({addr}, {value})"),
-            Size::Half => format!("cx.cx_store16({addr}, {value})"),
-            Size::Word => format!("cx.cx_store32({addr}, {value})"),
-            Size::Dword => unreachable!("the ARM7TDMI has no 64-bit accesses"),
-        }
+        format!("cx.cx_store{}({addr}, {value})", size.bits())
     }
     fn call(&self, func: u16, args: &[Val]) -> String {
         match (func, args) {
@@ -114,11 +104,11 @@ impl Space for Code {
         unreachable!("nothing stops the CPU: {}", inst.asm)
     }
     fn leave(&self, inst: &Inst) -> Option<String> {
-        blocks::sets(&inst.ops, isa::I)
+        sets(&inst.ops, &[isa::I])
             .then(|| "                cx.budget = 0;\n                break 'run pc;\n".to_string())
     }
     fn may_fall(&self, inst: &Inst) -> bool {
-        !blocks::sets(&inst.ops, isa::I)
+        !sets(&inst.ops, &[isa::I])
     }
 }
 

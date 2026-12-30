@@ -283,11 +283,7 @@ fn boots(rom: &[u8]) -> bool {
     for _ in 0..64 {
         let byte = |a: u32| rom.get(a as usize).copied().unwrap_or(0xFF);
         let inst = Z80.lift(pc, &mut |a| byte(a));
-        let sets = |reg| {
-            let set =
-                |op: &hoist_ir::Op| matches!(op, hoist_ir::Op::Set { reg: r, .. } if *r == reg);
-            inst.ops.iter().any(set)
-        };
+        let sets = |reg| hoist_ir::sets(&inst.ops, &[reg]);
         mode |= sets(IM) && inst.asm == "im 1";
         stack |= sets(SP) && byte(pc) == 0x31 && (0xC0..=0xDF).contains(&byte(pc + 2));
         if mode && stack {
