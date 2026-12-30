@@ -41,7 +41,7 @@ A ROM with a copier's 512 extra bytes is refused.
 | --- | --- |
 | None, up to 48 KiB | Supported |
 | Sega | Supported, with up to 32 KiB of RAM in the last slot |
-| Codemasters | Supported, with 8 KiB of RAM |
+| Codemasters | Supported, with 8 KiB of RAM, which isn't saved: the one game with any has no battery |
 
 A larger ROM has Codemasters' mapper if it has Codemasters' header, and Sega's
 otherwise. No header says whether a cartridge has RAM: a Sega one gets a save
@@ -55,7 +55,7 @@ Not implemented:
 | Korean mappers, and the 4 PAK All Action one | Not done yet. Nothing marks their games, which start and then fail |
 | RAM in place of the console's own, at `$C000` | Not done yet. No game sold is known to use it |
 | The EEPROM of five Game Gear baseball games | Not done yet. They can't save |
-| SG-1000, SC-3000 and Othello Multivision games, cards for the 3-D glasses included | Another console: its colours and memory differ |
+| SG-1000, SC-3000 and Othello Multivision games | Another console: its colours and memory differ |
 
 ## CPU
 
@@ -141,19 +141,21 @@ Not compiled until play finds it, so run on the interpreter at first:
 
 Never compiled:
 
-- Code in RAM that rewrites itself in more than 8 ways: past that, the build
-  compiles only the instructions the versions agree on.
+- Code that rewrites itself: a module keeps at most 16 copies of a page,
+  and where more than 8 versions of a routine were at one place, the build
+  compiles only the instructions they agree on.
 - An instruction that starts in one slot and ends in another, whose bytes can
   change, but for the one from bank 0 into bank 1 where those start.
 
 ## Testing
 
 `scripts/fetch-test-roms.sh sms` fetches the tests, and `cargo test --release
--p hoist-sms -p hoist-sms-build -p hoist-isa-z80` runs them.
+-p hoist-sms -p hoist-sms-build -p hoist-isa-z80 -p hoist-sound` runs them and
+the unit tests.
 
 | Suite | Passing |
 | --- | --- |
-| SingleStepTests' Z80 suite | All 1604 opcodes: about 15 of the 1000 tests each has are fetched. Registers, flags, memory, ports and every access's T-state |
+| SingleStepTests' Z80 suite | All 1604 opcodes: about 30 of the 1000 tests each has are fetched. Registers, flags, memory, ports and every access's T-state |
 | FluBBa's VDP test 1.31 | Every test of its Master System part, on NTSC and PAL |
 | sverx's SMS Test Suite 0.38 | It takes the console for a Master System 2. Its other parts are for a person to judge, so aren't run |
 
@@ -162,7 +164,9 @@ modes, scrolling, sprites, the Game Gear's window, the sound chip, both
 controllers, saves, a change of mode part way down a tall picture, discovery's
 bank tracking, and interrupts in compiled code.
 
-Not tested: the listed PAL games themselves, the older video modes with a real
-game, Codemasters' RAM, and the 240 line picture beyond its size. Compiled code
-is compared with the interpreter per game with
-`crates/runtime/module/examples/diff.rs`.
+Not tested: the listed PAL games themselves, the older video modes and
+Codemasters' RAM with a real game, and the 240 line picture beyond its size.
+Compiled code is compared with the interpreter on the two test ROMs and on a
+made up game whose code in RAM changes as it runs
+([how](../guides/tests.md#comparing-compiled-code-with-the-interpreter)), and
+per game with `crates/runtime/module/examples/diff.rs`.

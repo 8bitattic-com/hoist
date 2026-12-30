@@ -24,6 +24,11 @@ or added by `PREGAP` and `POSTGAP` lines. Added gaps read as silence.
 The drive reports a position in a pregap as the next track's index 0, as
 the subchannel does: Tomb Raider seeks into one to start its music.
 
+A disc can be [packed](../guides/building.md#packing-discs), to load it a piece at
+a time over a network. The module says where the drive is heading as it seeks,
+and [recordings of play](../guides/playing.md#disc-reads) say what a game reads
+next, so a host can load ahead.
+
 A game on several discs is one module, which starts with the first disc
 in. Changing discs opens the lid for 2.5 seconds, then closes it on the
 next disc, which spins up for a second, as DuckStation does: Metal Gear
@@ -41,7 +46,9 @@ Year of the Dragon reads its key right.
 
 The build refuses a disc whose tracks aren't raw 2352-byte sectors, whose
 first track isn't data, or whose cue sheet gives a track no `INDEX 01` or a
-place past the end of its file.
+place past the end of its file. It also refuses a disc known to have LibCrypt
+without its `.sbi` file, and an `.sbi` that is damaged or names sectors the disc
+doesn't have.
 
 Not implemented:
 
@@ -50,7 +57,7 @@ Not implemented:
 | Indexes after `INDEX 01` | Not done yet. The subchannel reports index 1 to the end of the track |
 | A `PREGAP` on the first track other than the 2-second lead-in | It would move the file system: the cue sheet is refused |
 | Japanese discs on a US BIOS | The drive reports the disc's region from its licence text, so a US BIOS such as SCPH-1001 refuses them. A Japanese BIOS should work; untested |
-| Reading sectors without pausing | While the host reads sectors, a frame pauses part way. Emulated timing is unaffected, but play can stutter |
+| Reading sectors without pausing | While the host reads sectors it hasn't loaded ahead, a frame pauses part way. Emulated timing is unaffected, but play can stutter |
 
 ## CPU
 
@@ -72,7 +79,7 @@ Not implemented:
 | The instruction cache | Not done yet. Code at cached addresses always runs as if in the cache, so CPU-bound scenes may run faster than on hardware |
 | Code in the scratchpad or I/O areas | Not done yet. It reads as `nop`s |
 | Bus errors | Not done yet. Unmapped reads give all ones |
-| Reset | Reset is a power-on with the first disc in: only the memory cards are kept |
+| Reset | Reset is a power-on with the first disc in: only the memory cards and the controllers plugged in are kept, and the controllers go back to digital mode |
 | Multiply and divide stalling only when read; wait states from the memory control registers | Multiply and divide stall up front for their full time, and wait states are fixed |
 | COP0 breakpoints and the coprocessor-usable bits | Not done yet. The breakpoint registers keep what is written, but nothing stops on them. A coprocessor works with its bit clear, with no coprocessor-unusable exception; games keep the ones they use on |
 
@@ -128,6 +135,7 @@ Not implemented:
 | Gap | Why not |
 | --- | --- |
 | The input FIFO filling | Not done yet. It takes any amount of input, so channel 0 never waits |
+| Bit-exact pictures | How the hardware's IDCT rounds is unknown. Colours can be a step off: see [Testing](#testing) |
 
 ## Sound
 
@@ -160,7 +168,7 @@ Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Reading back the hardware's state | Some registers read back what was written |
+| The unused registers at 1F801E60h to 1F801E7Fh | They read as 0. A console's keep what is written, and do nothing else |
 
 ## CD-ROM drive
 
@@ -170,13 +178,15 @@ reports (absolute and track time in turn, with the peak level), and
 XA-ADPCM audio with its file and channel filter. The disc stops when a read
 or playback runs off its end, and takes a second to spin up again. `Pause` is
 refused with an error until the head has found the first sector of a read or
-playback, as on a console.
+playback, as on a console. The drive says it is an early console's (version C0),
+which has no `GetQ` or `VideoCD`: they return an error, as there. A game that
+asks the drive whether the console has a modchip is told it hasn't.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| `Sync`, `SetClock`, `GetClock`, `GetQ`, `VideoCD` | Not done yet. They return a drive error. Fast-forward, rewind and multisession do nothing |
+| `Forward`, `Backward`, `SetSession` and `Reset` | Not done yet. The drive accepts them and does nothing |
 | Exact drive timing | Pauses, stops, changes of speed and spinning up take the times measured on consoles, but a command's acknowledgement is a fixed delay, and seeks are fitted to the few times measured. Games sensitive to drive timing may desync streaming or loading |
 | XA audio's resampling filter, and a deeper drive audio buffer | XA audio is resampled linearly, and at most a quarter second of drive audio is held, so audio can drop out if the drive gets ahead |
 
@@ -193,6 +203,7 @@ Not implemented:
 | Gap | Why not |
 | --- | --- |
 | DMA chopping, priorities and waiting for the device | Not done yet, except that the MDEC's and the SPU's channels wait for it and move a block at a time. Every other transfer completes at once, stalling the CPU for a cycle a word |
+| Linked lists that loop | Not done yet. The transfer ends after about a million packets. A console's goes on until the game stops it |
 | The hblank's exact position | Timer 0's hblank is fixed to outside the line's active part (clocks 488 to 3288, or 3300 on PAL), not where the display range puts it |
 | Timer 0 counting dot clocks across a resolution change | Not done yet. It jumps |
 
@@ -233,10 +244,11 @@ Not compiled until play finds it, so run on the interpreter at first:
 
 Never compiled:
 
-- The instructions that change in code that rewrites itself: a module keeps at
-  most 32 copies of a page, and 1024 pages in all, and where more than 8
+- The instructions that change in code that rewrites itself: where more than 8
   versions of such code were on a page, the build compiles only the
   instructions they agree on.
+- Some code on pages whose parts a game replaces in turn, as they hold too many
+  mixtures: a module keeps at most 32 copies of a page, and 1024 pages in all.
 
 ## Testing
 
@@ -258,7 +270,7 @@ thousand pixels off: the line drawing and the texture cache), MDEC output (a
 quarter of 15-bit values one step off, where the hardware's IDCT rounding is
 unknown), the timer and drive tests (timing that varies, or a modified console
 or a particular disc), and those of the pad, benchmarks, memory access time and
-width, DMA chopping, and the GPU's bandwidth and version.
+width, DMA chopping and looping lists, and the GPU's bandwidth and version.
 
 nugget's sound tests hold what its author measured on consoles. All 32 run pass:
 decoding, envelopes, sweeps, keys, interrupts, capture buffers, the reverb,
@@ -267,11 +279,11 @@ Not run: the longest (`spu`, a minute and a half, whose 53 cases pass too), and 
 that need a console's recording to compare with.
 
 Unit tests cover the R3000 instructions, including delay slots, unaligned
-access and exceptions, plus some for the GTE, GPU, disc and cue sheets,
-drive, timers and their sync modes, controllers, SPU and MDEC.
+access and exceptions, plus some for the memory map, DMA, GTE, GPU, drive, timers
+and their sync modes, controllers, memory cards, SPU and MDEC. In the build they
+cover cue sheets, playlists, the disc's file system, `.sbi` files, and how pages
+of RAM are split into versions.
 
 Compiled code is compared with the interpreter on OpenBIOS and on a made up game
 of random instructions, some of which rewrite the code that runs: see
 [Testing](../guides/tests.md#comparing-compiled-code-with-the-interpreter).
-
-Not tested: the build beyond reading discs.

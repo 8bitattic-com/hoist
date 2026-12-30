@@ -26,9 +26,9 @@ running either: the game's first MiB at its entry point (lower for the
 6103 and 6106), the end of the boot code at the bottom of RDRAM, where it
 runs from (Banjo-Kazooie looks for it), the variables libultra reads from low
 RDRAM, what the boot code fills DMEM and IMEM with, and coprocessor 0 and the
-PI as a console has them after booting. The boot chip is the one whose seed reproduces
-the header's check, or a 6102 if none does, and the PIF answers the 6105's
-challenge.
+PI as a console has them after booting. The boot chip is the one whose seed
+reproduces the header's check, or a 6102 if none does, and the PIF answers the
+6105's challenge.
 
 Not implemented:
 
@@ -56,10 +56,10 @@ Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| TLB misses on loads and stores, address error and overflow exceptions | Compiled code can't fault on a load or store yet. An unmapped load reads 0, and an unmapped store does nothing. An unaligned access uses the address rounded down, and an add that overflows wraps |
-| SYSCALL, BREAK and traps in a delay slot | Not done yet. One there stops the game |
-| The FPU's exceptions and rounding modes in arithmetic | Arithmetic rounds to nearest. Results that are NaN are the VR4300's quiet NaN |
-| Caches and memory timing | Every instruction costs a cycle, plus multiply, divide and FPU latencies |
+| TLB misses on loads and stores, address error and overflow exceptions | Compiled code can't fault on a load or store yet. An unmapped load reads 0, and an unmapped store does nothing. A store to a page mapped read-only goes through. An unaligned access uses the address rounded down, and an add that overflows wraps |
+| SYSCALL, BREAK and traps in a delay slot, and the reserved instruction exception | Not done yet. One there, or an instruction the CPU doesn't have, stops the game |
+| The FPU's exceptions and rounding modes in arithmetic | Arithmetic rounds to nearest, and denormal results are kept, not flushed to 0. Results that are NaN are the VR4300's quiet NaN |
+| Caches and memory timing | Every instruction costs a cycle, plus multiply, divide and FPU latencies. DMA from the cart takes the time its registers set |
 
 ## RSP
 
@@ -82,8 +82,9 @@ Not implemented:
 Implemented: a software rasteriser. Fill and copy modes, one and two
 cycles, rectangles and every triangle type, TMEM with its loads, every
 texture format but YUV, palettes, the tiles' clamp, mirror, mask and
-shift, the three-point filter, mipmap levels, the colour combiner, alpha
-compare, the blender, and the compressed depth buffer.
+shift, the three-point filter, mipmap levels with sharpened and detail
+textures, the colour combiner, alpha compare against a value or noise, the
+blender, and the compressed depth buffer.
 
 Triangles are drawn in the RDP's own fixed point. The edge walker steps each
 edge a quarter line at a time, and each pixel's coverage of its eight samples
@@ -108,10 +109,10 @@ texture, and steps once for them.
 
 How a primitive's pixels go through the pipeline (the texture format and
 filter, the combiner's inputs, the blender) is worked out once for the
-primitive, not for each pixel, and a palette is decoded once when it is loaded.
-A combiner or blender cycle that passes its input on unchanged is skipped. The
-pixels then go through eight at a time. The depth test comes first, so where all
-eight are hidden their texels and colours aren't worked out.
+primitive, not for each pixel, and a palette is decoded once each time it is
+loaded. A combiner or blender cycle that passes its input on unchanged is
+skipped. The pixels then go through eight at a time. The depth test comes first,
+so where all eight are hidden their texels and colours aren't worked out.
 
 The RDP draws on all the module's threads. Commands are queued, and
 drawn at a full sync, when a field is shown, or before a command that
@@ -125,9 +126,9 @@ Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Rectangles on the edge walker | Rectangles are still drawn pixel by pixel from their corner, so a filtered texture can sit a pixel apart at their edges |
+| Rectangles on the edge walker | Not done yet. A rectangle covers whole pixels and takes its texture from its corner, so a filtered texture can sit a pixel apart at its edges |
 | Coverage in the framebuffer, anti-aliased edges and dither | Coverage decides which pixels are drawn, but isn't stored or blended into edges, and there is no dither |
-| YUV textures, noise and chroma key | Not done yet. The combiner reads noise and the key as 0 |
+| YUV textures, and noise and the chroma key in the combiner | Not done yet. The combiner reads noise and the key as 0 |
 | Drawing taking time | The RDP reports a list done as soon as the game sends it, or ends a freeze |
 
 ## Video
@@ -141,20 +142,27 @@ VI runs on the GPU: the module hands over the framebuffer's pixels the picture
 shows, and a fragment shader (`vi.wgsl`) turns them into the picture. It makes
 the picture itself as well only when the host asks, as the player's `?check`
 mode does to compare the two; they are the same on WebGPU and WebGL2, pixel for
-pixel. It is the first part of the console on the GPU, and the groundwork for
-the RDP there (level 2, with compute shaders).
+pixel. The RDP stays in software: games read what it draws, and waiting for the
+GPU to hand it back would cost about as much time as it saves.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
 | The VI's filters (anti-aliasing, divot, dither filter) and gamma | Not done yet |
-| Interlaced fields offset by a line | Not done yet. Both fields show from the same origin |
+| Interlaced fields woven into one picture | Not done yet. Each field is shown as a picture of its own, and odd fields aren't moved down half a line. Where a game gives each field every other line, a 640 by 480 picture shows as 640 by 240 |
+| Where the picture is on the screen | Not done yet. The picture is only the pixels shown, without the border around them, and its size follows the video ranges |
 
 ## Sound
 
 Implemented: the AI's two buffers, played at the rate the game sets and
 resampled to 48 kHz.
+
+Not implemented:
+
+| Gap | Why not |
+| --- | --- |
+| A filter on the resampling | Not done yet. Each sample is held until the next, so high tones alias a little |
 
 ## Controllers and saves
 
@@ -179,6 +187,7 @@ Not implemented:
 | Gap | Why not |
 | --- | --- |
 | Rumble Pak, Transfer Pak | Not done yet. A controller holds one pak at a time, so each would take the Controller Pak's place |
+| The mouse, and the Voice Recognition Unit (Hey You, Pikachu!) | Not done yet. Every port has a standard controller |
 | The clock in Animal Forest's cart | Not done yet |
 | The first read of a Macronix chip's status giving half of what was read before | No game is known to need it |
 
@@ -240,10 +249,20 @@ compiled code takes about as long.
 
 ## Testing
 
-`scripts/fetch-test-roms.sh` fetches PeterLemon's tests. Each draws its
-results, and is compared with its screenshot: tests that print a pass or fail
-per case by how much pass and fail they show, pictures by how many pixels
-differ (a match is under 1% of them). The ones that differ are listed with the
-reason and by how much, and a test fails if that changes: record the new amount
-when it is closer. A test that moves its picture is compared at the closest of
-its frames.
+`scripts/fetch-test-roms.sh n64` fetches PeterLemon's tests, and
+`cargo test --release -p 'hoist-n64*'` runs them. Each draws its results, and is
+compared with its screenshot: tests that print a pass or fail per case by how
+much pass and fail they show, pictures by how many pixels differ (a match is
+under 1% of them). The ones that differ are listed with the reason and by how
+much, and a test fails if that changes: record the new amount when it is closer.
+A test that moves its picture is compared at the closest of its frames. Three
+come without a screenshot, so aren't run: `COP0Register`, `CP1TIMINGNTSC` and
+`CPUTIMINGNTSC`.
+
+Unit tests cover the save memories, the Controller Paks, the joybus, the TLB,
+the FPU and the VI, among others.
+
+Compiled code is compared with the interpreter on some of PeterLemon's tests and
+on two made up games, one of random FPU instructions and one whose RSP reads
+what the CPU keeps writing: see
+[Testing](../guides/tests.md#comparing-compiled-code-with-the-interpreter).

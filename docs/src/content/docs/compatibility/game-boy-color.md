@@ -23,7 +23,7 @@ Each section below lists what is implemented, then what isn't and why.
 | MBC5 | Supported, with rumble |
 | MBC7 | Supported: tilt sensor and EEPROM |
 | HuC1 | Supported; infrared never sees light |
-| HuC3 | Supported, with its clock; infrared never sees light, no tone generator |
+| HuC3 | Supported, with its clock; infrared never sees light |
 | MMM01, MBC6, TAMA5, Pocket Camera | Run as MBC5: their extra hardware is missing |
 
 Save RAM (or MBC7's EEPROM) is save slot 0. The MBC3 and HuC3 clocks are
@@ -178,6 +178,9 @@ checked by cgb-acid2 alone, and one SameSuite test.
 | Mealybug Tearoom | 1 of 24: the rest differ where a change lands within a line, from 10 pixels to a third of the screen |
 
 Unit tests cover header parsing, the mappers the suites don't (MBC30, MBC7,
-HuC1, HuC3), the clocks, every opcode, and code discovery. Compiled code is
-compared with the interpreter per game with
-`crates/runtime/module/examples/diff.rs`.
+HuC1, HuC3), the clocks, serial transfers, OAM DMA, sprite and window timing,
+sound, that every opcode decodes, and code discovery. Compiled code is compared
+with the interpreter on some of these test ROMs and on two made up games whose
+code in RAM changes as it runs
+([how](../guides/tests.md#comparing-compiled-code-with-the-interpreter)), and
+per game with `crates/runtime/module/examples/diff.rs`.

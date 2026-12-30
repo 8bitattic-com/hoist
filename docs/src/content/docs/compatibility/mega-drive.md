@@ -8,9 +8,9 @@ sidebar:
 Runs Mega Drive and Genesis cartridges, NTSC and PAL. A file without `SEGA`
 where the header starts is refused.
 
-The region comes from the header: 60 Hz for a game that lists the Americas or
-Japan, else 50 Hz. A product code that ends in `-50` is a European release,
-which runs at 50 Hz whatever countries it lists.
+The region comes from the header: 50 Hz for a game that lists Europe but neither
+the Americas nor Japan, else 60 Hz. A product code that ends in `-50` is a
+European release, which runs at 50 Hz whatever countries it lists.
 
 Each section below lists what is implemented, then what isn't and why.
 
@@ -43,8 +43,8 @@ Not implemented:
 ## CPU
 
 Implemented: every 68000 instruction with its cycles, both modes, tracing, and
-every exception, including address errors. Each memory access is at its own
-time within the instruction.
+every exception but bus errors. Each memory access is at its own time within the
+instruction. `TAS` doesn't write to memory, as on the console.
 
 Not implemented:
 
@@ -53,7 +53,7 @@ Not implemented:
 | The prefetch queue | Not done yet. An instruction is read whole when it starts, so code that rewrites the instruction after it runs the new one, where hardware may run the old |
 | Memory refresh | Not done yet. The CPU gets 1 to 2% more time than on hardware |
 | Interrupts at their exact cycle in an instruction | They are taken between instructions |
-| Bus errors and lock-ups | Unmapped addresses read as open bus, or 0. On hardware some of them stop the console |
+| Bus errors and lock-ups | Unmapped addresses read as FFFF. On hardware some of them stop the console |
 | The startup ROM and lock of later consoles (TMSS) | The console is the first model, which has neither |
 
 ## Video
@@ -74,14 +74,14 @@ Not implemented:
 | Scroll and sprites changed part way along a line | Not done yet. They count from the next line |
 | Dots shown when colours are written during the picture | Not done yet |
 | 240 lines at 60 Hz | Shown like a normal picture, where a console's rolls |
-| The debug register, and 128 KiB of video RAM | No released game is known to need them |
+| The debug register, the Master System's video mode, and 128 KiB of video RAM | No released game is known to need them |
 | The borders | A picture is 320 or 256 pixels wide, without them |
 
 ## Audio
 
 Implemented: the YM2612 a sample at a time, with its envelopes (the SSG ones
-too), vibrato and tremolo, timers, channel 3's separate frequencies, the DAC
-and stereo, and the PSG.
+too), vibrato and tremolo, timers, channel 3's separate frequencies and its
+keying by timer A, the DAC and stereo, and the PSG.
 
 The Z80 runs in step with the 68000: with its RAM, its window on the 68000's
 memory and what that costs both, its interrupt, bus requests and reset.
@@ -98,8 +98,8 @@ Not implemented:
 
 ## Input
 
-Implemented: six-button controllers in both ports, and in the J-Cart's. Each
-can be unplugged through the module interface.
+Implemented: six-button controllers in both ports. The J-Cart's two ports read
+theirs as three-button ones. Each can be unplugged through the module interface.
 
 Not implemented:
 
@@ -123,12 +123,15 @@ Not compiled until play finds it, so run on the interpreter at first:
 - Code in RAM.
 - Code reached only through addresses the game keeps in RAM, as many
   games' objects are.
+- In a game larger than 4 MiB, code called from another 512 KiB bank, unless
+  it is in the first.
 
 Never compiled:
 
 - The Z80's program: the interpreter is fast enough for it.
-- Code run while tracing, and the ends of instructions that raise an address
-  error.
+- Code run while tracing, and instructions that raise an address error.
+- Code in the same 512 KiB of the cartridge's space as battery RAM or an EEPROM,
+  while that is switched on.
 - Code that rewrites itself: a module keeps at most 16 copies of a page,
   and where more than 8 versions of a routine were at one place, the build
   compiles only the instructions they agree on.
@@ -140,17 +143,19 @@ ROM's size, rather than compiling less.
 ## Testing
 
 `scripts/fetch-test-roms.sh genesis` fetches the tests, and
-`cargo test --release -p hoist-isa-68000` runs them.
+`cargo test --release -p hoist-isa-68000` runs them. The unit tests are run by
+`cargo test --release -p 'hoist-genesis*' -p hoist-sound`.
 
 | Suite | Passing |
 | --- | --- |
 | SingleStepTests `m68000` (every 68000 instruction) | All 39,949 of the part that is fetched: results, flags, cycles and memory accesses |
 
-Unit tests cover the header, banks, battery RAM, EEPROMs, the J-Cart,
-controllers, the PSG, the YM2612's notes, timers and DAC, the Z80's interrupt
-and reset, and the VDP's transfers, FIFO, counters, interrupts, sprite limits,
-shadow and highlight and colour changes. Not tested against a suite: the VDP and
-the sound chips as a whole, as no suitable test ROMs could be fetched. Compiled
-code is compared with the interpreter in two made up games, one of random
-instructions and one whose Z80 changes the 68000's code in RAM, and per game
-with `crates/runtime/module/examples/diff.rs`.
+Unit tests cover the header, banks, battery RAM, EEPROMs, the J-Cart, the
+cartridges looked up, code discovery, controllers, the PSG, the YM2612's notes,
+timers and DAC, the Z80's interrupt and reset, and the VDP's transfers, FIFO,
+counters, interrupts, sprite limits, shadow and highlight and colour changes.
+Not tested against a suite: the VDP and the sound chips as a whole, as no
+suitable test ROMs could be fetched. Compiled code is compared with the
+interpreter in two made up games, one of random instructions and one whose Z80
+changes the 68000's code in RAM, and per game with
+`crates/runtime/module/examples/diff.rs`.

@@ -38,7 +38,6 @@ Not implemented:
 | Gap | Why not |
 | --- | --- |
 | The coprocessors above, the Super Game Boy and Satellaview | Not done yet |
-| Real-time clock | Not done yet |
 | Mirroring of ROMs whose size isn't a power of two | Not done yet. A 1.5 MiB ROM should repeat its last 512 KiB, but here the mirror wraps to the start. Only games that read through the mirror are affected |
 | Interleaved dumps (some `.swc` and `.fig` files) and split files | Not done yet |
 | Overriding the region | Not done yet. Destination codes other than Japan, North America, South Korea, Canada and Brazil run at 50 Hz |
@@ -59,7 +58,7 @@ Not implemented:
 | Memory accesses interleaved with internal cycles, and interrupts checked within an instruction | An instruction's accesses come after its internal cycles, and interrupts are checked after the whole instruction. Only cycle-exact raster code notices |
 | Multiply and divide taking time | They finish at once, so reading early gets the final result, not a partial one |
 | Exact open bus | Unmapped reads return the last I/O value, not the last byte on the bus |
-| Reset | Reset is a power-on: it keeps battery RAM but clears WRAM, VRAM and the rest, so games that detect a warm boot see a cold one |
+| Reset | Reset is a power-on: it keeps save RAM but starts WRAM, VRAM and the rest over, so games that detect a warm boot see a cold one |
 | `STP`; `$4201` gating the `$2137` latch | `STP` stops the game with an error, and `$2137` always latches the counters |
 
 ## DMA and HDMA
@@ -102,13 +101,14 @@ Not implemented:
 | VRAM, OAM and CGRAM blocked during display | Not done yet. A game that writes late shows fewer glitches than on hardware, or different ones |
 | Sprite overflow flags on lines drawn without sprites | Not done yet |
 | Brightness on the hardware's curve | It is a linear scale |
+| Aspect correction | The picture is shown with square pixels, about 12% narrower than on an NTSC TV |
 
 ## Audio
 
 Implemented: the SPC700 runs every instruction with its timers. The DSP
 runs per sample at 32 kHz: BRR decoding, ADSR and every GAIN mode, noise,
-pitch modulation, and echo with its FIR filter. The APU is caught up
-exactly before every port access from the CPU.
+pitch modulation, and echo with its FIR filter. Output is 32 kHz stereo. The
+APU is caught up exactly before every port access from the CPU.
 
 Not implemented:
 
@@ -167,7 +167,7 @@ ROM's size, rather than compiling less.
 
 ## Testing
 
-`scripts/fetch-test-roms.sh` fetches the test ROMs, and
+`scripts/fetch-test-roms.sh snes` fetches the test ROMs, and
 `cargo test --release -p hoist-snes` runs them.
 
 | Suite | Passing |
@@ -179,5 +179,10 @@ Unit tests cover finding code, the header, the PPU (scroll, VRAM and OAM
 access, mode 7, sprites, windows, colour math, offset-per-tile), cartridge
 mapping, the APU boot protocol and timers, the DSP, and the H/V timer's IRQs.
 Not tested: DMA and HDMA, NMI timing, the automatic controller read, ExHiROM and
-PAL timing; there are no timing or PPU test ROMs. Compiled code is compared with
-the interpreter per game with `crates/runtime/module/examples/diff.rs`.
+PAL timing; there are no timing or PPU test ROMs.
+
+Compiled code is compared with the interpreter on both test ROMs and on a made
+up game that changes its code in RAM, by its own stores, DMA, HDMA and an
+interrupt: see
+[Testing](../guides/tests.md#comparing-compiled-code-with-the-interpreter).
+`crates/runtime/module/examples/diff.rs` does the same with one game.

@@ -37,8 +37,7 @@ registers, exceptions, reads through the program counter, unaligned loads, and
 the results of the odd cases that can be told: empty register lists, a base
 that is in its own list, shifts by 32 and more. Each instruction uses the bus
 as the CPU does, access by access, so its time is exact, multiplies by their
-operand included. Code runs from the BIOS, the cartridge and both RAMs; from
-elsewhere, such as video memory, the interpreter runs it.
+operand included.
 
 Not implemented:
 
@@ -50,10 +49,11 @@ Not implemented:
 ## Memory and timing
 
 Implemented: the cost of each access by its region and width, following on or
-not; the wait states games set, and the cartridge's prefetch buffer; DMA taking
-the bus from the CPU between two accesses; what reads of nothing give (open
-bus), and the BIOS's own protection from being read; when an interrupt reaches
-the CPU, and how long it takes to halt and go on.
+not; the wait states games set, for the cartridge and the larger RAM, and the
+cartridge's prefetch buffer; DMA taking the bus from the CPU between two
+accesses; what reads of nothing give (open bus), and the BIOS's own protection
+from being read; when an interrupt reaches the CPU, and how long it takes to halt
+and go on.
 
 Not implemented:
 
@@ -159,5 +159,9 @@ isn't modelled.
 Unit tests cover the save memories, the clock, the timers, the sound channels,
 code discovery, the check of compiled code against RAM, and a DMA over code that
 is running. Random instructions are run one at a time and merged into blocks,
-which must agree. Compiled code is compared with the interpreter per game with
-`crates/runtime/module/examples/diff.rs`.
+which must agree.
+
+Compiled code is compared with the interpreter on FuzzARM, jsmolka's tests and
+`irq-delay`: see
+[Testing](../guides/tests.md#comparing-compiled-code-with-the-interpreter).
+`crates/runtime/module/examples/diff.rs` does the same with one game.

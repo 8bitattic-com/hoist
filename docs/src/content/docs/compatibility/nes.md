@@ -139,9 +139,10 @@ power-on, from the game's labels and from what
 targets are constant and, in games without labels from a disassembly, reads
 jump tables after dispatch routines (like Super Mario Bros.' `JumpEngine`).
 Code in RAM is compiled from the 256-byte pages of RAM modules keep of it, a
-routine at a time, with its operands read live so self-modifying code works; it
-runs only where RAM holds the routine's opcodes and branch offsets. Anything
-the build missed runs on the interpreter: slower, never wrong.
+routine at a time, with most operands read live so self-modifying code works; it
+runs only where RAM holds the routine's opcodes, branch offsets and the pointers
+of its indirect jumps. Anything the build missed runs on the interpreter:
+slower, never wrong.
 
 Not compiled until play finds it, so run on the interpreter at first:
 
@@ -150,27 +151,27 @@ Not compiled until play finds it, so run on the interpreter at first:
   discovery follows code within its own 8 KiB window and into windows the board
   keeps fixed.
 - Code behind jump tables, in games with labels from a disassembly.
+- Code called in a fixed window that the game sets up unusually. MMC1 is assumed
+  to keep the last bank at `$C000` (of the code's own half, on 512 KiB boards),
+  MMC3 to be in PRG mode 0, and MMC5 to have the ROM's last bank at `$E000`.
 
 Never compiled:
 
-- Code whose opcodes or branch offsets rewrite themselves (other patched
-  operands are read as the code runs, so they don't count): a module keeps at
-  most 16 copies of a page, and where more than 8 versions of a routine were at
-  one place, the build compiles only the instructions they agree on.
-- Code in games that set the fixed windows up unusually. MMC1 is assumed to
-  keep the last bank at `$C000` (of the code's own half, on 512 KiB boards), and
-  MMC3 to be in PRG mode 0. The MMC5 is assumed to have the ROM's last bank at
-  `$E000`.
+- Code that keeps rewriting its opcodes, branch offsets or indirect jumps'
+  pointers (other patched operands are read as the code runs, so they don't
+  count): a module keeps at most 16 copies of a page, and where more than 8
+  versions of a routine were at one place, the build compiles only the
+  instructions they agree on.
 - An instruction whose operand runs past the end of an 8 KiB window into one
   that switches separately, whose bytes can change: at `$BFFF` on MMC1, at
   `$9FFF` and `$BFFF` on MMC3, and at `$9FFF`, `$BFFF` and `$DFFF` on MMC5.
 
-Also: MMC1 code never reads other windows straight from the ROM, which costs
-speed only.
+Compiled code on MMC1 and MMC5 boards never reads other windows straight from
+the ROM, as any of them can switch. That costs speed only.
 
 ## Testing
 
-`scripts/fetch-test-roms.sh` fetches the test ROMs, and
+`scripts/fetch-test-roms.sh nes` fetches the test ROMs, and
 `cargo test --release -p hoist-nes -p hoist-isa-6502` runs them.
 
 | Suite | Passing |
@@ -187,5 +188,10 @@ and the interpreter's timing inside a compiled game.
 Not tested: unofficial opcodes, `cpu_interrupts_v2`, dummy reads, sprite
 overflow, PPU open bus, mid-frame palette changes and emphasis, mid-line
 effects, the mixer, DMC DMA conflicts, UxROM and the rest of MMC1, and battery
-saves. Compiled code is compared with the interpreter per game with
-`crates/runtime/module/examples/diff.rs`.
+saves.
+
+Compiled code is compared with the interpreter on nestest, the CPU, MMC3 and
+`ppu_vbl_nmi` ROMs, and two made up games that change their code in RAM, on MMC3
+and MMC5 boards: see
+[Testing](../guides/tests.md#comparing-compiled-code-with-the-interpreter).
+`crates/runtime/module/examples/diff.rs` does the same with one game.
