@@ -12,8 +12,8 @@
 
 use super::State;
 use super::draw::{
-    Blend, DECAL, Setup, TRANSLUCENT, Z_FAR, decal_reach, plane, slope_bits, z_compress_eight,
-    z_decompress_eight,
+    Blend, DECAL, Setup, TRANSLUCENT, WHOLE, Z_FAR, decal_reach, plane, slope_bits,
+    z_compress_eight, z_decompress_eight,
 };
 use super::eight::{Eight, N, four};
 use super::raster::{self, Prim, S, T, W, Z, sign};
@@ -335,7 +335,7 @@ impl State {
             ],
             cvg: Eight::splat(8),
         };
-        if partly.is_some() && (su.cvg_x_alpha || su.alpha_cvg) {
+        if partly.is_some() && su.counts_cvg {
             // The bits of all eight bytes, counted at once.
             let v = u64::from_le_bytes(c);
             let v = v - (v >> 1 & 0x5555_5555_5555_5555);
@@ -490,6 +490,7 @@ impl State {
             su.combine_eight(1)
         };
         let mut combined = four(|i| combined[i].clamp(0, 255));
+        let mut cvg = px.cvg;
         if su.cvg_x_alpha || su.alpha_cvg {
             // [`super::draw::cover`]
             let alpha = combined[3];
@@ -505,6 +506,7 @@ impl State {
             if su.alpha_cvg {
                 combined[3] = scaled.min(Eight::splat(255));
             }
+            cvg = scaled >> 5;
         }
         if su.alpha_compare {
             let least = if su.noise.is_some() {
@@ -517,8 +519,28 @@ impl State {
         if !mask.any() {
             return;
         }
-        let out = self.blend_eight(su, ram, row, combined, px.shade[3]);
-        self.put_colors(ram, row, out, mask);
+        let whole = Eight::splat(WHOLE);
+        let stored = if su.reads_cvg {
+            self.cvgs(ram, row)
+        } else {
+            whole
+        };
+        let sum = cvg + stored;
+        let mut out = if su.blend_none {
+            combined
+        } else {
+            self.blend_eight(su, &su.blends, ram, row, combined, px.shade[3], stored)
+        };
+        if su.color_on_cvg {
+            let over = !whole.less(sum);
+            if (over & mask).any() {
+                let ops = &su.over;
+                let these = self.blend_eight(su, ops, ram, row, combined, px.shade[3], stored);
+                out = four(|i| over.pick(these[i], out[i]));
+            }
+        }
+        let left = (su.cvg_dest & 1 != 0).then(|| su.cvg_left(sum, stored, |v| v & WHOLE, whole));
+        self.put_colors(ram, row, out, left, mask);
         if su.z_update {
             let z = z_compress_eight(z) | slope_bits(su.dz) as i32;
             write_halves(ram, row.z, z, mask);
@@ -527,26 +549,26 @@ impl State {
 
     /// The blender ([`State::blend_pixel`]).
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn blend_eight(
         &self,
         su: &Setup,
+        ops: &[Blend; 2],
         ram: Ram<'_>,
         row: Row,
         combined: [Eight; 4],
         shade_alpha: Eight,
+        stored: Eight,
     ) -> [Eight; 4] {
-        if su.blend_none {
-            return combined;
-        }
         let none = Eight::splat(0);
-        let memory = if su.image_read {
-            self.colors(ram, row)
-        } else {
-            [none, none, none, Eight::splat(255)]
-        };
+        let mut memory = [none; 4];
+        if su.image_read {
+            memory = self.colors(ram, row);
+        }
+        memory[3] = stored << 5;
         let constant = |c: &[i32; 4]| four(|i| Eight::splat(c[i]));
         let mut pixel = combined;
-        for op in &su.blends[..su.blend_cycles] {
+        for op in &ops[..su.blend_cycles] {
             let color = |s: u8| match s {
                 0 => pixel,
                 1 => memory,
@@ -602,19 +624,59 @@ impl State {
         [c(11), c(6), c(1), v.has(1) & 255]
     }
 
-    /// Write the colours of `mask` to the framebuffer ([`State::put_color`]).
+    /// The framebuffer's coverage ([`State::get_cvg`]).
     #[inline(always)]
-    fn put_colors(&self, ram: Ram<'_>, row: Row, c: [Eight; 4], mask: Eight) {
+    fn cvgs(&self, ram: Ram<'_>, row: Row) -> Eight {
+        if self.color.size != 3 && row.n == N {
+            let last = read_halves(ram, row.color, N) & 1;
+            return last << 2 | Eight::bytes(ram.hidden(row.color));
+        }
+        let mut c = [0; N];
+        for (i, c) in c.iter_mut().enumerate().take(row.n) {
+            *c = if self.color.size == 3 {
+                ram.get(row.color + i * 4 + 3).map_or(0, |[b]| b >> 5) as i32
+            } else {
+                let at = row.color + i * 2;
+                let last = ram.get(at + 1).map_or(0, |[b]| b & 1);
+                (last << 2 | ram.hidden::<1>(at)[0]) as i32
+            };
+        }
+        Eight::new(c)
+    }
+
+    /// Write the colours of `mask` to the framebuffer, and their coverage, or
+    /// a whole pixel's ([`State::put_color`]).
+    #[inline(always)]
+    fn put_colors(&self, ram: Ram<'_>, row: Row, c: [Eight; 4], cvg: Option<Eight>, mask: Eight) {
         if self.color.size == 3 {
             let (c, mask) = (c.map(Eight::array), mask.array());
+            let cvg = cvg.unwrap_or(Eight::splat(WHOLE)).array();
             for i in (0..N).filter(|&i| mask[i] != 0) {
-                let p = [c[0][i] as u8, c[1][i] as u8, c[2][i] as u8, 0xFF];
+                let p = [
+                    c[0][i] as u8,
+                    c[1][i] as u8,
+                    c[2][i] as u8,
+                    (cvg[i] as u8) << 5,
+                ];
                 ram.put(row.color + i * 4, p);
             }
             return;
         }
-        let v = (c[0] >> 3) << 11 | (c[1] >> 3) << 6 | (c[2] >> 3) << 1 | Eight::splat(1);
-        write_halves(ram, row.color, v, mask);
+        let v = (c[0] >> 3) << 11 | (c[1] >> 3) << 6 | (c[2] >> 3) << 1;
+        let last = cvg.map_or(Eight::splat(1), |c| c >> 2);
+        let hidden = cvg.map_or([3; N], |c| (c & 3).to_bytes());
+        let halves = (v | last).to_halves();
+        if mask.all() {
+            ram.put(row.color, halves);
+            ram.put_hidden(row.color, hidden);
+            return;
+        }
+        for (i, (&half, m)) in halves.as_chunks().0.iter().zip(mask.array()).enumerate() {
+            if m != 0 {
+                ram.put::<2>(row.color + i * 2, half);
+                ram.put_hidden(row.color + i * 2, [hidden[i]]);
+            }
+        }
     }
 }
 

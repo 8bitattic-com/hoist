@@ -7,8 +7,8 @@
 //! ([`tex`]), its colour combiner, blender and depth buffer. Triangles go
 //! through the RDP's own edge walker, coverage and fixed point
 //! ([`raster`]). It is not bit-exact: rectangles are drawn from their
-//! corner rather than walked, coverage isn't stored or blended into
-//! edges, and there is no dither.
+//! corner rather than walked, opaque edges aren't blended with what is
+//! behind them, and there is no dither.
 
 mod draw;
 mod eight;
@@ -187,6 +187,8 @@ pub struct Dp {
     /// they draw to ([`Dp::flush`]).
     pending: Vec<u64>,
     track: Track,
+    /// RDRAM's hidden bits ([`Ram::new`]), made at the first drawing.
+    hidden: Vec<u8>,
     /// The states of jobs past the first, which `state` is.
     lanes: Vec<State>,
 }
@@ -354,9 +356,12 @@ impl Dp {
             hoist_core::jobs::threads().min(MAX_JOBS)
         };
         let pending = std::mem::take(&mut self.pending);
+        // Here, as a job must not allocate.
+        self.hidden.resize(rdram.len() / 2, 3);
         if jobs == 1 {
             self.state.band = (0, 1);
-            self.state.execute_all(&pending, Ram::new(rdram));
+            self.state
+                .execute_all(&pending, Ram::new(rdram, &mut self.hidden));
         } else {
             let mut lanes = std::mem::take(&mut self.lanes);
             lanes.resize_with(jobs - 1, State::default);
@@ -370,7 +375,7 @@ impl Dp {
             // other lines, and load textures only from memory that no queued
             // command draws to: `take` drew first otherwise. Whatever else
             // they read is a pixel they draw themselves.
-            let shared = unsafe { Shared::new(rdram) };
+            let shared = unsafe { Shared::new(rdram, &mut self.hidden) };
             hoist_core::jobs::run(jobs, &|j| {
                 let mut state = states[j].lock().unwrap_or_else(|e| e.into_inner());
                 state.band = (j as u32, jobs as u32);
@@ -533,10 +538,11 @@ mod tests {
     /// one on this one.
     fn draw(commands: &[Vec<u64>], serial: bool, rdram: &mut [u8]) {
         let mut dp = Dp::default();
+        let mut hidden = vec![3; rdram.len() / 2];
         for w in commands {
             let id = (w[0] >> 56) as u32 & 0x3F;
             if serial {
-                dp.state.execute(id, w, Ram::new(rdram));
+                dp.state.execute(id, w, Ram::new(rdram, &mut hidden));
             } else {
                 dp.take(id, w, rdram);
             }
@@ -550,8 +556,59 @@ mod tests {
         let mut state = State::default();
         let buffers = |s: &State| (s.cvg.as_ptr(), s.ready.as_deref().map(std::ptr::from_ref));
         let before = buffers(&state);
-        state.execute(0x08, &[0x08 << 56, 0, 0, 0], Ram::new(&mut rdram));
+        state.execute(0x08, &[0x08 << 56, 0, 0, 0], Ram::new(&mut rdram, &mut []));
         assert_eq!(buffers(&state), before);
+    }
+
+    /// Two see-through triangles that share an edge tint each pixel along it
+    /// once, and leave whole pixels behind them.
+    #[test]
+    fn a_shared_edge_is_blended_once() {
+        const SIDE: u64 = 32;
+        const AA: u64 = 1 << 3;
+        const READ: u64 = 1 << 6;
+        const COLOR_ON_CVG: u64 = 1 << 7;
+        const WRAP: u64 = 1 << 8;
+        const FORCE: u64 = 1 << 14;
+        // The pixel by its alpha, and memory by the rest.
+        const OVER: u64 = 1 << 22;
+        // The primitive's colour and alpha.
+        const PRIM: u64 = 15 << 37 | 15 << 24 | 31 << 32 | 3 << 6 | 7 << 21 | 7 << 3 | 7 << 18 | 3;
+        let half = |flip: u64, straight: u64| {
+            vec![
+                0x08 << 56 | flip << 55 | (SIDE * 4) << 32 | (SIDE * 4) << 16,
+                0,
+                straight << 48,
+                SIDE << 48 | 0xFFFF_0000,
+            ]
+        };
+        // How many colours the square has, from white, and its first pixel.
+        let draws = |size: u64, low: u64| {
+            let mut rdram = vec![0xFF; RAM];
+            let list = [
+                vec![scissor(64, 64)],
+                vec![image(0x3F, size, SIDE, 0)],
+                vec![modes(0, AA | READ | FORCE | OVER | low)],
+                vec![0x3C << 56 | PRIM],
+                vec![0x3A << 56 | 0x80],
+                half(1, 0),
+                half(0, SIDE),
+            ];
+            draw(&list, true, &mut rdram);
+            let bytes = 1 << (size - 1);
+            let square = &rdram[..(SIDE * SIDE) as usize * bytes];
+            let mut colors: Vec<_> = square.chunks(bytes).collect();
+            colors.sort();
+            colors.dedup();
+            (colors.len(), square[..bytes].to_vec())
+        };
+        assert_eq!(draws(2, COLOR_ON_CVG | WRAP), (1, vec![0x7B, 0xDF]));
+        assert_eq!(
+            draws(3, COLOR_ON_CVG | WRAP),
+            (1, vec![0x7F, 0x7F, 0x7F, 0xE0])
+        );
+        // Without it, both triangles blend with what is there.
+        assert_eq!(draws(2, WRAP).0, 2);
     }
 
     /// Small images, textures and depth buffers in a few KiB, so that they
@@ -704,6 +761,7 @@ mod tests {
         let mut rng = random(3);
         let mut singly = vec![0u8; RAM];
         let mut eight = vec![0u8; RAM];
+        let mut hidden = [vec![3u8; RAM / 2], vec![3u8; RAM / 2]];
         let (mut drawn, mut spans) = (0, 0);
         for round in 0..6000 {
             // The images: anywhere, or one after the other.
@@ -776,12 +834,18 @@ mod tests {
                 });
             }
             let before = singly[windows[0].clone()].to_vec();
-            for (state, rdram) in state.iter_mut().zip([&mut singly, &mut eight]) {
+            let rdrams = [&mut singly, &mut eight].into_iter().zip(&mut hidden);
+            for (state, (rdram, hidden)) in state.iter_mut().zip(rdrams) {
                 for w in &list {
-                    state.execute((w[0] >> 56) as u32, w, Ram::new(rdram));
+                    state.execute((w[0] >> 56) as u32, w, Ram::new(rdram, hidden));
                 }
             }
             for w in windows.clone() {
+                let half = w.start / 2..w.end / 2;
+                assert!(
+                    hidden[0][half.clone()] == hidden[1][half],
+                    "round {round}: {list:x?}"
+                );
                 let wrong = w.clone().find(|&i| singly[i] != eight[i]);
                 assert_eq!(wrong, None, "round {round}: {list:x?}");
             }
@@ -821,9 +885,9 @@ mod tests {
                 };
                 let x0 = rng(40) as i32;
                 let x1 = x0 + rng(80) as i32 - 4;
-                state.fill_row(Ram::new(&mut row), 1, x0, x1);
+                state.fill_row(Ram::new(&mut row, &mut []), 1, x0, x1);
                 for x in x0..x1 {
-                    state.fill_pixel(Ram::new(&mut pixels), x, 1);
+                    state.fill_pixel(Ram::new(&mut pixels, &mut []), x, 1);
                 }
                 for w in [0..0x1000, RAM - 0x1000..RAM] {
                     assert!(row[w.clone()] == pixels[w.clone()], "{size}: {x0} to {x1}");
@@ -862,7 +926,11 @@ mod tests {
             let src = (state.texture.addr + y * state.texture.width + x) as usize;
             if round & 1 == 0 {
                 let far = [x + w - 1, y + h - 1].map(|v| v * 4);
-                state.load_tile(0, [x * 4, y * 4, far[0], far[1]], Ram::new(&mut rdram));
+                state.load_tile(
+                    0,
+                    [x * 4, y * 4, far[0], far[1]],
+                    Ram::new(&mut rdram, &mut []),
+                );
                 for n in 0..(w * h) as usize {
                     let (row, i) = (n / w as usize, n % w as usize);
                     let at = (tile + row * line) * 8 + (i ^ if row % 2 == 1 { 4 } else { 0 });
@@ -870,7 +938,7 @@ mod tests {
                 }
             } else {
                 // Whole words, every other of them on an odd line.
-                state.load_block(0, [x, y, x + w - 1, 0x800], Ram::new(&mut rdram));
+                state.load_block(0, [x, y, x + w - 1, 0x800], Ram::new(&mut rdram, &mut []));
                 for i in 0..w.next_multiple_of(8) as usize {
                     let at = tile * 8 + (i ^ if i / 8 % 2 == 1 { 4 } else { 0 });
                     tmem[at & 0xFFF] = rdram[src + i];

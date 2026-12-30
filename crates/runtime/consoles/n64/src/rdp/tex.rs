@@ -819,7 +819,7 @@ mod tests {
         for i in 0..64 {
             rdram[2048 + i * 2 + 1] = i as u8 + 1;
         }
-        st.load_tlut(7, bounds, Ram::new(&mut rdram));
+        st.load_tlut(7, bounds, Ram::new(&mut rdram, &mut []));
         let words = st.tmem[0x800..].chunks(8).enumerate();
         let loaded = words.filter(|(_, w)| w[1] != 0);
         loaded

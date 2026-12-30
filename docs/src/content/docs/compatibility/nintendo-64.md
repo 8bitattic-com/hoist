@@ -97,6 +97,10 @@ bits and clamps only its end result, so the first of two cycles can leave the
 range a colour has. The blender weighs by the top five bits of its alphas, as
 the RDP's does.
 
+The framebuffer holds each pixel's coverage too, partly in RDRAM's hidden bits,
+which only the RDP reads. See-through surfaces use it to tint the pixels along an
+edge that two triangles share once, not twice.
+
 90 of PeterLemon's 127 RDP tests match their screenshots. 30 more differ in
 under 6% of their pixels, at edges and in how textures filter. The rest use YUV
 textures or the chroma key, except one, whose screenshot is stretched: the
@@ -126,7 +130,8 @@ Not implemented:
 | Gap | Why not |
 | --- | --- |
 | Rectangles on the edge walker | Not done yet. A rectangle covers whole pixels and takes its texture from its corner, so a filtered texture can sit a pixel apart at its edges |
-| Coverage in the framebuffer, anti-aliased edges and dither | Coverage decides which pixels are drawn, but isn't stored or blended into edges, and there is no dither |
+| Anti-aliased edges and dither | An opaque surface's edges aren't blended with what is behind them, and count as whole pixels, and there is no dither |
+| Hidden bits when the CPU writes to RDRAM | They keep what the RDP last wrote. Only a see-through edge drawn over such pixels could tell |
 | YUV textures, and noise and the chroma key in the combiner | Not done yet. The combiner reads noise and the key as 0 |
 | Drawing taking time | The RDP reports a list done as soon as the game sends it, or ends a freeze |
 

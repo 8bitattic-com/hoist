@@ -444,7 +444,7 @@ fn rdp() {
                 "32BPP/Triangle/TextureTriangle/Cycle1TextureTriangleYUV16B320x240/Cycle1TextureTriangle32BPPYUV16B320X240.N64",
                 "8064 pixels differ, 10.6%",
             ),
-            // Coverage isn't blended into the picture and there is no dither:
+            // Opaque edges aren't blended and there is no dither:
             // edges and gradients differ a little. The combiner reads the
             // chroma key's constants as nothing.
             (
@@ -458,7 +458,7 @@ fn rdp() {
             ("AlphaCompare/AlphaCompare.N64", "944 pixels differ, 1.2%"),
             (
                 "AlphaCoverage/AlphaCoverage.N64",
-                "4810 pixels differ, 1.6%",
+                "3114 pixels differ, 1.0%",
             ),
             (
                 "CombinerLongTailConstants/CombinerLongTailConstants.N64",

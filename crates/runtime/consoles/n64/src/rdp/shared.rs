@@ -10,14 +10,22 @@ use std::marker::PhantomData;
 pub struct Ram<'a> {
     start: *mut u8,
     len: usize,
+    /// The bits only the RDP sees, a byte for each 16 bits of RDRAM.
+    hidden: *mut u8,
+    hidden_len: usize,
     rdram: PhantomData<&'a mut [u8]>,
 }
 
 impl<'a> Ram<'a> {
-    pub fn new(rdram: &'a mut [u8]) -> Ram<'a> {
+    /// RDRAM and its hidden bits: a ninth to each byte, which only the RDP
+    /// reads and writes. `hidden` has the two of each 16 bits. Without them
+    /// they read as ones.
+    pub fn new(rdram: &'a mut [u8], hidden: &'a mut [u8]) -> Ram<'a> {
         Ram {
             start: rdram.as_mut_ptr(),
             len: rdram.len(),
+            hidden: hidden.as_mut_ptr(),
+            hidden_len: hidden.len(),
             rdram: PhantomData,
         }
     }
@@ -55,6 +63,31 @@ impl<'a> Ram<'a> {
         true
     }
 
+    /// Where the hidden bits of `N` 16-bit numbers are, the first at `at`.
+    #[inline(always)]
+    fn hidden_at<const N: usize>(self, at: usize) -> Option<*mut [u8; N]> {
+        let at = at >> 1;
+        let fits = at <= self.hidden_len && self.hidden_len - at >= N;
+        // SAFETY: the bytes are in the slice `new` was given.
+        fits.then(|| unsafe { self.hidden.add(at) }.cast())
+    }
+
+    /// The hidden bits of `N` 16-bit numbers, the first at `at`.
+    #[inline(always)]
+    pub fn hidden<const N: usize>(self, at: usize) -> [u8; N] {
+        // SAFETY: as in `get`, their numbers being this thread's.
+        self.hidden_at(at).map_or([3; N], |p| unsafe { p.read() })
+    }
+
+    /// Write the hidden bits of `N` 16-bit numbers, the first at `at`.
+    #[inline(always)]
+    pub fn put_hidden<const N: usize>(self, at: usize, bits: [u8; N]) {
+        if let Some(p) = self.hidden_at(at) {
+            // SAFETY: as in `put`, their numbers being this thread's.
+            unsafe { p.write(bits) };
+        }
+    }
+
     /// Fill `len` bytes at `at` with `four`, over and over, if they are all
     /// there. Returns whether they are.
     pub fn fill(self, at: usize, len: usize, four: [u8; 4]) -> bool {
@@ -84,8 +117,8 @@ impl<'a> Shared<'a> {
     /// # Safety
     ///
     /// No job may touch a byte that another one writes, until all are done.
-    pub unsafe fn new(rdram: &'a mut [u8]) -> Shared<'a> {
-        Shared(Ram::new(rdram))
+    pub unsafe fn new(rdram: &'a mut [u8], hidden: &'a mut [u8]) -> Shared<'a> {
+        Shared(Ram::new(rdram, hidden))
     }
 
     /// RDRAM, for one job.
@@ -101,7 +134,12 @@ mod tests {
     #[test]
     fn reads_and_writes_only_what_is_there() {
         let mut bytes = [1, 2, 3, 4];
-        let ram = Ram::new(&mut bytes);
+        let mut hidden = [0, 1];
+        let ram = Ram::new(&mut bytes, &mut hidden);
+        assert_eq!((ram.hidden(2), ram.hidden(0)), ([1], [0, 1]));
+        assert_eq!((ram.hidden(4), ram.hidden(2)), ([3], [3, 3]));
+        ram.put_hidden(2, [2, 2]);
+        ram.put_hidden(2, [2]);
         assert_eq!(ram.get(2), Some([3, 4]));
         assert_eq!(ram.get::<2>(3), None);
         assert_eq!(ram.get::<1>(4), None);
@@ -111,6 +149,6 @@ mod tests {
         assert_eq!(ram.get(0), Some([9, 8, 3, 4]));
         assert!(!ram.fill(2, 3, [5; 4]) && !ram.fill(5, 0, [5; 4]));
         assert!(ram.fill(2, 2, [5, 6, 7, 8]));
-        assert_eq!(bytes, [9, 8, 5, 6]);
+        assert_eq!((bytes, hidden), ([9, 8, 5, 6], [0, 2]));
     }
 }

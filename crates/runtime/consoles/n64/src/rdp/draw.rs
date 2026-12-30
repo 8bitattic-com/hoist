@@ -276,6 +276,18 @@ pub(super) struct Setup {
     pub cvg_x_alpha: bool,
     /// The pixel's coverage is its alpha.
     pub alpha_cvg: bool,
+    /// Whether anything needs the pixel's own coverage.
+    pub counts_cvg: bool,
+    /// Whether anything needs the coverage the framebuffer holds.
+    pub reads_cvg: bool,
+    /// A pixel's colour is blended only when its coverage and that already
+    /// there make more than a whole pixel, so two see-through triangles that
+    /// share an edge don't both tint the pixels along it. `over` has what is
+    /// written otherwise: the blender's M input.
+    pub color_on_cvg: bool,
+    pub over: [Blend; 2],
+    /// What a pixel's coverage becomes ([`Setup::cvg_left`]).
+    pub cvg_dest: u32,
     pub z_prim: bool,
     pub z_compare: bool,
     pub z_update: bool,
@@ -318,6 +330,18 @@ impl Setup {
         })
     }
 
+    /// The coverage a pixel is left with, less one: `sum` is its own and
+    /// `stored`, what was there. An opaque surface leaves a whole pixel, as
+    /// its edges aren't blended with what is behind them.
+    #[inline(always)]
+    pub(super) fn cvg_left<T>(&self, sum: T, stored: T, wrap: impl Fn(T) -> T, whole: T) -> T {
+        match self.cvg_dest {
+            CVG_WRAP => wrap(sum),
+            CVG_SAVE => stored,
+            _ => whole,
+        }
+    }
+
     /// The least alpha that alpha compare draws at (`x`, `y`).
     #[inline(always)]
     pub(super) fn threshold(&self, x: i32, y: i32) -> i32 {
@@ -336,10 +360,20 @@ impl Setup {
     }
 }
 
-/// A pixel's alpha once its coverage (0 to 8 samples) and alpha have been
-/// put together as the modes ask, or `None` if that leaves it no coverage.
+/// What becomes of the framebuffer's coverage: the sum of the pixel's and what
+/// was there, past a whole pixel or not, or what was there. The other two
+/// leave a whole pixel.
+const CVG_WRAP: u32 = 1;
+const CVG_SAVE: u32 = 3;
+
+/// A whole pixel's coverage, as the framebuffer holds it: less one.
+pub(super) const WHOLE: i32 = 7;
+
+/// A pixel's alpha and coverage once its coverage (0 to 8 samples) and alpha
+/// have been put together as the modes ask, or `None` if that leaves it no
+/// coverage.
 #[inline(always)]
-fn cover(su: &Setup, alpha: i32, cvg: i32) -> Option<i32> {
+fn cover(su: &Setup, alpha: i32, cvg: i32) -> Option<(i32, i32)> {
     // Full alpha counts as 256, so that it leaves the coverage as it is.
     let full = if alpha == 255 { 256 } else { alpha };
     let scaled = if su.cvg_x_alpha {
@@ -351,7 +385,8 @@ fn cover(su: &Setup, alpha: i32, cvg: i32) -> Option<i32> {
     if su.antialias && scaled >> 5 == 0 {
         return None;
     }
-    Some(if su.alpha_cvg { scaled.min(255) } else { alpha })
+    let alpha = if su.alpha_cvg { scaled.min(255) } else { alpha };
+    Some((alpha, scaled >> 5))
 }
 
 /// The decompressed value of each depth exponent, and its mantissa's shift.
@@ -452,6 +487,12 @@ fn wide9(v: i32) -> i32 {
 }
 
 /// The combiner's 9 bits as C, the multiplier, reads them: signed.
+/// The hidden bits a 16-bit number is written with when they aren't given:
+/// both its last bit.
+fn hidden_of(v: u16) -> u8 {
+    (v as u8 & 1) * 3
+}
+
 #[inline(always)]
 fn signed9(v: i32) -> i32 {
     ((v + 0x100) & 0x1FF) - 0x100
@@ -501,6 +542,25 @@ impl State {
         }
     }
 
+    /// Write a 16-bit pixel and its hidden bits.
+    #[inline(always)]
+    fn put_half(&self, rdram: Ram<'_>, x: i32, y: i32, v: u16, hidden: u8) {
+        self.put_raw(rdram, x, y, v.to_be_bytes());
+        rdram.put_hidden((self.color_at(x, y) & 0x7F_FFFF) as usize, [hidden]);
+    }
+
+    /// A pixel's coverage in the framebuffer, 0 to [`WHOLE`]: a 16-bit one's
+    /// last bit over its hidden bits, or the top of a 32-bit one's alpha.
+    fn get_cvg(&self, rdram: Ram<'_>, x: i32, y: i32) -> i32 {
+        let a = (self.color_at(x, y) & 0x7F_FFFF) as usize;
+        let byte = |i: usize| rdram.get((a + i) & 0x7F_FFFF).map_or(0, |[b]| b);
+        match self.color.pixel_bytes() {
+            4 => (byte(3) >> 5) as i32,
+            2 => ((byte(1) & 1) << 2 | rdram.hidden::<1>(a)[0]) as i32,
+            _ => WHOLE,
+        }
+    }
+
     fn get_color(&self, rdram: Ram<'_>, x: i32, y: i32) -> [i32; 4] {
         let a = self.color_at(x, y) as usize;
         let b = |i: usize| rdram.get((a + i) & 0x7F_FFFF).map_or(0, |[b]| b);
@@ -510,19 +570,25 @@ impl State {
                 let both = rdram.get(a & 0x7F_FFFF);
                 rgba16(u16::from_be_bytes(both.unwrap_or_else(|| [b(0), b(1)])))
             }
-            // All three are the byte, and the coverage always reads as whole.
-            _ => [b(0), b(0), b(0), 0xE0],
+            // All three are the byte.
+            _ => [b(0), b(0), b(0), 0],
         };
         c.map(|v| v as i32)
     }
 
-    fn put_color(&self, rdram: Ram<'_>, x: i32, y: i32, c: [i32; 4]) {
+    /// Write a pixel's colour, and its coverage ([`State::get_cvg`]).
+    fn put_color(&self, rdram: Ram<'_>, x: i32, y: i32, c: [i32; 4], cvg: i32) {
         let c = c.map(|v| v.clamp(0, 255) as u32);
         match self.color.pixel_bytes() {
-            4 => self.put_raw(rdram, x, y, [c[0] as u8, c[1] as u8, c[2] as u8, 0xFF]),
+            4 => self.put_raw(
+                rdram,
+                x,
+                y,
+                [c[0] as u8, c[1] as u8, c[2] as u8, (cvg as u8) << 5],
+            ),
             2 => {
-                let v = (c[0] >> 3) << 11 | (c[1] >> 3) << 6 | (c[2] >> 3) << 1 | 1;
-                self.put_raw(rdram, x, y, (v as u16).to_be_bytes());
+                let v = (c[0] >> 3) << 11 | (c[1] >> 3) << 6 | (c[2] >> 3) << 1;
+                self.put_half(rdram, x, y, v as u16 | cvg as u16 >> 2, cvg as u8 & 3);
             }
             // Memory takes 16 bits at a time, of red and green: a pixel at
             // an odd address is green.
@@ -576,6 +642,17 @@ impl State {
             for x in x0..x1 {
                 self.fill_pixel(rdram, x, y);
             }
+        } else if self.color.pixel_bytes() == 2 {
+            let two = [hidden_of((fill >> 16) as u16), hidden_of(fill as u16)];
+            let eight: [u8; 8] = std::array::from_fn(|i| two[i & 1]);
+            let mut done = 0;
+            while len - done >= 16 {
+                rdram.put_hidden(at + done, eight);
+                done += 16;
+            }
+            for i in done / 2..len / 2 {
+                rdram.put_hidden(at + i * 2, [two[i & 1]]);
+            }
         }
     }
 
@@ -590,7 +667,10 @@ impl State {
         let fill = self.fill_at(self.color_at(x, y)).to_be_bytes();
         match self.color.pixel_bytes() {
             4 => self.put_raw(rdram, x, y, fill),
-            2 => self.put_raw(rdram, x, y, [fill[0], fill[1]]),
+            2 => {
+                let v = u16::from_be_bytes([fill[0], fill[1]]);
+                self.put_half(rdram, x, y, v, hidden_of(v));
+            }
             _ => self.put_raw(rdram, x, y, [fill[0]]),
         }
     }
@@ -683,7 +763,7 @@ impl State {
                 let (s, t) = place(step);
                 let texel = tile.copied_color(&self.tmem, &self.palette, s, t, i as i32);
                 if !su.alpha_compare || texel[3] != 0 {
-                    self.put_color(rdram, x, y, texel.map(|v| v as i32));
+                    self.put_color(rdram, x, y, texel.map(|v| v as i32), WHOLE);
                 }
                 continue;
             }
@@ -696,7 +776,7 @@ impl State {
                 // Alpha compare looks at the last bit, a colour's alpha.
                 let v = texels[i];
                 if !su.alpha_compare || v & 1 != 0 {
-                    self.put_raw(rdram, x, y, v.to_be_bytes());
+                    self.put_half(rdram, x, y, v, hidden_of(v));
                 }
             } else {
                 // Alpha compare looks at the byte itself.
@@ -850,6 +930,17 @@ impl State {
         });
         let blend_cycles = if two { 2 } else { 1 };
         let blend_none = blends[..blend_cycles].iter().all(|&b| b == Blend::Take(0));
+        let image_read = m >> 6 & 1 != 0;
+        let color_on_cvg = m >> 7 & 1 != 0;
+        let cvg_dest = (m >> 8 & 3) as u32;
+        let reads_cvg = image_read
+            && (color_on_cvg
+                || matches!(cvg_dest, CVG_WRAP | CVG_SAVE)
+                || blends[..blend_cycles]
+                    .iter()
+                    .any(|b| matches!(b, Blend::Mix([.., 1]))));
+        let mut over = blends;
+        over[blend_cycles - 1] = Blend::Take(blender[blend_cycles - 1][2]);
         let mut rows = [[0; 4]; 32];
         // In two cycles the second cycle's texel inputs are swapped.
         let select = [
@@ -906,7 +997,12 @@ impl State {
             z_update: m >> 5 & 1 != 0,
             z_mode: (m >> 10 & 3) as u32,
             dz: 1,
-            image_read: m >> 6 & 1 != 0,
+            image_read,
+            counts_cvg: m >> 12 & 3 != 0 || color_on_cvg || cvg_dest == CVG_WRAP,
+            reads_cvg,
+            color_on_cvg,
+            over,
+            cvg_dest,
             blends,
             blend_cycles,
             blend_none,
@@ -1034,44 +1130,61 @@ impl State {
         }
         // Only the end result is clamped: the second cycle sees all 9 bits.
         .map(|v| v.clamp(0, 255));
+        let mut cvg = frag.cvg;
         if su.cvg_x_alpha || su.alpha_cvg {
-            let Some(alpha) = cover(su, combined[3], frag.cvg) else {
+            let Some(covered) = cover(su, combined[3], cvg) else {
                 return;
             };
-            combined[3] = alpha;
+            (combined[3], cvg) = covered;
         }
         if su.alpha_compare && combined[3] < su.threshold(x, y) {
             return;
         }
-        let out = self.blend_pixel(su, rdram, x, y, combined, frag.shade[3]);
-        self.put_color(rdram, x, y, out);
+        let stored = if su.reads_cvg {
+            self.get_cvg(rdram, x, y)
+        } else {
+            WHOLE
+        };
+        let sum = cvg + stored;
+        let blends = if su.color_on_cvg && sum <= WHOLE {
+            Some(&su.over)
+        } else {
+            (!su.blend_none).then_some(&su.blends)
+        };
+        let out = match blends {
+            Some(ops) => self.blend_pixel(su, ops, rdram, x, y, combined, frag.shade[3], stored),
+            None => combined,
+        };
+        let left = su.cvg_left(sum, stored, |v| v & WHOLE, WHOLE);
+        self.put_color(rdram, x, y, out, left);
         if su.z_update {
             rdram.put(za, (z_compress(z) | slope_bits(su.dz)).to_be_bytes());
         }
     }
 
-    /// The blender: (P * A + M * B) in each cycle, or one input as it is.
+    /// The blender: (P * A + M * B) in each cycle, or one input as it is, as
+    /// `ops` has it. `stored` is the framebuffer's coverage, its alpha.
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn blend_pixel(
         &self,
         su: &Setup,
+        ops: &[Blend; 2],
         rdram: Ram<'_>,
         x: i32,
         y: i32,
         combined: [i32; 4],
         shade_alpha: i32,
+        stored: i32,
     ) -> [i32; 4] {
-        if su.blend_none {
-            return combined;
+        let mut memory = [0; 4];
+        if su.image_read {
+            memory = self.get_color(rdram, x, y);
         }
-        let memory = if su.image_read {
-            self.get_color(rdram, x, y)
-        } else {
-            [0, 0, 0, 255]
-        };
+        memory[3] = stored << 5;
         let (fog, blend) = (su.fog, su.blend);
         let mut pixel = combined;
-        for op in &su.blends[..su.blend_cycles] {
+        for op in &ops[..su.blend_cycles] {
             let color = |s: u8| match s {
                 0 => pixel,
                 1 => memory,
@@ -1404,7 +1517,7 @@ mod tests {
         };
         with(&mut st);
         rdram[..4].fill(0);
-        st.fill_rectangle([4, 4, 0, 0], Ram::new(rdram));
+        st.fill_rectangle([4, 4, 0, 0], Ram::new(rdram, &mut []));
         rdram[0] != 0
     }
 
@@ -1470,7 +1583,10 @@ mod tests {
         for (mode, seam) in [(0, true), (TRANSLUCENT, false)] {
             st.modes = Z_PRIM | Z_COMPARE | (mode as u64) << Z_MODE;
             let su = st.setup();
-            let mut meets = |full| st.depth(&su, Ram::new(&mut rdram), 0, 0, 0, full).is_some();
+            let mut meets = |full| {
+                st.depth(&su, Ram::new(&mut rdram, &mut []), 0, 0, 0, full)
+                    .is_some()
+            };
             assert!(!meets(true));
             assert_eq!(meets(false), seam);
         }
@@ -1540,7 +1656,7 @@ mod tests {
         st.texture_rectangle(
             &[0x24 << 56, 4 << 26 | 1 << 10],
             false,
-            Ram::new(&mut rdram),
+            Ram::new(&mut rdram, &mut []),
         );
         let got = u16::from_be_bytes([rdram[0], rdram[1]]);
         (got != 0x5555).then_some(got)
@@ -1578,7 +1694,7 @@ mod tests {
             0x24 << 56 | (15 * 4) << 44,
             32 << 48 | (4 << 10) << 16 | 1 << 10,
         ];
-        st.texture_rectangle(&rectangle, false, Ram::new(&mut rdram));
+        st.texture_rectangle(&rectangle, false, Ram::new(&mut rdram, &mut []));
         rdram
     }
 
@@ -1629,7 +1745,7 @@ mod tests {
             }
         }
         let mut rdram = [0xFF; 128];
-        draw(&mut st, Ram::new(&mut rdram));
+        draw(&mut st, Ram::new(&mut rdram, &mut []));
         let (pixels, _) = rdram.as_chunks();
         pixels.iter().map(|&p| u16::from_be_bytes(p)).collect()
     }
@@ -1703,8 +1819,8 @@ mod tests {
                 fill: 0x1111_2222,
                 ..State::default()
             };
-            st.fill_row(Ram::new(&mut rdram), 0, 0, 3);
-            st.fill_row(Ram::new(&mut rdram), 1, 0, 3);
+            st.fill_row(Ram::new(&mut rdram, &mut []), 0, 0, 3);
+            st.fill_row(Ram::new(&mut rdram, &mut []), 1, 0, 3);
             let mut want = [0; 16];
             for at in addr as usize..addr as usize + 12 {
                 want[at] = [0x11, 0x22][at >> 1 & 1];
@@ -1729,11 +1845,13 @@ mod tests {
                 fill: 0x1122_3344,
                 ..State::default()
             };
-            let ram = Ram::new(&mut rdram);
+            let ram = Ram::new(&mut rdram, &mut []);
             for (x, y) in [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)] {
-                st.put_color(ram, x, y, [1, 2, 3, 4]);
+                st.put_color(ram, x, y, [1, 2, 3, 4], 0);
                 let v = 1 + (addr as i32 + y * 3 + x) % 2;
-                assert_eq!(st.get_color(ram, x, y), [v, v, v, 0xE0]);
+                assert_eq!(st.get_color(ram, x, y)[..3], [v; 3]);
+                // It always reads as a whole pixel.
+                assert_eq!(st.get_cvg(ram, x, y), WHOLE);
             }
             // Filled by the address too.
             st.fill_row(ram, 1, 0, 3);
@@ -1777,9 +1895,9 @@ mod tests {
             ..State::default()
         };
         let su = st.setup();
-        assert_eq!(cover(&su, 255, 8), Some(255));
-        assert_eq!(cover(&su, 255, 4), Some(128));
-        assert_eq!(cover(&su, 128, 2), Some(32));
+        assert_eq!(cover(&su, 255, 8), Some((255, 8)));
+        assert_eq!(cover(&su, 255, 4), Some((128, 4)));
+        assert_eq!(cover(&su, 128, 2), Some((32, 1)));
         assert_eq!(cover(&su, 128, 1), None);
     }
 
@@ -1810,7 +1928,7 @@ mod tests {
             ..State::default()
         };
         let mut rdram = [0; 8];
-        st.fill_rectangle([4, 4, 0, 0], Ram::new(&mut rdram));
+        st.fill_rectangle([4, 4, 0, 0], Ram::new(&mut rdram, &mut []));
         rdram[0] as i32
     }
 

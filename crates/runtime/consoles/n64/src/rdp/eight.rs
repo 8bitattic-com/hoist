@@ -257,6 +257,13 @@ impl Eight {
         raw::to_halves(self.0)
     }
 
+    /// [`Eight::bytes`] undone, for numbers of 8 bits.
+    #[inline(always)]
+    pub fn to_bytes(self) -> [u8; N] {
+        let halves = self.to_halves();
+        std::array::from_fn(|i| halves[i * 2 + 1])
+    }
+
     #[inline(always)]
     fn each(self, f: impl Fn(raw::Raw) -> raw::Raw) -> Eight {
         Eight([f(self.0[0]), f(self.0[1])])
@@ -447,6 +454,8 @@ mod tests {
         assert_eq!(v.array()[1], 0x2233);
         assert_eq!(v.array()[7], 0xEEFF);
         assert_eq!(v.to_halves(), bytes);
+        let bytes = [0, 1, 2, 3, 4, 5, 6, 255];
+        assert_eq!(Eight::bytes(bytes).to_bytes(), bytes);
     }
 
     #[test]
