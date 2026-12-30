@@ -3,8 +3,9 @@
 //! reads (decision 14). `docs/src/content/docs/reference/disc-format.md`
 //! describes it for readers in other languages.
 //!
-//! A game is one index and a data file for each disc. The index says where
-//! each chunk is, so nothing else depends on chunks' sizes or their order.
+//! A game is one index, which its module has, and a data file for each disc.
+//! The index says where each chunk is, so nothing else depends on chunks'
+//! sizes or their order.
 
 pub mod cd;
 pub mod map;
@@ -21,11 +22,11 @@ use std::io::{Read, Write};
 pub const MAGIC: &[u8] = b"hoist-disc-1\n";
 
 /// A disc to pack, as a console reads it from a dump.
-pub struct Disc {
+pub struct Disc<'a> {
     pub sector_size: usize,
     /// The dump's files, by name and size, which `image` has end to end.
     pub files: Vec<(String, u64)>,
-    pub image: Vec<u8>,
+    pub image: &'a [u8],
     /// Sectors to a chunk.
     pub chunk: u16,
     /// What else the console knows of it (its tracks, say), for the index.
@@ -153,17 +154,13 @@ pub struct Game<'a> {
     pub console: &'a str,
     /// What its files are called, up to their extensions.
     pub name: &'a str,
-    pub discs: &'a [Disc],
+    /// Its SHA-1, as its modules and library have it: of every disc's image,
+    /// end to end.
+    pub sha1: &'a str,
+    pub discs: &'a [Disc<'a>],
 }
 
 impl Game<'_> {
-    /// The game's SHA-1, as its modules and library have it: of every disc's
-    /// image, end to end.
-    pub fn sha1(&self) -> String {
-        let digest = sha1::digest_parts(self.discs.iter().map(|d| &d.image[..]));
-        digest.iter().map(|b| format!("{b:02x}")).collect()
-    }
-
     /// Pack the game: each disc's data goes to `data`, by the disc's number
     /// from 0, in order. Returns the index.
     pub fn pack(
@@ -173,7 +170,6 @@ impl Game<'_> {
         if self.discs.is_empty() || self.discs.len() > 256 {
             return Err(format!("{} discs", self.discs.len()));
         }
-        let sha1 = self.sha1();
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         let mut entries: Vec<Entry> = Vec::new();
         // Chunks stored so far, by what they hold: discs share some, and
@@ -243,7 +239,7 @@ impl Game<'_> {
         });
         let head = Value::object([
             ("console", self.console.into()),
-            ("sha1", sha1.into()),
+            ("sha1", self.sha1.into()),
             ("files", Value::Array(files.collect())),
             ("discs", Value::Array(discs)),
         ])
@@ -292,18 +288,21 @@ fn in_parallel<T: Sync, R: Send>(
 }
 
 /// A disc in a packed game.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct Packed {
     pub sector_size: usize,
     pub sectors: u32,
     /// The files it was packed from, by name and size.
     pub files: Vec<(String, u64)>,
+    /// What else the console knows of it.
+    pub about: Value,
     /// First sector and entry of each chunk.
+    #[cfg(test)]
     chunks: Vec<(u32, Entry)>,
 }
 
 /// A packed game's index.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct Index {
     pub console: String,
     pub sha1: String,
@@ -313,6 +312,22 @@ pub struct Index {
 }
 
 impl Index {
+    /// Whether it is what packing `game` would make now, but for its chunks.
+    pub fn is_of(&self, game: &Game) -> bool {
+        let same = |(p, d): (&Packed, &Disc)| {
+            p.sector_size == d.sector_size
+                && p.sectors as usize == d.image.len() / d.sector_size
+                && p.files == d.files
+                && p.about == d.about
+        };
+        let name = |(n, (name, _)): (usize, &(String, u64))| *name == data_name(game.name, n);
+        self.console == game.console
+            && self.sha1 == game.sha1
+            && self.discs.len() == game.discs.len()
+            && self.files.iter().enumerate().all(name)
+            && self.discs.iter().zip(game.discs).all(same)
+    }
+
     pub fn read(bytes: &[u8]) -> Result<Index, String> {
         let rest = bytes
             .strip_prefix(MAGIC)
@@ -340,6 +355,7 @@ impl Index {
         for d in head.get("discs")?.as_array()? {
             let number = |k: &str| d.get(k)?.as_u64()?.try_into().ok();
             let sectors: u32 = number("sectors")?;
+            #[cfg(test)]
             let mut chunks = Vec::new();
             let mut first = 0u32;
             for _ in 0..number("chunks")? {
@@ -348,6 +364,7 @@ impl Index {
                 if e.sectors == 0 || end > data.get(e.file as usize)?.1 {
                     return None;
                 }
+                #[cfg(test)]
                 chunks.push((first, e));
                 first = first.checked_add(e.sectors as u32)?;
             }
@@ -355,6 +372,8 @@ impl Index {
                 sector_size: number("sector_size").filter(|&n| n > 0)? as usize,
                 sectors: (first == sectors).then_some(sectors)?,
                 files: files(d)?,
+                about: d.get("about")?.clone(),
+                #[cfg(test)]
                 chunks,
             });
         }
@@ -367,28 +386,13 @@ impl Index {
     }
 }
 
-impl Packed {
-    /// The disc's sectors, a chunk at a time and in order. `read` gives
-    /// `length` bytes from `offset` in a data file, by its number.
-    pub fn unpack<'a>(
-        &'a self,
-        mut read: impl FnMut(usize, u64, usize) -> Result<Vec<u8>, String> + 'a,
-    ) -> impl Iterator<Item = Result<Vec<u8>, String>> + 'a {
-        self.chunks.iter().map(move |&(first, e)| {
-            let bytes = read(e.file as usize, e.offset, e.length as usize)?;
-            let count = e.sectors as usize;
-            unpack(&bytes, e.method, self.sector_size, first, count)
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use cd::Kind;
     use cd::tests::sector;
 
-    fn disc(sector_size: usize, chunk: u16, image: Vec<u8>) -> Disc {
+    fn disc(sector_size: usize, chunk: u16, image: &[u8]) -> Disc<'_> {
         Disc {
             sector_size,
             files: vec![("a.bin".into(), image.len() as u64)],
@@ -400,13 +404,17 @@ mod tests {
 
     /// Two discs: a CD with every kind of sector and two empty chunks, and
     /// a DVD's sectors, the last chunk short.
-    fn discs() -> Vec<Disc> {
+    fn images() -> [Vec<u8>; 2] {
         let kinds = [Kind::Mode1, Kind::Form1, Kind::Form2, Kind::Whole];
         let mut cd: Vec<u8> = (0..32)
             .flat_map(|n| sector(kinds[n as usize % 4], n, n))
             .collect();
         cd.resize(48 * cd::SECTOR, 0);
         let dvd = (0..10 * 2048u32).map(|i| (i / 300) as u8).collect();
+        [cd, dvd]
+    }
+
+    fn discs([cd, dvd]: &[Vec<u8>; 2]) -> Vec<Disc<'_>> {
         vec![disc(cd::SECTOR, 8, cd), disc(2048, 4, dvd)]
     }
 
@@ -415,6 +423,7 @@ mod tests {
         let game = Game {
             console: "ps1",
             name: "Game",
+            sha1: "ab",
             discs,
         };
         let index = game
@@ -424,20 +433,23 @@ mod tests {
             })
             .unwrap();
         let index = Index::read(&index).unwrap();
-        assert_eq!(index.sha1, game.sha1());
+        assert!(index.is_of(&game) && !index.is_of(&Game { sha1: "cd", ..game }));
         (index, data)
     }
 
     fn image(disc: &Packed, data: &[Vec<u8>]) -> Result<Vec<u8>, String> {
-        let read = |file: usize, at: u64, n: usize| Ok(data[file][at as usize..][..n].to_vec());
-        disc.unpack(read)
-            .collect::<Result<Vec<_>, _>>()
-            .map(|c| c.concat())
+        let chunks = disc.chunks.iter().map(|&(first, e)| {
+            let bytes = &data[e.file as usize][e.offset as usize..][..e.length as usize];
+            let count = e.sectors as usize;
+            unpack(bytes, e.method, disc.sector_size, first, count)
+        });
+        chunks.collect::<Result<Vec<_>, _>>().map(|c| c.concat())
     }
 
     #[test]
     fn a_game_comes_back_exactly() {
-        let discs = discs();
+        let images = images();
+        let discs = discs(&images);
         let (index, data) = pack(&discs);
         assert_eq!(index.files[1], ("Game.disc2".into(), data[1].len() as u64));
         for (packed, disc) in index.discs.iter().zip(&discs) {
@@ -453,8 +465,9 @@ mod tests {
 
     #[test]
     fn a_disc_can_share_anothers_chunks() {
-        let mut two = discs();
-        two[1] = disc(cd::SECTOR, 8, two[0].image.clone());
+        let images = images();
+        let mut two = discs(&images);
+        two[1] = disc(cd::SECTOR, 8, two[0].image);
         let (index, data) = pack(&two);
         assert!(data[1].is_empty());
         assert!(image(&index.discs[1], &data).unwrap() == two[1].image);
@@ -463,18 +476,20 @@ mod tests {
     #[test]
     fn what_does_not_compress_is_stored() {
         let noise = sector(Kind::Whole, 0, 3).to_vec();
-        let (index, data) = pack(&[disc(cd::SECTOR, 1, noise.clone())]);
+        let (index, data) = pack(&[disc(cd::SECTOR, 1, &noise)]);
         assert_eq!(index.discs[0].chunks[0].1.method, Method::Stored as u8);
         assert_eq!(data[0], noise);
     }
 
     #[test]
     fn damage_is_noticed() {
-        let discs = discs();
+        let images = images();
+        let discs = discs(&images);
         let mut index = Vec::new();
         let game = Game {
             console: "ps1",
             name: "Game",
+            sha1: "ab",
             discs: &discs,
         };
         index.extend(game.pack(|_, _| Ok(())).unwrap());

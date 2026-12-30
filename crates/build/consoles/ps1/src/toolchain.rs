@@ -1,8 +1,7 @@
 //! The PlayStation's part of the build: [`hoist_toolchain::Console`].
 //!
 //! Its image is a [`BootPack`] with every disc's sectors after it: the BIOS
-//! (which `hoist` takes with `--bios`) and the discs read from their cue
-//! sheets. A module embeds the pack without the sectors, which the host
+//! and the discs read from their cue sheets. A module embeds the pack without the sectors, which the host
 //! supplies.
 
 use crate::{codegen, disc, discovery, libcrypt};
@@ -13,7 +12,9 @@ use hoist_discovery::{CodeMap, Loc, RAM_SPACE};
 use hoist_ir::Inst;
 use hoist_ps1::disc::{BootPack, DiscInfo, SECTOR, image_start};
 use hoist_ps1::machine::RAM_SIZE;
-use hoist_toolchain::{Console, Generated, HeaderField, Inspection, Loaded, Plan, pack_pages};
+use hoist_toolchain::{
+    Console, Firmware, Generated, HeaderField, Inspection, Loaded, Plan, pack_pages,
+};
 use hoist_util::json::Value;
 use std::path::{Path, PathBuf};
 
@@ -24,7 +25,7 @@ pub struct Ps1Console;
 /// half a second.
 const CHUNK: u16 = 64;
 
-const NO_BIOS: &str = "a PlayStation game needs the console's BIOS: add --bios <file>";
+const NO_BIOS: &str = "a PlayStation game needs the console's BIOS";
 
 fn parts(rom: &[u8]) -> Result<(BootPack, &[u8]), String> {
     let (pack, data) = BootPack::read(rom)?;
@@ -32,6 +33,20 @@ fn parts(rom: &[u8]) -> Result<(BootPack, &[u8]), String> {
         return Err(NO_BIOS.into());
     }
     Ok((pack, data))
+}
+
+/// The version of `bios`, if it is one of Sony's for `region`, which it ends
+/// in: `4.1 12/16/97 E`. Japanese ones may not say.
+fn bios_version(bios: &[u8], region: char) -> Option<String> {
+    const MARK: &[u8] = b"System ROM Version ";
+    if bios.len() != 512 << 10 {
+        return None;
+    }
+    let at = bios.windows(MARK.len()).rposition(|w| w == MARK)? + MARK.len();
+    let text = bios[at..].split(|b| !(b' '..=b'~').contains(b)).next()?;
+    let text = std::str::from_utf8(text).ok()?.trim();
+    let of = text.chars().last().filter(char::is_ascii_uppercase);
+    (of.unwrap_or('J') == region).then(|| text.to_string())
 }
 
 /// Disc `n`'s image, from every disc's end to end.
@@ -114,8 +129,23 @@ impl Console for Ps1Console {
         "hoist_ps1::Ps1Runtime"
     }
 
-    fn load(&self, path: &Path, firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
-        let cues = disc::cue_sheets(path)?;
+    fn firmware(&self, files: &[PathBuf]) -> Option<Result<Firmware, String>> {
+        let cues = disc::cue_sheets(files)?;
+        Some(cues.and_then(|cues| {
+            let (place, letter) = match disc::region(&cues[0])?.as_str() {
+                "SCEA" => ("American", 'A'),
+                "SCEE" => ("European", 'E'),
+                _ => ("Japanese", 'J'),
+            };
+            Ok(Firmware {
+                name: format!("{place} PlayStation BIOS"),
+                version: Box::new(move |bios| bios_version(bios, letter)),
+            })
+        }))
+    }
+
+    fn load(&self, files: &[PathBuf], firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
+        let cues = disc::cue_sheets(files)?;
         Some((|| {
             // Before the discs, which take a while to read.
             let bios = firmware.filter(|b| !b.is_empty()).ok_or(NO_BIOS)?;
@@ -137,8 +167,8 @@ impl Console for Ps1Console {
 
     /// A disc protected by LibCrypt needs its `.sbi`: without it the game
     /// runs, then crashes or stops where it checks.
-    fn ready(&self, path: &Path, rom: &[u8]) -> Result<(), String> {
-        let Some(cues) = disc::cue_sheets(path) else {
+    fn ready(&self, files: &[PathBuf], rom: &[u8]) -> Result<(), String> {
+        let Some(cues) = disc::cue_sheets(files) else {
             return Ok(());
         };
         let (pack, data) = BootPack::read(rom)?;
@@ -157,23 +187,26 @@ impl Console for Ps1Console {
         Ok(())
     }
 
-    fn discs(&self, path: &Path) -> Option<Result<Vec<Disc>, String>> {
-        let packed = |cue: &PathBuf| {
-            let (info, image) = disc::read_cue(cue)?;
+    fn discs<'a>(&self, rom: &'a [u8]) -> Result<Vec<Disc<'a>>, String> {
+        let (pack, data) = BootPack::read(rom)?;
+        let disc = |(n, info): (usize, &DiscInfo)| {
             let json = info.to_json();
             let about = ["tracks", "gaps", "licence"]
                 .into_iter()
                 .filter_map(|k| Some((k, json.get(k)?.clone())));
-            Ok(Disc {
+            Disc {
                 sector_size: SECTOR,
                 about: Value::object(about),
-                files: info.files.into_iter().map(|f| (f.name, f.size)).collect(),
-                image,
+                files: info
+                    .files
+                    .iter()
+                    .map(|f| (f.name.clone(), f.size))
+                    .collect(),
+                image: disc_image(&pack.discs, data, n),
                 chunk: CHUNK,
-            })
+            }
         };
-        let cues = disc::cue_sheets(path)?;
-        Some(cues.and_then(|cues| cues.iter().map(packed).collect()))
+        Ok(pack.discs.iter().enumerate().map(disc).collect())
     }
 
     fn embedded(&self, rom: &[u8]) -> Option<Vec<u8>> {
@@ -236,6 +269,23 @@ impl Console for Ps1Console {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_bios_is_its_regions() {
+        let bios = |text: &str| {
+            let mut bios = b"System ROM Version 1.0\0".to_vec();
+            bios.extend(text.bytes());
+            bios.resize(512 << 10, 0);
+            bios
+        };
+        let europe = bios("System ROM Version 4.1 12/16/97 E");
+        assert_eq!(bios_version(&europe, 'E').unwrap(), "4.1 12/16/97 E");
+        assert_eq!(bios_version(&europe, 'A'), None);
+        assert_eq!(bios_version(&europe[1..], 'E'), None);
+        let japan = bios("System ROM Version 1.1 01/22/95");
+        assert_eq!(bios_version(&japan, 'J').unwrap(), "1.1 01/22/95");
+        assert_eq!(bios_version(&vec![0; 512 << 10], 'J'), None);
+    }
+
     /// A disc's image with a `SYSTEM.CNF` that names its boot program.
     fn image(boot: &str) -> Vec<u8> {
         let mut data = vec![0; 20_000 * SECTOR];
@@ -276,8 +326,9 @@ mod tests {
             std::fs::write(&cue, sheet).unwrap();
             cue
         };
-        let read = |path: &Path| Ps1Console.load(path, Some(&[1])).unwrap().unwrap();
-        let ready = |path: &Path| Ps1Console.ready(path, &read(path).0);
+        let load = |path: &Path| Ps1Console.load(&[path.into()], Some(&[1])).unwrap();
+        let read = |path: &Path| load(path).unwrap();
+        let ready = |path: &Path| Ps1Console.ready(&[path.into()], &read(path).0);
 
         let plain = disc("plain", "SLES_013.70");
         assert_eq!(ready(&plain), Ok(()));
@@ -308,7 +359,7 @@ mod tests {
         }
 
         // A file that isn't one, or is another disc's, is refused.
-        let refused = || Ps1Console.load(&discs[0], Some(&[1])).unwrap().is_err();
+        let refused = || load(&discs[0]).is_err();
         std::fs::write(sbi("a.sbi"), b"SBI").unwrap();
         assert!(refused());
         std::fs::write(sbi("a.sbi"), b"SBI\0\x70\x00\x00\x02\x03\x06\x05").unwrap();

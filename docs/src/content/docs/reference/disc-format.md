@@ -1,23 +1,28 @@
 ---
 title: Disc format
-description: How hoist pack stores a game's discs, for writing a player that loads them.
+description: How hoist build stores a game's discs, for writing a player that loads them.
 sidebar:
   order: 4
 ---
 
-`hoist pack` stores a game's discs so that a player loads only the pieces the
+`hoist build` stores a game's discs so that a player loads only the pieces the
 game reads. It is one format for every console with discs, though only the
 PlayStation has any so far. Dumps, such as a cue sheet and its `.bin` files, are
 what it is made from.
 
-| File | Holds |
+| Where | Holds |
 | --- | --- |
-| `game.index` | What the discs are, and where each chunk is |
+| The module's `hoist-index` section | What the discs are, and where each chunk is |
 | `game.disc1`, `game.disc2`... | A disc's chunks, one after the other |
-| `game.discmap` | Optional. What the game is likely to read next, [learned from play](#the-disc-map) |
+| The module's `hoist-discmap` section | Optional. What the game may read next, [learned from play](#the-disc-map) |
+
+The first and last are custom sections of the WebAssembly module, which a browser
+gives with `WebAssembly.Module.customSections(module, "hoist-index")`, and which
+can be read without running it.
 
 A chunk is a run of the disc's sectors, compressed separately. A player reads
-the index first, then only the byte ranges of the chunks it needs.
+the index first, then only the byte ranges of the chunks it needs, from the data
+files beside the module.
 `web/js/packed.js` is a reader in JavaScript, and `web/js/remote.js` loads chunks
 over HTTP.
 
@@ -42,7 +47,7 @@ The JSON:
 | Field | |
 | --- | --- |
 | `console` | As in `hoist_info`, such as `ps1` |
-| `sha1` | The game's SHA-1, as in `hoist_info`: of every disc's image, end to end. The index goes with modules that have the same |
+| `sha1` | The game's SHA-1, as in `hoist_info`: of every disc's image, end to end |
 | `files` | The data files: `name`, and `size` in bytes |
 | `discs` | The game's discs, in the module's order |
 
@@ -69,7 +74,7 @@ Each chunk:
 A chunk's first sector is the one after the last chunk's. Chunks can be any
 length, in any order in the data files, and in another disc's file: sectors that
 several chunks have in common are stored once. So don't work any of these out
-from the chunk size `hoist pack` uses, which is 64 sectors on the PlayStation.
+from the chunk size `hoist build` uses, which is 64 sectors on the PlayStation.
 
 ## How a chunk is stored
 
@@ -109,31 +114,29 @@ To make a sector again:
 | 2068–2075 | | | Zeros |
 | 2076–2351 | 2076–2351 | | Error correction codes (ECC), P then Q, as ECMA-130 has them. In mode 2 they are made with bytes 12–15 as zeros |
 
-`hoist pack` makes every chunk's sectors again and compares them with the
-dump's, and `hoist unpack` writes the dump's files back.
+`hoist build` makes every chunk's sectors again and compares them with the dump's.
 
 ## The disc map
 
-`hoist map` makes `game.discmap` from [recordings of play](../guides/playing.md#disc-reads).
-It counts what the game read after each block of 64 sectors, so a player can load
-the likeliest next. It is only hints: without it, or with a wrong one, a game
-plays the same but may wait more. It goes with the game's SHA-1, not the index,
-so it outlives a repack.
+`hoist build` makes it from [recordings of play](../guides/playing.md#disc-reads). It
+has what games read after each block of 64 sectors, so a player can load that
+ahead. It is only hints: without it, or with a wrong one, a game plays the same but
+may wait more. The game's [library](./labels.md) keeps it, as `game.discmap`, and
+each build puts it in the module.
 
 It is JSON:
 
 | Field | |
 | --- | --- |
-| `format` | `hoist-discmap-1` |
+| `format` | `hoist-discmap-2` |
 | `console`, `sha1` | As in the index |
 | `block` | Sectors to a block, 64 |
-| `sessions` | The recordings in it, each the start of its file's SHA-1 |
-| `first` | What games read first: `[disc, block, times]` for each |
+| `first` | What games read first: `[disc, block]` for each |
 | `next` | `[disc, block, after]` for each block read, with `after` as `first` is |
 
-Discs and blocks count from 0. The block after another on the disc is counted as
-any other is, so the counts say how often the game reads on and how often it
-jumps, and where to.
+Discs and blocks count from 0. The block after another on the disc is there as any
+other is, if a game read on to it. Nothing says how often, so a recording merged
+twice changes nothing.
 
 A recording, which the [player](../guides/playing.md#disc-reads) downloads, is
 JSON too:
@@ -141,15 +144,14 @@ JSON too:
 | Field | |
 | --- | --- |
 | `format` | `hoist-reads-1` |
-| `sha1` | The game's, as in the index |
+| `console`, `sha1` | The game's, as in the index |
 | `runs` | `[frame, disc, first, count]` for each run of sectors the game asked for, in order |
 
-The player adds `console`, `title`, `fps`, `frames` (how many were run) and
-`sectors` (how many each disc has), which `hoist map` doesn't read. It takes
-files that end in `.json`, of up to 64 MiB, and refuses one that names sectors
-the discs don't have.
+The player adds `title`, `fps`, `frames` (how many were run) and `sectors` (how
+many each disc has), which `hoist build` doesn't read. It takes files that end in
+`.json`, of up to 64 MiB, and refuses one that names sectors the discs don't have.
 
-`web/js/discmap.js` loads by it. From where the game is, it follows the counts
-to the likeliest blocks, taking the first four after each jump, and loads up to
+`web/js/discmap.js` loads by it. From where the game is, it follows the map to the
+blocks the fewest steps away, taking the first four after each jump, and loads up to
 24 of them whenever nothing the game asked for is loading. From power-on it takes
 64, which is the intro, while the console starts.

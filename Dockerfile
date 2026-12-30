@@ -1,7 +1,7 @@
 # hoist and all it needs to build games (`hoist bundle`), on x86-64 or ARM64:
 #
 #   docker build -t hoist .
-#   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/roms" hoist build game.gbc
+#   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/roms" hoist build "Game (USA)"
 #
 # Another image can take /opt/hoist as it is. It needs glibc 2.34 or newer,
 # libgcc and zlib:
@@ -20,12 +20,13 @@ FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0
 COPY --from=bundle /opt/hoist /opt/hoist
 RUN ln -s /opt/hoist/bin/hoist /usr/local/bin/hoist
 # A NES game that only loops, to know that this image can build one.
-RUN cd /tmp \
+RUN mkdir /tmp/loop && cd /tmp/loop \
  && zeros() { head -c "$1" /dev/zero; } \
  && { printf 'NES\032\001\001'; zeros 10; \
       printf '\114\000\300'; zeros 16375; printf '\000\300\000\300\000\300'; \
       zeros 8192; } > loop.nes \
- && hoist build loop.nes \
- && rm loop.*
+ && hoist build . \
+ && test -s publish/loop.wasm \
+ && rm -r /tmp/loop
 WORKDIR /roms
 ENTRYPOINT ["hoist"]

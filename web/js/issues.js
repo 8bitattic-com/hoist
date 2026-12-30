@@ -1,4 +1,4 @@
-// What `hoist learn` should learn from, per game, kept in local storage
+// What the next `hoist build` should learn from, per game, kept in local storage
 // until the player clears it: the misses, every instruction a module ran
 // through its interpreter because the build did not compile it, and the
 // pages of RAM that code ran from. Each download is its own file: its pages

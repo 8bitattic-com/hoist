@@ -9,12 +9,13 @@
 
 pub use hoist_codegen::regions::{Files, Generated, Program};
 use hoist_core::files::CodePage;
+use hoist_disc::Disc;
 use hoist_discovery::play::{Play, RamImage};
 use hoist_discovery::{CodeMap, Loc, RAM_SPACE};
 use hoist_ir::{Exit, Inst};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One labelled value from a ROM's header, for `hoist info` and the library.
 #[derive(Debug, PartialEq, Eq)]
@@ -35,6 +36,17 @@ impl HeaderField {
 /// An image a console read itself ([`Console::load`]), and where in it
 /// are the game's own bytes.
 pub type Loaded = (Vec<u8>, std::ops::Range<usize>);
+
+type Version = Box<dyn Fn(&[u8]) -> Option<String>>;
+
+/// Which of the files at hand is the firmware (BIOS) a game needs.
+pub struct Firmware {
+    /// What to call it, such as `European PlayStation BIOS`.
+    pub name: String,
+    /// The version of a file that is this firmware. Later versions sort after
+    /// earlier ones.
+    pub version: Version,
+}
 
 /// What a console can say about a ROM before building it.
 #[derive(Debug)]
@@ -66,25 +78,29 @@ pub trait Console: Sync {
     fn inspect(&self, rom: &[u8]) -> Inspection;
     /// Rust path of the console's [`hoist_core::Runtime`].
     fn runtime(&self) -> &'static str;
-    /// Read a game kept in a form of the console's own, such as a disc's
-    /// cue sheet and its files, or a playlist of several discs' cue sheets,
-    /// with `firmware` (such as a BIOS) when the console needs one. Returns
-    /// the image the rest of the build works on, and where in it are the
-    /// game's own bytes, which identify it. `None` when `path` is not
-    /// such a form.
-    fn load(&self, _path: &Path, _firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
+    /// Read a game kept in a form of the console's own, such as discs' cue
+    /// sheets and the files they name, with `firmware` (such as a BIOS) when
+    /// the console needs one. `files` is one ROM, or cue sheet, or playlist of
+    /// cue sheets, or each disc's cue sheet in order. Returns the image the
+    /// rest of the build works on, and where in it are the game's own bytes,
+    /// which identify it. `None` when `files` are not such a form.
+    fn load(&self, _files: &[PathBuf], _firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
         None
     }
-    /// What the game at `path`, read as the image `rom`, still needs for its
+    /// What picks the firmware the game in `files` needs, to give to
+    /// [`Console::load`]. `None` when it needs none.
+    fn firmware(&self, _files: &[PathBuf]) -> Option<Result<Firmware, String>> {
+        None
+    }
+    /// What the game in `files`, read as the image `rom`, still needs for its
     /// module to work, as an error: `hoist build` makes none without it.
-    fn ready(&self, _path: &Path, _rom: &[u8]) -> Result<(), String> {
+    fn ready(&self, _files: &[PathBuf], _rom: &[u8]) -> Result<(), String> {
         Ok(())
     }
-    /// The discs of the game at `path`, a form [`Console::load`] reads, to
-    /// pack in hoist's disc format. It needs no firmware. `None` when `path`
-    /// is not a game on discs.
-    fn discs(&self, _path: &Path) -> Option<Result<Vec<hoist_disc::Disc>, String>> {
-        None
+    /// The discs of the game in the image `rom`, to pack in hoist's disc
+    /// format: none when it is not on discs.
+    fn discs<'a>(&self, _rom: &'a [u8]) -> Result<Vec<Disc<'a>>, String> {
+        Ok(Vec::new())
     }
     /// What a module embeds in place of the image, when not all of it
     /// (a disc's sectors come from the host).

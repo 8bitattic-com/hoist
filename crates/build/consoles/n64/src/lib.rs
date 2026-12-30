@@ -22,7 +22,7 @@ use hoist_isa_vr4300::Vr4300;
 use hoist_n64::cart::{Cic, Header, Order, Region, normalize};
 use hoist_n64::save::SaveKind;
 use hoist_toolchain::{Console, Generated, HeaderField, Inspection, Loaded, Plan};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Where the game in `rom` starts, or why the console can't start it.
 fn start(rom: &[u8]) -> Result<u32, String> {
@@ -90,7 +90,8 @@ impl Console for N64Console {
     }
 
     /// Any of the three byte orders, as the console's own.
-    fn load(&self, path: &Path, _firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
+    fn load(&self, files: &[PathBuf], _firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
+        let [path] = files else { return None };
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         if !matches!(ext.as_str(), "z64" | "v64" | "n64") {
             return None;

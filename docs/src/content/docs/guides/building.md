@@ -16,35 +16,54 @@ To build without Rust, use the [Docker image](./docker.md). Then, from the
 repository's folder:
 
 ```sh
-cargo run --release -p hoist-cli -- build game.gbc
+cargo run --release -p hoist-cli -- build "roms/Game (USA)"
 ```
 
 These pages write the command in full; where hoist is installed, as in the
-image, it is just `hoist build game.gbc`. [The hoist command](../reference/command.md)
-lists every command and option.
+image, it is just `hoist build "roms/Game (USA)"`.
+[The hoist command](../reference/command.md) lists every command and option.
 
-A game's files are beside its ROM, with the ROM's name:
+## A game's folder
 
-| File | |
+A build takes one game, by the folder it is in:
+
+```text
+Game (USA)/
+  Game (USA).gbc    its ROM
+  bios/             the console's BIOS, if it needs one
+  misses/           what players' games found
+  library/          what is known of the game
+  publish/          what the build makes
+```
+
+Only the ROM and BIOS need be there: the build makes `library` and `publish`. Each
+of the four can be elsewhere, with [an option](../reference/command.md#options).
+
+| Folder | |
 | --- | --- |
-| `game.gbc` | The ROM |
-| `game.labels`, `game.pages` | The game's [library](../reference/labels.md): what is known of its code. A new game has none |
-| `game.wasm` | The module the build writes |
+| `misses` | [Misses](./playing.md#misses), [recordings of disc reads](./playing.md#disc-reads) and [labels files](../reference/labels.md#labels), from any number of players, in any folders. The build tells what each file is, and which game's, from what is in it |
+| `library` | The game's [library](../reference/labels.md), which every build adds the misses to. Back it up |
+| `publish` | All that a player needs, and nothing else: `Game (USA).wasm`, and `Game (USA).disc1` and so on for a game on discs |
 
-A library goes with one exact ROM, and with another's it is an error. Rename
-the files together: a ROM without its library builds as a new game.
+What is in `publish` is replaced only once the whole build has worked.
 
-## Build, play, learn
+A library goes with one exact ROM, and with another's it is an error. Its files
+have the ROM's name, so rename them together. Earlier versions of hoist kept a
+library beside its ROM: a build that finds one there stops, and says which files
+to move.
+
+If a folder has several ROMs, give one's path in place of the folder's.
+
+## Build, play, build again
 
 The build compiles the code the library has, and what it finds from there.
 What it missed runs on the module's interpreter: slower, never wrong. So a game
 gets faster in rounds:
 
 1. Build it.
-2. [Play it](./playing.md), and download the [misses](./playing.md#misses): the
-   code that ran on the interpreter.
-3. `hoist learn` adds them to the library.
-4. Build it again.
+2. [Play it](./playing.md), and download the [misses](./playing.md#misses), the
+   code that ran on the interpreter, into the `misses` folder.
+3. Build it again.
 
 Most cartridge games are fast from the first build. A
 [PlayStation](#playstation) or [Nintendo 64](#nintendo-64) game is slow until
@@ -59,37 +78,42 @@ to 10 GB of memory: for a finished library. How much it gains depends on the
 game: Crash Bandicoot runs 11% faster, Super Mario 64 5%, Metal Gear Solid 2%,
 and Super Mario Bros. 3 no faster.
 
-## PlayStation
+## The BIOS
 
-A PlayStation game is built from its disc's cue sheet, with the console's
-BIOS: one of the disc's region, such as SCPH-1001 (America) or SCPH-7502
-(Europe):
+PlayStation and Game Boy Advance games need their console's BIOS, which the module
+embeds. Put it in the game's `bios` folder, or keep those of every game together
+and give the folder:
 
 ```sh
-cargo run --release -p hoist-cli -- build --bios SCPH1001.BIN game.cue
+cargo run --release -p hoist-cli -- build --bios roms/psx/bios "roms/psx/Game (Europe)"
 ```
 
-The module embeds the BIOS but not the disc, which the player opens
-separately.
+From a folder, the build takes the newest BIOS of the game's region, such as
+SCPH-5501 for America or SCPH-7502 for Europe, and says which. The library notes
+it, and later builds take the same one while it is there, as some of what is
+learned is of the BIOS's own code. To pick another, give its file: a library from an
+earlier version of hoist doesn't say which it was learned with, so do that for its
+first build.
+
+## PlayStation
+
+A PlayStation game is built from its disc's cue sheet and the files that names.
 
 A new game's first module has its boot program compiled, read from the disc.
 Most of the console's kernel, and code the game loads later, are compiled once
 [learned from play](./playing.md#misses).
 
-A game on several discs is built into one module from an `.m3u` playlist, a
-text file you make that names each disc's cue sheet, in order:
+A game on several discs is built into one module. Cue sheets in one folder named
+`Game (Disc 1).cue`, `Game (Disc 2).cue` and so on are the discs of `Game`. With
+any other names, add an `.m3u` playlist, a text file that names each disc's cue
+sheet, in order:
 
 ```text
-game (Disc 1).cue
-game (Disc 2).cue
+first.cue
+second.cue
 ```
 
-```sh
-cargo run --release -p hoist-cli -- build --bios SCPH-7502.BIN game.m3u
-```
-
-The game's files have the playlist's name, so this one's module is
-`game.wasm`.
+The game's files then have the playlist's name.
 
 ### Copy-protected games
 
@@ -112,44 +136,21 @@ SLES-02402 (Mánager de Liga) and SLES-03189 (102 Dalmatians) were sold both
 with the protection and without, so for these two a missing `.sbi` isn't an
 error.
 
-### Packing discs
+### Packed discs
 
-`hoist pack` stores a game's discs in hoist's own [format](../reference/disc-format.md),
-which a player can load a piece at a time:
+The build also stores a game's discs in hoist's own
+[format](../reference/disc-format.md), which a player loads a piece at a time:
+`publish` has `Game.disc1`, `Game.disc2` and so on beside the module. It takes
+about 6 seconds a disc on eight CPUs, and makes discs about half their size:
+between a quarter and four fifths, as CD audio compresses least. Discs that haven't
+changed since they were published aren't packed again.
 
-```sh
-cargo run --release -p hoist-cli -- pack game.m3u
-```
-
-It writes `game.index`, and `game.disc1`, `game.disc2` and so on, beside the cue
-sheet or playlist, or in a folder given with `-o`. It needs no BIOS, takes about
-6 seconds a disc on eight CPUs, and makes discs about half their size: between
-a quarter and four fifths, as CD audio compresses least. The module doesn't
-change: open it in the [player](./playing.md) with these files in place of the
-`.bin` files.
-
-Every chunk is unpacked and compared with the disc as it is made. `hoist unpack
-game.index` writes the `.bin` files back exactly, but not the cue sheets or
-`.sbi` files, which builds need: keep those.
+Every chunk is unpacked and compared with the disc as it is made. Builds need the
+dump, though, and hoist doesn't make it again from a packed disc: keep it.
 
 ## Nintendo 64
 
 A Nintendo 64 game is built from its ROM in any byte order (`.z64`,
-`.v64` or `.n64`):
-
-```sh
-cargo run --release -p hoist-cli -- build game.z64
-```
-
-A new game's first module runs wholly on the interpreter, several times slower
+`.v64` or `.n64`). A new game's first module runs wholly on the interpreter, several times slower
 than the console, as a game's code can only be found once it is in memory. Play
-it a while, then [learn from the misses](./playing.md#misses) and build again.
-
-## Game Boy Advance
-
-A Game Boy Advance game is built from its ROM with the console's BIOS, which
-the module embeds:
-
-```sh
-cargo run --release -p hoist-cli -- build --bios gba_bios.bin game.gba
-```
+it a while, then build it again with the [misses](./playing.md#misses).

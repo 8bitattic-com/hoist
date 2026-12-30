@@ -6,6 +6,7 @@
 use crate::libcrypt;
 use hoist_ps1::cpu::Exe;
 use hoist_ps1::disc::{DiscInfo, Gap, LEAD_IN, MediaFile, SECTOR, Track};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 /// Whether `path` has the extension `ext`, in any case.
@@ -14,13 +15,16 @@ fn has_extension(path: &Path, ext: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
-/// The cue sheets of the game at `path`: itself, or the ones an `.m3u`
-/// playlist lists, in order. `None` when it is neither.
-pub fn cue_sheets(path: &Path) -> Option<Result<Vec<PathBuf>, String>> {
-    if has_extension(path, "m3u") {
+/// The cue sheets of the game in `files`: themselves, or the ones an `.m3u`
+/// playlist lists, in order. `None` when they are neither.
+pub fn cue_sheets(files: &[PathBuf]) -> Option<Result<Vec<PathBuf>, String>> {
+    if let [path] = files
+        && has_extension(path, "m3u")
+    {
         return Some(read_m3u(path));
     }
-    has_extension(path, "cue").then(|| Ok(vec![path.to_path_buf()]))
+    let cues = !files.is_empty() && files.iter().all(|f| has_extension(f, "cue"));
+    cues.then(|| Ok(files.to_vec()))
 }
 
 /// The cue sheets an `.m3u` playlist lists, relative to it.
@@ -41,6 +45,15 @@ fn read_m3u(path: &Path) -> Result<Vec<PathBuf>, String> {
         return Err(err(&format!("{}: not a cue sheet", c.display())));
     }
     Ok(cues)
+}
+
+/// The file a cue sheet's `FILE` line names, which may be without quotes if
+/// it has no spaces.
+fn file_name(line: &str) -> Option<&str> {
+    match line.split('"').nth(1) {
+        Some(name) => Some(name),
+        None => line.split_whitespace().nth(1),
+    }
 }
 
 /// Sectors in a cue sheet's `mm:ss:ff`, if a disc can be that long.
@@ -87,10 +100,7 @@ pub fn read_cue(path: &Path) -> Result<(DiscInfo, Vec<u8>), String> {
         let word = line.split_whitespace().next().unwrap_or("");
         match word {
             "FILE" => {
-                let name = line
-                    .split('"')
-                    .nth(1)
-                    .ok_or_else(|| err(&format!("bad FILE line: {line}")))?;
+                let name = file_name(line).ok_or_else(|| err(&format!("bad FILE line: {line}")))?;
                 let bytes =
                     std::fs::read(dir.join(name)).map_err(|e| err(&format!("{name}: {e}")))?;
                 if bytes.len() % SECTOR != 0 {
@@ -197,7 +207,25 @@ pub fn read_cue(path: &Path) -> Result<(DiscInfo, Vec<u8>), String> {
     Ok((info, data))
 }
 
-/// The region the disc is licensed for, from its licence sector.
+/// The region the disc of the cue sheet at `path` is licensed for, without
+/// reading all of the disc.
+pub fn region(path: &Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = text.lines().map(str::trim).find(|l| l.starts_with("FILE"));
+    let name = file
+        .and_then(file_name)
+        .ok_or_else(|| format!("{}: names no file", path.display()))?;
+    let image = path.with_file_name(name);
+    let err = |e: std::io::Error| format!("{}: {e}", image.display());
+    let mut start = Vec::new();
+    let file = std::fs::File::open(&image).map_err(err)?;
+    file.take(5 * SECTOR as u64)
+        .read_to_end(&mut start)
+        .map_err(err)?;
+    licence(&start).map_err(|e| format!("{}: {e}", image.display()))
+}
+
+/// The region a disc is licensed for, from the licence sector of its image.
 fn licence(data: &[u8]) -> Result<String, String> {
     let s = data
         .get(4 * SECTOR + 24..5 * SECTOR)
@@ -303,7 +331,7 @@ mod tests {
         let m3u = dir.join("game.m3u");
         let listed = |text: &str| {
             std::fs::write(&m3u, text).unwrap();
-            cue_sheets(&m3u).unwrap()
+            cue_sheets(std::slice::from_ref(&m3u)).unwrap()
         };
         assert_eq!(
             listed("#EXTM3U\r\ngame (Disc 1).cue\r\n\r\ngame (Disc 2).cue\r\n"),
@@ -315,9 +343,11 @@ mod tests {
         assert!(listed("").is_err());
         assert!(listed("game (Disc 1).bin").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
-        let cue = Path::new("game.cue");
-        assert_eq!(cue_sheets(cue), Some(Ok(vec![cue.to_path_buf()])));
-        assert_eq!(cue_sheets(Path::new("game.gb")), None);
+        let files = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        for cues in [files(&["game.cue"]), files(&["b.cue", "a.cue"])] {
+            assert_eq!(cue_sheets(&cues), Some(Ok(cues)));
+        }
+        assert_eq!(cue_sheets(&files(&["game.gb"])), None);
     }
 
     #[test]
@@ -330,10 +360,11 @@ mod tests {
         std::fs::write(
             &cue,
             "FILE \"data.bin\" BINARY\n  TRACK 01 MODE2/2352\n    PREGAP 00:02:00\n    INDEX 01 00:00:00\n\
-             FILE \"audio.bin\" BINARY\n  TRACK 02 AUDIO\n    PREGAP 00:02:00\n    INDEX 01 00:00:00\n    POSTGAP 00:01:00\n",
+             FILE audio.bin BINARY\n  TRACK 02 AUDIO\n    PREGAP 00:02:00\n    INDEX 01 00:00:00\n    POSTGAP 00:01:00\n",
         )
         .unwrap();
         let (info, data) = read_cue(&cue).unwrap();
+        assert_eq!(region(&cue), Ok(info.licence.clone()));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(data.len(), 400 * SECTOR);
         assert_eq!(info.tracks[1].pregap, 300);

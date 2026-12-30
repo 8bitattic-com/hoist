@@ -12,7 +12,7 @@ cargo test --release -p 'hoist-nes*'        # one console
 cargo test --release                        # everything
 cargo test --release -p hoist-compiled-tests --no-default-features --features nes
                                             # its compiled code against the interpreter
-cargo run --release -p hoist-cli -- build game.gbc
+cargo run --release -p hoist-cli -- build "<game folder>"
 cd docs && pnpm install && pnpm build       # the documentation site; do it before committing a page
 ```
 
@@ -42,10 +42,11 @@ commit. Its README says how.
 | --- | --- |
 | Crates and dependencies | [1](docs/decisions/0001-group-crates-by-role.md), [2](docs/decisions/0002-small-utilities-of-our-own.md) |
 | Interpreter, code in RAM, learning from play | [3](docs/decisions/0003-interpreter-in-every-module.md), [10](docs/decisions/0010-compile-ram-code-on-every-console.md), [13](docs/decisions/0013-build-without-running-the-game.md), [20](docs/decisions/0020-interpret-sound-processors.md) |
+| The command, a game's folders | [23](docs/decisions/0023-one-command-one-folder.md) |
 | Compiling games, releases | [16](docs/decisions/0016-generate-rust.md), [17](docs/decisions/0017-image-with-the-rust-compiler.md), [18](docs/decisions/0018-a-game-as-many-crates.md) |
 | Labels and libraries | [4](docs/decisions/0004-one-labels-format.md), [12](docs/decisions/0012-libraries-outside-the-repository.md) |
 | Module interface, threads, GPU | [7](docs/decisions/0007-require-shared-memory.md), [8](docs/decisions/0008-one-module-interface.md), [9](docs/decisions/0009-one-module-per-game.md), [11](docs/decisions/0011-nintendo-64-rdp-in-software.md) |
 | Console models and memory, Nintendo 64 | [5](docs/decisions/0005-one-model-of-each-console.md), [6](docs/decisions/0006-nintendo-64-low-level.md), [11](docs/decisions/0011-nintendo-64-rdp-in-software.md), [19](docs/decisions/0019-64-kib-for-every-mmc5-game.md) |
-| Discs | [14](docs/decisions/0014-one-disc-format.md), [22](docs/decisions/0022-refuse-libcrypt-discs-without-their-sbi.md) |
+| Discs | [14](docs/decisions/0014-one-disc-format.md), [23](docs/decisions/0023-one-command-one-folder.md), [22](docs/decisions/0022-refuse-libcrypt-discs-without-their-sbi.md) |
 | PlayStation sound and drive timing | [21](docs/decisions/0021-play-the-reverb-on-while-it-is-off.md) |
 | Tests | [15](docs/decisions/0015-same-tests-everywhere.md) |

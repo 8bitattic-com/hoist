@@ -1,6 +1,6 @@
 # 4. Read only hoist's own labels format
 
-Status: Accepted, 2026-12-19
+Status: Accepted, 2026-12-19. Merged by `hoist build` since [23](0023-one-command-one-folder.md)
 
 ## Context
 

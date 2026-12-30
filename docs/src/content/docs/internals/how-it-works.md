@@ -24,8 +24,8 @@ sidebar:
    module carries, one instruction at a time, until compiled code can take
    over again. The game keeps playing with exact timing.
 5. **Learning**: the module reports each instruction it interpreted, with the
-   RAM it ran from. `hoist learn` adds these misses to the library, and the next
-   build [compiles them](../guides/building.md#build-play-learn).
+   RAM it ran from. The next build adds these misses to the library and
+   [compiles them](../guides/building.md#build-play-build-again).
 
 Every optimisation is a generic pass; no game's code is treated specially. Games
 are only looked up for what a dump doesn't say, such as which save memory a

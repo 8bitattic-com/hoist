@@ -17,7 +17,7 @@
           Open game module (.wasm)
         </label>
         <label class="button" id="discButton" hidden>
-          <input type="file" id="disc" accept=".bin,.index,.disc1,.disc2,.disc3,.disc4,.disc5,.disc6" multiple>
+          <input type="file" id="disc" accept=".bin,.disc1,.disc2,.disc3,.disc4,.disc5,.disc6" multiple>
           Open disc
         </label>
       </div>
@@ -37,8 +37,8 @@
     <p id="storage" class="warning" role="alert" hidden></p>
     <section id="issues" class="issues" hidden>
       <h2>For the next build</h2>
-      <p>Play ran code the build did not compile; the game kept going on its interpreter. Download these files and
-         run <code>hoist learn</code> on them, and the next <code>hoist build</code> compiles it.
+      <p>Play ran code the build did not compile; the game kept going on its interpreter. Download these files
+         into the game's <code>misses</code> folder, and the next <code>hoist build</code> compiles it.
          The list is kept until you clear it, across reloads and rebuilds: clear it once you have the file.</p>
       <ul id="issueFiles"></ul>
       <div class="toolbar">
@@ -64,12 +64,12 @@
         <dt>Tab (hold)</dt><dd>Run at the fastest speed. Sound is muted above 1x.</dd>
       </dl>
       <p>A PlayStation game is on a disc: after opening its module, open the disc's .bin files (all of them, for a disc with
-         several), or all the files <code>hoist pack</code> made of the game. They are read as the game asks, and never copied. Games picked from <em>Games</em>, which <code>hoist serve --games</code>
-         lists, need no files opened if they are packed. For a game on several discs, open the first disc's
+         several), or the .disc files published with the module. They are read as the game asks, and never copied. Games picked from <em>Games</em>, which <code>hoist serve --games</code>
+         lists, need no files opened. For a game on several discs, open the first disc's
          files, and the others' at the same time or later. <em>Disc</em> changes discs whenever you like: the lid opens
          for a few seconds, then closes on the disc you picked. <em>Lid open</em> leaves it open.</p>
       <p>Modules keep the pages of RAM that code the build did not compile ran from, in the
-         misses file, so the next build compiles it. Keep every misses file you download until <code>hoist learn</code> has used
+         misses file, so the next build compiles it. Keep every misses file you download until <code>hoist build</code> has used
          it: its pages are the only copy of that code. Saves, and the files for the next build until you clear them, are kept in this browser's local storage.</p>
     </details>
   </main>

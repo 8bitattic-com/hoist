@@ -212,7 +212,7 @@ function hoistWorker() {
       GameModule.load(msg.bytes, spawn).then((g) => {
         game = g;
         slots = g.info.saves.map((s) => s.slot);
-        postMessage({ type: "loaded", info: g.info });
+        postMessage({ type: "loaded", info: g.info, packed: g.packed });
       }, (err) => postMessage({ type: "error", message: err.message }));
       return;
     }
@@ -250,15 +250,16 @@ class RemoteGame {
       worker.onmessage = ({ data }) => {
         if (data.type === "error") return failed(data.message);
         URL.revokeObjectURL(url);
-        resolve(new RemoteGame(worker, data.info));
+        resolve(new RemoteGame(worker, data));
       };
       worker.postMessage({ type: "load", bytes }, [bytes]);
     });
   }
 
-  constructor(worker, info) {
+  constructor(worker, { info, packed }) {
     this.worker = worker;
     this.info = info;
+    this.packed = packed;
     this.onmessage = null;
     this.helpers = [];
     worker.onmessage = ({ data }) => (data.type === "spawn" ? this.spawn(data) : this.onmessage?.(data));

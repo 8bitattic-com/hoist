@@ -1,8 +1,8 @@
 // A game's discs, read a chunk at a time as the game asks, with the next
 // chunks read ahead so that streaming (video, music) seldom waits. They are
 // opened from the files of each disc's image, which the module names in
-// hoist_info's "media", or from the game packed by `hoist pack`: its files,
-// or their address.
+// hoist_info's "media", or from the data files `hoist build` packs them in,
+// whose index is in the module: opened too, or loaded from beside it.
 
 // Sectors read ahead and kept (a sector is about 2 KB), and to a chunk of
 // an image's files. Kept are the last read, and those loaded by the disc map.
@@ -15,38 +15,30 @@ const DISC_CHUNK = 64;
 const mediaDiscs = (media) => (media.discs ?? [{ files: media.files }]).map((d) => d.files);
 
 class Disc {
-  // Each of the discs of the module `info` is from whose files are all
-  // among `files` (the File objects the player opened); null for the
-  // others. Throws if a packed game is another one.
-  static async open(info, files) {
+  // Each of the discs of `game` (a RemoteGame) whose files are all among
+  // `files` (the File objects the player opened); null for the others.
+  static open({ info, packed }, files) {
     const byName = new Map([...files].map((f) => [f.name, f]));
     const there = ({ name, size }) => byName.get(name)?.size === size;
     const discs = mediaDiscs(info.media).map((wanted) =>
       wanted.every(there) ? Disc.image(info.media.sector_size, wanted.map(({ name }) => byName.get(name))) : null);
-    for (const file of files) {
-      if (!file.name.endsWith(".index")) continue;
-      const index = Disc.index(info, file.name, await file.arrayBuffer());
-      index.discs.forEach((disc, n) => {
-        // A disc can have chunks in another's file.
-        const wanted = new Set(disc.chunks.map((c) => c.file));
-        if ([...wanted].every((f) => there(index.files[f]))) {
-          discs[n] ??= Disc.packed(disc, index.files.map(({ name }) => byName.get(name)));
-        }
-      });
-    }
-    return discs;
+    if (!packed) return discs;
+    const index = readPackedIndex(packed.index);
+    return index.discs.map((disc, n) => {
+      // A disc can have chunks in another's file.
+      const wanted = new Set(disc.chunks.map((c) => c.file));
+      const all = [...wanted].every((f) => there(index.files[f]));
+      return discs[n] ?? (all ? Disc.packed(disc, index.files.map(({ name }) => byName.get(name))) : null);
+    });
   }
 
-  // All the discs of the module `info` is from, packed, whose index is at
-  // the URL `url` with the data files beside it, and what loads them ahead
-  // if there is a disc map: { discs, ahead }. Null if there is no index.
-  static async fetch(info, url) {
-    const mapUrl = new URL(url);
-    mapUrl.pathname = mapUrl.pathname.replace(/\.index$/, ".discmap");
-    const [response, map] = await Promise.all([fetch(url), DiscMap.fetch(mapUrl, info.sha1)]);
-    if (response.status === 404) return null;
-    if (!response.ok) throw new Error(`its server answered ${response.status}`);
-    const index = Disc.index(info, "the index", await response.arrayBuffer());
+  // All the discs of `game` (a RemoteGame), whose data files are beside its
+  // module, at the URL `url`, and what loads them ahead if it has a disc map:
+  // { discs, ahead }. Null if the module has no index.
+  static fetch({ packed }, url) {
+    if (!packed) return null;
+    const index = readPackedIndex(packed.index);
+    const map = DiscMap.read(packed.map);
     // One for all the discs, so that a change of disc gives up the last's.
     const files = new RemoteFiles(index.files.map(({ name }) => new URL(encodeURIComponent(name), url)));
     const discs = index.discs.map(({ sector_size, chunks }) => {
@@ -54,13 +46,6 @@ class Disc {
       return new Disc(sector_size, chunks, read, (wanted) => files.only(wanted));
     });
     return { discs, ahead: map && new LoadAhead(map, discs, files) };
-  }
-
-  // The index in `buffer`, which must be of the game `info` is from.
-  static index(info, name, buffer) {
-    const index = readPackedIndex(buffer);
-    if (index.sha1 !== info.sha1) throw new Error(`${name} is another game's, or another version's`);
-    return index;
   }
 
   // A disc whose image is `files`, end to end.

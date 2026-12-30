@@ -30,6 +30,10 @@ isolated page (served with `Cross-Origin-Opener-Policy: same-origin` and
 `Cross-Origin-Embedder-Policy: require-corp`). `web/js/module.js` is a host
 that does all this.
 
+A module of a game on discs has two custom sections besides, `hoist-index` and
+`hoist-discmap`, for [loading its packed discs](./disc-format.md).
+`WebAssembly.Module.customSections` reads them.
+
 ## The order of calls
 
 To start a game:

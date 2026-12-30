@@ -6,10 +6,9 @@ sidebar:
 ---
 
 Cartridges up to 32 MiB, with every kind of save memory and the real-time clock.
-The module runs on the console's own BIOS, which it embeds: give it to the build
-with `--bios`, as for a [PlayStation](../guides/building.md) game. It starts
-each game as the console does, logo first, and games' calls to it run its own
-code. There are no regions: every console runs at 59.73 frames a second.
+The module runs on the console's own BIOS, which it embeds and a build
+[needs](../guides/building.md#the-bios). It starts each game as the console does,
+logo first, and games' calls to it run its own code. There are no regions: every console runs at 59.73 frames a second.
 
 Each section below lists what is implemented, then what isn't and why.
 

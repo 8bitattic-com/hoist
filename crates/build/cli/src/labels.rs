@@ -24,6 +24,8 @@
 //!   first learned from.
 //! - `game sha1=<hex> [size=<bytes>]` says which exact ROM the file
 //!   describes: the SHA-1 and size of the game's own bytes.
+//! - `bios sha1=<hex>` is the BIOS it was last learned with, on consoles
+//!   that need one: labels in a BIOS are of that one.
 //! - `note <text>` lines describe the ROM's header, for people reading the
 //!   file.
 //! - `code <space>:<address>` marks where an instruction starts. Both are
@@ -62,10 +64,14 @@ pub struct LabelFile {
     pub comments: Vec<String>,
     pub title: Option<String>,
     pub game: Option<Game>,
+    /// SHA-1 of the BIOS it was last learned with, lowercase hex.
+    pub bios: Option<String>,
     pub notes: Vec<String>,
     pub labels: Vec<Label>,
 }
 
+/// A file cut short could end in part of a location, so its last line needs
+/// its end.
 pub fn parse(text: &str) -> Result<LabelFile, String> {
     let mut file = LabelFile::default();
     let mut lines = text.lines().enumerate();
@@ -75,6 +81,9 @@ pub fn parse(text: &str) -> Result<LabelFile, String> {
             return Err(format!("unsupported version: {}", l.trim()));
         }
         _ => return Err(format!("not a labels file (first line must be `{HEADER}`)")),
+    }
+    if !text.ends_with('\n') {
+        return Err("cut short: its last line has no end".into());
     }
     for (n, raw) in lines {
         let err = |m: &str| format!("line {}: {m}: {raw}", n + 1);
@@ -105,6 +114,10 @@ pub fn parse(text: &str) -> Result<LabelFile, String> {
             }
             "title" if !rest.is_empty() => file.title = Some(rest.to_string()),
             "note" => file.notes.push(rest.to_string()),
+            "bios" => match rest.split_once('=') {
+                Some(("sha1", v)) => file.bios = Some(v.to_ascii_lowercase()),
+                _ => return Err(err("bios takes sha1=")),
+            },
             "game" => {
                 let mut sha1 = None;
                 let mut size = None;
@@ -120,7 +133,7 @@ pub fn parse(text: &str) -> Result<LabelFile, String> {
                     size,
                 });
             }
-            _ => return Err(err("expected title, game, note or code")),
+            _ => return Err(err("expected title, game, bios, note or code")),
         }
     }
     Ok(file)
@@ -145,6 +158,9 @@ pub fn write(file: &LabelFile) -> String {
         }
         s.push('\n');
     }
+    if let Some(sha1) = &file.bios {
+        let _ = writeln!(s, "bios sha1={sha1}");
+    }
     for n in &file.notes {
         let _ = writeln!(s, "note {n}");
     }
@@ -165,13 +181,14 @@ mod tests {
     #[test]
     fn round_trip() {
         let text = "# hoist-labels 1\n# platform gb\n# from the disassembly\n\
-                    title Legend of Zelda, The (USA)\ngame sha1=ab12 size=3\nnote Title: ZELDA\n\
+                    title Legend of Zelda, The (USA)\ngame sha1=ab12 size=3\nbios sha1=cd34\nnote Title: ZELDA\n\
                     code 00:0150\ncode 1f:44ce from=play\n";
         let f = parse(text).unwrap();
         assert_eq!(f.platform.as_deref(), Some("gb"));
         assert_eq!(f.comments, ["from the disassembly"]);
         assert_eq!(f.title.as_deref(), Some("Legend of Zelda, The (USA)"));
         assert_eq!(f.game.as_ref().unwrap().sha1, "ab12");
+        assert_eq!(f.bios.as_deref(), Some("cd34"));
         assert_eq!(f.notes, ["Title: ZELDA"]);
         let at = |space, addr| Loc { space, addr };
         assert_eq!(
@@ -195,6 +212,7 @@ mod tests {
         assert!(parse("01:4000 Foo\n").is_err());
         assert!(parse("# hoist-labels 2\n").is_err());
         assert!(parse("# hoist-labels 1\ncode zz:1\n").is_err());
+        assert!(parse("# hoist-labels 1\ncode 01:4000\ncode 01:4").is_err());
         assert!(parse("# hoist-labels 1\ncode 01:4000 Main\n").is_err());
         assert!(parse("# hoist-labels 1\ndata 01:4000\n").is_err());
         assert!(parse("# hoist-labels 1\ngame id=x sha1=ab\n").is_err());

@@ -1,5 +1,6 @@
-// A disc in hoist's own format, as `hoist pack` writes it: an index, and a
-// data file for each disc with its sectors in chunks compressed one by one.
+// Discs in hoist's own format, as `hoist build` packs them: an index, in the
+// module, and a data file for each disc with its sectors in chunks compressed
+// one by one.
 // The format is described in the documentation (reference/disc-format.md).
 
 const PACKED_MAGIC = "hoist-disc-1\n";

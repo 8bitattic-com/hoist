@@ -24,7 +24,7 @@ or added by `PREGAP` and `POSTGAP` lines. Added gaps read as silence.
 The drive reports a position in a pregap as the next track's index 0, as
 the subchannel does: Tomb Raider seeks into one to start its music.
 
-A disc can be [packed](../guides/building.md#packing-discs), to load it a piece at
+Builds [pack](../guides/building.md#packed-discs) the discs, to load them a piece at
 a time over a network. The module says where the drive is heading as it seeks,
 and [recordings of play](../guides/playing.md#disc-reads) say what a game reads
 next, so a host can load ahead.

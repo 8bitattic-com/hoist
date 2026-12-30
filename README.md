@@ -38,27 +38,23 @@ hoist runs on Linux, and needs Rust 1.100 or newer with the threaded WASM
 target (`rustup target add wasm32-wasip1-threads`). From this folder:
 
 ```sh
-cargo run --release -p hoist-cli -- build game.gbc   # writes game.wasm beside the ROM
-cargo run --release -p hoist-cli -- serve web        # then open http://localhost:8064/
+cargo run --release -p hoist-cli -- build "Game (USA)"   # the folder with the ROM
+cargo run --release -p hoist-cli -- serve web            # then open http://localhost:8064/
 ```
 
-Code the build didn't find runs on the module's interpreter, and the player
-lists it. Download that list into a folder, and build the game again with it:
+That writes the module to `Game (USA)/publish/`. Code the build didn't find runs on
+its interpreter, and the player lists it. Download that list into
+`Game (USA)/misses/`, and build the game again. PlayStation and Nintendo 64 games are
+slow until this has been done once.
 
-```sh
-cargo run --release -p hoist-cli -- learn --delete game.gbc misses
-cargo run --release -p hoist-cli -- build game.gbc
-```
-
-PlayStation and Nintendo 64 games are slow until this has been done once. A
-PlayStation or Game Boy Advance game also needs its console's BIOS, given to each
-command with `--bios`.
+A PlayStation or Game Boy Advance game also needs its console's BIOS, in
+`Game (USA)/bios/` or given with `--bios`.
 
 With Docker instead of Rust, on x86-64 or ARM64:
 
 ```sh
 docker build -t hoist .
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/roms" hoist build game.gbc
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/roms" hoist build "Game (USA)"
 ```
 
 ## Tests

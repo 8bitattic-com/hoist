@@ -1,51 +1,39 @@
+mod build;
 mod compile;
 mod consoles;
+mod game;
+mod gather;
 mod labels;
-mod learn;
 mod library;
 mod lock;
-mod map;
-mod pack;
+mod publish;
 mod rom;
 mod serve;
 
-use hoist_discovery::Loc;
-use hoist_toolchain::{Console, Generated, SavedPlay};
 use hoist_util::json::Value;
-use rom::Rom;
-use std::os::unix::fs::DirBuilderExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "\
 usage:
-  hoist build [--bios <file>] [--work <dir>] [-o <out.wasm>] [--optimise]
-              [--json] <rom>
-      Build a game module from the ROM and its library. The build's own
-      files, such as the Rust it generates, go in a temporary folder, or
-      in --work, which is made if need be and kept. Builds in one folder
-      take turns. --optimise makes a faster module, and takes about
-      three times as long, and more memory.
-  hoist learn [--bios <file>] [--delete] [--json] <rom> <misses dir>
-      Merge the game's misses files, anywhere in a folder, into its
-      library. Prints the files it used, one to a line, which are no
-      longer needed; --delete deletes them.
-  hoist add --labels <file> [--bios <file>] <rom>
-      Merge the code locations of a hoist-labels file into the game's
-      library.
-  hoist info [--bios <file>] <rom>
-      Identify a ROM.
-  hoist pack [-o <dir>] [--json] <game.cue or .m3u>
-      Pack a game's discs in hoist's own format, which players load in
-      pieces: Game.index, and Game.disc1 and on, beside the cue sheet or
-      in a folder.
-  hoist unpack [-o <dir>] <game.index>
-      Write the files of a packed game's discs back, exactly as they were.
-      Their cue sheets are not in it.
-  hoist map [--delete] [--json] <game.index> <recordings dir>
-      Merge recordings of what a packed game read of its discs, anywhere in
-      a folder, into Game.discmap, which players load ahead by. Prints the
-      files it used, which are no longer needed; --delete deletes them.
+  hoist build [options] <game folder>
+      Build a game: its module, and its discs packed if it is on any, in the
+      folder publish in the game's. First merges what players' games found,
+      in the folder misses, into the game's library.
+        --bios <file or folder>   the console's BIOS, not in <game>/bios
+        --misses <folder>         what players sent, not in <game>/misses
+        --library <folder>        the library, not in <game>/library
+        --out <folder>            where to publish, not in <game>/publish
+        --delete                  delete the misses and recordings of disc
+                                  reads that are in the library, once the
+                                  build has worked
+        --optimise                make a faster module, in about three times
+                                  as long, and with more memory
+        --work <folder>           put the build's own files, such as the Rust
+                                  it generates, in this folder, and keep them
+        --json                    print a JSON object saying what was done
+  hoist info [--bios <file or folder>] <game folder>
+      Identify a game.
   hoist serve [--port <n>] [--games <dir>] [--delay <ms>] [--speed <Mbit/s>]
               <dir>
       Serve the player in a folder (this repository's web/) at
@@ -58,35 +46,36 @@ usage:
       without Rust. Only from hoist's repository.
   hoist --version
 
-With --json, standard output is one JSON object saying what was done, or
-what went wrong. Everything else goes to standard error.
+A game's folder has:
+  Game (USA).gbc  its ROM, or its discs' cue sheets (.cue) and their files
+  bios/           the console's BIOS, which PlayStation and Game Boy Advance
+                  games need. The newest one for the game's region is used
+  misses/         files from the player, in any folders: misses, recordings
+                  of disc reads, and labels files (.labels)
+  library/        what is known of the game, which builds add to: back it up
+  publish/        all that a player needs, and nothing else
+Only the ROM and BIOS need be there.
 
-A game's files are beside its ROM, with its name. For Game (USA).gbc:
-  Game (USA).labels  its library: where its code is
-  Game (USA).pages   its library: the code it ran from RAM
-  Game (USA).wasm    the module, unless -o says otherwise
-A new game has no library yet: learn and add make it.
-
-A PlayStation game is its disc's cue sheet (.cue) and needs the console's
-BIOS (--bios). A game on several discs is an .m3u playlist: a text file
-with the name of each disc's cue sheet, in order, one to a line. European
-discs with LibCrypt copy protection need their .sbi file too, beside the
-cue sheet with the same name.
-
-A Game Boy Advance game needs the console's BIOS (--bios) too.
+In place of the folder, give the ROM if there are several in it, and in place
+of a disc's cue sheet, an .m3u playlist: a text file with the name of each
+disc's cue sheet, in order, one to a line. Discs named Game (Disc 1).cue,
+Game (Disc 2).cue and so on need none. European discs with LibCrypt copy
+protection need their .sbi file too, beside the cue sheet with the same name.
 ";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = std::env::args_os().skip(1).map(|a| a.into_string());
+    let args: Vec<String> = match args.collect() {
+        Ok(args) => args,
+        Err(a) => {
+            eprintln!("error: {}: not UTF-8", a.display());
+            return ExitCode::from(2);
+        }
+    };
     let command: fn(&[String]) -> Result<ExitCode, String> = match args.first().map(String::as_str)
     {
-        Some("build") => build,
-        Some("learn") => learn::learn,
-        Some("add") => add_cmd,
+        Some("build") => build::build,
         Some("info") => info,
-        Some("pack") => pack::pack,
-        Some("unpack") => pack::unpack,
-        Some("map") => map::map,
         Some("serve") => serve::serve,
         Some("bundle") => compile::bundle,
         Some("--version") => version,
@@ -112,31 +101,6 @@ fn at<E: std::fmt::Display>(path: impl AsRef<Path>) -> impl Fn(E) -> String {
     move |e| format!("{}: {e}", path.as_ref().display())
 }
 
-/// Say that `file` is refused, and why. Returns that for `--json`.
-fn refused(file: &Path, e: String) -> Value {
-    eprintln!("refused: {}: {e}", file.display());
-    Value::object([
-        ("file", file.display().to_string().into()),
-        ("error", e.into()),
-    ])
-}
-
-/// Read a ROM, or a game a console reads itself (a disc's cue sheet, or a
-/// playlist of several), with the firmware (BIOS) at `bios`.
-fn read_rom(path: &str, bios: Option<&str>) -> Result<Rom, String> {
-    let firmware = match bios {
-        Some(b) => Some(std::fs::read(b).map_err(at(b))?),
-        None => None,
-    };
-    for c in consoles::ALL {
-        if let Some(r) = c.load(Path::new(path), firmware.as_deref()) {
-            let (bytes, data) = r?;
-            return Ok(Rom::with_data(bytes, data));
-        }
-    }
-    Ok(Rom::new(std::fs::read(path).map_err(at(path))?))
-}
-
 /// Take the option `name` and its value out of `args`.
 fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, String> {
     let Some(i) = args.iter().position(|a| a == name) else {
@@ -150,11 +114,6 @@ fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, String> 
     Ok(Some(value))
 }
 
-/// [`option`], for one that must be given.
-fn needed(args: &mut Vec<String>, name: &str) -> Result<String, String> {
-    option(args, name)?.ok_or_else(|| format!("missing {name}"))
-}
-
 /// Take the option `name`, which has no value, out of `args`: whether it
 /// was there.
 fn flag(args: &mut Vec<String>, name: &str) -> bool {
@@ -163,38 +122,30 @@ fn flag(args: &mut Vec<String>, name: &str) -> bool {
     args.len() != given
 }
 
-/// The one argument that is not an option: the ROM's path.
-fn rom_arg(args: Vec<String>) -> Result<String, String> {
+/// The one argument that is not an option: where the game is.
+fn game_arg(args: Vec<String>) -> Result<String, String> {
     if let Some(a) = args.iter().find(|a| a.starts_with('-')) {
         return Err(format!("unknown option {a}, or given twice"));
     }
     match <[String; 1]>::try_from(args) {
-        Ok([rom]) => Ok(rom),
-        Err(args) if args.is_empty() => Err("missing ROM path".into()),
+        Ok([game]) => Ok(game),
+        Err(args) if args.is_empty() => Err("give the game's folder".into()),
         Err(args) => Err(format!(
-            "give one ROM, not {}: {}\n(for a game on several discs, an .m3u playlist listing their cue sheets)",
+            "give one game, not {}: {}",
             args.len(),
             args.join(", ")
         )),
     }
 }
 
-/// What a game's files are named after: its ROM's path without the
-/// extension. For No-Intro dumps the name is the game's full name.
-fn game_path(rom: &str) -> Result<PathBuf, String> {
-    let rom = Path::new(rom);
-    let stem = rom
-        .file_stem()
-        .ok_or_else(|| format!("{}: not a file", rom.display()))?;
-    Ok(rom.with_file_name(stem))
-}
-
 fn info(args: &[String]) -> Result<ExitCode, String> {
     let mut args = args.to_vec();
     let bios = option(&mut args, "--bios")?;
-    let rom_path = rom_arg(args)?;
-    let rom = read_rom(&rom_path, bios.as_deref())?;
-    println!("File      {}", rom_path);
+    let game = game::find(&game_arg(args)?)?;
+    let (rom, _) = game::read(&game, bios.as_deref(), None)?;
+    for file in &game.files {
+        println!("File      {}", file.display());
+    }
     println!("Size      {} bytes", rom.data_len());
     println!("SHA-1     {}", rom.sha1());
     let Ok(console) = consoles::of(&rom) else {
@@ -203,7 +154,7 @@ fn info(args: &[String]) -> Result<ExitCode, String> {
     };
     println!("Console   {}", console.name());
     let mut inspection = console.inspect(rom.bytes());
-    if let Err(e) = console.ready(Path::new(&rom_path), rom.bytes()) {
+    if let Err(e) = console.ready(&game.files, rom.bytes()) {
         inspection.problems.push(e);
     }
     for f in &inspection.header {
@@ -219,35 +170,9 @@ fn info(args: &[String]) -> Result<ExitCode, String> {
     })
 }
 
-/// The library of the ROM at `path`, and its console.
-fn open(rom: &Rom, path: &str) -> Result<(library::Entry, &'static dyn Console), String> {
-    let console = consoles::of(rom)?;
-    let entry = library::Entry::open(&game_path(path)?, rom, console)?;
-    let labels = entry.labels_path();
-    if entry.is_new() {
-        eprintln!("library: none yet: no {}", labels.display());
-    } else {
-        eprintln!("library: {} in {}", entry.meta.title, labels.display());
-    }
-    Ok((entry, console))
-}
-
 fn version(_: &[String]) -> Result<ExitCode, String> {
     println!("hoist {}", hoist_core::VERSION);
     Ok(ExitCode::SUCCESS)
-}
-
-/// What a command did, for `--json`: what every command says, then `more`.
-fn report(entry: &library::Entry, more: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
-    let game = &entry.meta;
-    let every = [
-        ("ok", true.into()),
-        ("hoist", hoist_core::VERSION.into()),
-        ("console", game.console.as_str().into()),
-        ("title", game.title.as_str().into()),
-        ("sha1", game.sha1.as_str().into()),
-    ];
-    Value::object(every.into_iter().chain(more))
 }
 
 /// What went wrong, for `--json`.
@@ -259,254 +184,62 @@ fn failure(error: &str) -> Value {
     ])
 }
 
-/// The folder for a build's own files.
-struct Work {
-    dir: PathBuf,
-    /// Made for this build, and deleted after it.
-    temporary: bool,
-    _lock: Option<std::fs::File>,
-}
-
-impl Work {
-    /// The caller's folder, which is kept. Builds in different folders run
-    /// at the same time.
-    fn kept(dir: &str) -> Result<Work, String> {
-        let dir = std::path::absolute(dir).map_err(at(dir))?;
-        let lock = lock::dir(&dir, || {
-            eprintln!("waiting for another build in this folder to finish");
-        })?;
-        Ok(Work {
-            dir,
-            temporary: false,
-            _lock: Some(lock),
-        })
-    }
-
-    /// A new folder that only this user can read, as it has the game in it.
-    fn temporary() -> Result<Work, String> {
-        let temp = std::path::absolute(std::env::temp_dir()).map_err(|e| e.to_string())?;
-        // A build that was killed leaves its folder, and process ids return.
-        for n in 0.. {
-            let dir = temp.join(format!("hoist-{}-{n}", std::process::id()));
-            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => {
-                    return Ok(Work {
-                        dir,
-                        temporary: true,
-                        _lock: None,
-                    });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(at(&dir)(e)),
-            }
-        }
-        unreachable!()
-    }
-}
-
-impl Drop for Work {
-    fn drop(&mut self) {
-        if self.temporary
-            && let Err(e) = std::fs::remove_dir_all(&self.dir)
-        {
-            eprintln!("warning: {} not deleted: {e}", self.dir.display());
-        }
-    }
-}
-
-fn build(args: &[String]) -> Result<ExitCode, String> {
-    let mut args = args.to_vec();
-    let work = option(&mut args, "--work")?;
-    let out = option(&mut args, "-o")?;
-    let bios = option(&mut args, "--bios")?;
-    let optimise = flag(&mut args, "--optimise");
-    let json = flag(&mut args, "--json");
-    let rom_path = rom_arg(args)?;
-    let rom = read_rom(&rom_path, bios.as_deref())?;
-    let (entry, console) = open(&rom, &rom_path)?;
-    console.ready(Path::new(&rom_path), rom.bytes())?;
-    let out = match out {
-        Some(out) => PathBuf::from(out),
-        None => library::beside(&game_path(&rom_path)?, "wasm"),
-    };
-
-    let work = match work {
-        Some(dir) => Work::kept(&dir)?,
-        None => Work::temporary()?,
-    };
-    let gen_dir = work.dir.join("hoist-gen");
-    if gen_dir.exists() {
-        std::fs::remove_dir_all(&gen_dir).map_err(at(&gen_dir))?;
-    }
-    let program = generate_program(console, rom.bytes(), &entry, &gen_dir)?;
-    hoist_toolchain::write_runtime(console, &gen_dir)?;
-    let sha1 = rom.sha1().to_string();
-    // A disc's image is large, and so is what the compiler needs.
-    let embedded = match console.embedded(rom.bytes()) {
-        Some(embedded) => embedded,
-        None => rom.bytes().to_vec(),
-    };
-    drop(rom);
-    let game = compile::Game {
-        title: &entry.meta.title,
-        sha1: &sha1,
-        rom: embedded,
-    };
-    let built = work.dir.join("hoist_module.wasm");
-    compile::Compiler::new(&[console])?.compile(
-        console,
-        game,
-        (&gen_dir, &program),
-        &work.dir,
-        &built,
-        optimise,
-    )?;
-    std::fs::copy(&built, &out)
-        .map_err(|e| format!("copying {} to {}: {e}", built.display(), out.display()))?;
-    let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-    eprintln!("wrote {} ({size} bytes)", out.display());
-    eprintln!("note: the module contains the game; do not share or commit it");
-    if json {
-        let done = [
-            ("module", out.display().to_string().into()),
-            ("bytes", size.into()),
-            ("instructions", program.instructions.into()),
-            ("optimised", optimise.into()),
-        ];
-        println!("{}", report(&entry, done));
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-/// Discover, check and generate the program. Returns how many instructions
-/// it compiles.
-fn generate_program(
-    console: &dyn Console,
-    bytes: &[u8],
-    entry: &library::Entry,
-    dir: &Path,
-) -> Result<Generated, String> {
-    let (symbols, learned) = entry.code()?;
-    let pages = entry.pages()?;
-    eprintln!(
-        "library: {} imported code labels, {} learned from play, {} pages of RAM code",
-        symbols.len(),
-        learned.len(),
-        pages.len()
-    );
-    let t = std::time::Instant::now();
-    let play = SavedPlay {
-        ran: &learn::ran_in(&pages),
-        pages: &pages,
-    };
-    let plan = hoist_toolchain::plan(console, bytes, symbols, learned, &play)?;
-    eprintln!(
-        "discovery: {} instructions; play ran {} ({:.1}s)",
-        plan.map.insts.len(),
-        plan.played,
-        t.elapsed().as_secs_f64()
-    );
-    if !plan.missing.is_empty() {
-        // The module runs code that was not compiled through its
-        // interpreter, so this costs speed there, not correctness.
-        eprintln!(
-            "warning: play ran {} instructions that discovery did not find; the module runs them through its interpreter: {}",
-            plan.missing.len(),
-            plan.missing
-                .iter()
-                .take(20)
-                .map(|l| l.to_string())
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-    }
-    let g = console.generate(bytes, &plan, dir)?;
-    eprintln!(
-        "generated: {} instructions in {} regions over {} banks, {} lines of Rust in {}",
-        g.instructions,
-        g.regions,
-        g.banks,
-        g.lines,
-        dir.display()
-    );
-    Ok(g)
-}
-
-fn add_cmd(args: &[String]) -> Result<ExitCode, String> {
-    let mut args = args.to_vec();
-    let file = needed(&mut args, "--labels")?;
-    let bios = option(&mut args, "--bios")?;
-    let rom_path = rom_arg(args)?;
-    let rom = read_rom(&rom_path, bios.as_deref())?;
-    let (entry, console) = open(&rom, &rom_path)?;
-    let new = entry.add_code(&read_code_labels(&file, &rom, console)?, false)?;
-    eprintln!("library: {new} code labels imported from {file}");
-    Ok(ExitCode::SUCCESS)
-}
-
-/// Code locations from a hoist-labels file, which must be for this ROM.
-fn read_code_labels(path: &str, rom: &Rom, console: &dyn Console) -> Result<Vec<Loc>, String> {
-    let text = std::fs::read_to_string(path).map_err(at(path))?;
-    let f = labels::parse(&text).map_err(at(path))?;
-    if f.platform.as_deref().is_some_and(|p| p != console.id()) {
-        return Err(at(path)("labels for another console"));
-    }
-    if f.game.as_ref().is_some_and(|g| !rom.is(&g.sha1, None)) {
-        return Err(at(path)("labels for another ROM"));
-    }
-    Ok(f.labels.iter().map(|l| l.loc).collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    /// A new folder for a test, deleted after it.
+    pub struct Folder(PathBuf);
+
+    impl Folder {
+        pub fn new(name: &str) -> Folder {
+            let dir = std::env::temp_dir().join(format!("hoist-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Folder(dir)
+        }
+
+        pub fn path(&self, name: &str) -> PathBuf {
+            match name {
+                "" => self.0.clone(),
+                name => self.0.join(name),
+            }
+        }
+
+        pub fn arg(&self, name: &str) -> String {
+            self.path(name).display().to_string()
+        }
+
+        /// Write a file, in folders made if need be.
+        pub fn write(&self, name: &str, bytes: impl AsRef<[u8]>) {
+            let path = self.path(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn options_are_taken_out() {
-        let mut args: Vec<String> = ["--labels", "l", "rom", "-o"].map(String::from).into();
-        assert_eq!(needed(&mut args, "--labels").as_deref(), Ok("l"));
-        assert!(needed(&mut args, "--labels").is_err());
-        assert!(option(&mut args, "-o").is_err());
-        assert_eq!(option(&mut args, "--bios"), Ok(None));
-        assert_eq!(args, ["rom", "-o"]);
-        assert!(rom_arg(args).is_err());
-        let roms = |v: &[&str]| rom_arg(v.iter().map(|s| s.to_string()).collect());
-        assert_eq!(roms(&["a.gb"]).as_deref(), Ok("a.gb"));
-        assert!(roms(&[]).is_err());
-        assert!(roms(&["a (Disc 1).cue", "a (Disc 2).cue"]).is_err());
-    }
-
-    /// A game that needs a BIOS says so before anything else is looked at:
-    /// the disc here isn't there to read, nor are the labels.
-    #[test]
-    fn a_missing_bios_is_said_at_once() {
-        let folder = Work::temporary().unwrap();
-        let file = |name: &str| folder.dir.join(name).display().to_string();
-        let disc = "FILE \"none.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n";
-        std::fs::write(file("disc.cue"), disc).unwrap();
-        std::fs::write(file("discs.m3u"), "disc.cue\n").unwrap();
-        let mut advance = vec![0; 0xC0];
-        advance[4..8].copy_from_slice(&[0x24, 0xFF, 0xAE, 0x51]);
-        advance[0xB2] = 0x96;
-        std::fs::write(file("game.gba"), advance).unwrap();
-        let (misses, labels) = (folder.dir.display().to_string(), file("none.labels"));
-        for (game, console) in [
-            ("disc.cue", "PlayStation"),
-            ("discs.m3u", "PlayStation"),
-            ("game.gba", "Game Boy Advance"),
-        ] {
-            let game = file(game);
-            let said = [
-                build(std::slice::from_ref(&game)),
-                learn::learn(&[game.clone(), misses.clone()]),
-                add_cmd(&["--labels".into(), labels.clone(), game.clone()]),
-                info(&[game]),
-            ];
-            let needs = format!("a {console} game needs the console's BIOS: add --bios <file>");
-            for result in said {
-                assert_eq!(result.err(), Some(needs.clone()));
-            }
-        }
+        let mut args: Vec<String> = ["--out", "o", "--json", "game", "--work"]
+            .map(String::from)
+            .into();
+        assert_eq!(option(&mut args, "--out"), Ok(Some("o".into())));
+        assert_eq!(option(&mut args, "--out"), Ok(None));
+        assert!(option(&mut args, "--work").is_err());
+        assert!(flag(&mut args, "--json") && !flag(&mut args, "--json"));
+        assert_eq!(args, ["game", "--work"]);
+        assert!(game_arg(args).is_err());
+        let games = |v: &[&str]| game_arg(v.iter().map(|s| s.to_string()).collect());
+        assert_eq!(games(&["a.gb"]).as_deref(), Ok("a.gb"));
+        assert!(games(&[]).is_err());
+        assert!(games(&["a (Disc 1).cue", "a (Disc 2).cue"]).is_err());
     }
 
     #[test]
@@ -518,40 +251,5 @@ mod tests {
             back.get("error").and_then(Value::as_str),
             Some("a \"b\"\nc")
         );
-    }
-
-    #[test]
-    fn files_are_named_after_the_rom() {
-        for (rom, game) in [
-            ("roms/Tetris (World).gb", "roms/Tetris (World)"),
-            ("Super Mario Bros. 3 (USA).nes", "Super Mario Bros. 3 (USA)"),
-            (
-                "/psx/Metal Gear Solid (Europe).m3u",
-                "/psx/Metal Gear Solid (Europe)",
-            ),
-            ("Game (Disc 1).cue", "Game (Disc 1)"),
-        ] {
-            assert_eq!(game_path(rom).as_deref(), Ok(Path::new(game)));
-        }
-        assert!(game_path("..").is_err());
-        // The name's own dots are no extension.
-        assert_eq!(
-            library::beside(Path::new("a/Super Mario Bros. 3 (USA)"), "wasm"),
-            Path::new("a/Super Mario Bros. 3 (USA).wasm")
-        );
-    }
-
-    #[test]
-    fn a_temporary_folder_goes_after_the_build() {
-        let (a, b) = (Work::temporary().unwrap(), Work::temporary().unwrap());
-        assert_ne!(a.dir, b.dir);
-        let dir = a.dir.clone();
-        std::fs::write(dir.join("file"), "").unwrap();
-        drop(a);
-        assert!(!dir.exists() && b.dir.exists());
-
-        let kept = b.dir.join("kept");
-        drop(Work::kept(kept.to_str().unwrap()).unwrap());
-        assert!(kept.exists());
     }
 }

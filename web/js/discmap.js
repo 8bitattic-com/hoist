@@ -1,6 +1,6 @@
 // Loading a disc ahead of the game, by its disc map: what play so far read
-// after each part of the discs (`hoist map` makes it, and the documentation
-// describes it in reference/disc-format.md). It is only hints.
+// after each part of the discs. `hoist build` puts it in the module, and the
+// documentation describes it in reference/disc-format.md. It is only hints.
 
 // Blocks looked ahead for from the start, for the intro, and later.
 const AHEAD_FIRST = 64;
@@ -8,67 +8,53 @@ const AHEAD = 24;
 // Blocks of each part jumped to: once the game is there, reading ahead in
 // order gets the rest.
 const AHEAD_HEAD = 4;
-// What each jump takes off a guess, so that the soonest go first; and the
-// least likely guess to load.
-const AHEAD_JUMP = 0.9;
-const AHEAD_LEAST = 0.03;
 // Chunks to a request: few, so that one no longer wanted costs little.
 const AHEAD_CHUNKS = 4;
 
 class DiscMap {
-  // The map at `url` for the game `sha1`, or null if there is none to use.
-  static async fetch(url, sha1) {
-    try {
-      const response = await fetch(url);
-      if (!response.ok) return null;
-      const map = await response.json();
-      if (map.format !== "hoist-discmap-1" || map.sha1 !== sha1) throw new Error("it isn't this game's");
-      return new DiscMap(map);
-    } catch (err) {
-      console.warn(`playing without the disc map: ${err.message}`);
-      return null;
-    }
+  // The map in `buffer`, or null if there is none to use.
+  static read(buffer) {
+    if (!buffer) return null;
+    const map = JSON.parse(new TextDecoder().decode(buffer));
+    if (map.format === "hoist-discmap-2") return new DiscMap(map);
+    console.warn(`playing without the disc map: its format is ${map.format}`);
+    return null;
   }
 
   constructor({ block, first, next }) {
     this.block = block;
-    // By a block's key, what followed it: [disc, block, share of times].
-    const shares = (after) => {
-      const all = after.reduce((n, [, , times]) => n + times, 0);
-      return after.map(([disc, b, times]) => [disc, b, times / all]);
-    };
-    this.first = shares(first);
-    this.next = new Map(next.map(([disc, b, after]) => [DiscMap.key(disc, b), shares(after)]));
+    // What followed each block, by its key, as [disc, block]: the next one
+    // on the disc before others.
+    this.first = first;
+    this.next = new Map(next.map(([disc, b, after]) => {
+      const on = ([d, to]) => d === disc && to === b + 1;
+      return [DiscMap.key(disc, b), [...after.filter(on), ...after.filter((a) => !on(a))]];
+    }));
   }
 
   static key(disc, block) { return disc * 2 ** 32 + block; }
 
-  // Up to `most` blocks the game is likely to read from sector `lba` of
-  // `disc` (or, without, from power-on), as [disc, first sector], the
-  // likeliest and soonest first.
+  // Up to `most` blocks the game may read from sector `lba` of `disc` (or,
+  // without, from power-on), as [disc, first sector], the soonest first.
   ahead(most, disc = -1, lba = 0) {
     const out = [];
     const seen = new Set();
-    // Blocks to look at, by likelihood: `run` is how many blocks they are
-    // after the last jump.
+    // Blocks to look at, in turn: `run` is how many blocks they are after
+    // the last jump.
     const queue = [];
-    const add = (disc, block, likely, run) => {
-      if (likely < AHEAD_LEAST || seen.has(DiscMap.key(disc, block))) return;
-      let at = queue.length;
-      while (at > 0 && queue[at - 1].likely < likely) at--;
-      queue.splice(at, 0, { disc, block, likely, run });
-    };
-    if (disc < 0) for (const [d, b, share] of this.first) add(d, b, share, 0);
-    else add(disc, Math.floor(lba / this.block), 1, 0);
-    while (queue.length && out.length < most) {
-      const { disc, block, likely, run } = queue.shift();
-      const key = DiscMap.key(disc, block);
-      if (seen.has(key)) continue;
+    const add = (d, block, run) => {
+      const key = DiscMap.key(d, block);
+      if (seen.has(key)) return;
       seen.add(key);
-      if (run < AHEAD_HEAD) out.push([disc, block * this.block]);
-      for (const [d, b, share] of this.next.get(key) ?? []) {
-        if (d === disc && b === block + 1) add(d, b, likely * share, run + 1);
-        else add(d, b, likely * share * AHEAD_JUMP, 0);
+      queue.push({ disc: d, block, run });
+    };
+    if (disc < 0) for (const [d, b] of this.first) add(d, b, 0);
+    else add(disc, Math.floor(lba / this.block), 0);
+    for (let i = 0; i < queue.length && out.length < most; i++) {
+      const { disc: from, block, run } = queue[i];
+      if (run < AHEAD_HEAD) out.push([from, block * this.block]);
+      for (const [d, b] of this.next.get(DiscMap.key(from, block)) ?? []) {
+        add(d, b, d === from && b === block + 1 ? run + 1 : 0);
       }
     }
     return out;

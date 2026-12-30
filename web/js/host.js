@@ -341,7 +341,7 @@ class Session {
   async addDiscFiles(files) {
     let opened;
     try {
-      opened = await Disc.open(this.game.info, files);
+      opened = Disc.open(this.game, files);
     } catch (err) {
       showStatus(`Cannot open the disc: ${err.message}.`);
       return;
@@ -484,7 +484,7 @@ let waitingForDisc = null;
 // Opens the module `name`, whose bytes `load` gives. If its game is on a
 // disc, `fetchDiscs` gives its discs, if they are where the module came from,
 // as Disc.fetch does.
-async function openModule(name, load, fetchDiscs = async () => null) {
+async function openModule(name, load, fetchDiscs = () => null) {
   if (!screen) return;
   if (session && !session.store() && !confirm("Browser storage is full, so this game's latest save is not stored. Open another game and lose it?")) return;
   const n = ++opened;
@@ -500,7 +500,7 @@ async function openModule(name, load, fetchDiscs = async () => null) {
   try {
     game = await RemoteGame.load(await load());
     const { media } = game.info;
-    const packed = media && n === opened ? await fetchDiscs(game.info) : null;
+    const packed = media && n === opened ? fetchDiscs(game) : null;
     if (n !== opened) {
       game.terminate();
       return;
@@ -509,8 +509,8 @@ async function openModule(name, load, fetchDiscs = async () => null) {
       waitingForDisc = game;
       $("discButton").hidden = false;
       const count = mediaDiscs(media).length;
-      const which = count > 1 ? `${count} discs: open the first's files (${discFiles(media, 0)}), and the others' if you have them, or all that hoist pack made of them`
-        : `a disc: open its files (${discFiles(media, 0)}), or all that hoist pack made of it`;
+      const which = count > 1 ? `${count} discs: open the first's files (${discFiles(media, 0)}), and the others' if you have them, or the .disc files published with the module`
+        : `a disc: open its files (${discFiles(media, 0)}), or the .disc1 file published with the module`;
       showStatus(`${game.info.title} is on ${which}.`);
       return;
     }
@@ -531,9 +531,7 @@ function openUrl(url) {
     if (!response.ok) throw new Error(`its server answered ${response.status}`);
     return response.arrayBuffer();
   };
-  const index = new URL(url);
-  index.pathname = index.pathname.replace(/\.wasm$/, "") + ".index";
-  openModule(name, load, (info) => Disc.fetch(info, index));
+  openModule(name, load, (game) => Disc.fetch(game, url));
 }
 
 // Lists the modules in the folder given to `hoist serve --games`, if one
@@ -576,7 +574,7 @@ $("disc").addEventListener("change", async (e) => {
   if (!game) return;
   let discs;
   try {
-    discs = await Disc.open(game.info, files);
+    discs = Disc.open(game, files);
   } catch (err) {
     showStatus(`Cannot open the disc: ${err.message}.`);
     return;

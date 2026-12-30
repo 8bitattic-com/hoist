@@ -14,8 +14,8 @@ cargo run --release -p hoist-cli -- serve web
 
 then open http://localhost:8064/ (`--port` picks another) and open a module.
 For a PlayStation game, then open the disc's `.bin` files, all of them if it
-has several, or all the files [`hoist pack`](./building.md#packing-discs) made of
-the game. They are read as the game asks, never copied.
+has several, or the `.disc1` file [published](./building.md#packed-discs) with the
+module. They are read as the game asks, never copied.
 
 ## A folder of games
 
@@ -24,9 +24,8 @@ cargo run --release -p hoist-cli -- serve --games ~/roms web
 ```
 
 *Games* then lists every module in the folder and the folders in it. A
-PlayStation game's disc is loaded in pieces as the game asks, if it is
-[packed](./building.md#packing-discs), with its `.index` beside the module and
-named like it. Otherwise open its files as above. The server gives out only
+PlayStation game's discs are loaded in pieces as the game asks, from the
+[packed discs](./building.md#packed-discs) beside the module. The server gives out only
 modules and packed discs, never ROMs or BIOSes, and only to this computer.
 Without `--games`, *Games* isn't there.
 
@@ -123,26 +122,23 @@ lists these misses under *For the next build*. *Download* saves them as a
 misses file, and *Clear* empties the list once you have it. The list is kept
 until then, through reloads and new builds.
 
-Keep these files in any folder, for any number of games, then add a game's to its
-library and [build](./building.md) it again:
+Put these files in the game's `misses` [folder](./building.md#a-games-folder), with
+those of anyone else who played it, and build it again:
 
 ```sh
-cargo run --release -p hoist-cli -- learn --delete game.gbc misses
-cargo run --release -p hoist-cli -- build game.gbc
+cargo run --release -p hoist-cli -- build --delete "Game (USA)"
 ```
 
-Both need the console's BIOS too for a PlayStation or Game Boy Advance game, the
-one it was built with: add `--bios <file>`.
-
-`learn` looks for the game's files in the last folder and every folder in it,
+The build looks for the game's files in that folder and every folder in it,
 matching them by the ROM's SHA-1. It refuses those that are damaged or name
 code the game can't run, and adds the rest to the game's
-[library](../reference/labels.md), `game.labels` and `game.pages`.
+[library](../reference/labels.md). A folder with several games' files will do for
+all of them: give it to each game's build with `--misses`.
 
-The files it used are no longer needed, and `--delete` deletes them once the
-library has what they held. Refused files and other games' are never deleted.
+The files it used are then no longer needed, and `--delete` deletes them once the
+build has worked. Refused files and other games' are never deleted.
 
-Until they are learned from, misses files hold the only copy of the RAM code
+Until a build has used them, misses files hold the only copy of the RAM code
 they found. After that the library does, so back it up.
 
 ## Disc reads
@@ -152,19 +148,10 @@ read since it started, in order and with the frame it asked in. It is kept only
 while the game is open. Sectors a game reads again soon after aren't in it, as
 the module still has them.
 
-Keep these recordings in any folder, then add them to the
-[packed](./building.md#packing-discs) game's
-[disc map](../reference/disc-format.md#the-disc-map):
-
-```sh
-cargo run --release -p hoist-cli -- map --delete game.index reads
-```
-
-It writes `game.discmap` beside the index, and a player that loads the disc over
-a network then loads ahead by it, from the next time the game is opened. Neither
-the module nor the discs need making again. The more of a game its recordings
-cover, the fewer waits. Each counts once, and other games' are left alone. As
-with `learn`, `--delete` deletes those it used.
+Put these recordings in the game's `misses` folder too. The next build adds them to
+its [disc map](../reference/disc-format.md#the-disc-map), and a player that loads the
+disc over a network then loads ahead by it. The more of a game its recordings
+cover, the fewer waits.
 
 ## Saves
 

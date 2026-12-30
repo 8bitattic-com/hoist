@@ -111,6 +111,10 @@ class GameModule {
     const instance = await WebAssembly.instantiate(module, moduleImports(memory, start, say));
     instance.exports._initialize?.();
     const game = new GameModule(instance.exports, memory);
+    // A game on discs: its packed discs' index (packed.js), and what play
+    // reads after what (discmap.js), if it was built with any.
+    const [index, map] = ["hoist-index", "hoist-discmap"].map((name) => WebAssembly.Module.customSections(module, name)[0]);
+    game.packed = index ? { index, map } : null;
     // What it printed: only a crash prints, to say why.
     game.printed = printed;
     return game;

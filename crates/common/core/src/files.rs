@@ -1,7 +1,7 @@
 //! The files the test host, game modules and builds pass between them:
 //! misses (code a module ran through its interpreter, and the pages of RAM
-//! it ran from). `hoist learn` merges them into the library, which keeps the
-//! pages in a file of the same format, and `hoist build` compiles from it.
+//! it ran from). `hoist build` merges them into the library, which keeps the
+//! pages in a file of the same format, and compiles from it.
 
 use crate::pages::rewrites_itself;
 use crate::{Loc, RAM_SPACE};
@@ -15,10 +15,10 @@ pub const MISSES_FORMAT: &str = "hoist-misses-1";
 /// Most bytes of a misses file that is read, about ten times what browsers
 /// store for a page.
 pub const MAX_FILE: u64 = 64 << 20;
-/// Most pages one has: four times what a module keeps, as the test host
-/// gathers several runs' in a file, and a library every run's.
+/// Most pages a library takes: four times what a module keeps, as it has
+/// every run's.
 const MAX_PAGES: usize = 4 * 4096;
-/// Most copies of one page it has: eight times what a module keeps. Games
+/// Most copies of one page it takes: eight times what a module keeps. Games
 /// load many overlays at one address.
 const MAX_COPIES: usize = 8 * 32;
 /// Most versions a library takes of code that rewrites itself, which would
@@ -171,12 +171,9 @@ pub fn read_miss_pages(doc: &Value) -> Result<Vec<CodePage>, String> {
             .and_then(|s| u32::from_str_radix(s, 16).ok())
             .ok_or_else(|| format!("bad address {v}"))
     };
-    let pages = pages.as_array().ok_or("pages is not a list")?;
-    if pages.len() > MAX_PAGES {
-        return Err(format!("{} pages, over {MAX_PAGES}", pages.len()));
-    }
-    let mut copies: HashMap<u32, usize> = HashMap::new();
     pages
+        .as_array()
+        .ok_or("pages is not a list")?
         .iter()
         .map(|p| {
             let page = CodePage {
@@ -202,34 +199,27 @@ pub fn read_miss_pages(doc: &Value) -> Result<Vec<CodePage>, String> {
             if let Some(a) = ran.iter().find(outside) {
                 return Err(format!("{a:08x} is not in the page at {addr:08x}"));
             }
-            let n = copies.entry(*addr).or_default();
-            *n += 1;
-            if *n > MAX_COPIES {
-                return Err(format!(
-                    "over {MAX_COPIES} copies of the page at {addr:08x}"
-                ));
-            }
             Ok(page)
         })
         .collect()
 }
 
 /// What [`merge_pages`] did.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Merged {
     /// New pages.
     pub pages: usize,
     /// New instructions, in new pages and old.
     pub instructions: usize,
-    /// Pages there was no room for.
-    pub left_out: usize,
+    /// Which of the new pages there was no room for, by number.
+    pub left_out: Vec<usize>,
     /// Pages not needed, of code that rewrites itself.
     pub rewritten: usize,
 }
 
 /// Add `new` to `pages`, each page with the same bytes at the same place
-/// once. Pages over what a file may hold are left out, and so are more than a
-/// few versions of code that rewrites itself: what such a page ran is noted
+/// once. Pages over what a library may hold are left out, and so are more than
+/// a few versions of code that rewrites itself: what such a page ran is noted
 /// in the versions that have it too.
 pub fn merge_pages(pages: &mut Vec<CodePage>, new: Vec<CodePage>) -> Merged {
     let mut at: HashMap<(u32, Vec<u8>), usize> = HashMap::new();
@@ -239,7 +229,7 @@ pub fn merge_pages(pages: &mut Vec<CodePage>, new: Vec<CodePage>) -> Merged {
         copies.entry(p.addr).or_default().push(i);
     }
     let mut merged = Merged::default();
-    for p in new {
+    for (n, p) in new.into_iter().enumerate() {
         let i = match at.get(&(p.addr, p.bytes.clone())) {
             Some(&i) => i,
             None => {
@@ -253,7 +243,7 @@ pub fn merge_pages(pages: &mut Vec<CodePage>, new: Vec<CodePage>) -> Merged {
                     continue;
                 }
                 if copies.len() == MAX_COPIES || pages.len() == MAX_PAGES {
-                    merged.left_out += 1;
+                    merged.left_out.push(n);
                     continue;
                 }
                 merged.pages += 1;
@@ -390,14 +380,15 @@ mod tests {
         // Again, nothing is new.
         assert_eq!(merge_pages(&mut pages, new), Merged::default());
         assert_eq!(pages, all);
-        // Code that always changes stops at what a file may hold.
+        // Code that always changes stops at what a library may hold.
         let many = (0..2 * MAX_COPIES as u32).map(|i| CodePage {
             addr: 0xC200,
             bytes: i.to_le_bytes().to_vec(),
             ran: vec![0xC200],
         });
         let merged = merge_pages(&mut pages, many.collect());
-        assert_eq!((merged.pages, merged.left_out), (MAX_COPIES, MAX_COPIES));
+        assert_eq!(merged.pages, MAX_COPIES);
+        assert!(merged.left_out.into_iter().eq(MAX_COPIES..2 * MAX_COPIES));
         let text = write_misses(game("gb"), &[], &pages);
         assert_eq!(
             read_miss_pages(&json::parse(&text).unwrap()).unwrap(),
@@ -425,7 +416,7 @@ mod tests {
             merged = merge_pages(&mut pages, new.collect());
         }
         assert_eq!(pages.len(), MAX_REWRITTEN);
-        assert_eq!((merged.rewritten, merged.left_out), (32, 0));
+        assert_eq!((merged.rewritten, merged.left_out), (32, vec![]));
         // What a version that isn't kept ran is new in the ones that are,
         // but for the counter.
         let merged = merge_pages(&mut pages, vec![page(1, 7, 0..65)]);
@@ -462,10 +453,7 @@ mod tests {
         let good = page(0x7E_1000, 0x103, &[0x017E_1004, 0x7E_10FF]);
         let places: Vec<u32> = good.places().map(|l| l.addr).collect();
         assert_eq!(places, [0x7E_1000, 0x7E_1004, 0x7E_10FF]);
-        assert_eq!(
-            read(&vec![good.clone(); MAX_COPIES]).unwrap().len(),
-            MAX_COPIES
-        );
+        assert_eq!(read(std::slice::from_ref(&good)), Ok(vec![good]));
         for bad in [
             page(0x7E_1000, 0x103, &[0x7E_0FFF]),
             page(0x7E_1000, 0x103, &[0x7E_1103]),
@@ -475,11 +463,5 @@ mod tests {
         ] {
             assert!(read(std::slice::from_ref(&bad)).is_err(), "{bad:x?}");
         }
-        assert!(read(&vec![good; MAX_COPIES + 1]).is_err());
-        let many: Vec<_> = (0..=MAX_PAGES as u32)
-            .map(|i| page(i << 8, 4, &[]))
-            .collect();
-        assert!(read(&many).is_err());
-        assert!(read(&many[1..]).is_ok());
     }
 }

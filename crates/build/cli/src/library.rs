@@ -1,15 +1,18 @@
-//! A game's library: what is known of one game, in two files beside its ROM
-//! with the ROM's name. `<name>.labels`, in the `hoist-labels` format, says
-//! which ROM it is, its title, notes from its header, and every location
+//! A game's library: what is known of one game, in files with its name in the
+//! folder `library` of its own. `<name>.labels`, in the `hoist-labels` format,
+//! says which ROM it is, its title, notes from its header, and every location
 //! known to hold code (from a disassembly, and learned from play).
 //! `<name>.pages` holds the code it ran from RAM, which no address can stand
 //! for. It has the game's own bytes, so it is not for sharing.
-//! [`crate::learn`] adds to both, and neither need be there yet.
+//! `<name>.discmap` is what it read next from each part of its discs
+//! ([`hoist_disc::map`]). [`crate::gather`] adds to all three, and none need
+//! be there yet.
 
 use crate::labels::{self, Game, Label, LabelFile};
 use crate::rom::Rom;
 use crate::{at, lock};
 use hoist_core::files::{self, CodePage};
+use hoist_disc::map::Map;
 use hoist_discovery::Loc;
 use hoist_toolchain::Console;
 use hoist_util::json;
@@ -61,10 +64,15 @@ pub fn beside(path: &Path, extension: &str) -> PathBuf {
 
 impl Entry {
     /// The library at `path`, its files' path up to their extensions, for
-    /// `rom`. What it has must be this ROM's. A new game's title is the
+    /// `rom`, which has the BIOS with SHA-1 `bios` if it needs one. What it has must be this ROM's. A new game's title is the
     /// files' name; header titles are short internal names (`ZELDA NAYRU`)
     /// and stay in the notes.
-    pub fn open(path: &Path, rom: &Rom, console: &dyn Console) -> Result<Entry, String> {
+    pub fn open(
+        path: &Path,
+        rom: &Rom,
+        bios: Option<&str>,
+        console: &dyn Console,
+    ) -> Result<Entry, String> {
         let header = console.inspect(rom.bytes()).header;
         let title = path.file_name().unwrap_or_default().to_string_lossy();
         let new = LabelFile {
@@ -75,6 +83,7 @@ impl Entry {
                 sha1: rom.sha1().to_string(),
                 size: Some(rom.data_len() as u64),
             }),
+            bios: bios.map(String::from),
             notes: header
                 .iter()
                 .map(|f| format!("{}: {}", f.label, f.value))
@@ -109,9 +118,8 @@ impl Entry {
         beside(&self.path, "pages")
     }
 
-    /// Whether the game has no library yet.
-    pub fn is_new(&self) -> bool {
-        !self.labels_path().exists() && !self.pages_path().exists()
+    fn map_path(&self) -> PathBuf {
+        beside(&self.path, "discmap")
     }
 
     /// Keep other commands from adding to the files while the result is
@@ -124,10 +132,9 @@ impl Entry {
     /// The pages of RAM code the library has for the game.
     pub fn pages(&self) -> Result<Vec<CodePage>, String> {
         let path = self.pages_path();
-        if !path.exists() {
+        let Some(text) = text_of(&path)? else {
             return Ok(Vec::new());
-        }
-        let text = std::fs::read_to_string(&path).map_err(at(&path))?;
+        };
         let doc = json::parse(&text).map_err(at(&path))?;
         let from = files::game_of(&doc);
         if !self.meta.is_game(&from) {
@@ -151,11 +158,10 @@ impl Entry {
 
     fn labels(&self) -> Result<LabelFile, String> {
         let path = self.labels_path();
-        if !path.exists() {
-            return Ok(self.new.clone());
+        match text_of(&path)? {
+            Some(text) => labels::parse(&text).map_err(at(&path)),
+            None => Ok(self.new.clone()),
         }
-        let text = std::fs::read_to_string(&path).map_err(at(&path))?;
-        labels::parse(&text).map_err(at(&path))
     }
 
     /// Save the file, whole or not at all: labels learned from play can't
@@ -165,7 +171,7 @@ impl Entry {
         let err = |e: &dyn std::fmt::Display| format!("{}: not saved: {e}", path.display());
         let text = labels::write(f);
         let back = labels::parse(&text).map_err(|e| err(&e))?;
-        let kept = |f: &LabelFile| (f.platform.clone(), f.title.clone());
+        let kept = |f: &LabelFile| (f.platform.clone(), f.title.clone(), f.bios.clone());
         if kept(&back) != kept(f) || back.game != f.game || back.labels != f.labels {
             return Err(err(&"it would not read back the same"));
         }
@@ -181,8 +187,8 @@ impl Entry {
         Ok((locs(imported), locs(learned)))
     }
 
-    /// Add code locations the file does not have yet, and save it. Returns
-    /// how many were new.
+    /// Add code locations the file does not have yet, and save it, with the
+    /// BIOS they were learned with. Returns how many were new.
     pub fn add_code(&self, locs: &[Loc], learned: bool) -> Result<usize, String> {
         // Another command may be adding to the file too.
         let _lock = self.lock()?;
@@ -194,11 +200,80 @@ impl Entry {
             .map(|&loc| Label { loc, learned })
             .collect();
         let n = new.len();
+        f.bios = self.new.bios.clone().or(f.bios);
         f.labels.extend(new);
         f.labels.sort_by_key(|l| l.loc);
         self.save(&f)?;
         Ok(n)
     }
+
+    /// The disc map of `game`, which is the library's: an empty one if it has
+    /// none.
+    pub fn map(&self, game: &hoist_disc::Game) -> Result<Map, String> {
+        let path = self.map_path();
+        match text_of(&path)? {
+            Some(text) => Map::read(&text, game).map_err(at(&path)),
+            None => Ok(Map::new(game)),
+        }
+    }
+
+    /// Add to the disc map with `add`, which says whether it did, and save it
+    /// then.
+    pub fn add_to_map(
+        &self,
+        game: &hoist_disc::Game,
+        add: impl FnOnce(&mut Map) -> bool,
+    ) -> Result<bool, String> {
+        let _lock = self.lock()?;
+        let mut map = self.map(game)?;
+        let changed = add(&mut map);
+        if changed {
+            let path = self.map_path();
+            replace(&path, &map.write())
+                .map_err(|e| format!("{}: not saved: {e}", path.display()))?;
+        }
+        Ok(changed)
+    }
+}
+
+/// What the file at `path` holds, or `None` if there is no such file. One
+/// that is there but can't be read is an error: what isn't seen would be
+/// written over.
+fn text_of(path: &Path) -> Result<Option<String>, String> {
+    if !is_there(path)? {
+        return Ok(None);
+    }
+    std::fs::read_to_string(path).map(Some).map_err(at(path))
+}
+
+/// Whether there is something at `path`, if only a link to nothing.
+pub fn is_there(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(at(path)(e)),
+    }
+}
+
+/// Which of the library's files are at `path`, their path up to their
+/// extensions.
+pub fn files_at(path: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    for extension in ["labels", "pages", "discmap"] {
+        let file = beside(path, extension);
+        if is_there(&file)? {
+            found.push(file);
+        }
+    }
+    Ok(found)
+}
+
+/// SHA-1 of the BIOS the library at `path` was learned with, if it says.
+/// [`Entry::open`] checks that it is the game's.
+pub fn bios_at(path: &Path) -> Result<Option<String>, String> {
+    let path = beside(path, "labels");
+    let file = text_of(&path)?.map(|text| labels::parse(&text).map_err(at(&path)));
+    Ok(file.transpose()?.and_then(|f| f.bios))
 }
 
 /// Make `text` the contents of the file at `path`. It is written beside it
@@ -225,14 +300,7 @@ pub fn replace(path: &Path, text: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// An empty folder for one test.
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hoist-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::tests::Folder;
 
     /// An NES game whose code is all `fill`.
     fn rom(fill: u8) -> Rom {
@@ -243,7 +311,7 @@ mod tests {
     }
 
     fn open(dir: &Path, rom: &Rom, title: &str) -> Result<Entry, String> {
-        Entry::open(&dir.join(title), rom, &hoist_nes_build::NesConsole)
+        Entry::open(&dir.join(title), rom, None, &hoist_nes_build::NesConsole)
     }
 
     fn at(addr: u32) -> Loc {
@@ -252,17 +320,19 @@ mod tests {
 
     #[test]
     fn a_library_is_one_games() {
-        let dir = scratch("one-game");
+        let folder = Folder::new("one-game");
+        let dir = folder.path("");
         let rom = rom(1);
         // Nothing is written until there is something to keep.
         let entry = open(&dir, &rom, "Game (USA)").unwrap();
         assert_eq!(entry.code(), Ok((vec![], vec![])));
-        assert!(entry.is_new());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         assert_eq!(entry.add_code(&[at(0x8000)], true), Ok(1));
-        assert!(!entry.is_new() && dir.join("Game (USA).labels").exists());
+        let labels = dir.join("Game (USA).labels");
+        assert_eq!(files_at(&dir.join("Game (USA)")), Ok(vec![labels]));
         // Another game's in the same folder is its own.
-        assert!(open(&dir, &self::rom(2), "Game (Japan)").unwrap().is_new());
+        let other = open(&dir, &self::rom(2), "Game (Japan)").unwrap();
+        assert_eq!(other.code(), Ok((vec![], vec![])));
         // The game keeps its first title, whatever its files are called now.
         std::fs::rename(entry.labels_path(), dir.join("Renamed.labels")).unwrap();
         let entry = open(&dir, &rom, "Renamed").unwrap();
@@ -272,12 +342,46 @@ mod tests {
         // A damaged file is not taken for a new game's.
         std::fs::write(dir.join("Game.labels"), "").unwrap();
         assert!(open(&dir, &rom, "Game").is_err());
-        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_library_that_cannot_be_read_is_not_a_new_one() {
+        let folder = Folder::new("unread");
+        let dir = folder.path("");
+        let rom = rom(1);
+        for extension in ["labels", "pages"] {
+            let file = dir.join(format!("Game.{extension}"));
+            std::os::unix::fs::symlink(dir.join("gone"), &file).unwrap();
+            let read = open(&dir, &rom, "Game").and_then(|e| e.pages());
+            assert!(read.is_err(), "{extension}");
+            std::fs::remove_file(&file).unwrap();
+        }
+        // Nor is one in a folder that isn't one.
+        folder.write("file", "");
+        assert!(open(&folder.path("file"), &rom, "Game").is_err());
+    }
+
+    #[test]
+    fn it_says_which_bios_it_was_learned_with() {
+        let folder = Folder::new("which-bios");
+        let path = folder.path("Game");
+        let rom = rom(1);
+        let learn = |bios| {
+            let entry = Entry::open(&path, &rom, bios, &hoist_nes_build::NesConsole).unwrap();
+            assert_eq!(entry.add_code(&[], true), Ok(0));
+            bios_at(&path).unwrap()
+        };
+        assert_eq!(bios_at(&path), Ok(None));
+        assert_eq!(learn(None), None);
+        assert_eq!(learn(Some("ab")).as_deref(), Some("ab"));
+        assert_eq!(learn(None).as_deref(), Some("ab"));
+        assert_eq!(learn(Some("cd")).as_deref(), Some("cd"));
     }
 
     #[test]
     fn misses_are_matched_by_hash() {
-        let dir = scratch("matched");
+        let folder = Folder::new("matched");
+        let dir = folder.path("");
         let rom = rom(1);
         let meta = open(&dir, &rom, "Game").unwrap().meta;
         let upper = rom.sha1().to_uppercase();
@@ -296,12 +400,12 @@ mod tests {
             };
             assert_eq!(meta.is_game(&game), same, "{game}");
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_failed_save_leaves_the_file() {
-        let dir = scratch("failed-save");
+        let folder = Folder::new("failed-save");
+        let dir = folder.path("");
         let entry = open(&dir, &rom(1), "Game").unwrap();
         assert_eq!(entry.add_code(&[at(0x8000)], true), Ok(1));
         let before = std::fs::read(entry.labels_path()).unwrap();
@@ -322,12 +426,12 @@ mod tests {
         assert_eq!(entry.add_code(&[at(0x9000)], true), Ok(1));
         assert_eq!(entry.labels().unwrap().labels.len(), 2);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn pages_are_kept_beside_the_labels() {
-        let dir = scratch("pages");
+        let folder = Folder::new("pages");
+        let dir = folder.path("");
         let rom = rom(1);
         let entry = open(&dir, &rom, "Game").unwrap();
         assert_eq!(entry.pages(), Ok(Vec::new()));
@@ -344,12 +448,12 @@ mod tests {
         let text = std::fs::read_to_string(entry.pages_path()).unwrap();
         std::fs::write(entry.pages_path(), text.replace(rom.sha1(), "0")).unwrap();
         assert!(entry.pages().is_err());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn commands_at_once_keep_each_others_labels() {
-        let dir = scratch("labels-at-once");
+        let folder = Folder::new("labels-at-once");
+        let dir = folder.path("");
         let rom = rom(1);
         std::thread::scope(|s| {
             for space in 0..4 {
@@ -364,6 +468,5 @@ mod tests {
         });
         let entry = open(&dir, &rom, "Game").unwrap();
         assert_eq!(entry.labels().unwrap().labels.len(), 4 * 20);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

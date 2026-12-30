@@ -1,6 +1,7 @@
 # 13. Never run the game to build it
 
-Status: Accepted, 2026-12-24
+Status: Accepted, 2026-12-24. Learned from by `hoist build` since
+[23](0023-one-command-one-folder.md)
 
 ## Context
 

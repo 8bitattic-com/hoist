@@ -1,6 +1,7 @@
 # 12. Keep games' libraries out of the repository
 
-Status: Accepted, 2026-12-23
+Status: Accepted, 2026-12-23. Where a library is changed with
+[23](0023-one-command-one-folder.md)
 
 ## Context
 

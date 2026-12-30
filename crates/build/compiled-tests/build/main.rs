@@ -142,7 +142,10 @@ fn find(path: &Path, found: &mut Vec<PathBuf>) {
 fn generate(build: &Build, rom: &Rom, root: &Path, dir: &Path) -> Result<(), String> {
     let path = &rom.path;
     let bios = fs::read(root.join("gba/bios/cult-of-gba.bin")).ok();
-    let image = match build.console.load(path, bios.as_deref()) {
+    let image = match build
+        .console
+        .load(std::slice::from_ref(path), bios.as_deref())
+    {
         Some(loaded) => loaded?.0,
         None => fs::read(path).map_err(|e| e.to_string())?,
     };

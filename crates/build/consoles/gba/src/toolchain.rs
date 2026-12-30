@@ -1,7 +1,7 @@
 //! The Game Boy Advance's part of the build: [`hoist_toolchain::Console`].
 //!
-//! Its image is a pack ([`hoist_gba::pack`]) of the console's BIOS, which
-//! `hoist` takes with `--bios`, and the game's ROM.
+//! Its image is a pack ([`hoist_gba::pack`]) of the console's BIOS and the
+//! game's ROM.
 
 use crate::discovery::{IMAGE_SIZE, aligned, ram_offset};
 use crate::{codegen, discovery};
@@ -15,14 +15,16 @@ use hoist_gba::machine::BIOS_SIZE;
 use hoist_gba::pack;
 use hoist_ir::{Inst, Isa};
 use hoist_isa_arm7tdmi::Arm7;
-use hoist_toolchain::{Console, Generated, HeaderField, Inspection, Loaded, Plan, pack_pages};
+use hoist_toolchain::{
+    Console, Firmware, Generated, HeaderField, Inspection, Loaded, Plan, pack_pages,
+};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Game Boy Advance.
 pub struct GbaConsole;
 
-const NO_BIOS: &str = "a Game Boy Advance game needs the console's BIOS: add --bios <file>";
+const NO_BIOS: &str = "a Game Boy Advance game needs the console's BIOS";
 
 /// The BIOS and the ROM of an image, both needed.
 fn parts(image: &[u8]) -> Result<(&[u8], &[u8]), String> {
@@ -30,6 +32,15 @@ fn parts(image: &[u8]) -> Result<(&[u8], &[u8]), String> {
         Some((bios, rom)) if pack::has_bios(bios) => Ok((bios, rom)),
         _ => Err(NO_BIOS.into()),
     }
+}
+
+/// The ROM in `files`, if it is one of the console's.
+fn rom_file(files: &[PathBuf]) -> Option<&Path> {
+    let [path] = files else { return None };
+    let mut start = [0; 0xC0];
+    let mut file = std::fs::File::open(path).ok()?;
+    file.read_exact(&mut start).ok()?;
+    pack::is_rom(&start).then_some(path)
 }
 
 impl Console for GbaConsole {
@@ -85,13 +96,16 @@ impl Console for GbaConsole {
         "hoist_gba::GbaRuntime"
     }
 
-    fn load(&self, path: &Path, firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
-        let mut start = [0; 0xC0];
-        let mut file = std::fs::File::open(path).ok()?;
-        file.read_exact(&mut start).ok()?;
-        if !pack::is_rom(&start) {
-            return None;
-        }
+    fn firmware(&self, files: &[PathBuf]) -> Option<Result<Firmware, String>> {
+        rom_file(files)?;
+        Some(Ok(Firmware {
+            name: "Game Boy Advance BIOS".into(),
+            version: Box::new(|bios| (bios.len() == BIOS_SIZE).then(String::new)),
+        }))
+    }
+
+    fn load(&self, files: &[PathBuf], firmware: Option<&[u8]>) -> Option<Result<Loaded, String>> {
+        let path = rom_file(files)?;
         Some((|| {
             let bios = firmware.ok_or(NO_BIOS)?;
             if bios.len() != BIOS_SIZE {
@@ -167,9 +181,10 @@ mod tests {
         rom[4..8].copy_from_slice(&[0x24, 0xFF, 0xAE, 0x51]);
         rom[0xB2] = 0x96;
         std::fs::write(&path, rom).unwrap();
-        let without = GbaConsole.load(&path, None);
-        let with = GbaConsole.load(&path, Some(&[0; BIOS_SIZE]));
-        std::fs::remove_file(&path).unwrap();
+        let files = [path];
+        let without = GbaConsole.load(&files, None);
+        let with = GbaConsole.load(&files, Some(&[0; BIOS_SIZE]));
+        std::fs::remove_file(&files[0]).unwrap();
         assert_eq!(without.map(|r| r.err()), Some(Some(NO_BIOS.to_string())));
         assert!(with.is_some_and(|r| r.is_ok()));
     }

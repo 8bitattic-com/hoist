@@ -313,13 +313,10 @@ fn has_extension(file: &Path, wanted: &str) -> bool {
     extension(file) == wanted
 }
 
-/// Whether `file` is part of a packed game: its index, its disc map, or a
-/// disc's data.
+/// Whether `file` is a packed disc's data.
 fn is_disc(file: &Path) -> bool {
     let number = extension(file).strip_prefix("disc");
-    has_extension(file, "index")
-        || has_extension(file, "discmap")
-        || number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn content_type(file: &Path) -> &'static str {
@@ -393,7 +390,7 @@ mod tests {
         std::fs::create_dir_all(&game).unwrap();
         std::fs::create_dir_all(dir.join("web")).unwrap();
         std::fs::write(dir.join("web/index.html"), "player").unwrap();
-        for name in ["A.wasm", "A.index", "A.disc1", "A.bin"] {
+        for name in ["A.wasm", "A.disc1", "A.bin", "A.labels"] {
             std::fs::write(game.join(name), "0123456789").unwrap();
         }
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
