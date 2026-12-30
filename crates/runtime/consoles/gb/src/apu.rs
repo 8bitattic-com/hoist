@@ -425,7 +425,7 @@ impl Apu {
         apu
     }
 
-    /// The frame sequencer's next step won't clock the length counters.
+    /// The frame sequencer's next step will clock the length counters.
     fn next_clocks_length(&self) -> bool {
         self.seq_step.is_multiple_of(2)
     }

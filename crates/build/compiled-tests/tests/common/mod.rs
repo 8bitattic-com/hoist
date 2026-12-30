@@ -1,8 +1,8 @@
 //! Runs the free test ROMs' compiled code and the interpreter side by side,
 //! and compares them after every frame. The interpreter's own tests say
 //! whether it is right; these say that compiling changes nothing. Fetch the
-//! ROMs with `scripts/fetch-test-roms.sh` (they are not committed). The Mega
-//! Drive's game, and one of the PlayStation's and Nintendo 64's, are made up.
+//! ROMs with `scripts/fetch-test-roms.sh` (they are not committed). The build
+//! script makes up a few more, for what those don't do.
 
 use hoist_core::{GameCore, Runtime, differences};
 

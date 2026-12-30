@@ -220,8 +220,7 @@ fn same_suite() {
 }
 
 /// SameSuite's sound tests read the channels' output through PCM12 and
-/// PCM34 at exact cycles, finer than the APU's 4-cycle steps and the CPU's
-/// per-instruction timing.
+/// PCM34 at exact cycles, finer than the APU's 4-cycle steps.
 const SAME_SUITE_FAILURES: &[&str] = &[
     "apu/channel_1/channel_1_align.gb",
     "apu/channel_1/channel_1_align_cpu.gb",
@@ -350,8 +349,7 @@ fn blargg_screens() {
 
 /// The Mealybug Tearoom tests: register changes part way along a line,
 /// compared with screenshots from a Game Boy. Most now differ by a few
-/// pixels where a change takes effect: matching them needs the CPU's
-/// accesses timed to the cycle.
+/// pixels where a change takes effect.
 #[test]
 fn mealybug() {
     let root = hoist_test_roms::folder("gb/mealybug-tearoom-tests");

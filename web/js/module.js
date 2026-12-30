@@ -210,7 +210,6 @@ class GameModule {
     return n ? new Float32Array(this.memory.buffer, p, n) : null;
   }
 
-
   // Strength of each port's rumble, 0 to 1.
   rumble() { return this.info.ports.map((_, port) => this.w.hoist_rumble?.(port) ?? 0); }
 
@@ -229,15 +228,15 @@ class GameModule {
 
   saveDirty(slot) { return this.w.hoist_save_dirty(slot) !== 0; }
 
-  // Code that was not compiled and ran through the interpreter instead: the
-  // module's misses document (builds learn from it), or null for modules
-  // built before the export existed.
   // A number that changes whenever the misses do, or null for modules
   // built before the export existed.
   missesVersion() {
     return this.w.hoist_misses_version ? this.w.hoist_misses_version() : null;
   }
 
+  // Code that was not compiled and ran through the interpreter instead: the
+  // module's misses document (builds learn from it), or null for modules
+  // built before the export existed.
   misses() {
     if (!this.w.hoist_misses) return null;
     const p = this.w.hoist_misses(), n = this.w.hoist_misses_len();

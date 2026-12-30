@@ -48,7 +48,7 @@ const APU_HZ: u64 = 1_024_000;
 /// What one 4 KiB page of the bus reaches.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// Nothing: reads give the last value on the bus.
+    /// Nothing: reads give [`Machine::mdr`].
     Open,
     Wram,
     Rom,
@@ -123,7 +123,8 @@ pub struct Machine {
     pub clock: u64,
     /// Master clocks a ROM access in banks `$80-$FF` takes (`MEMSEL`).
     pub rom_speed: u64,
-    /// The last value on the data bus, which unmapped reads return.
+    /// The last value a register access left on the data bus, which unmapped
+    /// reads return.
     mdr: u8,
     /// The frame's vertical blank has started. [`Snes::run_frame`] clears it.
     pub frame_done: bool,

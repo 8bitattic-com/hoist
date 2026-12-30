@@ -12,10 +12,14 @@ const sliderSpeed = () => SPEEDS[+$("speed").value];
 // The files of disc `n` (from 0), as the player is asked for them.
 const discFiles = (media, n) => mediaDiscs(media)[n].map((f) => f.name).join(", ");
 
+// `?gpu=0` keeps modules off the GPU; `?check` has the screen compare the
+// pictures a module draws on the GPU with the ones it makes itself.
+const params = new URLSearchParams(location.search);
+
 // The screen, for the page's lifetime: `?screen=webgl2` (or `webgpu`, `2d`)
 // tries that backend first.
 const screen = $("screen").transferControlToOffscreen
-  ? new Screen($("screen"), new URLSearchParams(location.search).get("screen"))
+  ? new Screen($("screen"), params.get("screen"))
   : null;
 if (screen) screen.onbackend = () => session?.showTitle();
 else showStatus("This browser can't draw from a worker (OffscreenCanvas): use a current Chrome, Edge, Firefox or Safari.");
@@ -25,10 +29,6 @@ else showStatus("This browser can't draw from a worker (OffscreenCanvas): use a 
 const MAX_IN_FLIGHT = 3;
 
 // One running module, in its worker (a RemoteGame).
-// `?gpu=0` keeps modules off the GPU; `?check` has the screen compare the
-// pictures a module draws on the GPU with the ones it makes itself.
-const params = new URLSearchParams(location.search);
-
 class Session {
   constructor(game, audio, { discs = null, ahead = null }, gpu) {
     const { info } = game;

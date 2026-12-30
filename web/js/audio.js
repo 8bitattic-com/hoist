@@ -133,9 +133,6 @@ class AudioOut {
   // Whether sound is playing (browsers hold it until the page is used).
   get running() { return this.context.state === "running"; }
 
-  // Seconds of sound queued and not yet played.
-  get queued() { return this.ring.queued() / this.context.sampleRate; }
-
   close() {
     window.removeEventListener("keydown", this.resume);
     window.removeEventListener("pointerdown", this.resume);
