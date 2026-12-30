@@ -24,7 +24,7 @@ pub fn learn(args: &[String]) -> Result<ExitCode, String> {
         .pop()
         .ok_or("missing the ROM and the folder of misses")?;
     let rom_path = rom_arg(args)?;
-    let found = misses_files(Path::new(&dir))?;
+    let found = json_files(Path::new(&dir))?;
     let rom = read_rom(&rom_path, bios.as_deref())?;
     let (entry, console) = open(&rom, &rom_path)?;
     let runs_at = console.runs_at(rom.bytes())?;
@@ -139,14 +139,14 @@ pub fn ran_in(pages: &[CodePage]) -> Vec<Loc> {
 }
 
 /// Every `.json` file in `dir` and the folders in it, sorted.
-fn misses_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+pub fn json_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let err = |e: std::io::Error| format!("{}: {e}", dir.display());
     let mut found = Vec::new();
     for item in std::fs::read_dir(dir).map_err(err)? {
         let item = item.map_err(err)?;
         let (path, kind) = (item.path(), item.file_type().map_err(err)?);
         if kind.is_dir() {
-            found.extend(misses_files(&path)?);
+            found.extend(json_files(&path)?);
         } else if kind.is_file() && path.extension().is_some_and(|x| x == "json") {
             found.push(path);
         }

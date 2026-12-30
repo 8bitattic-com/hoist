@@ -313,10 +313,12 @@ fn has_extension(file: &Path, wanted: &str) -> bool {
     extension(file) == wanted
 }
 
-/// Whether `file` is part of a packed game: its index, or a disc's data.
+/// Whether `file` is part of a packed game: its index, its disc map, or a
+/// disc's data.
 fn is_disc(file: &Path) -> bool {
     let number = extension(file).strip_prefix("disc");
     has_extension(file, "index")
+        || has_extension(file, "discmap")
         || number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 

@@ -77,6 +77,7 @@ memory.
 | `hoist info <rom>` | Identify a ROM |
 | `hoist pack <game.cue>` | [Pack a game's discs](#packing-discs) |
 | `hoist unpack <game.index>` | Write a packed game's `.bin` files back |
+| `hoist map <game.index> <recordings folder>` | Merge [recordings of disc reads](./playing.md#disc-reads) into a packed game's disc map |
 | `hoist serve <folder>` | Serve the [player](./playing.md), and [a folder of games](./playing.md#a-folder-of-games) with `--games` |
 | `hoist bundle <folder>` | Make a folder with hoist and all it needs, which runs without Rust, on Linux on the same kind of processor. The [Docker image](./docker.md) holds one |
 | `hoist --version` | The version, which each module carries too |
@@ -190,6 +191,9 @@ and everything else on standard error. A build's, here with line breaks added:
 | `learn` | `refused` | The files that were damaged or not possible for the game, each with its `file` and `error` |
 | `learn` | `others` | How many files were another game's or no misses file |
 
-The exit code is 0, 1 when `learn` refused a file (the others are still
+`map --json` prints the same as `learn` about its files, with the map's path in
+`map`, how many recordings it has in all in `recordings`, and no `title`.
+
+The exit code is 0, 1 when `learn` or `map` refused a file (the others are still
 learned from), or 2 when `ok` is false. A command that is stopped, as for want
 of memory, prints no JSON.

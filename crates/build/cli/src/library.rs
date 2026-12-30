@@ -206,7 +206,7 @@ impl Entry {
 /// Make `text` the contents of the file at `path`. It is written beside it
 /// and moved into place, so that stopping part way (a crash, a full disk)
 /// leaves the file as it was.
-fn replace(path: &Path, text: &str) -> std::io::Result<()> {
+pub fn replace(path: &Path, text: &str) -> std::io::Result<()> {
     if std::fs::read(path).is_ok_and(|old| old == text.as_bytes()) {
         return Ok(());
     }

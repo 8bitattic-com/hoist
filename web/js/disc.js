@@ -5,9 +5,9 @@
 // or their address.
 
 // Sectors read ahead and kept (a sector is about 2 KB), and to a chunk of
-// an image's files.
+// an image's files. Kept are the last read, and those loaded by the disc map.
 const DISC_AHEAD = 256;
-const DISC_KEPT = 2048;
+const DISC_KEPT = 8192;
 const DISC_CHUNK = 64;
 
 // The files of each of a module's discs: "media.discs", or "media.files"
@@ -38,18 +38,22 @@ class Disc {
   }
 
   // All the discs of the module `info` is from, packed, whose index is at
-  // the URL `url` with the data files beside it; null if there is none.
+  // the URL `url` with the data files beside it, and what loads them ahead
+  // if there is a disc map: { discs, ahead }. Null if there is no index.
   static async fetch(info, url) {
-    const response = await fetch(url);
+    const mapUrl = new URL(url);
+    mapUrl.pathname = mapUrl.pathname.replace(/\.index$/, ".discmap");
+    const [response, map] = await Promise.all([fetch(url), DiscMap.fetch(mapUrl, info.sha1)]);
     if (response.status === 404) return null;
     if (!response.ok) throw new Error(`its server answered ${response.status}`);
     const index = Disc.index(info, "the index", await response.arrayBuffer());
     // One for all the discs, so that a change of disc gives up the last's.
     const files = new RemoteFiles(index.files.map(({ name }) => new URL(encodeURIComponent(name), url)));
-    return index.discs.map(({ sector_size, chunks }) => {
+    const discs = index.discs.map(({ sector_size, chunks }) => {
       const read = async (chunk) => unpackChunk(new Blob([await files.read(chunk)]), chunk, sector_size);
       return new Disc(sector_size, chunks, read, (wanted) => files.only(wanted));
     });
+    return { discs, ahead: map && new LoadAhead(map, discs, files) };
   }
 
   // The index in `buffer`, which must be of the game `info` is from.
@@ -128,6 +132,18 @@ class Disc {
     if (!bytes) this.only(this.chunks.slice(i, end));
     for (let n = i + 1; n < end; n++) this.chunk(n);
     return bytes;
+  }
+
+  // Reads the chunks with the `count` sectors from `lba` that aren't read
+  // yet, for later; returns how many.
+  load(lba, count) {
+    let asked = 0;
+    for (let i = this.chunkOf(lba); i < this.chunks.length && this.chunks[i].first < lba + count; i++) {
+      if (this.kept.has(i)) continue;
+      this.chunk(i);
+      asked++;
+    }
+    return asked;
   }
 
   // Resolves once the chunk with sector `lba` is read.

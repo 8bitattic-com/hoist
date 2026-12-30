@@ -28,6 +28,7 @@
 *.[iI][mM][gG]
 *.[cC][hH][dD]
 *.index
+*.discmap
 *.disc[0-9]*
 *.[sS][mM][sS]
 *.[gG][gG]

@@ -30,7 +30,7 @@ const MAX_IN_FLIGHT = 3;
 const params = new URLSearchParams(location.search);
 
 class Session {
-  constructor(game, audio, discs, gpu) {
+  constructor(game, audio, { discs = null, ahead = null }, gpu) {
     const { info } = game;
     this.game = game;
     this.audio = audio;
@@ -40,6 +40,9 @@ class Session {
     // waits too for the files of a disc put in before they are open
     // (`discOpened` ends the wait). `supplied` is the sector last asked for.
     this.discs = discs;
+    // What loads them ahead of the game (LoadAhead), if it can be.
+    this.ahead = ahead;
+    ahead?.start();
     this.loading = false;
     this.discOpened = null;
     this.supplied = -1;
@@ -125,6 +128,7 @@ class Session {
   stop() {
     this.running = false;
     this.store();
+    this.ahead?.stop();
     for (const disc of this.discs ?? []) disc?.only([]);
     this.audio.close();
     this.game.onmessage = null;
@@ -248,7 +252,10 @@ class Session {
     }
     this.disc = msg.disc;
     // Loads what the game will ask for once the drive is there.
-    if (msg.seeking >= 0) this.discs?.[msg.disc]?.want(msg.seeking);
+    if (msg.seeking >= 0) {
+      this.discs?.[msg.disc]?.want(msg.seeking);
+      this.ahead?.at(msg.disc, msg.seeking);
+    }
     // The once-a-second report waits until the tab is seen again.
     if (document.hidden) this.store();
     this.pump();
@@ -283,6 +290,7 @@ class Session {
         bytes = disc.take(first, count);
       }
       this.noteWait(performance.now() - this.waitingSince);
+      this.ahead?.at(n, first);
       this.supplied = first;
       this.reads.note(tag, n, first, bytes.length / disc.sectorSize);
       if (this.running) this.game.post({ type: "sectors", first, bytes }, [bytes.buffer]);
@@ -446,13 +454,13 @@ let session = null;
 let opened = 0;
 
 // Starts a loaded game, the `n`th opened.
-async function start(game, discs, n) {
+async function start(game, media, n) {
   let audio = null;
   try {
     audio = await AudioOut.create(game.info.audio.sample_rate, game.info.audio.channels);
     const level = await screen.ready;
     if (n === opened) {
-      session = new Session(game, audio, discs, params.get("gpu") === "0" ? 0 : level);
+      session = new Session(game, audio, media, params.get("gpu") === "0" ? 0 : level);
       return;
     }
   } catch (err) {
@@ -474,7 +482,8 @@ const picked = (id, handle) => $(id).addEventListener("change", (e) => {
 let waitingForDisc = null;
 
 // Opens the module `name`, whose bytes `load` gives. If its game is on a
-// disc, `fetchDiscs` gives its discs, if they are where the module came from.
+// disc, `fetchDiscs` gives its discs, if they are where the module came from,
+// as Disc.fetch does.
 async function openModule(name, load, fetchDiscs = async () => null) {
   if (!screen) return;
   if (session && !session.store() && !confirm("Browser storage is full, so this game's latest save is not stored. Open another game and lose it?")) return;
@@ -491,12 +500,12 @@ async function openModule(name, load, fetchDiscs = async () => null) {
   try {
     game = await RemoteGame.load(await load());
     const { media } = game.info;
-    const discs = media && n === opened ? await fetchDiscs(game.info) : null;
+    const packed = media && n === opened ? await fetchDiscs(game.info) : null;
     if (n !== opened) {
       game.terminate();
       return;
     }
-    if (media && !discs) {
+    if (media && !packed) {
       waitingForDisc = game;
       $("discButton").hidden = false;
       const count = mediaDiscs(media).length;
@@ -505,7 +514,7 @@ async function openModule(name, load, fetchDiscs = async () => null) {
       showStatus(`${game.info.title} is on ${which}.`);
       return;
     }
-    await start(game, discs, n);
+    await start(game, packed ?? {}, n);
   } catch (err) {
     game?.terminate();
     if (n === opened) showStatus(`Cannot start ${name}: ${err.message}.`);
@@ -579,7 +588,7 @@ $("disc").addEventListener("change", async (e) => {
     return;
   }
   waitingForDisc = null;
-  await start(game, discs, opened);
+  await start(game, { discs }, opened);
 });
 
 $("discSelect").addEventListener("change", (e) => session?.changeDisc(+e.target.value));

@@ -14,6 +14,7 @@ what it is made from.
 | --- | --- |
 | `game.index` | What the discs are, and where each chunk is |
 | `game.disc1`, `game.disc2`... | A disc's chunks, one after the other |
+| `game.discmap` | Optional. What the game is likely to read next, [learned from play](#the-disc-map) |
 
 A chunk is a run of the disc's sectors, compressed separately. A player reads
 the index first, then only the byte ranges of the chunks it needs.
@@ -110,3 +111,31 @@ To make a sector again:
 
 `hoist pack` makes every chunk's sectors again and compares them with the
 dump's, and `hoist unpack` writes the dump's files back.
+
+## The disc map
+
+`hoist map` makes `game.discmap` from [recordings of play](../guides/playing.md#disc-reads).
+It counts what the game read after each block of 64 sectors, so a player can load
+the likeliest next. It is only hints: without it, or with a wrong one, a game
+plays the same but may wait more. It goes with the game's SHA-1, not the index,
+so it outlives a repack.
+
+It is JSON:
+
+| Field | |
+| --- | --- |
+| `format` | `hoist-discmap-1` |
+| `console`, `sha1` | As in the index |
+| `block` | Sectors to a block, 64 |
+| `sessions` | The recordings in it, each the start of its file's SHA-1 |
+| `first` | What games read first: `[disc, block, times]` for each |
+| `next` | `[disc, block, after]` for each block read, with `after` as `first` is |
+
+Discs and blocks count from 0. The block after another on the disc is counted as
+any other is, so the counts say how often the game reads on and how often it
+jumps, and where to.
+
+`web/js/discmap.js` loads by it. From where the game is, it follows the counts
+to the likeliest blocks, taking the first four after each jump, and loads up to
+24 of them whenever nothing the game asked for is loading. From power-on it takes
+64, which is the intro, while the console starts.

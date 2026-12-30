@@ -4,6 +4,7 @@ mod labels;
 mod learn;
 mod library;
 mod lock;
+mod map;
 mod pack;
 mod rom;
 mod serve;
@@ -41,6 +42,10 @@ usage:
   hoist unpack [-o <dir>] <game.index>
       Write the files of a packed game's discs back, exactly as they were.
       Their cue sheets are not in it.
+  hoist map [--delete] [--json] <game.index> <recordings dir>
+      Merge recordings of what a packed game read of its discs, anywhere in
+      a folder, into Game.discmap, which players load ahead by. Prints the
+      files it used, which are no longer needed; --delete deletes them.
   hoist serve [--port <n>] [--games <dir>] [--delay <ms>] [--speed <Mbit/s>]
               <dir>
       Serve the player in a folder (this repository's web/) at
@@ -79,6 +84,7 @@ fn main() -> ExitCode {
         Some("info") => info,
         Some("pack") => pack::pack,
         Some("unpack") => pack::unpack,
+        Some("map") => map::map,
         Some("serve") => serve::serve,
         Some("bundle") => compile::bundle,
         Some("--version") => version,

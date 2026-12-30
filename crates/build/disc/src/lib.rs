@@ -7,6 +7,7 @@
 //! each chunk is, so nothing else depends on chunks' sizes or their order.
 
 pub mod cd;
+pub mod map;
 
 use flate2::Compression;
 use flate2::read::ZlibDecoder;

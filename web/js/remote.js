@@ -16,7 +16,11 @@ class RemoteFiles {
     // the latest try) }.
     this.queue = [];
     this.requests = new Set();
+    // Called when nothing is asked for or coming any more.
+    this.onidle = null;
   }
+
+  get idle() { return !this.queue.length && !this.requests.size; }
 
   // The bytes of `chunk`, as they are in its file.
   read(chunk) {
@@ -55,7 +59,7 @@ class RemoteFiles {
   }
 
   fail(request, err) {
-    this.requests.delete(request);
+    this.done(request);
     for (const { reject } of request.parts.splice(0)) reject(err);
   }
 
@@ -68,7 +72,12 @@ class RemoteFiles {
         if (request.parts.length) await new Promise((resolve) => setTimeout(resolve, wait));
       }
     }
-    this.requests.delete(request);
+    this.done(request);
+  }
+
+  done(request) {
+    // After whoever waited for its chunks, who may ask for more.
+    if (this.requests.delete(request)) setTimeout(() => this.idle && this.onidle?.());
   }
 
   // Gets what is left of a request, handing over each chunk once it is here.

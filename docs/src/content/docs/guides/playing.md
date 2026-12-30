@@ -150,9 +150,23 @@ they found. After that the library does, so back it up.
 ## Disc reads
 
 For a game on a disc, *Download disc reads* saves which sectors the game has
-read since it started, in order and with the frame it asked in, to study how
-games load. It is kept only while the game is open. Sectors a game reads again
-soon after aren't in it, as the module still has them.
+read since it started, in order and with the frame it asked in. It is kept only
+while the game is open. Sectors a game reads again soon after aren't in it, as
+the module still has them.
+
+Keep these recordings in any folder, then add them to the
+[packed](./building.md#packing-discs) game's
+[disc map](../reference/disc-format.md#the-disc-map):
+
+```sh
+cargo run --release -p hoist-cli -- map --delete game.index reads
+```
+
+It writes `game.discmap` beside the index, and a player that loads the disc over
+a network then loads ahead by it, from the next time the game is opened. Neither
+the module nor the discs need making again. The more of a game its recordings
+cover, the fewer waits. Each counts once, and other games' are left alone. As
+with `learn`, `--delete` deletes those it used.
 
 ## Saves
 

@@ -1,7 +1,7 @@
 # 14. One disc format of our own, loaded in pieces
 
-Status: Accepted, 2026-12-27. Packing PlayStation discs is built; loading paths
-are not yet
+Status: Accepted, 2026-12-27. Packing PlayStation discs, loading them in pieces
+and loading paths are built
 
 ## Context
 
