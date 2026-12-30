@@ -11,15 +11,16 @@ scripts/fetch-test-roms.sh nes              # a console's free test ROMs; all wi
 cargo test --release -p 'hoist-nes*'        # one console
 cargo test --release                        # everything
 cargo test --release -p hoist-compiled-tests --no-default-features --features nes
-                                            # compiled code against the interpreter
+                                            # its compiled code against the interpreter
 cargo run --release -p hoist-cli -- build game.gbc
-cd docs && pnpm install && pnpm build       # the documentation site
+cd docs && pnpm install && pnpm build       # the documentation site; do it before committing a page
 ```
 
 ## Rules
 
 - Never commit anything that comes from a game: ROMs, BIOSes, modules, libraries
-  (`.labels`, `.pages`) or misses files. This repository is public.
+  (`.labels`, `.pages`), packed discs, misses files or recordings of disc reads.
+  This repository is public.
 - Build crates may use runtime crates, never the other way round.
 - Nothing is specific to one game. Every optimisation is a generic pass.
 - Compiled code must do exactly what the interpreter does, cycles included.

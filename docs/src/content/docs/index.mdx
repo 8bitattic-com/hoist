@@ -12,7 +12,8 @@ hardware (screen, sound, cartridge or disc drive, controllers), and every
 module, for every console, exposes the same `hoist_*` interface.
 
 It runs Game Boy, Game Boy Color, Game Boy Advance, NES, Super NES, Nintendo 64,
-PlayStation, Master System, Game Gear and Mega Drive games. hoist is at an early version: its files and interface can still change.
+PlayStation, Master System, Game Gear and Mega Drive games. hoist is at an early
+version: its files and interface can still change.
 
 ## Where to start
 
@@ -21,9 +22,11 @@ PlayStation, Master System, Game Gear and Mega Drive games. hoist is at an early
 - [Building a game](./guides/building.md), then [playing](./guides/playing.md)
   it and feeding what play finds back into the next build.
 - [Docker image](./guides/docker.md): building without Rust, on x86-64 or ARM64.
-- [How it works](./internals/how-it-works.md).
-- [Game module interface](./reference/module-interface.md), for a host of your
-  own.
+- [The hoist command](./reference/command.md): every command and option.
+- [Game module interface](./reference/module-interface.md) and
+  [disc format](./reference/disc-format.md), for a host of your own.
+- [How it works](./internals/how-it-works.md), and the
+  [repository layout](./internals/layout.md) for working on hoist.
 
 **ROMs, BIOSes, built modules, misses files and libraries never go in the
 repository** (they contain or derive from the game).

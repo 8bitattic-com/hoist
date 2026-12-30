@@ -24,8 +24,11 @@ The documentation is at **https://8bitattic-com.github.io/hoist/**:
   [Docker image](https://8bitattic-com.github.io/hoist/guides/docker/)
 - [How it works](https://8bitattic-com.github.io/hoist/internals/how-it-works/)
   and the [repository layout](https://8bitattic-com.github.io/hoist/internals/layout/)
-- [Libraries and misses](https://8bitattic-com.github.io/hoist/reference/labels/)
-  and the [game module interface](https://8bitattic-com.github.io/hoist/reference/module-interface/)
+- [The hoist command](https://8bitattic-com.github.io/hoist/reference/command/),
+  [libraries and misses](https://8bitattic-com.github.io/hoist/reference/labels/),
+  the [game module interface](https://8bitattic-com.github.io/hoist/reference/module-interface/)
+  and the [disc format](https://8bitattic-com.github.io/hoist/reference/disc-format/)
+- [Decisions](docs/decisions/README.md): why hoist is the way it is
 
 Its source is in `docs/`. To run it locally: `cd docs && pnpm install && pnpm dev`.
 
@@ -47,7 +50,9 @@ cargo run --release -p hoist-cli -- learn --delete game.gbc misses
 cargo run --release -p hoist-cli -- build game.gbc
 ```
 
-PlayStation and Nintendo 64 games are slow until this has been done once.
+PlayStation and Nintendo 64 games are slow until this has been done once. A
+PlayStation or Game Boy Advance game also needs its console's BIOS, given to each
+command with `--bios`.
 
 With Docker instead of Rust, on x86-64 or ARM64:
 

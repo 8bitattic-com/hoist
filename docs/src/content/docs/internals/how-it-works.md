@@ -25,9 +25,14 @@ sidebar:
    over again. The game keeps playing with exact timing.
 5. **Learning**: the module reports each instruction it interpreted, with the
    RAM it ran from. `hoist learn` adds these misses to the library, and the next
-   build compiles them.
+   build [compiles them](../guides/building.md#build-play-learn).
 
-Every optimisation is a generic pass; nothing is specific to one game.
+Every optimisation is a generic pass; no game's code is treated specially. Games
+are only looked up for what a dump doesn't say, such as which save memory a
+Nintendo 64 cartridge has.
+
+The [decisions](https://github.com/8bitattic-com/hoist/tree/main/docs/decisions)
+in the repository say why it is this way, and what was turned down.
 
 ## Code in RAM
 

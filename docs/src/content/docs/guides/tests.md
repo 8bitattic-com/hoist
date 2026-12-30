@@ -12,7 +12,8 @@ cargo test --release
 
 Name consoles to fetch only theirs, as in `scripts/fetch-test-roms.sh gb n64`,
 and test one alone with `cargo test --release -p 'hoist-nes*'`. A test whose
-ROMs are missing fails, and says what to fetch. The PlayStation's and the Game
+ROMs are missing fails, and says what to fetch. `HOIST_TEST_ROMS` names a folder
+to read them from in place of `test-roms`. The PlayStation's and the Game
 Boy Advance's come with a free BIOS to run on,
 [OpenBIOS](https://github.com/pcsx-redux/nugget/tree/main/openbios) and
 [Cult of GBA's](https://github.com/Cult-of-GBA/BIOS).
@@ -20,14 +21,17 @@ Boy Advance's come with a free BIOS to run on,
 The archives come from `test-roms.8bitattic.com` and are checked against the
 SHA-256 in the script. `scripts/pack-test-roms.sh` made them from where each
 suite is published, with its licence in `licences/`. It builds OpenBIOS and its
-sound tests from their source, in Docker, with `scripts/openbios.Dockerfile`. To change one, run it with
-the next version (`scripts/pack-test-roms.sh 2 nes`), upload
-`out/test-roms/nes/roms-v2.tar.gz` as `nes/roms-v2.tar.gz`, and put the line it
-prints in `scripts/fetch-test-roms.sh`.
+sound tests from their source, in Docker, with `scripts/openbios.Dockerfile`.
+To change one, run it with the next version (`scripts/pack-test-roms.sh 2 nes`),
+upload `out/test-roms/nes/roms-v2.tar.gz` as `nes/roms-v2.tar.gz`, and put the
+line it prints in `scripts/fetch-test-roms.sh`.
 
 Each [console's page](../compatibility/index.md) lists the suites it runs and
 what passes. A test known to fail is listed with the suite, which fails if
 another one does, or if a known failure passes.
+
+GitHub runs the same tests on every push to `main`, a job for each console
+(`.github/workflows/tests.yml`).
 
 ## Comparing compiled code with the interpreter
 
@@ -35,12 +39,20 @@ another one does, or if a known failure passes.
 game, runs each both ways at once, and compares them after every frame: the
 picture, sound and saves, the CPU's registers and cycles, and the console's
 memories and other processors, such as the Nintendo 64's FPU. The PlayStation's
-is OpenBIOS, up to its menu. The Mega Drive has no free one that suits: it runs
-two made up games, one of random instructions and one whose Z80 changes the
-68000's code. The PlayStation has a made up game of random instructions too,
-which also rewrites its own code. The Nintendo 64 has two: random FPU
-instructions, and an RSP that reads what the CPU keeps writing.
-It is part of `cargo test --release`; for one console:
+is OpenBIOS, up to its menu. The Mega Drive has no free one that suits.
+
+Every console but the Game Boy Advance has made up games too, for what the test
+ROMs don't reach:
+
+| Console | Made up games |
+| --- | --- |
+| Game Boy, NES | Two each, which change their own code in RAM |
+| Super NES, Master System | One each, the same |
+| Mega Drive | Random instructions, and a Z80 that changes the 68000's code |
+| PlayStation | Random instructions, some of which change their own code |
+| Nintendo 64 | Random FPU instructions, and an RSP that reads what the CPU keeps writing |
+
+These tests are part of `cargo test --release`; for one console:
 
 ```sh
 cargo test --release -p hoist-compiled-tests --no-default-features --features sms
@@ -59,6 +71,7 @@ HOIST_ROM=game.gbc HOIST_GEN=work/hoist-gen \
 
 The feature, here and above, is the console's id: `gb`, `nes`, `snes`, `ps1`,
 `n64`, `sms`, `genesis` or `gba`. A PlayStation or Game Boy Advance game's
-`HOIST_ROM` is `work/hoist-game/rom.bin`, which has the BIOS in it. The top
+`HOIST_ROM` is `work/hoist-game/rom.bin`, which has the BIOS in it, and a
+PlayStation game needs its disc's folder in `HOIST_MEDIA` too. The top
 of `crates/runtime/module/examples/diff.rs` lists its options, such as buttons
 to press.
