@@ -73,7 +73,6 @@ struct Channel {
     history: [i32; 2],
     /// Operator 2's last output, where another hears it late.
     late: i32,
-    out: i32,
 }
 
 pub struct Ym2612 {
@@ -262,9 +261,7 @@ impl Operator {
             self.inverted = false;
             self.begin(code);
         } else if !key && self.key {
-            if self.upside_down() && self.envelope != Phase::Release {
-                self.volume = 0x200u16.wrapping_sub(self.volume) & SILENT;
-            }
+            self.volume = self.level();
             self.envelope = Phase::Release;
         }
         self.key = key;
@@ -325,15 +322,19 @@ impl Operator {
         }
     }
 
-    /// How quiet it is now, all told.
-    fn loudness(&self, tremolo: u16) -> u16 {
-        let v = if self.upside_down() && self.envelope != Phase::Release {
+    /// Its envelope as heard: upside down, if the SSG envelope has it so.
+    fn level(&self) -> u16 {
+        if self.upside_down() && self.envelope != Phase::Release {
             0x200u16.wrapping_sub(self.volume) & SILENT
         } else {
             self.volume
-        };
+        }
+    }
+
+    /// How quiet it is now, all told.
+    fn attenuation(&self, tremolo: u16) -> u16 {
         let tremolo = if self.tremolo { tremolo } else { 0 };
-        (v + self.total + tremolo).min(SILENT)
+        (self.level() + self.total + tremolo).min(SILENT)
     }
 
     /// Move along the wave by a sample.
@@ -345,7 +346,9 @@ impl Operator {
             quarter
         } as usize;
         let upper = frequency as u32 >> 4;
-        let [one, two] = VIBRATO.map(|t| upper >> t[vibrato as usize][quarter]);
+        let [one, two] = VIBRATO
+            .each_ref()
+            .map(|t| upper >> t[vibrato as usize][quarter]);
         let bend = ((one + two) << vibrato.saturating_sub(5)) >> 2;
         let doubled = 2 * frequency as u32;
         let doubled = if lfo & 0x10 != 0 {
@@ -617,15 +620,15 @@ impl Ym2612 {
                 if envelopes {
                     op.envelope(code, self.clock);
                 }
-                quiet[i] = op.loudness(tremolo);
+                quiet[i] = op.attenuation(tremolo);
                 phases[i] = op.phase >> 10;
                 op.advance(frequency, block, c.vibrato, self.lfo >> 2);
             }
-            c.out = c.voice(&self.tables, quiet, phases);
+            let voice = c.voice(&self.tables, quiet, phases);
             let out = if n == 5 && self.dac_on {
                 (self.dac as i32 - 0x80) << 6
             } else {
-                c.out
+                voice
             };
             // The converter has 9 bits.
             let out = out & !31;

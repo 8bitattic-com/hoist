@@ -628,11 +628,7 @@ impl Vdp {
 
     /// Give the line's pixels their colours up to `end`.
     fn beam(&mut self, end: usize) {
-        let row = if self.double() {
-            2 * self.line as usize + self.odd as usize
-        } else {
-            self.line as usize
-        };
+        let row = self.scanline();
         let end = end.min(self.width);
         if end <= self.drawn {
             return;

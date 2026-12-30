@@ -59,8 +59,8 @@ fn long(rom: &[u8], at: usize) -> u32 {
     (word(rom, at) as u32) << 16 | word(rom, at + 2) as u32
 }
 
-/// The text at `at`, its runs of spaces made one, or nothing if it isn't
-/// plain ASCII.
+/// The text at `at`, with a space for whatever isn't plain ASCII and its runs
+/// of spaces made one.
 fn text(rom: &[u8], at: usize, len: usize) -> String {
     let bytes = &rom[at..at + len];
     let plain: String = bytes
@@ -160,6 +160,13 @@ struct Wiring {
     even: bool,
 }
 
+impl Wiring {
+    /// The same with another EEPROM.
+    const fn with(self, kind: Kind) -> Wiring {
+        Wiring { kind, ..self }
+    }
+}
+
 /// Sega's own boards.
 const SEGA: Wiring = Wiring {
     kind: Kind::X24C01,
@@ -209,66 +216,31 @@ const CODEMASTERS: Wiring = Wiring {
 /// The boards with an EEPROM, by product code: nothing in the header says
 /// how one is wired.
 const EEPROMS: &[(&str, Wiring)] = &[
-    ("00001211-00", SEGA),       // Sports Talk Baseball
-    ("00004076-00", SEGA),       // Honoo no Toukyuuji Dodge Danpei
-    ("G-4060", SEGA),            // Wonder Boy in Monster World
-    ("G-4524", SEGA),            // Ninja Burai Densetsu
-    ("G-5538", SEGA),            // Greatest Heavyweights (Japan)
-    ("MK-1215", SEGA),           // Evander Holyfield's Boxing
-    ("MK-1228", SEGA),           // Greatest Heavyweights (Americas)
-    ("PR-1993", SEGA),           // Greatest Heavyweights (Europe)
-    ("T-12046", SEGA),           // Mega Man: The Wily Wars
-    ("T-12053", SEGA),           // Rockman Mega World
-    ("T-50176", EA),             // Rings of Power
-    ("T-50396", EA),             // NHLPA Hockey 93
-    ("T-50446", EA),             // John Madden Football 93
-    ("T-50516", EA),             // John Madden Football 93, Championship Edition
-    ("T-50606", EA),             // Bill Walsh College Football
-    ("T-081326", ACCLAIM),       // NBA Jam
-    ("T-81033", ACCLAIM),        // NBA Jam (Japan)
-    ("T-081276", ACCLAIM_LARGE), // NFL Quarterback Club
-    (
-        // NBA Jam Tournament Edition
-        "T-81406",
-        Wiring {
-            kind: Kind::C24C04,
-            ..ACCLAIM_LARGE
-        },
-    ),
-    (
-        // NFL Quarterback Club 96
-        "T-081586",
-        Wiring {
-            kind: Kind::C24C16,
-            ..ACCLAIM_LARGE
-        },
-    ),
-    (
-        // Frank Thomas Big Hurt Baseball
-        "T-81476",
-        Wiring {
-            kind: Kind::C24C64,
-            ..ACCLAIM_LARGE
-        },
-    ),
-    (
-        // College Slam
-        "T-81576",
-        Wiring {
-            kind: Kind::C24C64,
-            ..ACCLAIM_LARGE
-        },
-    ),
-    ("T-120106", CODEMASTERS), // Brian Lara Cricket
-    ("T-120096", CODEMASTERS), // Micro Machines 2
-    (
-        // Brian Lara Cricket 96, Shane Warne Cricket
-        "T-120146",
-        Wiring {
-            kind: Kind::C24C64,
-            ..CODEMASTERS
-        },
-    ),
+    ("00001211-00", SEGA),                          // Sports Talk Baseball
+    ("00004076-00", SEGA),                          // Honoo no Toukyuuji Dodge Danpei
+    ("G-4060", SEGA),                               // Wonder Boy in Monster World
+    ("G-4524", SEGA),                               // Ninja Burai Densetsu
+    ("G-5538", SEGA),                               // Greatest Heavyweights (Japan)
+    ("MK-1215", SEGA),                              // Evander Holyfield's Boxing
+    ("MK-1228", SEGA),                              // Greatest Heavyweights (Americas)
+    ("PR-1993", SEGA),                              // Greatest Heavyweights (Europe)
+    ("T-12046", SEGA),                              // Mega Man: The Wily Wars
+    ("T-12053", SEGA),                              // Rockman Mega World
+    ("T-50176", EA),                                // Rings of Power
+    ("T-50396", EA),                                // NHLPA Hockey 93
+    ("T-50446", EA),                                // John Madden Football 93
+    ("T-50516", EA),                                // John Madden Football 93, Championship Edition
+    ("T-50606", EA),                                // Bill Walsh College Football
+    ("T-081326", ACCLAIM),                          // NBA Jam
+    ("T-81033", ACCLAIM),                           // NBA Jam (Japan)
+    ("T-081276", ACCLAIM_LARGE),                    // NFL Quarterback Club
+    ("T-81406", ACCLAIM_LARGE.with(Kind::C24C04)),  // NBA Jam Tournament Edition
+    ("T-081586", ACCLAIM_LARGE.with(Kind::C24C16)), // NFL Quarterback Club 96
+    ("T-81476", ACCLAIM_LARGE.with(Kind::C24C64)),  // Frank Thomas Big Hurt Baseball
+    ("T-81576", ACCLAIM_LARGE.with(Kind::C24C64)),  // College Slam
+    ("T-120106", CODEMASTERS),                      // Brian Lara Cricket
+    ("T-120096", CODEMASTERS),                      // Micro Machines 2
+    ("T-120146", CODEMASTERS.with(Kind::C24C64)),   // Brian Lara Cricket 96, Shane Warne Cricket
 ];
 
 /// Product codes of the cartridges with two controller ports on them.
@@ -345,10 +317,7 @@ impl Cartridge {
         let coded = |code: &str| header.serial.starts_with(code);
         let uncoded = UNCODED_J_CARTS.iter().find(|(c, _)| *c == crc);
         let wiring = match uncoded {
-            Some((_, kind)) => kind.map(|kind| Wiring {
-                kind,
-                ..CODEMASTERS
-            }),
+            Some((_, kind)) => kind.map(|kind| CODEMASTERS.with(kind)),
             None => EEPROMS.iter().find(|(c, _)| coded(c)).map(|(_, w)| *w),
         };
         let eeprom = wiring.map(|w| (w, Eeprom::new(w.kind)));
