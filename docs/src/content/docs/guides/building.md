@@ -20,7 +20,8 @@ cargo run --release -p hoist-cli -- build game.gbc
 ```
 
 These pages write the command in full; where hoist is installed, as in the
-image, it is just `hoist build game.gbc`.
+image, it is just `hoist build game.gbc`. [The hoist command](../reference/command.md)
+lists every command and option.
 
 A game's files are beside its ROM, with the ROM's name:
 
@@ -53,36 +54,10 @@ On five CPUs, a build takes from a few seconds for a small game to two minutes
 for the largest, Pokemon Emerald. It uses every CPU it may, and 1 to 3 GB of
 memory.
 
-## Options
-
-- `-o <file>` is the module's own path.
-- `--optimise` makes a faster module, and takes about three times as long and
-  up to 10 GB of memory: for a finished library. How much it gains depends on the game: Crash Bandicoot
-  runs 11% faster, Super Mario 64 5%, Metal Gear Solid 2%, and Super Mario
-  Bros. 3 no faster.
-- `--bios <file>` is a PlayStation's or Game Boy Advance's BIOS. Every command
-  on a game for either needs it.
-- `--json` prints the result [for another program](#output-for-programs).
-- `--work <folder>` is for the build's own files, such as the Rust it
-  generates, made if need be and kept. Give each game its own: builds in one
-  folder take turns. Without it they go in a temporary folder, deleted after
-  the build. Builds without it, or in different folders, run at the same time.
-
-## Other commands
-
-| Command | |
-| --- | --- |
-| `hoist learn <rom> <misses folder>` | Merge the game's [misses files](./playing.md#misses) into its library |
-| `hoist add --labels <file> <rom>` | Merge a [labels file](../reference/labels.md), such as a converted disassembly, into its library |
-| `hoist info <rom>` | Identify a ROM |
-| `hoist pack <game.cue>` | [Pack a game's discs](#packing-discs) |
-| `hoist unpack <game.index>` | Write a packed game's `.bin` files back |
-| `hoist map <game.index> <recordings folder>` | Merge [recordings of disc reads](./playing.md#disc-reads) into a packed game's disc map |
-| `hoist serve <folder>` | Serve the [player](./playing.md), and [a folder of games](./playing.md#a-folder-of-games) with `--games` |
-| `hoist bundle <folder>` | Make a folder with hoist and all it needs, which runs without Rust, on Linux on the same kind of processor. The [Docker image](./docker.md) holds one |
-| `hoist --version` | The version, which each module carries too |
-
-`hoist` with no arguments lists every option.
+`--optimise` makes a faster module, and takes about three times as long and up
+to 10 GB of memory: for a finished library. How much it gains depends on the
+game: Crash Bandicoot runs 11% faster, Super Mario 64 5%, Metal Gear Solid 2%,
+and Super Mario Bros. 3 no faster.
 
 ## PlayStation
 
@@ -149,12 +124,13 @@ cargo run --release -p hoist-cli -- pack game.m3u
 It writes `game.index`, and `game.disc1`, `game.disc2` and so on, beside the cue
 sheet or playlist, or in a folder given with `-o`. It needs no BIOS, takes about
 6 seconds a disc on eight CPUs, and makes discs about half their size: between
-a quarter and four fifths, as CD audio compresses least. Open all the files
-together in the [player](./playing.md).
+a quarter and four fifths, as CD audio compresses least. The module doesn't
+change: open it in the [player](./playing.md) with these files in place of the
+`.bin` files.
 
 Every chunk is unpacked and compared with the disc as it is made. `hoist unpack
-game.index` writes the `.bin` files back exactly, but not their cue sheets, which
-builds need: keep those.
+game.index` writes the `.bin` files back exactly, but not the cue sheets or
+`.sbi` files, which builds need: keep those.
 
 ## Nintendo 64
 
@@ -177,44 +153,3 @@ the module embeds:
 ```sh
 cargo run --release -p hoist-cli -- build --bios gba_bios.bin game.gba
 ```
-
-## Output for programs
-
-With `--json`, `build` and `learn` print one JSON object on standard output,
-and everything else on standard error. A build's, here with line breaks added:
-
-```json
-{
-  "ok": true,
-  "hoist": "0.1.0",
-  "console": "gb",
-  "title": "Tetris (World)",
-  "sha1": "74591cc9501af93873f9a5d3eb12da12c0723bbc",
-  "module": "Tetris (World).wasm",
-  "bytes": 957880,
-  "instructions": 6693,
-  "optimised": false
-}
-```
-
-| From | Field | |
-| --- | --- | --- |
-| Both | `ok` | Whether the command did its work. If not, `error` says why, and only `hoist` is there besides |
-| Both | `hoist` | The version of hoist. Modules give it too, in `hoist_info` |
-| Both | `console`, `title`, `sha1` | The game |
-| `build` | `module`, `bytes` | The module's path and size |
-| `build` | `instructions` | How many of the game's instructions are compiled: 0 for one that runs wholly on the interpreter |
-| `build` | `optimised` | Whether it was built with `--optimise` |
-| `learn` | `changed` | Whether the library has anything new, so that a build would make another module |
-| `learn` | `new_labels`, `new_pages`, `new_instructions` | How much is new; the instructions are ones in RAM |
-| `learn` | `pages_left_out` | Pages of RAM code the library had no room for |
-| `learn` | `used`, `deleted` | The misses files now in the library, and whether they were deleted |
-| `learn` | `refused` | The files that were damaged or not possible for the game, each with its `file` and `error` |
-| `learn` | `others` | How many files were another game's or no misses file |
-
-`map --json` prints the same as `learn` about its files, with the map's path in
-`map`, how many recordings it has in all in `recordings`, and no `title`.
-
-The exit code is 0, 1 when `learn` or `map` refused a file (the others are still
-learned from), or 2 when `ok` is false. A command that is stopped, as for want
-of memory, prints no JSON.

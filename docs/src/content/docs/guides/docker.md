@@ -14,11 +14,20 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/roms" \
 ```
 
 The image's command is `hoist`, and it works in `/roms`, where this puts the
-current folder: every [command](./building.md) runs the same way. `latest` is
-the newest release, and each has its version as a tag, such as `:0.1.0`.
+current folder. Games, BIOSes and misses files have to be in that folder. Every
+[command](../reference/command.md) runs the same way but `serve` and `bundle`,
+which need the repository. `latest` is the newest release, and each has its
+version as a tag, such as `:0.1.0`.
 
 To make the image from the repository instead:
 
 ```sh
 docker build -t hoist .
+```
+
+Another image can take `/opt/hoist` from this one as it is. It needs glibc 2.34
+or newer, libgcc and zlib:
+
+```dockerfile
+COPY --from=ghcr.io/8bitattic-com/hoist /opt/hoist /opt/hoist
 ```
