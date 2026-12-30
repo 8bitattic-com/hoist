@@ -133,7 +133,7 @@ Not implemented:
 | --- | --- |
 | Multitap (Super Bomberman 3's 3 to 5 player modes) | Not done yet |
 | Mouse, Super Scope, Justifier (Mario Paint, Super Scope 6, Yoshi's Safari) | Not done yet |
-| The automatic read's timing and the serial shift | It fills its registers at once and doesn't empty the shift, so games that mix automatic and manual reads can misread |
+| The automatic read's timing and the serial shift | It always starts 130 clocks into V-blank (32 to 95 dots in on hardware), fills its registers as it starts and doesn't empty the shift, so games that mix automatic and manual reads can misread |
 
 ## Compiled code
 
@@ -178,7 +178,7 @@ ROM's size, rather than compiling less.
 Unit tests cover finding code, the header, the PPU (scroll, VRAM and OAM
 access, mode 7, sprites, windows, colour math, offset-per-tile), cartridge
 mapping, the APU boot protocol and timers, the DSP, and the H/V timer's IRQs.
-Not tested: DMA and HDMA, NMI timing, the automatic controller read, ExHiROM and
+Not tested: DMA and HDMA, NMI timing, ExHiROM and
 PAL timing; there are no timing or PPU test ROMs.
 
 Compiled code is compared with the interpreter on both test ROMs and on a made

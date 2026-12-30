@@ -40,7 +40,10 @@ const LINE: u64 = 1364;
 const HBLANK: u64 = 1096;
 /// How far into its line the timer raises an interrupt for a line alone.
 const LINE_IRQ: u64 = 10;
-/// Master clocks an automatic controller read takes.
+/// How far into the vertical blank's first line the automatic controller read
+/// starts. It varies on hardware, from here to clock 382.
+const JOYPAD_START: u64 = 130;
+/// Master clocks the read takes.
 const JOYPAD_READ: u64 = 4224;
 /// The sound unit's clock: 24.576 MHz / 24.
 const APU_HZ: u64 = 1_024_000;
@@ -169,6 +172,8 @@ pub struct Machine {
     shift: [u32; 2],
     strobe: bool,
     joy: [u16; 4],
+    /// When the automatic read that hasn't happened yet is due.
+    joy_due: Option<u64>,
     joy_busy_until: u64,
 
     channels: [Channel; 8],
@@ -228,6 +233,7 @@ impl Machine {
             shift: [!0; 2],
             strobe: false,
             joy: [0; 4],
+            joy_due: None,
             joy_busy_until: 0,
             channels: [Channel {
                 control: 0xFF,
@@ -520,6 +526,7 @@ impl Machine {
                 v
             }
             0x4212 => {
+                self.read_joypads();
                 let h = self.h();
                 let vblank = self.v >= self.vblank_line();
                 let hblank = !(4..HBLANK).contains(&h);
@@ -532,6 +539,7 @@ impl Machine {
             0x4216 => self.rdmpy as u8,
             0x4217 => (self.rdmpy >> 8) as u8,
             0x4218..=0x421F => {
+                self.read_joypads();
                 let word = self.joy[(a as usize - 0x4218) / 2];
                 if a & 1 == 0 {
                     word as u8
@@ -548,6 +556,7 @@ impl Machine {
         let on_line = self.on_irq_line();
         match a {
             0x4200 => {
+                self.read_joypads();
                 // Turning NMIs on while the vertical blank flag is still
                 // set raises one at once.
                 if v & 0x80 != 0 && self.nmitimen & 0x80 == 0 && self.nmi_flag {
@@ -826,10 +835,27 @@ impl Machine {
         }
     }
 
+    /// Do the automatic controller read if it is due and on. A frame ends as
+    /// the read's line starts and the host sets the next one's buttons then,
+    /// so the read must not be early.
+    fn read_joypads(&mut self) {
+        let Some(due) = self.joy_due.filter(|&t| self.clock >= t) else {
+            return;
+        };
+        self.joy_due = None;
+        if self.nmitimen & 1 != 0 {
+            // The buttons arrive first-out in the top bit.
+            let [a, b] = [0, 1].map(|port| self.plugged(port).reverse_bits());
+            self.joy = [a, b, 0, 0];
+            self.joy_busy_until = due + JOYPAD_READ;
+        }
+    }
+
     /// The next of the two things that happen on every line: the start of
     /// its horizontal blank, and the start of the line after it.
     fn sequence(&mut self) {
         if self.seq_hblank {
+            self.read_joypads();
             if self.v < self.vblank_line() {
                 if self.v >= 1 && self.v as usize <= ppu::HEIGHT as usize {
                     self.ppu.render_line(self.v as usize - 1);
@@ -852,17 +878,7 @@ impl Machine {
         if self.v == self.vblank_line() {
             self.ppu.vblank_start();
             self.check_vblank();
-            if self.nmitimen & 1 != 0 {
-                // The automatic controller read: the buttons arrive
-                // first-out in the top bit.
-                self.joy = [
-                    self.plugged(0).reverse_bits(),
-                    self.plugged(1).reverse_bits(),
-                    0,
-                    0,
-                ];
-                self.joy_busy_until = self.line_time + JOYPAD_READ;
-            }
+            self.joy_due = Some(self.line_time + JOYPAD_START);
         }
         self.seq_hblank = true;
         self.seq_time = self.line_time + HBLANK;
@@ -1215,6 +1231,52 @@ mod tests {
 
     fn write(m: &mut Machine, a: u16, v: u8) {
         m.write_io(a, v);
+    }
+
+    #[test]
+    fn a_frame_sees_the_buttons_set_before_it() {
+        // Turns on NMIs and the automatic controller read, and loops. The
+        // NMI waits for the read and keeps its first buttons.
+        let mut rom = test_rom();
+        rom[..8].copy_from_slice(&[0x78, 0xA9, 0x81, 0x8D, 0x00, 0x42, 0x80, 0xFE]);
+        let nmi = [
+            0xAD, 0x12, 0x42, 0x29, 0x01, 0xD0, 0xF9, 0xAD, 0x19, 0x42, 0x85, 0x00, 0x40,
+        ];
+        rom[0x10..0x10 + nmi.len()].copy_from_slice(&nmi);
+        rom[0x7FFA..0x7FFC].copy_from_slice(&[0x10, 0x80]);
+        let mut snes = Snes::new(&rom).unwrap();
+        snes.run_frame().unwrap();
+        for (mask, seen) in [(1, 0x80), (0, 0), (2, 0x40)] {
+            snes.machine.set_buttons(0, mask);
+            snes.run_frame().unwrap();
+            assert_eq!(snes.machine.wram()[0], seen);
+        }
+    }
+
+    #[test]
+    fn the_automatic_read_takes_the_buttons_as_it_starts() {
+        let mut m = machine();
+        let read = |m: &mut Machine| (m.read_cpu(0x4212) & 1, m.read_cpu(0x4219));
+        write(&mut m, 0x4200, 1);
+        run_to(&mut m, 0, 225, 0);
+        m.set_buttons(0, 1);
+        run_to(&mut m, 0, 225, JOYPAD_START - 1);
+        assert_eq!(read(&mut m), (0, 0));
+        // Turned off once it has started, it still ends.
+        run_to(&mut m, 0, 225, JOYPAD_START);
+        write(&mut m, 0x4200, 0);
+        m.set_buttons(0, 2);
+        assert_eq!(read(&mut m), (1, 0x80));
+        run_to(&mut m, 0, 225, JOYPAD_START + JOYPAD_READ);
+        assert_eq!(read(&mut m), (0, 0x80));
+        // Off when it would start, it doesn't.
+        run_to(&mut m, 1, 225, JOYPAD_START);
+        write(&mut m, 0x4200, 1);
+        assert_eq!(read(&mut m), (0, 0x80));
+        // Nothing need look at it for it to happen.
+        run_to(&mut m, 2, 225, HBLANK);
+        m.set_buttons(0, 1);
+        assert_eq!(read(&mut m), (1, 0x40));
     }
 
     #[test]
