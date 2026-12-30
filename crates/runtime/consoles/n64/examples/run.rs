@@ -7,11 +7,13 @@
 //! (1 by default); what is drawn must not change with it. `HOIST_SAVE=file`
 //! starts with the cart's save memory from that file, if it is there, and
 //! writes it back when the game changed it; `HOIST_PAK=file` does the same
-//! with the first controller's Controller Pak.
+//! with the first controller's Controller Pak. `HOIST_PRESS` holds buttons
+//! ([`presses`]).
 
 use hoist_n64::N64;
 use hoist_n64::cart::{Cic, Header, normalize};
 use hoist_n64::machine::Machine;
+use hoist_test_roms::{presses, write_png};
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -61,21 +63,9 @@ fn main() -> Result<(), String> {
         let (dir, n) = v.rsplit_once(':')?;
         Some((dir.to_string(), n.parse::<u32>().ok()?.max(1)))
     });
-    // `HOIST_PRESS=frame:mask[,...]` holds controller 1's buttons (as
-    // hoist_input_buttons numbers them) for 5 frames from each frame given.
-    let presses: Vec<(u32, u32)> = std::env::var("HOIST_PRESS")
-        .unwrap_or_default()
-        .split(',')
-        .filter_map(|p| {
-            let (f, m) = p.split_once(':')?;
-            Some((f.parse().ok()?, m.parse().ok()?))
-        })
-        .collect();
+    let presses = presses();
     for f in 0..frames {
-        n64.machine.si.pads[0].buttons = presses
-            .iter()
-            .filter(|&&(at, _)| (at..at + 5).contains(&f))
-            .fold(0, |m, &(_, b)| m | b);
+        n64.machine.si.pads[0].buttons = presses(f);
         if let Err(e) = n64.run_frame() {
             eprintln!("frame {f}: {e}");
             break;
@@ -87,11 +77,11 @@ fn main() -> Result<(), String> {
             && (f + 1) % every == 0
         {
             let vi = &n64.machine.vi;
-            save_png(
-                &format!("{dir}/{:05}.png", f + 1),
+            write_png(
+                format!("{dir}/{:05}.png", f + 1),
+                &vi.pixels,
                 vi.width,
                 vi.height,
-                &vi.pixels,
             )?;
         }
     }
@@ -144,16 +134,7 @@ fn main() -> Result<(), String> {
         eprintln!("tty: {}", String::from_utf8_lossy(&m.tty));
     }
     let (w, h) = (m.vi.width, m.vi.height);
-    save_png(&out, w, h, &m.vi.pixels)?;
+    write_png(&out, &m.vi.pixels, w, h)?;
     eprintln!("{w}x{h} frame in {out}");
     Ok(())
-}
-
-fn save_png(path: &str, w: u32, h: u32, pixels: &[u8]) -> Result<(), String> {
-    let file = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut wr = enc.write_header().map_err(|e| e.to_string())?;
-    wr.write_image_data(pixels).map_err(|e| e.to_string())
 }

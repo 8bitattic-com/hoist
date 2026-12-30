@@ -11,8 +11,6 @@ mod common;
 use hoist_gb::GameBoy;
 use hoist_isa_sm83 as sm83;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One test ROM to run, named by its path under the suite's folder.
 struct Case {
@@ -56,23 +54,8 @@ fn judge(
     known_failures: &[&str],
     run: impl Fn(&Case) -> Result<(), String> + Sync,
 ) {
-    let next = AtomicUsize::new(0);
-    let results = Mutex::new(Vec::new());
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(c) = cases.get(i) else { break };
-                    let r = run(c);
-                    results.lock().unwrap().push((c.name.clone(), r));
-                }
-            });
-        }
-    });
-    let mut results = results.into_inner().unwrap();
-    results.sort_by(|a, b| a.0.cmp(&b.0));
+    let results = hoist_test_roms::on_each_cpu(&cases, run);
+    let results: Vec<_> = cases.iter().map(|c| c.name.as_str()).zip(results).collect();
 
     for k in known_failures {
         assert!(
@@ -84,7 +67,7 @@ fn judge(
     eprintln!("{suite}: {passed}/{} pass", results.len());
     let mut wrong = Vec::new();
     for (name, r) in &results {
-        let known = known_failures.contains(&name.as_str());
+        let known = known_failures.contains(name);
         match r {
             Err(e) if !known => wrong.push(format!("  fails: {name}: {e}")),
             Ok(()) if known => wrong.push(format!("  now passes (not a known failure): {name}")),

@@ -26,34 +26,13 @@ pub fn boot(rom: &[u8], dmg: bool) -> GameBoy {
     }
 }
 
-/// A reference image's pixels as RGB.
-pub fn reference_rgb(png_bytes: &[u8]) -> Vec<u8> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
-    // Expand palettes and low bit depths to 8-bit samples.
-    decoder.set_transformations(png::Transformations::EXPAND);
-    let mut reader = decoder.read_info().unwrap();
-    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
-    let frame = reader.next_frame(&mut buf).unwrap();
-    let channels = frame.color_type.samples();
-    buf[..frame.buffer_size()]
-        .chunks(channels)
-        .flat_map(|px| {
-            if channels < 3 {
-                [px[0]; 3]
-            } else {
-                [px[0], px[1], px[2]]
-            }
-        })
-        .collect()
-}
-
 /// A reference image as hoist shows it. Test suites take their screenshots
 /// with plain colours: four greys on the Game Boy, and each 5-bit channel
 /// scaled to 8 bits on the Game Boy Color.
-pub fn as_shown(reference: Vec<u8>, model: Model) -> Vec<u8> {
+pub fn as_shown(reference: Vec<[u8; 3]>, model: Model) -> Vec<[u8; 3]> {
     reference
-        .chunks(3)
-        .flat_map(|p| match model {
+        .into_iter()
+        .map(|p| match model {
             Model::Dmg => ppu::DMG_SHADES[3 - (p[0] / 0x55) as usize],
             Model::Cgb => {
                 let c = |v: u8| (v >> 3) as u16;
@@ -65,10 +44,10 @@ pub fn as_shown(reference: Vec<u8>, model: Model) -> Vec<u8> {
 
 /// How many pixels of the screen differ from a reference image.
 pub fn pixels_differing(gb: &GameBoy, reference_png: &[u8]) -> usize {
-    let want = as_shown(reference_rgb(reference_png), gb.model);
+    let want = as_shown(hoist_test_roms::read_png(reference_png).0, gb.model);
     gb.framebuffer()
         .chunks(4)
-        .zip(want.chunks(3))
+        .zip(want)
         .filter(|(a, b)| a[..3] != b[..])
         .count()
 }

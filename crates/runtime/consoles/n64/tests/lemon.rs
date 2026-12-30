@@ -14,23 +14,10 @@ use hoist_n64::N64;
 use hoist_n64::cart::normalize;
 use hoist_n64::machine::Machine;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// RGB pixels of a PNG, with its size.
 fn read_png(path: &Path) -> (Vec<[u8; 3]>, u32, u32) {
-    let bytes = std::fs::read(path).expect("png");
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().expect("png header");
-    let mut buf = vec![0; reader.output_buffer_size().expect("png size")];
-    let info = reader.next_frame(&mut buf).expect("png data");
-    let n = info.color_type.samples();
-    let px = buf[..info.buffer_size()]
-        .chunks_exact(n)
-        .map(|p| [p[0], p[1], p[2]])
-        .collect();
-    (px, info.width, info.height)
+    hoist_test_roms::read_png(&std::fs::read(path).expect("png"))
 }
 
 /// How many green (PASS) and red (FAIL, and headers) pixels `px` has.
@@ -249,31 +236,22 @@ fn suite_with(
     for (k, _) in known {
         assert!(all.iter().any(|(n, ..)| n == k), "{sub}: {k} is not a test");
     }
-    // The tests don't depend on each other: run one on each core.
-    let next = AtomicUsize::new(0);
-    let wrong = Mutex::new(Vec::new());
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    std::thread::scope(|s| {
-        for _ in 0..threads.min(all.len()) {
-            s.spawn(|| {
-                while let Some((name, rom, png)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let result = check(rom, png, frames);
-                    eprintln!("{sub}/{name}: {result:?}");
-                    let known = known.iter().find(|k| k.0 == name).map(|k| k.1);
-                    let problem = match (&result, known) {
-                        (Ok(()), None) => continue,
-                        (Err(now), Some(known)) if now == known => continue,
-                        (Ok(()), Some(known)) => format!("matches now, known as: {known}"),
-                        (Err(now), Some(known)) => format!("{now}; known as: {known}"),
-                        (Err(now), None) => now.clone(),
-                    };
-                    wrong.lock().unwrap().push(format!("{name}: {problem}"));
-                }
-            });
-        }
-    });
-    let mut wrong = wrong.into_inner().unwrap();
-    wrong.sort();
+    let wrong: Vec<String> = hoist_test_roms::on_each_cpu(&all, |(name, rom, png)| {
+        let result = check(rom, png, frames);
+        eprintln!("{sub}/{name}: {result:?}");
+        let known = known.iter().find(|k| k.0 == name).map(|k| k.1);
+        let problem = match (&result, known) {
+            (Ok(()), None) => return None,
+            (Err(now), Some(known)) if now == known => return None,
+            (Ok(()), Some(known)) => format!("matches now, known as: {known}"),
+            (Err(now), Some(known)) => format!("{now}; known as: {known}"),
+            (Err(now), None) => now.clone(),
+        };
+        Some(format!("{name}: {problem}"))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     assert!(
         wrong.is_empty(),
         "{sub}: {} wrong:\n{}",

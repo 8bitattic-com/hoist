@@ -174,12 +174,7 @@ fn spu_memory_transfer() {
 fn vram(rel: &str, frames: u32, area: (usize, usize, usize, usize)) {
     let (bios, exe) = load_exe(rel);
     let png = read(&format!("{rel}/vram.png"));
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
-    decoder.set_transformations(png::Transformations::EXPAND);
-    let mut reader = decoder.read_info().expect("a PNG");
-    let mut want = vec![0; reader.output_buffer_size().expect("a size")];
-    let info = reader.next_frame(&mut want).expect("a PNG");
-    let channels = info.color_type.samples();
+    let (want, width, _) = hoist_test_roms::read_png(&png);
     let mut ps1 = Ps1::new(Machine::new(bios, Default::default(), 0));
     ps1.exe = Some(exe);
     for _ in 0..frames {
@@ -191,7 +186,7 @@ fn vram(rel: &str, frames: u32, area: (usize, usize, usize, usize)) {
     let mut first = None;
     for y in y0..y0 + h {
         for x in x0..x0 + w {
-            let px = &want[(y * info.width as usize + x) * channels..][..3];
+            let px = want[y * width as usize + x];
             let c = vram[y * 1024 + x];
             let ours = [c & 31, c >> 5 & 31, c >> 10 & 31];
             if px.iter().zip(ours).any(|(&p, o)| (p >> 3) as u16 != o) {
@@ -296,24 +291,12 @@ fn spu_as_a_console_does() {
         "transfer",
         "upload-exact",
     ];
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let wrong = std::sync::Mutex::new(Vec::new());
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| {
-                while let Some(&name) =
-                    tests.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                {
-                    let (passed, tty) = sound_test(name);
-                    if !passed {
-                        let what = format!("{name} fails:\n{tty}");
-                        wrong.lock().expect("no test panics").push(what);
-                    }
-                }
-            });
-        }
-    });
-    let wrong = wrong.into_inner().expect("no test panics");
+    let wrong: Vec<_> = hoist_test_roms::on_each_cpu(&tests, |name| {
+        let (passed, tty) = sound_test(name);
+        (!passed).then(|| format!("{name} fails:\n{tty}"))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

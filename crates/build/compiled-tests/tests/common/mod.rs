@@ -5,8 +5,6 @@
 //! Drive's game, and one of the PlayStation's and Nintendo 64's, are made up.
 
 use hoist_core::{GameCore, Runtime, differences};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A test ROM and its compiled code.
 pub struct Rom {
@@ -83,23 +81,12 @@ fn compare(rom: &Rom) -> Result<(), String> {
 /// Compare all of a console's.
 pub fn check(roms: &[Rom]) {
     assert!(!roms.is_empty());
-    // One on each CPU: they don't depend on each other.
-    let next = AtomicUsize::new(0);
-    let wrong = Mutex::new(Vec::new());
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    std::thread::scope(|s| {
-        for _ in 0..threads.min(roms.len()) {
-            s.spawn(|| {
-                while let Some(rom) = roms.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    if let Err(e) = compare(rom) {
-                        wrong.lock().unwrap().push(format!("{}: {e}", rom.name));
-                    }
-                }
-            });
-        }
-    });
-    let mut wrong = wrong.into_inner().unwrap();
-    wrong.sort();
+    let wrong: Vec<String> = hoist_test_roms::on_each_cpu(roms, |rom| {
+        compare(rom).err().map(|e| format!("{}: {e}", rom.name))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     assert!(
         wrong.is_empty(),
         "{} of {} wrong:\n{}",

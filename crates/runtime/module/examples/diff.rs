@@ -12,9 +12,9 @@
 //!     cargo run --release -p hoist-module --features gb --example diff -- [frames] [compiled|interpreter]
 //! ```
 //!
-//! `HOIST_PRESS=frame:mask[,...]` holds controller 1's buttons (as
-//! `hoist_input_buttons` numbers them) for 5 frames from each frame given;
-//! without it no buttons are pressed.
+//! `HOIST_PRESS=frame:mask[:frames][,...]` holds controller 1's buttons (as
+//! `hoist_input_buttons` numbers them) from each frame given, for 5 frames or
+//! as many as given; without it no buttons are pressed.
 //! `HOIST_MISSES=<file.json>` writes the compiled run's misses, as the test
 //! host downloads them; build with `HOIST_SHA1`, the ROM's as `hoist info`
 //! gives it, for `hoist learn` to take them. A second argument
@@ -38,22 +38,9 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let start = |compiled: bool| hoist_module::start(compiled).expect("the game starts");
-    let presses: Vec<(u32, u32)> = std::env::var("HOIST_PRESS")
-        .unwrap_or_default()
-        .split(',')
-        .filter_map(|p| {
-            let (f, m) = p.split_once(':')?;
-            Some((f.parse().ok()?, m.parse().ok()?))
-        })
-        .collect();
+    let presses = hoist_test_roms::presses();
     // Sets each frame's buttons.
-    let input = |f: u32, core: &mut dyn GameCore| {
-        let held = presses
-            .iter()
-            .filter(|&&(at, _)| (at..at + 5).contains(&f))
-            .fold(0, |m, &(_, b)| m | b);
-        core.set_buttons(0, held);
-    };
+    let input = |f: u32, core: &mut dyn GameCore| core.set_buttons(0, presses(f));
 
     let mut interp = start(false);
     let mut comp = start(true);

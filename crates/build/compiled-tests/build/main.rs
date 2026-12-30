@@ -22,8 +22,6 @@ use hoist_core::{GameCore, Runtime};
 use hoist_toolchain::{Console, SavedPlay};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, fs};
 
 /// The consoles with a test here, by id.
@@ -257,28 +255,16 @@ fn main() {
         missing.push(("ps1", "ps1/bios/openbios.bin".to_string()));
     }
 
-    // One on each CPU: they don't depend on each other.
-    let next = AtomicUsize::new(0);
-    let failed = Mutex::new(Vec::new());
-    std::thread::scope(|s| {
-        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
-            s.spawn(|| {
-                loop {
-                    let n = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(rom) = roms.get(n) else {
-                        break;
-                    };
-                    let build = build_of(rom.console).unwrap();
-                    let dir = out.join(format!("rom{n}"));
-                    if let Err(e) = generate(&build, rom, &root, &dir) {
-                        let failed = &mut failed.lock().unwrap();
-                        failed.push(format!("{}: {e}", rom.name));
-                    }
-                }
-            });
-        }
-    });
-    let failed = failed.into_inner().unwrap();
+    let numbered: Vec<(usize, &Rom)> = roms.iter().enumerate().collect();
+    let failed: Vec<String> = hoist_test_roms::on_each_cpu(&numbered, |&(n, rom)| {
+        let build = build_of(rom.console).unwrap();
+        generate(&build, rom, &root, &out.join(format!("rom{n}")))
+            .err()
+            .map(|e| format!("{}: {e}", rom.name))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     assert!(
         failed.is_empty(),
         "{}\n(if one is missing something, run scripts/fetch-test-roms.sh again)",

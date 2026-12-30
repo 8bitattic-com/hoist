@@ -15,6 +15,7 @@
 
 use hoist_ps1::cpu::{Exe, Progress};
 use hoist_ps1::disc::BootPack;
+use hoist_test_roms::{write_png, write_wav};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -94,7 +95,7 @@ fn main() {
         }
         if f % 60 == 59 || f + 1 == frames {
             let (rgba, w, h) = ps1.machine.gpu.frame();
-            write_png(&out.join(format!("frame-{f:05}.png")), rgba, w, h);
+            write_png(out.join(format!("frame-{f:05}.png")), rgba, w, h).expect("png");
         }
     }
     {
@@ -106,10 +107,10 @@ fn main() {
                 [e(c), e(c >> 5), e(c >> 10), 255]
             })
             .collect();
-        write_png(&out.join("vram.png"), &rgba, 1024, 512);
+        write_png(out.join("vram.png"), &rgba, 1024, 512).expect("png");
     }
     if let Some(path) = &audio {
-        write_wav(Path::new(path), &samples);
+        write_wav(path, &samples, hoist_ps1::spu::SAMPLE_RATE).expect("wav");
     }
     let secs = t.elapsed().as_secs_f64();
     eprintln!(
@@ -119,81 +120,4 @@ fn main() {
         ps1.machine.clock
     );
     print!("{}", String::from_utf8_lossy(&ps1.machine.tty));
-}
-
-/// 16-bit stereo PCM at the SPU's rate.
-fn write_wav(path: &Path, samples: &[f32]) {
-    let data: Vec<u8> = samples
-        .iter()
-        .flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes())
-        .collect();
-    let rate = hoist_ps1::spu::SAMPLE_RATE;
-    let mut wav = b"RIFF".to_vec();
-    wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
-    wav.extend_from_slice(&rate.to_le_bytes());
-    wav.extend_from_slice(&(rate * 4).to_le_bytes());
-    wav.extend_from_slice(&4u16.to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    wav.extend_from_slice(&data);
-    std::fs::write(path, wav).expect("wav");
-}
-
-/// An uncompressed PNG.
-fn write_png(path: &Path, rgba: &[u8], w: u32, h: u32) {
-    fn crc(data: &[u8]) -> u32 {
-        let mut c = !0u32;
-        for &b in data {
-            c ^= b as u32;
-            for _ in 0..8 {
-                c = if c & 1 != 0 {
-                    0xEDB8_8320 ^ (c >> 1)
-                } else {
-                    c >> 1
-                };
-            }
-        }
-        !c
-    }
-    fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
-        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        let start = out.len();
-        out.extend_from_slice(kind);
-        out.extend_from_slice(data);
-        let c = crc(&out[start..]);
-        out.extend_from_slice(&c.to_be_bytes());
-    }
-    let mut raw = Vec::new();
-    for row in rgba.chunks((w * 4) as usize) {
-        raw.push(0);
-        raw.extend_from_slice(row);
-    }
-    let mut z = vec![0x78, 0x01];
-    for (i, block) in raw.chunks(65535).enumerate() {
-        let last = (i + 1) * 65535 >= raw.len();
-        z.push(last as u8);
-        z.extend_from_slice(&(block.len() as u16).to_le_bytes());
-        z.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
-        z.extend_from_slice(block);
-    }
-    let (mut a, mut b) = (1u32, 0u32);
-    for &x in &raw {
-        a = (a + x as u32) % 65521;
-        b = (b + a) % 65521;
-    }
-    z.extend_from_slice(&(b << 16 | a).to_be_bytes());
-    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut ihdr = Vec::new();
-    ihdr.extend_from_slice(&w.to_be_bytes());
-    ihdr.extend_from_slice(&h.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    chunk(&mut png, b"IHDR", &ihdr);
-    chunk(&mut png, b"IDAT", &z);
-    chunk(&mut png, b"IEND", &[]);
-    std::fs::write(path, png).expect("png");
 }

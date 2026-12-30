@@ -69,6 +69,9 @@ hoist-ps1 = { workspace = true, optional = true }
 hoist-n64 = { workspace = true, optional = true }
 hoist-gba = { workspace = true, optional = true }
 
+[dev-dependencies]
+hoist-test-roms.workspace = true
+
 [build-dependencies]
 hoist-core.workspace = true
 hoist-test-roms.workspace = true

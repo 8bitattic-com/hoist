@@ -16,4 +16,3 @@ hoist-isa-r3000.workspace = true
 
 [dev-dependencies]
 hoist-test-roms.workspace = true
-png = "0.18"

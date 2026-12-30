@@ -18,3 +18,6 @@ hoist-codegen.workspace = true
 hoist-disc.workspace = true
 hoist-util.workspace = true
 hoist-toolchain.workspace = true
+
+[dev-dependencies]
+hoist-test-roms.workspace = true

@@ -32,3 +32,6 @@ hoist-n64 = { workspace = true, optional = true }
 hoist-sms = { workspace = true, optional = true }
 hoist-genesis = { workspace = true, optional = true }
 hoist-gba = { workspace = true, optional = true }
+
+[dev-dependencies]
+hoist-test-roms.workspace = true

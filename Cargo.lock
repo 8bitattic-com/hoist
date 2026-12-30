@@ -238,7 +238,6 @@ dependencies = [
  "hoist-isa-sm83",
  "hoist-sound",
  "hoist-test-roms",
- "png",
 ]
 
 [[package]]
@@ -290,8 +289,8 @@ dependencies = [
  "hoist-isa-68000",
  "hoist-isa-z80",
  "hoist-sound",
+ "hoist-test-roms",
  "hoist-util",
- "png",
 ]
 
 [[package]]
@@ -418,6 +417,7 @@ dependencies = [
  "hoist-ps1",
  "hoist-sms",
  "hoist-snes",
+ "hoist-test-roms",
 ]
 
 [[package]]
@@ -431,7 +431,6 @@ dependencies = [
  "hoist-isa-vr4300",
  "hoist-shaders",
  "hoist-test-roms",
- "png",
 ]
 
 [[package]]
@@ -482,7 +481,6 @@ dependencies = [
  "hoist-isa-r3000",
  "hoist-test-roms",
  "hoist-util",
- "png",
 ]
 
 [[package]]
@@ -497,6 +495,7 @@ dependencies = [
  "hoist-ir",
  "hoist-isa-r3000",
  "hoist-ps1",
+ "hoist-test-roms",
  "hoist-toolchain",
  "hoist-util",
 ]
@@ -520,7 +519,6 @@ dependencies = [
  "hoist-sound",
  "hoist-test-roms",
  "hoist-util",
- "png",
 ]
 
 [[package]]
@@ -568,6 +566,9 @@ version = "0.1.0"
 [[package]]
 name = "hoist-test-roms"
 version = "0.1.0"
+dependencies = [
+ "png",
+]
 
 [[package]]
 name = "hoist-toolchain"
