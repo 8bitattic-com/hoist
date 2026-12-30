@@ -11,6 +11,16 @@ pub enum Mirroring {
     FourScreen,
 }
 
+impl Mirroring {
+    fn horizontal_if(yes: bool) -> Self {
+        if yes {
+            Mirroring::Horizontal
+        } else {
+            Mirroring::Vertical
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Header {
     pub mapper: u16,
@@ -63,10 +73,8 @@ impl Header {
         }
         let mirroring = if rom[6] & 8 != 0 {
             Mirroring::FourScreen
-        } else if rom[6] & 1 != 0 {
-            Mirroring::Vertical
         } else {
-            Mirroring::Horizontal
+            Mirroring::horizontal_if(rom[6] & 1 == 0)
         };
         Ok(Header {
             mapper,
@@ -261,35 +269,21 @@ impl Cartridge {
                 } else {
                     0
                 };
-                let inner_last = prg_len.min(0x40000) / 0x4000 - 1;
-                let bank16 = |n: usize| [p8((outer + n) * 2), p8((outer + n) * 2 + 1)];
+                let last = prg_len.min(0x40000) / 0x4000 - 1;
                 let p = *prg as usize & 0x0F;
-                let [a, b, c, d] = match (control >> 2) & 3 {
-                    0 | 1 => {
-                        let [a, b] = bank16(p & !1);
-                        let [c, d] = bank16(p | 1);
-                        [a, b, c, d]
-                    }
-                    2 => {
-                        let [a, b] = bank16(0);
-                        let [c, d] = bank16(p);
-                        [a, b, c, d]
-                    }
-                    _ => {
-                        let [a, b] = bank16(p);
-                        let [c, d] = bank16(inner_last);
-                        [a, b, c, d]
-                    }
+                let halves = match (control >> 2) & 3 {
+                    0 | 1 => [p & !1, p | 1],
+                    2 => [0, p],
+                    _ => [p, last],
                 };
-                self.prg_map = [a, b, c, d];
-                let chr4 = |n: usize| std::array::from_fn::<usize, 4, _>(|i| c1(n * 4 + i));
-                let (lo, hi) = if control & 0x10 == 0 {
-                    let b = *chr0 as usize & !1;
-                    (chr4(b), chr4(b + 1))
+                self.prg_map = std::array::from_fn(|w| p8((outer + halves[w / 2]) * 2 + w % 2));
+                let (chr0, chr1) = (*chr0 as usize, *chr1 as usize);
+                let tables = if control & 0x10 == 0 {
+                    [chr0 & !1, chr0 | 1]
                 } else {
-                    (chr4(*chr0 as usize), chr4(*chr1 as usize))
+                    [chr0, chr1]
                 };
-                self.chr_map = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]];
+                self.chr_map = std::array::from_fn(|w| c1(tables[w / 4] * 4 + w % 4));
                 self.mirroring = match control & 3 {
                     0 => Mirroring::SingleLow,
                     1 => Mirroring::SingleHigh,
@@ -326,23 +320,17 @@ impl Cartridge {
             }
             Mapper::Mmc3 { select, regs, .. } => {
                 let r = |i: usize| regs[i] as usize;
-                let second_last = last8 - 1;
-                self.prg_map = if select & 0x40 == 0 {
-                    [p8(r(6)), p8(r(7)), p8(second_last), p8(last8)]
-                } else {
-                    [p8(second_last), p8(r(7)), p8(r(6)), p8(last8)]
-                };
-                let two = [c1(r(0) & !1), c1(r(0) | 1), c1(r(1) & !1), c1(r(1) | 1)];
-                let ones = [c1(r(2)), c1(r(3)), c1(r(4)), c1(r(5))];
-                self.chr_map = if select & 0x80 == 0 {
-                    [
-                        two[0], two[1], two[2], two[3], ones[0], ones[1], ones[2], ones[3],
-                    ]
-                } else {
-                    [
-                        ones[0], ones[1], ones[2], ones[3], two[0], two[1], two[2], two[3],
-                    ]
-                };
+                let mut prg = [r(6), r(7), last8 - 1, last8];
+                if select & 0x40 != 0 {
+                    prg.swap(0, 2);
+                }
+                self.prg_map = prg.map(p8);
+                let (a, b) = (r(0), r(1));
+                let mut chr = [a & !1, a | 1, b & !1, b | 1, r(2), r(3), r(4), r(5)];
+                if select & 0x80 != 0 {
+                    chr.rotate_left(4);
+                }
+                self.chr_map = chr.map(c1);
             }
         }
         self.prg_banks = self
@@ -497,13 +485,7 @@ impl Cartridge {
                     let r = r as usize - 0xB;
                     chr[r / 2][r % 2] = v & 0x1F;
                 }
-                0xF => {
-                    self.mirroring = if v & 1 == 0 {
-                        Mirroring::Vertical
-                    } else {
-                        Mirroring::Horizontal
-                    };
-                }
+                0xF => self.mirroring = Mirroring::horizontal_if(v & 1 != 0),
                 _ => {}
             },
             Mapper::Mmc3 {
@@ -515,28 +497,24 @@ impl Cartridge {
                 irq_reload,
                 irq_enabled,
                 ..
-            } => match (addr & 0xE001, addr & 1) {
-                (0x8000, _) => *select = v,
-                (0x8001, _) => {
+            } => match addr & 0xE001 {
+                0x8000 => *select = v,
+                0x8001 => {
                     let i = (*select & 7) as usize;
                     regs[i] = if i >= 6 { v & 0x3F } else { v };
                 }
-                (0xA000, _) => {
+                0xA000 => {
                     if self.mirroring != Mirroring::FourScreen {
-                        self.mirroring = if v & 1 == 0 {
-                            Mirroring::Vertical
-                        } else {
-                            Mirroring::Horizontal
-                        };
+                        self.mirroring = Mirroring::horizontal_if(v & 1 != 0);
                     }
                 }
-                (0xA001, _) => {
+                0xA001 => {
                     *ram_enabled = v & 0x80 != 0;
                     *ram_writable = v & 0x40 == 0;
                 }
-                (0xC000, _) => *irq_latch = v,
-                (0xC001, _) => *irq_reload = true,
-                (0xE000, _) => {
+                0xC000 => *irq_latch = v,
+                0xC001 => *irq_reload = true,
+                0xE000 => {
                     *irq_enabled = false;
                     self.irq_at = None;
                 }
@@ -723,73 +701,57 @@ impl Cartridge {
         // last bank of its own.
         let half_last = last.min(from.unwrap_or(0) | 0x1F);
         match (&self.mapper, window) {
-            (Mapper::Nrom, w) => Some((self.prg_map[w] / 0x2000) as u16),
-            (Mapper::Uxrom { .. }, 2) => Some(last - 1),
-            (Mapper::Uxrom { .. }, 3) => Some(last),
-            (Mapper::Mmc2 { .. }, _) => self.never_switched(window),
             // MMC1 boards power on with the last 16 KiB at $C000, and most games keep it there.
             (Mapper::Mmc1 { .. }, 2) => Some(half_last - 1),
             (Mapper::Mmc1 { .. }, 3) => Some(half_last),
             // Every MMC5 game's vectors and reset code are in the last bank.
             (Mapper::Mmc5(_), 3) => Some(last),
-            // MMC3: $E000 is always the last bank; $C000 is the second-last in the usual mode.
+            // MMC3: $C000 is the second-last in the usual mode.
             (Mapper::Mmc3 { .. }, 2) => Some(last - 1),
-            (Mapper::Mmc3 { .. }, 3) => Some(last),
-            _ => None,
+            _ => self.never_switched(window),
         }
     }
 
     /// The bank a PRG window holds for certain, because the board cannot
     /// switch it. Compiled code reads such windows straight from the ROM.
     pub fn never_switched(&self, window: usize) -> Option<u16> {
-        let last = (self.prg.len() / 0x2000 - 1) as u16;
-        match (&self.mapper, window) {
-            (Mapper::Nrom, w) => Some((self.prg_map[w] / 0x2000) as u16),
-            (Mapper::Uxrom { .. }, 2) => Some(last - 1),
-            (Mapper::Uxrom { .. }, 3) => Some(last),
-            (Mapper::Mmc2 { mmc4, .. }, w) if w > *mmc4 as usize => {
-                Some((self.prg_map[w] / 0x2000) as u16)
-            }
-            (Mapper::Mmc3 { .. }, 3) => Some(last),
-            _ => None,
-        }
+        let first = match &self.mapper {
+            Mapper::Nrom => 0,
+            Mapper::Mmc2 { mmc4: false, .. } => 1,
+            Mapper::Uxrom { .. } | Mapper::Mmc2 { mmc4: true, .. } => 2,
+            Mapper::Mmc3 { .. } => 3,
+            Mapper::Mmc1 { .. } | Mapper::Mmc5(_) => return None,
+        };
+        (window >= first).then(|| (self.prg_map[window] / 0x2000) as u16)
+    }
+
+    /// Whether the board switches 16 KiB (or 32 KiB) at a time, which keeps
+    /// the 8 KiB halves in place.
+    fn switches_pairs(&self) -> bool {
+        matches!(
+            self.mapper,
+            Mapper::Uxrom { .. } | Mapper::Mmc1 { .. } | Mapper::Mmc2 { mmc4: true, .. }
+        )
     }
 
     /// The bank the window after `window` holds for certain while `window`
     /// holds `bank`, if that alone tells.
     pub fn next_bank(&self, window: usize, bank: u16) -> Option<u16> {
-        match (&self.mapper, window) {
-            (_, 3) => None,
-            // 16 KiB (or 32 KiB) banking switches both 8 KiB halves together.
-            (
-                Mapper::Uxrom { .. } | Mapper::Mmc1 { .. } | Mapper::Mmc2 { mmc4: true, .. },
-                0 | 2,
-            ) => Some(bank | 1),
+        match window {
+            3 => None,
+            0 | 2 if self.switches_pairs() => Some(bank | 1),
             _ => self.never_switched(window + 1),
         }
     }
 
     /// Whether the board can put PRG `bank` (8 KiB) in `window`.
     pub fn can_map(&self, bank: u16, window: usize) -> bool {
-        let last = (self.prg.len() / 0x2000 - 1) as u16;
-        if bank > last {
-            return false;
-        }
-        match &self.mapper {
-            Mapper::Nrom => (self.prg_map[window] / 0x2000) as u16 == bank,
-            Mapper::Uxrom { .. } => match window {
-                0 | 1 => bank as usize % 2 == window,
-                2 => bank == last - 1,
-                _ => bank == last,
-            },
-            // 16 KiB (or 32 KiB) banking keeps 8 KiB halves in place.
-            Mapper::Mmc1 { .. } => bank as usize % 2 == window % 2,
-            Mapper::Mmc2 { mmc4, .. } => match self.never_switched(window) {
-                Some(fixed) => bank == fixed,
-                None => !mmc4 || bank as usize % 2 == window,
-            },
-            Mapper::Mmc3 { .. } => window < 3 || bank == last,
-            Mapper::Mmc5(_) => true,
+        match self.never_switched(window) {
+            Some(fixed) => bank == fixed,
+            None => {
+                (bank as usize) < self.prg.len() / 0x2000
+                    && (!self.switches_pairs() || bank as usize % 2 == window % 2)
+            }
         }
     }
 
@@ -808,7 +770,7 @@ impl Cartridge {
 
     /// One scanline as seen by the MMC3 (a rise of PPU address line A12), at
     /// PPU time `dots`.
-    pub fn scanline(&mut self, dots: u64) {
+    fn scanline(&mut self, dots: u64) {
         if let Mapper::Mmc3 {
             irq_latch,
             irq_counter,
