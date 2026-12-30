@@ -354,11 +354,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hoist-isa-mips"
+version = "0.1.0"
+dependencies = [
+ "hoist-ir",
+]
+
+[[package]]
 name = "hoist-isa-r3000"
 version = "0.1.0"
 dependencies = [
  "hoist-interp",
  "hoist-ir",
+ "hoist-isa-mips",
 ]
 
 [[package]]
@@ -367,6 +375,7 @@ version = "0.1.0"
 dependencies = [
  "hoist-interp",
  "hoist-ir",
+ "hoist-isa-mips",
 ]
 
 [[package]]
@@ -383,6 +392,7 @@ version = "0.1.0"
 dependencies = [
  "hoist-interp",
  "hoist-ir",
+ "hoist-isa-mips",
 ]
 
 [[package]]

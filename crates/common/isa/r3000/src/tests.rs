@@ -241,7 +241,6 @@ fn syscall_and_rfe() {
     assert_eq!(c.regs.get(CAUSE), exc::SYSCALL << 2);
     assert_eq!(c.regs.get(SR), sr::BEV | 0b0100);
     assert_eq!(enter_exception(0b01), 0b0100);
-    assert_eq!(leave_exception(0b0100), 0b01);
 
     // jr k0; rfe returns and restores the modes.
     let mut c = Cpu::new(&[r(0x08, 26, 0, 0, 0), 0x4200_0010]);

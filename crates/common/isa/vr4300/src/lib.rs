@@ -37,15 +37,9 @@ mod lift;
 use hoist_ir::{Inst, Isa, Reg, RegInfo};
 
 pub use asm::decode_asm;
+pub use hoist_isa_mips::{NAMES, RA, SP, gpr};
 pub use lift::{lift, lift_moved};
 
-/// General-purpose register `n` (0 to 31). `r0` reads as 0 and is never written.
-pub const fn gpr(n: u32) -> Reg {
-    Reg(n as u16)
-}
-
-pub const RA: Reg = gpr(31);
-pub const SP: Reg = gpr(29);
 /// Multiply and divide results.
 pub const HI: Reg = Reg(32);
 pub const LO: Reg = Reg(33);
@@ -235,13 +229,6 @@ pub mod cost {
         latency - 1
     }
 }
-
-/// Register names, for assembly text.
-pub const NAMES: [&str; 32] = [
-    "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6",
-    "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp",
-    "ra",
-];
 
 /// The instruction word at `addr`.
 pub fn word(fetch: &mut dyn FnMut(u32) -> u8, addr: u32) -> u32 {

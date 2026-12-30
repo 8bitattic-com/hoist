@@ -16,14 +16,10 @@
 
 mod lift;
 
-use hoist_ir::{Inst, Isa, Reg, RegInfo};
+use hoist_ir::{Inst, Isa, RegInfo};
 
+pub use hoist_isa_mips::{NAMES, gpr};
 pub use lift::{decode_asm, lift};
-
-/// General-purpose register `n` (0 to 31). `r0` reads as 0 and is never written.
-pub const fn gpr(n: u32) -> Reg {
-    Reg(n as u16)
-}
 
 pub const COUNT: usize = 32;
 pub const REGISTERS: &[RegInfo] = &[RegInfo { bits: 32 }; COUNT];
@@ -44,13 +40,6 @@ pub const VU_STORE: u16 = 5;
 pub const VU_OP: u16 = 6;
 /// `BREAK` in a delay slot: halt, once the branch is done.
 pub const BREAK: u16 = 7;
-
-/// Register names, for assembly text.
-pub const NAMES: [&str; 32] = [
-    "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6",
-    "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp",
-    "ra",
-];
 
 /// The RSP's scalar core.
 #[derive(Debug, Clone, Copy, Default)]

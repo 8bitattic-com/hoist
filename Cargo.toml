@@ -9,6 +9,7 @@ members = [
     "crates/common/isa/sm83",
     "crates/common/isa/6502",
     "crates/common/isa/65816",
+    "crates/common/isa/mips",
     "crates/common/isa/r3000",
     "crates/common/isa/vr4300",
     "crates/common/isa/rsp",
@@ -63,6 +64,7 @@ hoist-disc = { path = "crates/build/disc" }
 hoist-isa-sm83 = { path = "crates/common/isa/sm83" }
 hoist-isa-6502 = { path = "crates/common/isa/6502" }
 hoist-isa-65816 = { path = "crates/common/isa/65816" }
+hoist-isa-mips = { path = "crates/common/isa/mips" }
 hoist-isa-r3000 = { path = "crates/common/isa/r3000" }
 hoist-isa-vr4300 = { path = "crates/common/isa/vr4300" }
 hoist-isa-rsp = { path = "crates/common/isa/rsp" }

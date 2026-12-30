@@ -1,0 +1,11 @@
+[package]
+name = "hoist-isa-mips"
+description = "What the MIPS CPUs (R3000A, VR4300 and RSP) have in common, described in hoist IR."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+hoist-ir.workspace = true

@@ -29,15 +29,9 @@ mod lift;
 
 use hoist_ir::{Inst, Isa, Reg, RegInfo};
 
+pub use hoist_isa_mips::{NAMES, RA, SP, gpr};
 pub use lift::{decode_asm, gte_cycles, is_gte_command};
 
-/// General-purpose register `n` (0 to 31). `r0` reads as 0 and is never written.
-pub const fn gpr(n: u32) -> Reg {
-    Reg(n as u16)
-}
-
-pub const RA: Reg = gpr(31);
-pub const SP: Reg = gpr(29);
 /// Multiply and divide results.
 pub const HI: Reg = Reg(32);
 pub const LO: Reg = Reg(33);
@@ -67,10 +61,6 @@ pub const REGISTERS: &[RegInfo] = &[RegInfo { bits: 32 }; COUNT];
 pub mod sr {
     /// Interrupts enabled (current).
     pub const IEC: u32 = 1 << 0;
-    /// Interrupt mask for the hardware interrupt line (`IM2`).
-    pub const IM_HW: u32 = 1 << 10;
-    /// Software interrupt masks.
-    pub const IM_SW: u32 = 3 << 8;
     /// Isolate the cache: stores go to the cache, not memory.
     pub const ISC: u32 = 1 << 16;
     /// Exception vectors in ROM (boot).
@@ -133,11 +123,6 @@ pub const fn enter_exception(sr: u32) -> u32 {
     (sr & !0x3F) | ((sr << 2) & 0x3F)
 }
 
-/// What `RFE` does: the previous bits shift back.
-pub const fn leave_exception(sr: u32) -> u32 {
-    (sr & !0x0F) | ((sr >> 2) & 0x0F)
-}
-
 /// The vector exceptions go to with status `sr`.
 pub const fn vector(sr: u32) -> u32 {
     if sr & sr::BEV != 0 {
@@ -151,13 +136,6 @@ pub const fn vector(sr: u32) -> u32 {
 pub const fn raise_cause(cause: u32, code: u32) -> u32 {
     (cause & !(cause::BD | 0x7C)) | (code << 2)
 }
-
-/// Register names, for assembly text.
-pub const NAMES: [&str; 32] = [
-    "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6",
-    "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp",
-    "ra",
-];
 
 #[cfg(test)]
 mod tests;
