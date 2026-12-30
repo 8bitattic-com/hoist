@@ -77,8 +77,11 @@ pub enum Lid {
 enum After {
     Read,
     Play,
-    /// A seek command: answer with a second response.
-    Answer,
+    /// A seek command: answer with a second response. It found its sector by
+    /// the header (SeekL), or by the subchannel alone (SeekP).
+    Answer {
+        header: bool,
+    },
 }
 
 /// An interrupt waiting to be delivered: its type, response, and for a
@@ -139,8 +142,9 @@ pub struct Cdrom {
     sector_count: u64,
     /// Which sector the data FIFO was filled from.
     fifo_count: u64,
-    /// Header and subheader of the last sector read.
-    last_header: [u8; 8],
+    /// Header and subheader of the last data sector read, since the head last
+    /// moved.
+    last_header: Option<[u8; 8]>,
     filter: (u8, u8),
     muted: bool,
     /// CD audio volumes: left to left, left to right, right to right, right to left.
@@ -192,7 +196,7 @@ impl Cdrom {
             sector: vec![0; SECTOR].into(),
             sector_count: 0,
             fifo_count: 0,
-            last_header: [0; 8],
+            last_header: None,
             filter: (0, 0),
             muted: false,
             volume: [0x80, 0, 0x80, 0],
@@ -321,7 +325,7 @@ impl Cdrom {
         }
         self.pos = 0;
         self.setloc = None;
-        self.last_header = [0; 8];
+        self.last_header = None;
     }
 
     /// When the disc can be read: now, or once it is up to speed.
@@ -456,13 +460,14 @@ impl Cdrom {
         self.start_motor(now);
         self.pos = target;
         self.drive = Drive::Seeking(after);
+        self.last_header = None;
         // The disc changes speed as the head moves, but not as it starts.
         self.drive_at = match self.spin_up {
             Some(at) => at + travel,
             None => (now + travel).max(self.speed_at),
         };
         // It seeks until the first sector has passed.
-        if after != After::Answer {
+        if !matches!(after, After::Answer { .. }) {
             self.drive_at += self.sector_time();
         }
     }
@@ -528,17 +533,24 @@ impl Cdrom {
                 Some(false)
             }
             Drive::Seeking(after) => {
+                if after == (After::Answer { header: true })
+                    && let Some(d) = disc
+                    && self.pos < d.info.sectors
+                    && !d.info.track_at(self.pos).audio
+                {
+                    self.keep_header(d.sector(self.pos)?);
+                }
                 match after {
                     After::Read => self.drive = Drive::Reading,
                     After::Play => self.drive = Drive::Playing,
                     // It finds the sector by the subchannel, two before.
-                    After::Answer => {
+                    After::Answer { .. } => {
                         let round = turn(self.pos) as u64 - 2;
                         self.hold(now.saturating_sub(round * self.sector_time()));
                     }
                 }
                 self.drive_at = now;
-                if after == After::Answer {
+                if matches!(after, After::Answer { .. }) {
                     return Some(self.raise(2, vec![self.stat()], None));
                 }
                 Some(false)
@@ -556,17 +568,25 @@ impl Cdrom {
                 self.pos += 1;
                 self.drive_at = now + self.sector_time();
                 Some(match self.drive {
-                    Drive::Reading => self.read_sector(s),
+                    Drive::Reading => {
+                        if !d.info.track_at(at).audio {
+                            self.keep_header(&s);
+                        }
+                        self.read_sector(s)
+                    }
                     _ => self.play_sector(&s, at, &d.info),
                 })
             }
         }
     }
 
+    fn keep_header(&mut self, s: &[u8]) {
+        self.last_header = s[12..].first_chunk().copied();
+    }
+
     /// Sector `s` was read: sound for the drive to play, or data for the CPU.
     /// Returns whether that interrupts.
     fn read_sector(&mut self, s: Box<[u8]>) -> bool {
-        self.last_header.copy_from_slice(&s[12..20]);
         let sub = &s[16..20];
         let audio_sector = sub[2] & 0x04 != 0 && s[15] == 2;
         if self.mode & 0x40 != 0 && audio_sector {
@@ -791,6 +811,7 @@ impl Cdrom {
             0x08 => {
                 let was = self.motor || self.spin_up.take().is_some();
                 self.drive = Drive::Idle;
+                self.last_header = None;
                 let r = ack(self, vec![stat]);
                 self.motor = false;
                 later(
@@ -823,6 +844,7 @@ impl Cdrom {
                 let slowing = if self.double() { SLOW_DOWN } else { 0 };
                 let head = self.head(now);
                 self.drive = Drive::Idle;
+                self.last_header = None;
                 self.mode = 0x20;
                 self.muted = false;
                 let r = ack(self, vec![stat]);
@@ -850,10 +872,10 @@ impl Cdrom {
                 r
             }
             0x0F => ack(self, vec![stat, self.mode, 0, self.filter.0, self.filter.1]),
-            0x10 => {
-                let h = self.last_header.to_vec();
-                ack(self, h)
-            }
+            0x10 => match self.last_header {
+                Some(h) => ack(self, h.to_vec()),
+                None => self.raise(5, vec![stat | 1, NOT_READY], None),
+            },
             0x11 => {
                 // Where the head is: on the sector last read while reading
                 // or playing, or where a seek put it.
@@ -906,7 +928,12 @@ impl Cdrom {
             }
             0x15 | 0x16 => {
                 let r = ack(self, vec![stat]);
-                self.start_seek(now, After::Answer);
+                self.start_seek(
+                    now,
+                    After::Answer {
+                        header: cmd == 0x15,
+                    },
+                );
                 r
             }
             0x19 => match param(0) {
@@ -1147,6 +1174,7 @@ mod tests {
         let mut discs = two_discs();
         discs.infos[0].bad_q = vec![50];
         let (d, ds) = (&mut discs.disc(0), &discs);
+        d.as_mut().unwrap().supply(0, &[0; 100 * SECTOR]);
         for (frame, reported) in [(0x49, 0x49), (0x50, 0x49), (0x51, 0x51)] {
             let mut cd = Cdrom::new();
             cd.irq_enable = 0x1F;
@@ -1376,6 +1404,67 @@ mod tests {
             answers(&mut cd, CLOCK_HZ, d, ds);
             assert_eq!(cd.seeking_to(), None, "{cmd:x}");
         }
+    }
+
+    /// GetlocL has only the header of a data sector the drive found since it
+    /// last moved: games poll it to hear that a seek has ended.
+    #[test]
+    fn getloc_l_fails_until_a_sector_is_found() {
+        let mut discs = two_discs();
+        discs.infos[0].tracks.push(Track {
+            number: 2,
+            audio: true,
+            pregap: 60,
+            start: 60,
+        });
+        let (d, ds) = (&mut discs.disc(0), &discs);
+        let mut data = vec![0; 100 * SECTOR];
+        for (lba, sector) in data.chunks_mut(SECTOR).enumerate() {
+            sector[12..16].copy_from_slice(&[0, 2, bcd(lba as u8), 2]);
+        }
+        d.as_mut().unwrap().supply(0, &data);
+
+        let mut cd = Cdrom::new();
+        cd.irq_enable = 0x1F;
+        let mut now = 0;
+        // Send a command to a sector, then `wait`, and ask for the header:
+        // the frame it has, or the error.
+        let mut found = |cmd: u8, to: Option<u32>, wait: u64| {
+            if to.is_some() {
+                cd.setloc = to;
+            }
+            ask(&mut cd, now, cmd, now + ACK_DELAY + 1, d, ds);
+            answers(&mut cd, now + wait, d, ds);
+            now += wait;
+            let got = ask(&mut cd, now, 0x10, now + ACK_DELAY + 1, d, ds);
+            now += ACK_DELAY + 1;
+            // A sector's interrupt may come first.
+            match got.iter().find(|(kind, _)| [3, 5].contains(kind)) {
+                Some((3, header)) => Ok(header[2]),
+                Some((_, error)) => Err((error[0] & 1, error[1])),
+                None => panic!("no answer"),
+            }
+        };
+        const NOT_YET: Result<u8, (u8, u8)> = Err((1, NOT_READY));
+        let (soon, later) = (ACK_DELAY + 1, CLOCK_HZ / 4);
+        assert_eq!(found(0x01, None, soon), NOT_YET, "nothing read yet");
+        // A read, elsewhere, and paused there.
+        assert_eq!(found(0x06, Some(10), soon), NOT_YET);
+        assert!(found(0x01, None, later).is_ok_and(|frame| frame >= 0x10));
+        assert_eq!(found(0x1B, Some(40), soon), NOT_YET);
+        assert!(found(0x01, None, later).is_ok_and(|frame| frame >= 0x40));
+        assert!(found(0x09, None, later).is_ok_and(|frame| frame >= 0x40));
+        // SeekL finds the sector by its header, SeekP by the subchannel.
+        assert_eq!(found(0x15, Some(20), soon), NOT_YET);
+        assert_eq!(found(0x01, None, later), Ok(0x20));
+        assert_eq!(found(0x16, Some(30), soon), NOT_YET);
+        assert_eq!(found(0x01, None, later), NOT_YET);
+        // Audio has none.
+        assert_eq!(found(0x15, Some(70), later), NOT_YET);
+        assert_eq!(found(0x03, Some(70), later), NOT_YET);
+        // Nor has a stopped disc.
+        assert!(found(0x15, Some(20), later).is_ok());
+        assert_eq!(found(0x08, None, CLOCK_HZ), NOT_YET);
     }
 
     #[test]

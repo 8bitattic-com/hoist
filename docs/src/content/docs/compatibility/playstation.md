@@ -178,7 +178,9 @@ reports (absolute and track time in turn, with the peak level), and
 XA-ADPCM audio with its file and channel filter. The disc stops when a read
 or playback runs off its end, and takes a second to spin up again. `Pause` is
 refused with an error until the head has found the first sector of a read or
-playback, as on a console. The drive says it is an early console's (version C0),
+playback, as on a console. `GetlocL` fails until the head has found a data
+sector where it was last sent, and while audio plays, so a game can ask it
+whether a seek is over. The drive says it is an early console's (version C0),
 which has no `GetQ` or `VideoCD`: they return an error, as there. A game that
 asks the drive whether the console has a modchip is told it hasn't.
 
