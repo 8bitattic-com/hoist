@@ -4,6 +4,8 @@
 //! ROMs with `scripts/fetch-test-roms.sh` (they are not committed). The build
 //! script makes up a few more, for what those don't do.
 
+pub mod module;
+
 use hoist_core::{GameCore, Runtime, differences};
 
 /// A test ROM and its compiled code.

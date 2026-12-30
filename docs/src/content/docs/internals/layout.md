@@ -26,7 +26,7 @@ may use runtime crates, never the other way round.
 | `crates/build/shaders` | Shader translation for runtimes' build scripts: their WGSL, checked, and as GLSL ES 3.00 for WebGL2 |
 | `crates/build/disc` | The [disc format](../reference/disc-format.md): packing discs, reading them back, and disc maps |
 | `crates/build/consoles/{gb,nes,snes,ps1,n64,sms,genesis,gba}` | Each console's part of the build: discovery, code generation and its `Console` |
-| `crates/build/compiled-tests` | Tests that compiled code does what the interpreter does, on the free test ROMs and made up games |
+| `crates/build/compiled-tests` | Tests that compiled code does what the interpreter does, on the free test ROMs and made up games, and that a module `hoist build` makes for each console plays the same in Node |
 | `crates/build/cli` | The `hoist` command: games' libraries and the labels format, compiling modules, and the list of supported consoles |
 | `web/` | [The player](../guides/playing.md), a test host served by `hoist serve` (development only) |
 | `scripts/` | Fetching the [test ROMs](../guides/tests.md), and packing them |

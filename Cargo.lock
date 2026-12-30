@@ -203,6 +203,7 @@ dependencies = [
  "hoist-snes-build",
  "hoist-test-roms",
  "hoist-toolchain",
+ "hoist-util",
 ]
 
 [[package]]

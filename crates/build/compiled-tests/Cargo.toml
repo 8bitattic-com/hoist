@@ -1,6 +1,6 @@
 [package]
 name = "hoist-compiled-tests"
-description = "Tests compiled code against the interpreter: the free test ROMs, built as hoist build does, run both ways."
+description = "Tests compiled code against the interpreter: the free test ROMs, built as hoist build does, run both ways, and modules of some in Node."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -71,6 +71,7 @@ hoist-gba = { workspace = true, optional = true }
 
 [dev-dependencies]
 hoist-test-roms.workspace = true
+hoist-util.workspace = true
 
 [build-dependencies]
 hoist-core.workspace = true

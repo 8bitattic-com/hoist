@@ -224,6 +224,8 @@ fn main() {
         ("genesis", "random instructions", genesis::rom),
         #[cfg(feature = "genesis")]
         ("genesis", "code the Z80 changes", genesis::z80),
+        #[cfg(feature = "genesis")]
+        ("genesis", "colours", genesis::colours),
         #[cfg(feature = "ps1")]
         ("ps1", "random instructions", ps1::random),
         #[cfg(feature = "n64")]

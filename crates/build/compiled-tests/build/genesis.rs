@@ -4,6 +4,7 @@
 //! run one after another for ever. Interrupts come as they will. An instruction
 //! that fails, as one that reads a word from an odd address does, goes on to
 //! the next block. In [`z80`], the Z80 changes the 68000's code as it runs.
+//! [`colours`] is the one with a picture and sound.
 
 use crate::random::Random;
 use hoist_genesis::cpu::lift;
@@ -220,6 +221,47 @@ fn image(words: &[u16], title: &[u8]) -> Vec<u8> {
     rom[0x150..0x150 + title.len()].copy_from_slice(title);
     rom[0x1F0..0x1F3].copy_from_slice(b"JUE");
     rom
+}
+
+/// Changes the backdrop's colour as fast as it can, so that the picture shows
+/// how long each instruction takes. Each frame's interrupt adds what is pressed
+/// to the colour, and plays a note by it.
+pub fn colours() -> Vec<u8> {
+    let mut w = Writer {
+        rom: vec![0; START as usize / 2],
+        random: Random(0),
+    };
+    let interrupt = w.here();
+    w.put(&[0x1239, 0x00A1, 0x0003]); // move.b A10003,d1
+    w.put(&[0xD641]); // add.w d1,d3
+    w.put(&[0x1803]); // move.b d3,d4
+    w.put(&[0x0204, 0x000F]); // andi.b #F,d4
+    w.put(&[0x0004, 0x0080]); // ori.b #80,d4
+    w.put(&[0x1144, 0x0011]); // move.b d4,11(a0): the first channel's pitch
+    w.put(&[0x117C, 0x0090, 0x0011]); // move.b #90,11(a0): and its volume
+    w.put(&[0x4E73]); // rte
+
+    let first = w.here();
+    w.put(&[0x13FC, 0x0040, 0x00A1, 0x0009]); // move.b #40,A10009
+    w.put(&[0x13FC, 0x0040, 0x00A1, 0x0003]); // move.b #40,A10003
+    w.long(0x41F9, 0xC0_0000); // lea C00000,a0
+    // The VDP's mode, with the picture and its interrupt on, the backdrop's
+    // colour and the address's step.
+    for v in [0x8004, 0x8164, 0x8700, 0x8C81, 0x8F02] {
+        w.put(&[0x317C, v, 0x0004]); // move.w #v,4(a0)
+    }
+    w.put(&[0x7200, 0x7600]); // moveq #0,d1; moveq #0,d3
+    w.put(&[0x46FC, 0x2300]); // move #2300,sr
+    w.put(&[0x217C, 0xC000, 0x0000, 0x0004]); // move.l #C0000000,4(a0)
+    w.put(&[0x5243, 0x3083]); // addq.w #1,d3; move.w d3,(a0)
+    w.put(&[0x60F2]); // bra.s, to the move.l
+
+    w.patch(0, STACK);
+    w.patch(4, first);
+    for vector in 2..64 {
+        w.patch(vector * 4, interrupt);
+    }
+    image(&w.rom, b"COLOURS")
 }
 
 /// Loops in RAM that read a register of the hardware, which catches the Z80 up,

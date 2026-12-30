@@ -48,8 +48,13 @@ jobs:
       # The Dockerfile's version of Rust.
       - run: |
           version=$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' Dockerfile)
-          rustup toolchain install "$version" --profile minimal
+          rustup toolchain install "$version" --profile minimal --target wasm32-wasip1-threads
           rustup default "$version"
+      # It plays the modules that the tests build.
+      - if: matrix.roms
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
       # The test ROMs are kept until the script changes, or no run has used them for a week.
       - if: matrix.roms
         id: kept
@@ -69,6 +74,6 @@ jobs:
       - run: |
           set -f
           cargo test --release --locked $CRATES
-      # Compiled code against the interpreter.
+      # Compiled code, and a whole module, against the interpreter.
       - if: matrix.roms && !cancelled()
         run: cargo test --release --locked -p hoist-compiled-tests --no-default-features --features "$ROMS"

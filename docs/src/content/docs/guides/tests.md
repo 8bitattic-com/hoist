@@ -10,6 +10,9 @@ scripts/fetch-test-roms.sh      # downloads free test ROMs into test-roms/<conso
 cargo test --release
 ```
 
+They need what [building a game](./building.md) does, and
+[Node](https://nodejs.org): GitHub uses version 24.
+
 Name consoles to fetch only theirs, as in `scripts/fetch-test-roms.sh gb n64`,
 and test one alone with `cargo test --release -p 'hoist-nes*'`. A test whose
 ROMs are missing fails, and says what to fetch. `HOIST_TEST_ROMS` names a folder
@@ -41,6 +44,10 @@ picture, sound and saves, the CPU's registers and cycles, and the console's
 memories and other processors, such as the Nintendo 64's FPU. The PlayStation's
 is OpenBIOS, up to its menu. The Mega Drive has no free one that suits.
 
+They also run `hoist build` itself on one game for each console, and play the
+module in Node with the web player's code for modules and discs
+([below](#playing-a-module-in-node)).
+
 Every console but the Game Boy Advance has made up games too, for what the test
 ROMs don't reach:
 
@@ -48,7 +55,7 @@ ROMs don't reach:
 | --- | --- |
 | Game Boy, NES | Two each, which change their own code in RAM |
 | Super NES, Master System | One each, the same |
-| Mega Drive | Random instructions, and a Z80 that changes the 68000's code |
+| Mega Drive | Random instructions, a Z80 that changes the 68000's code, and one with a picture and sound |
 | PlayStation | Random instructions, some of which change their own code |
 | Nintendo 64 | Random FPU instructions, and an RSP that reads what the CPU keeps writing |
 
@@ -60,8 +67,30 @@ cargo test --release -p hoist-compiled-tests --no-default-features --features sm
 
 The ROMs are listed in `crates/build/compiled-tests/build/roms.rs`.
 
-`diff` does the same with one game, then times each way. It takes the Rust a
-build generated, which `--work` keeps:
+### Playing a module in Node
+
+One test for each console does what a player and a build do in turn:
+
+1. `hoist build`, with an empty library.
+2. Plays the module in Node, on two threads, pressing each button in turn, and
+   compares every frame's picture and sound with the interpreter's, run outside
+   WebAssembly.
+3. `hoist build` again, with the misses of that play.
+4. Plays that one, which must match too, and leave nothing to the interpreter
+   but code that keeps rewriting itself.
+
+The PlayStation's is a disc made up around one of the test programs, and is read
+from its packed data file. The files are left in `target/tmp/module-<console>`.
+To run one alone:
+
+```sh
+cargo test --release -p hoist-compiled-tests --no-default-features --features sms a_module
+```
+
+### Comparing one game
+
+`diff` compares compiled code with the interpreter for one game, then times each
+way. It takes the Rust a build generated, which `--work` keeps:
 
 ```sh
 cargo run --release -p hoist-cli -- build --work work game.gbc
