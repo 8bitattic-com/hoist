@@ -159,7 +159,7 @@ resampled to 48 kHz.
 ## Controllers and saves
 
 Implemented: a standard controller in each of the four ports, over the
-joybus, and the cart's save memory:
+joybus, each with a Controller Pak of 32 KiB, and the cart's save memory:
 
 - EEPROM of 512 bytes or 2 KiB, on the joybus
 - SRAM of 32 KiB, or in banks (Dezaemon 3D has three)
@@ -170,11 +170,15 @@ doesn't say what its game saves in, so hoist has a list of games by their
 code. Homebrew says in its header, as the EverDrive and libdragon have it.
 `hoist info` shows which a game has.
 
+The Controller Paks start formatted and empty, and are each a save of their own.
+They belong to one game: another game's notes aren't on them. Most games that use
+one show a menu of what is on it if Start is held as they begin.
+
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Controller Pak, Rumble Pak, Transfer Pak | Not done yet: a game that saves on a Controller Pak finds none |
+| Rumble Pak, Transfer Pak | Not done yet. A controller holds one pak at a time, so each would take the Controller Pak's place |
 | The clock in Animal Forest's cart | Not done yet |
 | The first read of a Macronix chip's status giving half of what was read before | No game is known to need it |
 

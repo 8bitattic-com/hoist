@@ -1,7 +1,8 @@
 //! The serial interface and the PIF: the 64 bytes of PIF RAM the CPU
-//! reaches by DMA, the joybus commands in them (controllers, and the
-//! cart's EEPROM), and the boot chip's challenge.
+//! reaches by DMA, the joybus commands in them (controllers with their
+//! paks, and the cart's EEPROM), and the boot chip's challenge.
 
+use crate::pak::{self, Pak};
 use crate::save::Save;
 
 /// Controller ports.
@@ -21,14 +22,74 @@ const CHANNELS: usize = PORTS + 1;
 /// The stick's reach at full deflection, as a controller reports it.
 const STICK: i32 = 85;
 
-#[derive(Debug, Clone, Default)]
+/// A standard controller, with a Controller Pak in it.
+#[derive(Debug, Clone)]
 pub struct Pad {
     pub connected: bool,
     pub buttons: u32,
     pub axes: [i32; 2],
+    pub pak: Pak,
+    /// The console hasn't asked about the pak since it was put in, or the
+    /// power came on. Until it does, the controller won't use it.
+    new_pak: bool,
 }
 
 impl Pad {
+    fn new(port: usize) -> Pad {
+        Pad {
+            connected: true,
+            buttons: 0,
+            axes: [0; 2],
+            pak: Pak::new(port as u8 + 1),
+            new_pak: true,
+        }
+    }
+
+    /// Plug it in, or unplug it.
+    pub fn connect(&mut self, connected: bool) {
+        self.new_pak |= connected && !self.connected;
+        self.connected = connected;
+    }
+
+    /// The console was switched off and on.
+    pub fn power_cycle(&mut self) {
+        self.new_pak = true;
+    }
+
+    /// What it answers to a command.
+    fn joybus(&mut self, command: &[u8]) -> Option<Vec<u8>> {
+        let address = || {
+            let bytes = [*command.get(1)?, *command.get(2)?];
+            Some(pak::address(bytes).filter(|_| !self.new_pak))
+        };
+        match command[0] {
+            // Info and reset: a standard controller, with a pak in it (1),
+            // or a new one (3).
+            0x00 | 0xFF => {
+                let pak = if std::mem::take(&mut self.new_pak) {
+                    3
+                } else {
+                    1
+                };
+                Some(vec![0x05, 0x00, pak])
+            }
+            0x01 => {
+                let [h, l] = self.button_bytes();
+                let [x, y] = self.stick();
+                Some(vec![h, l, x, y])
+            }
+            0x02 => Some(address()?.map_or_else(pak::no_read, |a| self.pak.read(a))),
+            0x03 => {
+                let bytes = command.get(3..)?.first_chunk()?;
+                Some(match address()? {
+                    Some(a) => self.pak.write(a, bytes),
+                    None => pak::no_write(bytes),
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// The two button bytes of a read: A, B, Z, Start, D-pad; reset, 0,
     /// L, R, C buttons.
     fn button_bytes(&self) -> [u8; 2] {
@@ -64,14 +125,10 @@ pub const DMA_CYCLES: u64 = 6000;
 
 impl Si {
     pub fn new(x105: bool) -> Si {
-        let mut pads: [Pad; PORTS] = Default::default();
-        for p in &mut pads {
-            p.connected = true;
-        }
         Si {
             ram: [0; 64],
             exchanges: [None; CHANNELS],
-            pads,
+            pads: std::array::from_fn(Pad::new),
             dram_addr: 0,
             busy_until: None,
             x105,
@@ -191,30 +248,17 @@ impl Si {
 
     /// What device `channel` answers to `command`.
     fn device(
-        &self,
+        &mut self,
         channel: usize,
         command: &[u8],
         save: Option<&mut Save>,
         clock: u64,
     ) -> Option<Vec<u8>> {
-        let op = *command.first()?;
-        if channel < PORTS {
-            let pad = &self.pads[channel];
-            if !pad.connected {
-                return None;
-            }
-            return match op {
-                // Info and reset: a standard controller, no pak.
-                0x00 | 0xFF => Some(vec![0x05, 0x00, 0x02]),
-                0x01 => {
-                    let [h, l] = pad.button_bytes();
-                    let [x, y] = pad.stick();
-                    Some(vec![h, l, x, y])
-                }
-                _ => None,
-            };
+        command.first()?;
+        match self.pads.get_mut(channel) {
+            Some(pad) => pad.connected.then(|| pad.joybus(command))?,
+            None => save?.joybus(command, clock),
         }
-        save?.joybus(command, clock)
     }
 }
 
@@ -307,6 +351,67 @@ mod tests {
         si.written();
         si.exchange(None, 0);
         assert_eq!(si.ram[2], 0x83);
+    }
+
+    /// Send one command to port 2 and get its reply of `N` bytes.
+    fn ask<const N: usize>(si: &mut Si, command: &[u8]) -> [u8; N] {
+        si.ram = [0; 64];
+        si.ram[1] = command.len() as u8;
+        si.ram[2] = N as u8;
+        si.ram[3..3 + command.len()].copy_from_slice(command);
+        si.ram[3 + command.len() + N] = 0xFE;
+        si.ram[63] = 1;
+        si.written();
+        si.exchange(None, 0);
+        assert_eq!(si.ram[2], N as u8, "answered");
+        *si.ram[3 + command.len()..].first_chunk().unwrap()
+    }
+
+    #[test]
+    fn a_controller_pak() {
+        let mut si = Si::new(false);
+        // Not until the console has seen that it is there.
+        let absent = ask::<33>(&mut si, &[0x02, 0x00, 0x35]);
+        assert_eq!((absent[..32] == [0; 32], absent[32]), (true, 0xFF));
+        assert_eq!(ask(&mut si, &[0x00]), [5, 0, 3]);
+        assert_eq!(ask(&mut si, &[0x00]), [5, 0, 1]);
+        let id = ask::<33>(&mut si, &[0x02, 0x00, 0x35]);
+        assert_eq!(id[..32], si.pads[1].pak.data[0x20..0x40]);
+        assert_eq!(id[0x19..0x1B], [1, 1]);
+
+        // Write the last block, and read it back.
+        let mut write = vec![0x03, 0x7F, 0xE0];
+        write[2] |= (0..32)
+            .find(|c| pak::address([0x7F, 0xE0 | c]).is_some())
+            .unwrap();
+        let read = [0x02, write[1], write[2]];
+        write.extend(1..=32u8);
+        let [check] = ask(&mut si, &write);
+        assert!(si.pads[1].pak.dirty && !si.pads[0].pak.dirty);
+        assert_eq!(si.pads[1].pak.data[0x7FE0..], write[3..]);
+        let back = ask::<33>(&mut si, &read);
+        assert_eq!((&back[..32], back[32]), (&write[3..], check));
+        // The same again changes nothing.
+        si.pads[1].pak.dirty = false;
+        assert_eq!(ask(&mut si, &write), [check]);
+        // A damaged address is refused.
+        write[2] ^= 1;
+        write[3] = 0;
+        let [refused] = ask(&mut si, &write);
+        assert_ne!(refused, check);
+        // Nor is there anything in the upper half: no bank to choose, and
+        // no motor.
+        let mut motor = vec![0x03, 0x80, 0x01];
+        motor.extend([0x80; 32]);
+        let _: [u8; 1] = ask(&mut si, &motor);
+        assert_eq!(ask::<33>(&mut si, &[0x02, 0x80, 0x01]), [0; 33]);
+        assert!(!si.pads[1].pak.dirty);
+
+        // Unplugged and plugged in, it is new again, with what it had.
+        si.pads[1].connect(false);
+        si.pads[1].connect(true);
+        assert_eq!(ask(&mut si, &[0x00]), [5, 0, 3]);
+        assert_eq!(ask::<33>(&mut si, &read), back);
     }
 
     #[test]

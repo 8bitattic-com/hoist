@@ -4,6 +4,7 @@ use crate::ai::SAMPLE_RATE;
 use crate::cart::{Header, Region};
 use crate::cpu::N64;
 use crate::machine::{Machine, RDRAM_SIZE};
+use crate::pak;
 use crate::rec::{Compiled, Program};
 use crate::si::{AXES, BUTTONS, PORTS};
 use crate::vi;
@@ -13,6 +14,9 @@ use hoist_core::loc::Trace;
 use hoist_core::ram_code::PageLog;
 use hoist_core::{CpuState, GameCore, Loc, Memory, Runtime, gpu, to_bytes};
 use hoist_ir::Reg;
+
+/// The save slot of the first controller's pak: the cart's save is slot 0.
+const PAKS: u32 = 1;
 
 pub struct N64Core {
     rom: &'static [u8],
@@ -82,6 +86,12 @@ impl GameCore for N64Core {
                     size: s.data.len() as u32,
                     battery: true,
                 })
+                .chain((0..PORTS).map(|port| SaveInfo {
+                    slot: PAKS + port as u32,
+                    kind: "controller_pak",
+                    size: pak::SIZE as u32,
+                    battery: true,
+                }))
                 .collect(),
             media: None,
         }
@@ -93,9 +103,10 @@ impl GameCore for N64Core {
         // The host reads the GPU ring where it is: it outlives the console.
         let gpu = self.n64.machine.vi.gpu.take();
         if let Ok(mut m) = Machine::new(self.rom) {
-            // The controllers stay as they are, and the save memory where
-            // the host knows it to be.
-            m.si.pads = std::mem::take(&mut self.n64.machine.si.pads);
+            // The controllers stay as they are, and the save memory (the
+            // cart's and the paks') where the host knows it to be.
+            std::mem::swap(&mut m.si.pads, &mut self.n64.machine.si.pads);
+            m.si.pads.iter_mut().for_each(|p| p.power_cycle());
             m.save = self.n64.machine.save.take();
             if let Some(s) = &mut m.save {
                 s.power_cycle();
@@ -147,18 +158,25 @@ impl GameCore for N64Core {
 
     fn connect(&mut self, port: u32, connected: bool) {
         if let Some(p) = self.n64.machine.si.pads.get_mut(port as usize) {
-            p.connected = connected;
+            p.connect(connected);
         }
     }
 
     fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
-        let save = self.n64.machine.save.as_mut().filter(|_| slot == 0)?;
-        Some(&mut save.data)
+        let m = &mut self.n64.machine;
+        match slot.checked_sub(PAKS) {
+            Some(port) => Some(&mut m.si.pads.get_mut(port as usize)?.pak.data),
+            None => Some(&mut m.save.as_mut()?.data),
+        }
     }
 
     fn take_save_dirty(&mut self, slot: u32) -> bool {
-        let save = self.n64.machine.save.as_mut().filter(|_| slot == 0);
-        save.is_some_and(|s| std::mem::take(&mut s.dirty))
+        let m = &mut self.n64.machine;
+        let dirty = match slot.checked_sub(PAKS) {
+            Some(port) => m.si.pads.get_mut(port as usize).map(|p| &mut p.pak.dirty),
+            None => m.save.as_mut().map(|s| &mut s.dirty),
+        };
+        dirty.is_some_and(std::mem::take)
     }
 
     fn set_time(&mut self, _unix_seconds: f64) {}
@@ -286,19 +304,25 @@ mod tests {
         rom[0x3B..0x3F].copy_from_slice(b"NSME");
         let mut core = N64Core::new(rom.leak(), None).unwrap();
         let info = core.info();
-        let [save] = &info.saves[..] else {
-            panic!("{} saves", info.saves.len());
-        };
-        assert_eq!((save.kind, save.size), ("eeprom", 512));
-        let at = core.save_mut(0).unwrap();
-        at[3] = 7;
-        let at = at.as_ptr();
+        let saves: Vec<_> = info.saves.iter().map(|s| (s.slot, s.kind)).collect();
+        let pak = "controller_pak";
+        assert_eq!(
+            saves,
+            [(0, "eeprom"), (1, pak), (2, pak), (3, pak), (4, pak)]
+        );
         core.n64.machine.save.as_mut().unwrap().dirty = true;
-        core.reset();
-        let after = core.save_mut(0).unwrap();
-        assert_eq!((after[3], after.as_ptr()), (7, at));
-        assert!(core.take_save_dirty(0));
-        assert!(!core.take_save_dirty(0));
-        assert!(core.save_mut(1).is_none());
+        core.n64.machine.si.pads[2].pak.dirty = true;
+        for (slot, dirty) in [(0, true), (1, false), (3, true)] {
+            let at = core.save_mut(slot).unwrap();
+            assert_eq!(at.len(), info.saves[slot as usize].size as usize);
+            at[3] = 7;
+            let at = at.as_ptr();
+            core.reset();
+            let after = core.save_mut(slot).unwrap();
+            assert_eq!((after[3], after.as_ptr()), (7, at));
+            assert_eq!(core.take_save_dirty(slot), dirty);
+            assert!(!core.take_save_dirty(slot));
+        }
+        assert!(core.save_mut(5).is_none());
     }
 }

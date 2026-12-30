@@ -32,7 +32,7 @@ const FLASH_SIZE: usize = 0x2_0000;
 
 /// What each game saves in, by its code without the region: nothing in the
 /// image says. As ares and N64FlashcartMenu have it. Games that
-/// aren't here save on a Controller Pak, or not at all.
+/// aren't here save on a Controller Pak ([`crate::pak`]), or not at all.
 const GAMES: [(SaveKind, &str); 6] = [
     (
         EEPROM_4K,

@@ -6,7 +6,8 @@
 //! the console does. `HOIST_THREADS=n` runs parallel work on `n` threads
 //! (1 by default); what is drawn must not change with it. `HOIST_SAVE=file`
 //! starts with the cart's save memory from that file, if it is there, and
-//! writes it back when the game changed it.
+//! writes it back when the game changed it; `HOIST_PAK=file` does the same
+//! with the first controller's Controller Pak.
 
 use hoist_n64::N64;
 use hoist_n64::cart::{Cic, Header, normalize};
@@ -40,6 +41,12 @@ fn main() -> Result<(), String> {
     {
         let n = bytes.len().min(s.data.len());
         s.data[..n].copy_from_slice(&bytes[..n]);
+    }
+    let pak_file = std::env::var_os("HOIST_PAK");
+    if let Some(bytes) = pak_file.as_ref().and_then(|f| std::fs::read(f).ok()) {
+        let pak = &mut n64.machine.si.pads[0].pak.data;
+        let n = bytes.len().min(pak.len());
+        pak[..n].copy_from_slice(&bytes[..n]);
     }
     let start = std::time::Instant::now();
     let hashing = std::env::var_os("HOIST_HASH").is_some();
@@ -93,6 +100,11 @@ fn main() -> Result<(), String> {
     {
         std::fs::write(f, &s.data).map_err(|e| e.to_string())?;
         eprintln!("the game saved: {:?}", s.kind);
+    }
+    let pak = &n64.machine.si.pads[0].pak;
+    if let Some(f) = pak_file.filter(|_| pak.dirty) {
+        std::fs::write(f, &pak.data).map_err(|e| e.to_string())?;
+        eprintln!("the game wrote to the Controller Pak");
     }
     if hashing {
         let rdram = mix(0xcbf2_9ce4_8422_2325, &n64.machine.rdram[..]);
