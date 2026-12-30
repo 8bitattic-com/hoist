@@ -6,8 +6,8 @@ use crate::machine::{Machine, RAM_SIZE};
 use hoist_core::loc::LocHash;
 use hoist_core::ram_code::{PAGE, PageLog};
 use hoist_core::{Loc, Misses, RAM_SPACE};
-use hoist_interp::{Event, Registers, Scratch, execute};
-use hoist_ir::{Inst, Isa, Reg};
+use hoist_interp::{Event, RegFile, Registers, Scratch, execute};
+use hoist_ir::{Inst, Isa};
 use hoist_isa_r3000::{self as isa, R3000};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -47,30 +47,6 @@ pub fn loc(pc: u32) -> Loc {
     Loc {
         space: if is_bios(pc) { 0 } else { RAM_SPACE },
         addr: pc,
-    }
-}
-
-/// Register access shared by the interpreter's registers and compiled code's array.
-pub trait RegFile {
-    fn get(&self, r: Reg) -> u32;
-    fn set(&mut self, r: Reg, v: u32);
-}
-
-impl RegFile for Registers {
-    fn get(&self, r: Reg) -> u32 {
-        Registers::get(self, r)
-    }
-    fn set(&mut self, r: Reg, v: u32) {
-        Registers::set(self, r, v)
-    }
-}
-
-impl<const N: usize> RegFile for [u32; N] {
-    fn get(&self, r: Reg) -> u32 {
-        self[r.0 as usize]
-    }
-    fn set(&mut self, r: Reg, v: u32) {
-        self[r.0 as usize] = v;
     }
 }
 

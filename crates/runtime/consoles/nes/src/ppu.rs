@@ -141,9 +141,8 @@ impl Ppu {
         self.vblank && self.ctrl & 0x80 != 0
     }
 
-    /// Dots until the next point where the PPU changes something the CPU can
-    /// see without reading a register (vblank start, which raises NMI).
-    /// The PPU time (dots since power-on) at which vblank next starts.
+    /// The PPU time (dots since power-on) at which vblank next starts, and
+    /// can raise an NMI.
     pub fn next_vblank_dot(&self) -> u64 {
         let here = self.line as u64 * DOTS_PER_LINE + self.dot as u64;
         let target = VBLANK_LINE as u64 * DOTS_PER_LINE + 1;

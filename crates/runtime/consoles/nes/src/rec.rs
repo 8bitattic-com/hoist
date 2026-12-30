@@ -15,15 +15,16 @@
 //! find anything. Anything that could make that sooner (I/O writes, mapper
 //! writes, `$2007` reads, `CLI`/`SEI`/`PLP`/`RTI`) returns to the dispatcher.
 
-use crate::machine::{Machine, Nes, flags_p};
-use hoist_interp::Bus;
+use crate::machine::{Machine, Nes};
+use hoist_interp::{Bus, RegFile};
 use hoist_ir::Reg;
 use hoist_isa_6502 as cpu;
 
 pub use hoist_core::RAM_SPACE;
 pub use hoist_core::routine::Routine;
 
-/// Output flags.
+// Output flags.
+
 /// The instruction changed the I flag after the interrupt poll (`CLI`,
 /// `SEI`, `PLP`): the next poll still sees the old flag, kept in [`Ctx::irq_mask`].
 pub const DELAY: u32 = 1 << 17;
@@ -156,7 +157,7 @@ impl Compiled {
         Compiled {
             regs,
             pc: nes.pc,
-            irq_mask: nes.irq_mask(),
+            irq_mask: nes.irq_mask,
             run,
         }
     }
@@ -166,28 +167,16 @@ impl Compiled {
         Self::new(self.run, nes)
     }
 
-    fn reg(&self, r: Reg) -> u32 {
-        self.regs[r.0 as usize]
-    }
-
     /// Run the next frame, falling back to the interpreter for code that was
     /// not compiled, so the game keeps playing. `nes` holds the machine;
-    /// its `trace`, when set, collects every instruction the interpreter ran.
+    /// its `misses`, when set, collect every instruction the interpreter ran.
     pub fn run_frame(&mut self, nes: &mut Nes) -> Result<(), RecError> {
         nes.machine.ppu.frame_done = false;
-        let r = loop {
-            match self.run(&mut nes.machine) {
-                Ok(Stop::Uncompiled) => {
-                    if let Err(e) = self.interpret_one(nes) {
-                        break Err(e);
-                    }
-                }
-                Ok(Stop::FrameDone) => break Ok(()),
-                Err(e) => break Err(e),
-            }
-        };
+        while let Stop::Uncompiled = self.run(&mut nes.machine)? {
+            self.interpret_one(nes)?;
+        }
         nes.machine.sync_apu();
-        r
+        Ok(())
     }
 
     /// Run the instruction at `pc` through the interpreter. The dispatcher has
@@ -199,13 +188,13 @@ impl Compiled {
             nes.regs.set(Reg(i as u16), *v);
         }
         nes.pc = self.pc;
-        nes.set_irq_mask(self.irq_mask);
+        nes.irq_mask = self.irq_mask;
         let r = nes.run_instruction();
         for (i, v) in nes.regs.values().iter().enumerate() {
             self.regs[i] = *v;
         }
         self.pc = nes.pc;
-        self.irq_mask = nes.irq_mask();
+        self.irq_mask = nes.irq_mask;
         r.map_err(|_| RecError { pc: self.pc })
     }
 
@@ -228,18 +217,14 @@ impl Compiled {
                     return Ok(Stop::FrameDone);
                 }
                 if let Some(vector) = cx.m.poll(self.irq_mask) {
-                    let p = flags_p(&|r| self.reg(r));
-                    let mut s = self.reg(cpu::S);
-                    self.pc = cx.m.interrupt(&mut s, self.pc, p, vector);
-                    self.regs[cpu::S.0 as usize] = s;
-                    self.regs[cpu::FI.0 as usize] = 1;
+                    self.pc = cx.m.interrupt(&mut self.regs, self.pc, vector);
                     self.irq_mask = true;
                     cx.budget = 0;
                     continue;
                 }
                 cx.budget = cx.m.due(self.irq_mask);
                 budget_mask = self.irq_mask;
-                if self.irq_mask != (self.reg(cpu::FI) != 0) {
+                if self.irq_mask != (self.regs.get(cpu::FI) != 0) {
                     // The I flag changes for the poll after the next instruction.
                     cx.budget = 0;
                 }
@@ -257,9 +242,9 @@ impl Compiled {
             self.irq_mask = if out & DELAY != 0 {
                 cx.irq_mask
             } else {
-                self.reg(cpu::FI) != 0
+                self.regs.get(cpu::FI) != 0
             };
-            if budget_mask && (!self.irq_mask || self.reg(cpu::FI) == 0) {
+            if budget_mask && (!self.irq_mask || self.regs.get(cpu::FI) == 0) {
                 // The budget ignored IRQs because I was set; CLI, PLP or RTI
                 // cleared it, so poll again to bring them into the budget.
                 cx.budget = 0;

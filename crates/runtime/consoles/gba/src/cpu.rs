@@ -5,7 +5,7 @@ use crate::machine::{BIOS_SIZE, Machine};
 use hoist_core::loc::LocHash;
 use hoist_core::pages::PageLog;
 use hoist_core::{Loc, Misses, RAM_SPACE};
-use hoist_interp::{Bus, Registers, Scratch, execute};
+use hoist_interp::{Bus, RegFile, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa, Reg};
 use hoist_isa_arm7tdmi::{self as isa, Arm7, THUMB, bank_of, mode, vector};
 use std::collections::HashMap;
@@ -44,30 +44,6 @@ pub fn canonical(pc: u32) -> u32 {
         2 => pc & 0x0203_FFFF,
         3 => pc & 0x0300_7FFF,
         _ => pc,
-    }
-}
-
-/// Register access shared by the interpreter's registers and compiled code's array.
-pub trait RegFile {
-    fn get(&self, r: Reg) -> u32;
-    fn set(&mut self, r: Reg, v: u32);
-}
-
-impl RegFile for Registers {
-    fn get(&self, r: Reg) -> u32 {
-        Registers::get(self, r)
-    }
-    fn set(&mut self, r: Reg, v: u32) {
-        Registers::set(self, r, v)
-    }
-}
-
-impl<const N: usize> RegFile for [u32; N] {
-    fn get(&self, r: Reg) -> u32 {
-        self[r.0 as usize]
-    }
-    fn set(&mut self, r: Reg, v: u32) {
-        self[r.0 as usize] = v;
     }
 }
 

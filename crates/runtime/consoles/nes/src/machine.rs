@@ -13,7 +13,7 @@ use crate::ppu::Ppu;
 use hoist_core::loc::LocHash;
 use hoist_core::pages::PageLog;
 use hoist_core::{Loc, Misses, RAM_SPACE};
-use hoist_interp::{Bus, Decoded, Event, Registers, Scratch, execute};
+use hoist_interp::{Bus, Decoded, Event, RegFile, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa};
 use hoist_isa_6502::{self as cpu, Mos6502};
 use std::collections::HashMap;
@@ -140,12 +140,8 @@ impl Machine {
             return Some(cpu::NMI_VECTOR);
         }
         if !irq_mask {
-            let apu = self.apu.irq_at().map(|c| c * 3);
-            let irq_at = match (self.cart.irq_at, apu) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            if irq_at.is_some_and(|t| t <= poll) {
+            let due = |at: Option<u64>| at.is_some_and(|t| t <= poll);
+            if due(self.cart.irq_at) || due(self.apu.irq_at().map(|c| c * 3)) {
                 return Some(cpu::IRQ_VECTOR);
             }
         }
@@ -176,14 +172,19 @@ impl Machine {
         due
     }
 
-    /// Push PC and P and jump through `vector`: an interrupt's 7 cycles.
-    /// Returns the new PC.
-    pub fn interrupt(&mut self, s: &mut u32, pc: u16, p: u8, vector: u16) -> u16 {
+    /// Push PC and P, set I and jump through `vector`: an interrupt's 7
+    /// cycles. Returns the new PC.
+    // Out of line, as it is rare and the poll before every instruction isn't.
+    #[inline(never)]
+    pub fn interrupt(&mut self, regs: &mut impl RegFile, pc: u16, vector: u16) -> u16 {
         self.cycles += cpu::INTERRUPT_CYCLES as u64;
-        for v in [(pc >> 8) as u8, pc as u8, p] {
-            self.write8(0x100 | *s, v);
-            *s = s.wrapping_sub(1) & 0xFF;
+        let mut s = regs.get(cpu::S);
+        for v in [(pc >> 8) as u8, pc as u8, flags_p(regs)] {
+            self.write8(0x100 | s, v);
+            s = s.wrapping_sub(1) & 0xFF;
         }
+        regs.set(cpu::S, s);
+        regs.set(cpu::FI, 1);
         let lo = self.read8(vector as u32) as u16;
         let hi = self.read8(vector as u32 + 1) as u16;
         if vector == cpu::NMI_VECTOR {
@@ -312,7 +313,7 @@ pub struct Nes {
     pub regs: Registers,
     pub pc: u16,
     /// The I flag as the next interrupt poll sees it.
-    irq_mask: bool,
+    pub irq_mask: bool,
     scratch: Scratch,
     /// Lifted instructions, of ROM and of RAM.
     cache: HashMap<(u16, u16), Inst, LocHash>,
@@ -345,26 +346,12 @@ impl Nes {
         })
     }
 
-    /// The I flag as the next interrupt poll sees it.
-    pub fn irq_mask(&self) -> bool {
-        self.irq_mask
-    }
-
-    /// Take over the I flag as compiled code's next poll would see it.
-    pub fn set_irq_mask(&mut self, mask: bool) {
-        self.irq_mask = mask;
-    }
-
     /// Take an interrupt if one is due at this instruction boundary.
     pub fn poll(&mut self) -> bool {
         let Some(vector) = self.machine.poll(self.irq_mask) else {
             return false;
         };
-        let mut s = self.regs.get(cpu::S);
-        let p = flags_p(&|r| self.regs.get(r));
-        self.pc = self.machine.interrupt(&mut s, self.pc, p, vector);
-        self.regs.set(cpu::S, s);
-        self.regs.set(cpu::FI, 1);
+        self.pc = self.machine.interrupt(&mut self.regs, self.pc, vector);
         self.irq_mask = true;
         true
     }
@@ -459,14 +446,14 @@ impl Nes {
 }
 
 /// P as pushed by an interrupt (B clear), from the flag registers.
-pub fn flags_p(get: &dyn Fn(hoist_ir::Reg) -> u32) -> u8 {
+fn flags_p(regs: &impl RegFile) -> u8 {
     cpu::pack_p(
-        get(cpu::FC),
-        get(cpu::FZ),
-        get(cpu::FI),
-        get(cpu::FD),
-        get(cpu::FV),
-        get(cpu::FN),
+        regs.get(cpu::FC),
+        regs.get(cpu::FZ),
+        regs.get(cpu::FI),
+        regs.get(cpu::FD),
+        regs.get(cpu::FV),
+        regs.get(cpu::FN),
     )
 }
 

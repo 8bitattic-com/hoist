@@ -18,13 +18,14 @@
 //! [`Machine::replan`], which ends the budget.
 
 use crate::machine::{CpuError, Machine, Snes};
-use hoist_interp::Bus;
+use hoist_interp::{Bus, RegFile};
 use hoist_ir::Reg;
 use hoist_isa_65816 as isa;
 
 pub use hoist_core::routine::Routine;
 
-/// Output flags, above the 24 bits of `pc`.
+// Output flags, above the 24 bits of `pc`.
+
 /// The instruction was `WAI`: the CPU waits for an interrupt.
 pub const WAIT: u32 = 1 << 24;
 /// The instruction was `STP`.
@@ -117,28 +118,16 @@ impl Compiled {
         Self::new(self.run, snes)
     }
 
-    fn reg(&self, r: Reg) -> u32 {
-        self.regs[r.0 as usize]
-    }
-
     /// Run the next frame, falling back to the interpreter for code that was
     /// not compiled, so the game keeps playing. `snes` holds the machine;
-    /// its `trace`, when set, collects every instruction the interpreter ran.
+    /// its `misses`, when set, collect every instruction the interpreter ran.
     pub fn run_frame(&mut self, snes: &mut Snes) -> Result<(), CpuError> {
         snes.machine.frame_done = false;
-        let r = loop {
-            match self.run(&mut snes.machine) {
-                Ok(Stop::Uncompiled) => {
-                    if let Err(e) = self.interpret_one(snes) {
-                        break Err(e);
-                    }
-                }
-                Ok(Stop::FrameDone) => break Ok(()),
-                Err(e) => break Err(e),
-            }
-        };
+        while let Stop::Uncompiled = self.run(&mut snes.machine)? {
+            self.interpret_one(snes)?;
+        }
         snes.machine.sync_apu();
-        r
+        Ok(())
     }
 
     /// Run the instruction at `pc` through the interpreter. Its poll at this
@@ -177,15 +166,9 @@ impl Compiled {
                     }
                     self.waiting = false;
                 }
-                let mask = self.reg(isa::FI) != 0;
+                let mask = self.regs.get(isa::FI) != 0;
                 if let Some(kind) = cx.m.poll(mask) {
-                    let p = isa::pack_p(&|r| self.reg(r));
-                    let mut s = self.reg(isa::S);
-                    let emulation = self.reg(isa::FE) != 0;
-                    self.pc = cx.m.interrupt(&mut s, emulation, self.pc, p, kind);
-                    self.regs[isa::S.0 as usize] = s;
-                    self.regs[isa::FI.0 as usize] = 1;
-                    self.regs[isa::FD.0 as usize] = 0;
+                    self.pc = cx.m.interrupt(&mut self.regs, self.pc, kind);
                     continue;
                 }
                 cx.m.replan = false;
@@ -206,7 +189,7 @@ impl Compiled {
                 self.waiting = true;
                 cx.budget = 0;
             }
-            if (self.reg(isa::FI) != 0) != budget_mask {
+            if (self.regs.get(isa::FI) != 0) != budget_mask {
                 // The budget was computed for the other I flag: poll again.
                 cx.budget = 0;
             }

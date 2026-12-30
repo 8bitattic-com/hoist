@@ -178,7 +178,7 @@ impl Compiled {
 
     /// Run the next frame, falling back to the interpreter for code that was
     /// not compiled, so the game keeps playing. `console` holds the machine;
-    /// its CPU's `trace`, when set, collects every instruction the
+    /// its CPU's `misses`, when set, collect every instruction the
     /// interpreter ran.
     pub fn run_frame(&mut self, console: &mut Console) -> Result<(), CpuError> {
         self.limit = self.cycles + console.machine.start_frame();

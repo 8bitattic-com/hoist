@@ -16,7 +16,8 @@ use hoist_isa_68000::{self as isa, sys};
 
 pub use hoist_core::routine::Routine;
 
-/// Output flags, above the 24 bits of `pc`.
+// Output flags, above the 24 bits of `pc`.
+
 /// The instruction was `STOP`: the CPU waits for an interrupt.
 pub const WAIT: u32 = 1 << 24;
 /// The interpreter is to run the instruction at `pc`, which compiled code
@@ -157,7 +158,7 @@ impl Compiled {
 
     /// Run the next frame, falling back to the interpreter for code that was
     /// not compiled, so the game keeps playing. `g` holds the machine; its
-    /// `trace` and `pages`, when set, collect that code. They leave out
+    /// `misses`, when set, collect that code. They leave out
     /// what the interpreter runs even if it is compiled.
     pub fn run_frame(&mut self, g: &mut Genesis) -> Result<(), CpuError> {
         const SYS: usize = isa::SYS.0 as usize;

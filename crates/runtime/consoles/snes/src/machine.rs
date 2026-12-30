@@ -22,7 +22,7 @@ use hoist_core::loc::LocHash;
 use hoist_core::pages::PageLog;
 use hoist_core::routine::Routine;
 use hoist_core::{Loc, Misses, RAM_SPACE};
-use hoist_interp::{Bus, Decoded, Event, Registers, Scratch, execute};
+use hoist_interp::{Bus, Decoded, Event, RegFile, Registers, Scratch, execute};
 use hoist_ir::{Exit, Inst};
 use hoist_isa_65816::{self as isa, Mode};
 use std::collections::HashMap;
@@ -939,20 +939,18 @@ impl Machine {
     }
 
     /// Take an interrupt: push the return address (`pc`, with its bank in
-    /// native mode) and `p`, and read the vector. Returns the new PC; the
-    /// caller sets I and clears D.
-    pub fn interrupt(
-        &mut self,
-        s: &mut u32,
-        emulation: bool,
-        pc: u32,
-        p: u8,
-        kind: Interrupt,
-    ) -> u32 {
+    /// native mode) and P, set I, clear D, and read the vector. Returns the
+    /// new PC.
+    // Out of line, as it is rare and the poll before every instruction isn't.
+    #[inline(never)]
+    pub fn interrupt(&mut self, regs: &mut impl RegFile, pc: u32, kind: Interrupt) -> u32 {
+        let p = isa::pack_p(&|r| regs.get(r));
+        let emulation = regs.get(isa::FE) != 0;
+        let mut s = regs.get(isa::S);
         self.clock += self.speed(pc) + cpu::INTERNAL;
         let mut push = |m: &mut Machine, v: u8| {
-            m.write8(*s, v);
-            *s = if emulation {
+            m.write8(s, v);
+            s = if emulation {
                 0x100 | (s.wrapping_sub(1) & 0xFF)
             } else {
                 s.wrapping_sub(1) & 0xFFFF
@@ -964,6 +962,9 @@ impl Machine {
         push(self, (pc >> 8) as u8);
         push(self, pc as u8);
         push(self, p);
+        regs.set(isa::S, s);
+        regs.set(isa::FI, 1);
+        regs.set(isa::FD, 0);
         let vector = match (kind, emulation) {
             (Interrupt::Nmi, false) => isa::NATIVE_NMI_VECTOR,
             (Interrupt::Nmi, true) => isa::EMULATION_NMI_VECTOR,
@@ -1097,13 +1098,7 @@ impl Snes {
         let Some(kind) = self.machine.poll(self.regs.get(isa::FI) != 0) else {
             return false;
         };
-        let mut s = self.regs.get(isa::S);
-        let p = isa::pack_p(&|r| self.regs.get(r));
-        let emulation = self.regs.get(isa::FE) != 0;
-        self.pc = self.machine.interrupt(&mut s, emulation, self.pc, p, kind);
-        self.regs.set(isa::S, s);
-        self.regs.set(isa::FI, 1);
-        self.regs.set(isa::FD, 0);
+        self.pc = self.machine.interrupt(&mut self.regs, self.pc, kind);
         true
     }
 

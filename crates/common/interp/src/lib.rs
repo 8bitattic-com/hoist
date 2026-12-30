@@ -117,6 +117,34 @@ impl Registers {
     }
 }
 
+/// Register access shared by the interpreter's registers and compiled code's array.
+pub trait RegFile {
+    fn get(&self, r: hoist_ir::Reg) -> u32;
+    fn set(&mut self, r: hoist_ir::Reg, v: u32);
+}
+
+impl RegFile for Registers {
+    #[inline]
+    fn get(&self, r: hoist_ir::Reg) -> u32 {
+        Registers::get(self, r)
+    }
+    #[inline]
+    fn set(&mut self, r: hoist_ir::Reg, v: u32) {
+        Registers::set(self, r, v)
+    }
+}
+
+impl<const N: usize> RegFile for [u32; N] {
+    #[inline]
+    fn get(&self, r: hoist_ir::Reg) -> u32 {
+        self[r.0 as usize]
+    }
+    #[inline]
+    fn set(&mut self, r: hoist_ir::Reg, v: u32) {
+        self[r.0 as usize] = v;
+    }
+}
+
 /// What happened when an instruction ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outcome {

@@ -23,10 +23,11 @@
 //!
 //! [`CodeWatch`]: hoist_core::ram_code::CodeWatch
 
-use crate::cpu::{self, CpuError, Progress, Ps1, RegFile};
+use crate::cpu::{self, CpuError, Progress, Ps1};
 use crate::machine::{Machine, RAM_LOAD, RAM_SIZE, is_ram, is_scratch, load, store};
 pub use hoist_core::ram_code::Variant;
 use hoist_core::ram_code::{PAGE, PAGE_BITS, Variants};
+use hoist_interp::RegFile;
 use hoist_ir::Size;
 use hoist_isa_r3000 as isa;
 

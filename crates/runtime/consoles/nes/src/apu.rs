@@ -3,8 +3,9 @@
 //! counter that clocks their envelopes and lengths and can raise an IRQ.
 //!
 //! The APU is caught up lazily ([`Apu::run_to`]) and jumps from one change of
-//! what the channels put out to the next: silent ones don't hold it up. Output is the hardware's non-linear mix, averaged over each
-//! output sample, then high-passed like the console's output stage.
+//! what the channels put out to the next: silent ones don't hold it up. Output
+//! is the hardware's non-linear mix, averaged over each output sample, then
+//! high-passed like the console's output stage.
 
 use crate::cart::Cartridge;
 

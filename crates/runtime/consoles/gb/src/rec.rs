@@ -32,7 +32,7 @@ pub use hoist_core::routine::Routine;
 
 /// Input flag: run the instruction at `pc` as the one right after `EI`.
 pub const SHADOW: u32 = 1 << 16;
-/// Output flags.
+// Output flags.
 pub const HALT: u32 = 1 << 17;
 pub const STOP: u32 = 1 << 18;
 pub const ILLEGAL: u32 = 1 << 19;
@@ -239,7 +239,7 @@ impl Compiled {
 
     /// Run the next frame, falling back to the interpreter for code that was
     /// not compiled, so the game keeps playing. `gb` holds the machine; its
-    /// CPU's `trace`, when set, collects every instruction the interpreter ran.
+    /// CPU's `misses`, when set, collect every instruction the interpreter ran.
     pub fn run_frame(&mut self, gb: &mut GameBoy) -> Result<(), RecError> {
         self.start_frame(&mut gb.machine);
         let r = loop {
