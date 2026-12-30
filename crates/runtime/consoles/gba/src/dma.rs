@@ -119,9 +119,7 @@ impl Dma {
     /// Something happened at `now` that starts channels waiting for `start`.
     pub fn trigger(&mut self, start: Start, now: u64) {
         for i in 0..4 {
-            if start != Start::Special {
-                self.trigger_one(i, start, now);
-            }
+            self.trigger_one(i, start, now);
         }
     }
 

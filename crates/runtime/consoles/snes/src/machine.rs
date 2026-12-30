@@ -1056,7 +1056,7 @@ pub struct Snes {
     pub misses: Option<Misses<PageLog>>,
 }
 
-/// How a page of RAM code ([`Snes::pages`]) notes an instruction that ran
+/// How a page of RAM code ([`Snes::misses`]) notes an instruction that ran
 /// at `pc` in `mode`: the mode's bits above the 24 bits of `K:PC`, as RAM
 /// code decodes by the mode it runs in.
 pub fn ram_loc(mode: Mode, pc: u32) -> u32 {

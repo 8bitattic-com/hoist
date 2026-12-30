@@ -176,8 +176,6 @@ impl GameCore for N64Core {
         dirty.is_some_and(std::mem::take)
     }
 
-    fn set_time(&mut self, _unix_seconds: f64) {}
-
     fn misses(&self) -> Option<&Misses<dyn Pages>> {
         self.n64.machine.misses.as_ref().map(|m| m as _)
     }

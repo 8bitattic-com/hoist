@@ -146,8 +146,6 @@ impl GameCore for GenesisCore {
         }
     }
 
-    fn set_axis(&mut self, _port: u32, _axis: u32, _value: i32) {}
-
     fn connect(&mut self, port: u32, connected: bool) {
         if let Some(p) = self.genesis.machine.pads.get_mut(port as usize) {
             p.connected = connected;
@@ -162,8 +160,6 @@ impl GameCore for GenesisCore {
     fn take_save_dirty(&mut self, slot: u32) -> bool {
         slot == 0 && self.genesis.machine.cart.take_dirty()
     }
-
-    fn set_time(&mut self, _unix_seconds: f64) {}
 
     fn misses(&self) -> Option<&Misses<dyn Pages>> {
         self.genesis.misses.as_ref().map(|m| m as _)

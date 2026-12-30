@@ -778,7 +778,7 @@ impl Cartridge {
     /// sync first.
     pub fn control_write_needs_sync(&self, addr: u16) -> bool {
         (addr >= 0x6000 && matches!(self.clock, Some(Clock::Mbc3(_))))
-            || ((0x4000..0x6000).contains(&addr) && self.kind.rumble && self.mbc7.is_none())
+            || ((0x4000..0x6000).contains(&addr) && self.has_rumble())
     }
 
     fn huc3(&self) -> Option<&HuC3Clock> {

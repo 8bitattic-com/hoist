@@ -159,8 +159,6 @@ impl GameCore for GbaCore {
         }
     }
 
-    fn set_axis(&mut self, _port: u32, _axis: u32, _value: i32) {}
-
     fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
         if slot == RTC_SLOT {
             self.import_rtc();

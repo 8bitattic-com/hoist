@@ -200,8 +200,6 @@ impl GameCore for Ps1Core {
         card.is_some_and(|c| std::mem::take(&mut c.dirty))
     }
 
-    fn set_time(&mut self, _unix_seconds: f64) {}
-
     fn misses(&self) -> Option<&Misses<dyn Pages>> {
         self.ps1.misses.as_ref().map(|m| m as _)
     }

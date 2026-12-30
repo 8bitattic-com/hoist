@@ -144,8 +144,6 @@ impl GameCore for SmsCore {
         }
     }
 
-    fn set_axis(&mut self, _port: u32, _axis: u32, _value: i32) {}
-
     /// An empty port reads as a controller with nothing held.
     fn connect(&mut self, port: u32, connected: bool) {
         if !self.is_game_gear() && port < 2 {
@@ -161,8 +159,6 @@ impl GameCore for SmsCore {
     fn take_save_dirty(&mut self, slot: u32) -> bool {
         slot == 0 && self.saves() && std::mem::take(&mut self.console.machine.cart.ram_dirty)
     }
-
-    fn set_time(&mut self, _unix_seconds: f64) {}
 
     fn misses(&self) -> Option<&Misses<dyn Pages>> {
         self.console.cpu.misses.as_ref().map(|m| m as _)

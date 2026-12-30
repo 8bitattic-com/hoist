@@ -209,7 +209,8 @@ pub trait GameCore {
     /// Interleaved samples produced by the last frame.
     fn audio(&self) -> &[f32];
     fn set_buttons(&mut self, port: u32, mask: u32);
-    fn set_axis(&mut self, port: u32, axis: u32, value: i32);
+    /// Move a stick of the controller on `port`, or tilt the console.
+    fn set_axis(&mut self, _port: u32, _axis: u32, _value: i32) {}
     /// Plug a controller into `port`, or unplug it, leaving the port empty
     /// as the console sees it. Every port starts with one plugged in.
     /// Consoles whose controls are built in ignore it.
@@ -220,7 +221,7 @@ pub trait GameCore {
     /// Whether the slot changed since the last call (the flag is cleared by reading it).
     fn take_save_dirty(&mut self, slot: u32) -> bool;
     /// Wall-clock time for real-time clocks, in seconds since the Unix epoch.
-    fn set_time(&mut self, unix_seconds: f64);
+    fn set_time(&mut self, _unix_seconds: f64) {}
     /// How hard the controller on `port` should vibrate over the last frame,
     /// from 0 (off) to 1 (on the whole frame).
     fn rumble(&self, _port: u32) -> f32 {
@@ -408,14 +409,12 @@ mod tests {
             &[]
         }
         fn set_buttons(&mut self, _port: u32, _mask: u32) {}
-        fn set_axis(&mut self, _port: u32, _axis: u32, _value: i32) {}
         fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
             self.saves.get_mut(slot as usize).map(|s| &mut s[..])
         }
         fn take_save_dirty(&mut self, _slot: u32) -> bool {
             false
         }
-        fn set_time(&mut self, _unix_seconds: f64) {}
         fn misses(&self) -> Option<&Misses<dyn Pages>> {
             None
         }

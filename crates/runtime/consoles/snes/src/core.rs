@@ -117,8 +117,6 @@ impl GameCore for SnesCore {
         self.snes.machine.set_buttons(port as usize, mask as u16);
     }
 
-    fn set_axis(&mut self, _port: u32, _axis: u32, _value: i32) {}
-
     fn connect(&mut self, port: u32, connected: bool) {
         if let Some(c) = self.snes.machine.connected.get_mut(port as usize) {
             *c = connected;
@@ -134,8 +132,6 @@ impl GameCore for SnesCore {
         let cart = &mut self.snes.machine.cart;
         slot == 0 && cart.header.battery() && std::mem::take(&mut cart.sram_dirty)
     }
-
-    fn set_time(&mut self, _unix_seconds: f64) {}
 
     fn misses(&self) -> Option<&Misses<dyn Pages>> {
         self.snes.misses.as_ref().map(|m| m as _)

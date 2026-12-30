@@ -43,8 +43,9 @@ const READ: usize = 1;
 const SIZE: usize = 2;
 const DROPPED: usize = 3;
 
-/// Commands. Ids name textures and uniform buffers alike, one set of ids
-/// per module.
+// Commands. Ids name textures and uniform buffers alike, one set of ids
+// per module.
+
 /// The rest of the data is unused: the next record is at the start.
 pub const WRAP: u32 = 0;
 /// `[id, width, height, format]`: a texture, made or remade at this size.
@@ -64,7 +65,8 @@ pub const PRESENT: u32 = 5;
 /// frame from 1, dropped ones included.
 pub const FRAME: u32 = 6;
 
-/// Texture formats.
+// Texture formats.
+
 /// RGBA, 8 bits each, read as 0 to 1: the only one a pass can draw into.
 pub const RGBA8: u32 = 1;
 /// One unsigned integer of 16 bits.
@@ -73,7 +75,7 @@ pub const R16UI: u32 = 2;
 pub const R32UI: u32 = 3;
 
 /// Bytes in a texel of `format`.
-pub fn texel_bytes(format: u32) -> usize {
+fn texel_bytes(format: u32) -> usize {
     match format {
         R16UI => 2,
         _ => 4,

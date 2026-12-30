@@ -134,11 +134,6 @@ impl Cpu {
         cpu
     }
 
-    fn lift_at(&mut self, bus: &dyn GbBus) -> Inst {
-        let mut fetch = |a: u32| bus.peek(a as u16);
-        Sm83.lift(self.pc as u32, &mut fetch)
-    }
-
     /// Run one instruction, or one interrupt dispatch, or one HALT tick.
     /// Returns the T-cycles spent.
     pub fn step(&mut self, bus: &mut impl GbBus) -> Result<u32, CpuError> {
@@ -179,11 +174,8 @@ impl Cpu {
         let in_bank = (self.pc ^ self.pc.wrapping_add(2)) & 0xC000 == 0;
         let inst = match key {
             Some(key) if in_bank => {
-                if !self.cache.contains_key(&key) {
-                    let inst = self.lift_at(bus);
-                    self.cache.insert(key, inst);
-                }
-                &self.cache[&key]
+                let lift = || Sm83.lift(self.pc as u32, &mut |a| bus.peek(a as u16));
+                self.cache.entry(key).or_insert_with(lift)
             }
             _ => {
                 bus.settle(self.pc);

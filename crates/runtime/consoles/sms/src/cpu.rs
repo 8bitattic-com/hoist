@@ -68,7 +68,7 @@ pub struct Cpu {
     pub halted: bool,
     scratch: Scratch,
     /// Lifted instructions, of ROM and of RAM.
-    cache: HashMap<(u16, u16), Timed, LocHash>,
+    cache: HashMap<(u16, u16), Rc<Timed>, LocHash>,
     ram_cache: Decoded<Rc<Timed>>,
     /// Total T-states run.
     pub cycles: u64,
@@ -120,11 +120,14 @@ impl Cpu {
                 addr: pc as u32,
             });
         }
-        let lift = |bus: &Machine| Z80.lift_timed(pc as u32, &mut |a| bus.peek(a as u16));
         // An instruction that may run past the memory mapped with its start
         // can have other bytes after the next bank switch.
         let key = bank.filter(|_| in_one_slot(pc)).map(|bank| (bank, pc));
-        let Some(key) = key else {
+        let timed = if let Some(key) = key {
+            let lift = || Z80.lift_timed(pc as u32, &mut |a| bus.peek(a as u16));
+            let timed = self.cache.entry(key).or_insert_with(|| Rc::new(lift()));
+            timed.clone()
+        } else {
             let timed = self
                 .ram_cache
                 .get(
@@ -141,13 +144,9 @@ impl Cpu {
                     .log
                     .note(pc as u32, pc as u32, timed.inst.len, |a| bus.peek(a as u16));
             }
-            return Ok(self.run(bus, &timed));
+            timed
         };
-        // Taken out while it runs.
-        let timed = self.cache.remove(&key).unwrap_or_else(|| lift(bus));
-        let cycles = self.run(bus, &timed);
-        self.cache.insert(key, timed);
-        Ok(cycles)
+        Ok(self.run(bus, &timed))
     }
 
     /// Run a lifted instruction, and the hardware along with it.
