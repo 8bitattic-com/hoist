@@ -579,13 +579,14 @@ impl Ym2612 {
                 self.lfo = (self.lfo + 1) & 0x7F;
             }
         }
-        // Up and down again over a period.
+        // Down and up again over a period, from its quietest, where it stays
+        // while the LFO is off.
         let swing = if self.lfo < 64 {
             self.lfo ^ 63
         } else {
             self.lfo & 63
         };
-        let swing = if self.lfo_on { 2 * swing as u16 } else { 0 };
+        let swing = 2 * swing as u16;
         self.third += 1;
         let envelopes = self.third == 3;
         if envelopes {
@@ -725,6 +726,37 @@ mod tests {
             ym.sample();
         }
         assert_eq!(ym.sample(), (0, 0));
+    }
+
+    /// The LFO off holds tremolo at its quietest: Venom and Spider-Man:
+    /// Separation Anxiety counts on it.
+    #[test]
+    fn tremolo_is_at_its_deepest_with_the_lfo_off() {
+        let peak = |depth: u8, on: bool, lfo: &[u8]| {
+            let mut ym = Ym2612::new();
+            sine(&mut ym);
+            write(&mut ym, 0x6C, (on as u8) << 7);
+            write(&mut ym, 0xB4, 0xC0 | depth << 4);
+            for &v in lfo {
+                write(&mut ym, 0x22, v);
+                (0..5000).for_each(|_| _ = ym.sample());
+            }
+            (0..1000).map(|_| ym.sample().0).max().unwrap()
+        };
+        let full = peak(0, true, &[]);
+        assert_eq!(peak(3, false, &[]), full, "an operator without tremolo");
+        // In steps of 6 dB over 64.
+        for (depth, steps) in [(1, 15), (2, 63), (3, 126)] {
+            let want = full as f64 * f64::powf(2.0, -steps as f64 / 64.0);
+            // Never on, and off again.
+            for lfo in [&[][..], &[0x0F, 0x07]] {
+                let got = peak(depth, true, lfo);
+                assert!(
+                    (got as f64 - want).abs() <= 32.0,
+                    "{depth}: {got}, not {want}"
+                );
+            }
+        }
     }
 
     #[test]
