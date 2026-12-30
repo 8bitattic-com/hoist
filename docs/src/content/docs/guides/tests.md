@@ -55,7 +55,7 @@ ROMs don't reach:
 | --- | --- |
 | Game Boy, NES | Two each, which change their own code in RAM |
 | Super NES, Master System | One each, the same |
-| Mega Drive | Random instructions, a Z80 that changes the 68000's code, and one with a picture and sound |
+| Mega Drive | Random instructions, a Z80 that changes the 68000's code, code that changes its own bank, and one with a picture and sound |
 | PlayStation | Random instructions, some of which change their own code |
 | Nintendo 64 | Random FPU instructions, and an RSP that reads what the CPU keeps writing |
 

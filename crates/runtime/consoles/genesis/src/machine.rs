@@ -70,7 +70,8 @@ pub struct Machine {
     /// Master clocks since power-on, including the instruction being run.
     pub clock: u64,
     /// An interrupt may be due sooner than the last [`Next::Run`] said, or
-    /// the Z80 wrote to RAM, where the 68000's code may be.
+    /// what the 68000 runs may have changed: the Z80 wrote to RAM, or the
+    /// cartridge's banks were set.
     pub replan: bool,
     /// The instruction just run ended by turning on an interrupt that was
     /// waiting, which the CPU sees too late to take it before the next one.
@@ -335,7 +336,10 @@ impl Machine {
                     }
                     self.z80.reset = reset;
                 }
-                0x30 if byte != Some(0) => self.cart.write_register(addr | 1, low),
+                0x30 if byte != Some(0) => {
+                    self.cart.write_register(addr | 1, low);
+                    self.replan = true;
+                }
                 _ => {}
             },
             0xC0..0xE0 => {

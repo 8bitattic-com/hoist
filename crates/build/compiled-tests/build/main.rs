@@ -225,6 +225,8 @@ fn main() {
         #[cfg(feature = "genesis")]
         ("genesis", "code the Z80 changes", genesis::z80),
         #[cfg(feature = "genesis")]
+        ("genesis", "banks changed under the code", genesis::banks),
+        #[cfg(feature = "genesis")]
         ("genesis", "colours", genesis::colours),
         #[cfg(feature = "ps1")]
         ("ps1", "random instructions", ps1::random),

@@ -4,7 +4,8 @@
 //! run one after another for ever. Interrupts come as they will. An instruction
 //! that fails, as one that reads a word from an odd address does, goes on to
 //! the next block. In [`z80`], the Z80 changes the 68000's code as it runs.
-//! [`colours`] is the one with a picture and sound.
+//! In [`banks`], the 68000 changes the bank it runs from. [`colours`] is the
+//! one with a picture and sound.
 
 use crate::random::Random;
 use hoist_genesis::cpu::lift;
@@ -268,6 +269,45 @@ pub fn colours() -> Vec<u8> {
         w.patch(vector * 4, interrupt);
     }
     image(&w.rom, b"COLOURS")
+}
+
+/// Code past 4 MiB that puts another bank where it is itself, so that what
+/// comes next is that one's: two banks, each going on in the other.
+pub fn banks() -> Vec<u8> {
+    const BANK: usize = 0x8_0000;
+    const REGISTER: u32 = 0xA1_30F3; // of the second 512 KiB
+    let mut w = Writer {
+        rom: vec![0; START as usize / 2],
+        random: Random(0),
+    };
+    let set = |w: &mut Writer, bank: u16| {
+        // move.b #bank,REGISTER
+        w.put(&[0x13FC, bank, (REGISTER >> 16) as u16, REGISTER as u16]);
+    };
+    let first = w.here();
+    for bank in [8, 9] {
+        set(&mut w, bank);
+        w.long(0x4EB9, BANK as u32); // jsr
+    }
+    w.long(0x4EF9, first); // jmp
+    w.patch(0, STACK);
+    for vector in 1..64 {
+        w.patch(vector * 4, first);
+    }
+    let start = std::mem::take(&mut w.rom);
+    w.rom = vec![0; 10 * BANK / 2];
+    w.rom[..start.len()].copy_from_slice(&start);
+    for (bank, other, count) in [(8, 9, 0x5240), (9, 8, 0x5641)] {
+        let mut code = Writer {
+            rom: Vec::new(),
+            random: Random(0),
+        };
+        set(&mut code, other);
+        code.put(&[count, 0x4E75]); // addq.w #1,d0, or #3,d1; rts
+        let at = bank * BANK / 2;
+        w.rom[at..at + code.rom.len()].copy_from_slice(&code.rom);
+    }
+    image(&w.rom, b"BANKS")
 }
 
 /// Loops in RAM that read a register of the hardware, which catches the Z80 up,
