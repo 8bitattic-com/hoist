@@ -12,6 +12,7 @@
 
 use crate::cart::Region;
 use crate::machine::CPU_HZ;
+use crate::rdp::rgba16;
 use hoist_core::gpu::{self, Batch, Ring};
 
 /// The VI's clock, which counts out lines.
@@ -271,12 +272,8 @@ impl Vi {
                 if p.bytes == 4 {
                     px.copy_from_slice(&[read(0), read(1), read(2), 0xFF]);
                 } else {
-                    let v = u16::from_be_bytes([read(0), read(1)]);
-                    let c5 = |s: u32| {
-                        let c = ((v >> s) & 31) as u8;
-                        c << 3 | c >> 2
-                    };
-                    px.copy_from_slice(&[c5(11), c5(6), c5(1), 0xFF]);
+                    let [r, g, b, _] = rgba16(u16::from_be_bytes([read(0), read(1)]));
+                    px.copy_from_slice(&[r, g, b, 0xFF]);
                 }
             }
         }

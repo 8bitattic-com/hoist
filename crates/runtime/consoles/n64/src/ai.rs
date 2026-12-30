@@ -14,9 +14,8 @@ pub struct Ai {
     dram_addr: u32,
     /// The buffer playing, and the one queued after it.
     fifo: [Option<Buffer>; 2],
-    pub dacrate: u32,
-    pub bitrate: u32,
-    pub enabled: bool,
+    dacrate: u32,
+    enabled: bool,
     /// Where the playing buffer is, in its samples, as a fraction of the
     /// DAC's clock: one sample is `dacrate + 1` VI clocks.
     pos: u64,
@@ -36,7 +35,6 @@ impl Ai {
             dram_addr: 0,
             fifo: [None; 2],
             dacrate: 0,
-            bitrate: 0,
             enabled: false,
             pos: 0,
             last: [0.0; 2],
@@ -66,10 +64,9 @@ impl Ai {
                 }
             }
             0x08 => self.enabled = v & 1 != 0,
-            // Writing the status clears the interrupt (the caller clears MI's bit).
-            0x0C => {}
             0x10 => self.dacrate = v & 0x3FFF,
-            0x14 => self.bitrate = v & 0xF,
+            // Writing the status clears the interrupt (the caller clears MI's
+            // bit), and the bit rate changes nothing that is heard.
             _ => {}
         }
     }

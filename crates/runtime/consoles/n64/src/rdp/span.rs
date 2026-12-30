@@ -45,7 +45,7 @@ impl Row {
     }
 }
 
-/// What eight pixels bring to the pipeline ([`super::draw::Fragment`]).
+/// What eight pixels bring to the pipeline (`Fragment` in `draw.rs` is one's).
 struct Pixels {
     shade: [Eight; 4],
     /// Texture coordinates in s10.5, when a texel is read.
@@ -78,26 +78,26 @@ impl Tiles {
 
 /// A triangle, as its spans are drawn.
 pub(super) struct Triangle<'a> {
-    prim: &'a Prim,
-    rcp: &'static raster::Reciprocals,
-    shaded: bool,
-    textured: bool,
-    persp: bool,
-    sharpen: bool,
-    detail: bool,
-    antialias: bool,
+    pub prim: &'a Prim,
+    pub rcp: &'static raster::Reciprocals,
+    pub shaded: bool,
+    pub textured: bool,
+    pub persp: bool,
+    pub sharpen: bool,
+    pub detail: bool,
+    pub antialias: bool,
     /// Each attribute's step from a pixel to the one on its right, and how far
     /// each of eight is from the first.
-    step: [i32; 8],
+    pub step: [i32; 8],
     along: [Eight; 8],
     /// Steps of s, t and w to the next line.
-    down: [i32; 3],
+    pub down: [i32; 3],
     /// Shade and depth steps to a sample, in quarters of a pixel and quarter
     /// lines.
-    sample_dx: [i32; 4],
-    sample_dy: [i32; 4],
-    z_dx: i32,
-    z_dy: i32,
+    pub sample_dx: [i32; 4],
+    pub sample_dy: [i32; 4],
+    pub z_dx: i32,
+    pub z_dy: i32,
 }
 
 impl<'a> Triangle<'a> {
@@ -232,8 +232,7 @@ impl State {
         if bytes == 1 || x1 < x0 {
             return None;
         }
-        let first = y as u32 * self.color.width + x0 as u32;
-        let color = ((self.color.addr + first * bytes) & 0x7F_FFFF) as usize;
+        let color = (self.color_at(x0, y) & 0x7F_FFFF) as usize;
         let z = self.z_at(x0, y);
         let n = (x1 - x0 + 1) as usize;
         let (color_end, z_end) = (color + n * bytes as usize, z + n * 2);

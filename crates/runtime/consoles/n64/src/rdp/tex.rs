@@ -37,6 +37,13 @@ pub struct Tile {
     pub th: u32,
 }
 
+impl Tile {
+    /// Set its bounds: left, top, right and bottom, in quarter texels.
+    pub fn set_bounds(&mut self, bounds: [u32; 4]) {
+        [self.sl, self.tl, self.sh, self.th] = bounds;
+    }
+}
+
 pub mod format {
     pub const RGBA: u32 = 0;
     pub const CI: u32 = 2;
@@ -44,7 +51,8 @@ pub mod format {
     pub const I: u32 = 4;
 }
 
-fn rgba16(v: u16) -> [u8; 4] {
+/// A 16-bit colour, of 5 bits a channel and one of alpha.
+pub fn rgba16(v: u16) -> [u8; 4] {
     let c = |s: u32| {
         let x = ((v >> s) & 31) as u8;
         x << 3 | x >> 2
@@ -119,7 +127,7 @@ impl State {
     /// texels, of one line), into TMEM from the tile on, each four times.
     pub fn load_tlut(&mut self, tile: usize, bounds: [u32; 4], rdram: Ram<'_>) {
         let t = &mut self.tiles[tile];
-        [t.sl, t.tl, t.sh, t.th] = bounds;
+        t.set_bounds(bounds);
         let t = *t;
         let Some(run) = TlutRun::new(&self.texture, bounds) else {
             return;
@@ -145,7 +153,7 @@ impl State {
 
     /// `LOAD_BLOCK`: texels `sl` to `sh` of line `tl`, as one run into
     /// TMEM, with `dxt` (1.11) telling which 64-bit words are odd lines.
-    pub fn load_block(&mut self, tile: usize, sl: u32, tl: u32, sh: u32, dxt: u32, rdram: Ram<'_>) {
+    pub fn load_block(&mut self, tile: usize, [sl, tl, sh, dxt]: [u32; 4], rdram: Ram<'_>) {
         let t = self.tiles[tile];
         let img = self.texture;
         if sh < sl {
@@ -185,10 +193,7 @@ impl State {
     pub fn load_tile(&mut self, tile: usize, bounds: [u32; 4], rdram: Ram<'_>) {
         let [sl, tl, sh, th] = bounds.map(|v| v >> 2);
         let t = &mut self.tiles[tile];
-        t.sl = bounds[0];
-        t.tl = bounds[1];
-        t.sh = bounds[2];
-        t.th = bounds[3];
+        t.set_bounds(bounds);
         let t = *t;
         let img = self.texture;
         if sh < sl || th < tl {
@@ -281,14 +286,6 @@ impl State {
         }
         self.palette_ia = Some(ia);
     }
-
-    /// A texel of `tile` at texture coordinates (`s`, `t`) in s10.5, after
-    /// the tile's shift, bounds, clamp, mirror and mask; filtered when the
-    /// mode asks.
-    pub fn sample(&mut self, tile: usize, s: i32, t: i32) -> [u8; 4] {
-        self.decode_palette();
-        self.sampler(tile).sample(&self.tmem, &self.palette, s, t)
-    }
 }
 
 /// The palette decoded to RGBA, by index ([`State::decode_palette`]).
@@ -310,21 +307,32 @@ enum Kind {
     I4,
 }
 
-/// The [`Kind`] numbered `k` ([`Sampler::sample`]).
-#[inline(always)]
-const fn kind(k: u8) -> Kind {
-    match k {
-        0 => Kind::Rgba32,
-        1 => Kind::Rgba16,
-        2 => Kind::Ia16,
-        3 => Kind::Tlut16,
-        4 => Kind::Tlut8,
-        5 => Kind::Ia8,
-        6 => Kind::I8,
-        7 => Kind::Tlut4,
-        8 => Kind::Ia4,
-        _ => Kind::I4,
-    }
+/// Every [`Kind`], by its number.
+const KINDS: [Kind; 10] = [
+    Kind::Rgba32,
+    Kind::Rgba16,
+    Kind::Ia16,
+    Kind::Tlut16,
+    Kind::Tlut8,
+    Kind::Ia8,
+    Kind::I8,
+    Kind::Tlut4,
+    Kind::Ia4,
+    Kind::I4,
+];
+
+/// `$run` with `$k` the number of `$kind` in [`KINDS`], as a constant: each
+/// kind's sampling is compiled for it alone.
+macro_rules! for_kind {
+    ($kind:expr, $k:ident => $run:expr) => {
+        for_kind!($kind, $k => $run, 0 1 2 3 4 5 6 7 8 9)
+    };
+    ($kind:expr, $k:ident => $run:expr, $($n:literal)*) => {
+        match $kind as u8 {
+            $($n => { const $k: u8 = $n; $run })*
+            _ => unreachable!(),
+        }
+    };
 }
 
 /// One axis of a tile: a coordinate is shifted, taken from the tile's
@@ -429,15 +437,14 @@ impl Sampler {
     }
 
     /// The texel at whole texel coordinates (`s`, `t`), as RGBA, for a
-    /// tile of kind `K` (a [`Kind`] as a number, so each kind's sampling
-    /// is compiled for it alone).
+    /// tile of kind `K` ([`for_kind`]).
     #[inline(always)]
     fn texel<const K: u8>(&self, tmem: &Tmem, pal: &Palette, s: u32, t: u32) -> [u8; 4] {
         let row = self.base + t as usize * self.line;
         let swap = if t & 1 != 0 { 4 } else { 0 };
         let byte = |off: usize| tmem[((row + off) ^ swap) & 0xFFF];
         let half = |off: usize| u16::from_be_bytes([byte(off), byte(off + 1)]);
-        match kind(K) {
+        match KINDS[K as usize] {
             Kind::Rgba32 => {
                 // Split across the two halves.
                 let a = ((row + s as usize * 2) ^ swap) & 0x7FF;
@@ -456,7 +463,7 @@ impl Sampler {
             Kind::Tlut4 | Kind::Ia4 | Kind::I4 => {
                 let b = byte(s as usize / 2);
                 let n = if s & 1 == 0 { b >> 4 } else { b & 15 };
-                match kind(K) {
+                match KINDS[K as usize] {
                     Kind::Tlut4 => pal[((self.palette << 4) as usize | n as usize) & 0xFF],
                     Kind::Ia4 => {
                         let i = n >> 1;
@@ -556,18 +563,7 @@ impl Sampler {
 
     /// The texel at whole texel coordinates, as RGBA.
     pub(super) fn whole(&self, tmem: &Tmem, pal: &Palette, s: u32, t: u32) -> [u8; 4] {
-        match self.kind {
-            Kind::Rgba32 => self.texel::<0>(tmem, pal, s, t),
-            Kind::Rgba16 => self.texel::<1>(tmem, pal, s, t),
-            Kind::Ia16 => self.texel::<2>(tmem, pal, s, t),
-            Kind::Tlut16 => self.texel::<3>(tmem, pal, s, t),
-            Kind::Tlut8 => self.texel::<4>(tmem, pal, s, t),
-            Kind::Ia8 => self.texel::<5>(tmem, pal, s, t),
-            Kind::I8 => self.texel::<6>(tmem, pal, s, t),
-            Kind::Tlut4 => self.texel::<7>(tmem, pal, s, t),
-            Kind::Ia4 => self.texel::<8>(tmem, pal, s, t),
-            Kind::I4 => self.texel::<9>(tmem, pal, s, t),
-        }
+        for_kind!(self.kind, K => self.texel::<K>(tmem, pal, s, t))
     }
 
     /// [`Sampler::texel`] for eight pixels, each a number with red in its low
@@ -576,7 +572,7 @@ impl Sampler {
     fn texel_eight<const K: u8>(&self, tmem: &Tmem, pal: &Palette, s: Eight, t: Eight) -> Eight {
         let row = t * self.line as i32 + self.base as i32;
         let swap = (t & 1) << 2;
-        let at = match kind(K) {
+        let at = match KINDS[K as usize] {
             Kind::Rgba32 => ((row + (s << 1)) ^ swap) & 0x7FE,
             Kind::Rgba16 | Kind::Ia16 | Kind::Tlut16 => ((row + (s << 1)) ^ swap) & 0xFFE,
             Kind::Tlut8 | Kind::Ia8 | Kind::I8 => ((row + s) ^ swap) & 0xFFF,
@@ -599,7 +595,7 @@ impl Sampler {
             s.has(1).pick(v, v >> 4) & 15
         };
         let grey = |i: Eight| i | i << 8 | i << 16;
-        match kind(K) {
+        match KINDS[K as usize] {
             Kind::Rgba32 => Eight::from_fn(|i| {
                 let a = at[i] as usize & 0x7FE;
                 i32::from_le_bytes([tmem[a], tmem[a + 1], tmem[a | 0x800], tmem[a | 0x801]])
@@ -644,18 +640,7 @@ impl Sampler {
         s: Eight,
         t: Eight,
     ) -> [Eight; 4] {
-        match self.kind {
-            Kind::Rgba32 => self.sample_eight_k::<0>(tmem, pal, s, t),
-            Kind::Rgba16 => self.sample_eight_k::<1>(tmem, pal, s, t),
-            Kind::Ia16 => self.sample_eight_k::<2>(tmem, pal, s, t),
-            Kind::Tlut16 => self.sample_eight_k::<3>(tmem, pal, s, t),
-            Kind::Tlut8 => self.sample_eight_k::<4>(tmem, pal, s, t),
-            Kind::Ia8 => self.sample_eight_k::<5>(tmem, pal, s, t),
-            Kind::I8 => self.sample_eight_k::<6>(tmem, pal, s, t),
-            Kind::Tlut4 => self.sample_eight_k::<7>(tmem, pal, s, t),
-            Kind::Ia4 => self.sample_eight_k::<8>(tmem, pal, s, t),
-            Kind::I4 => self.sample_eight_k::<9>(tmem, pal, s, t),
-        }
+        for_kind!(self.kind, K => self.sample_eight_k::<K>(tmem, pal, s, t))
     }
 
     #[inline(never)]
@@ -667,7 +652,7 @@ impl Sampler {
         t: Eight,
     ) -> [Eight; 4] {
         // `f` of each channel, or of the ones that differ in this kind.
-        let channels = |f: &dyn Fn(u32) -> Eight| match kind(K) {
+        let channels = |f: &dyn Fn(u32) -> Eight| match KINDS[K as usize] {
             Kind::I8 | Kind::I4 => [f(0); 4],
             Kind::Ia16 | Kind::Ia8 | Kind::Ia4 => {
                 let i = f(0);
@@ -699,21 +684,11 @@ impl Sampler {
         })
     }
 
-    /// The texel at (`s`, `t`) in s10.5: see [`State::sample`].
+    /// The texel at texture coordinates (`s`, `t`) in s10.5, after the tile's
+    /// shift, bounds, clamp, mirror and mask; filtered when the mode asks.
     #[inline]
     pub(super) fn sample(&self, tmem: &Tmem, pal: &Palette, s: i32, t: i32) -> [u8; 4] {
-        match self.kind {
-            Kind::Rgba32 => self.sample_k::<0>(tmem, pal, s, t),
-            Kind::Rgba16 => self.sample_k::<1>(tmem, pal, s, t),
-            Kind::Ia16 => self.sample_k::<2>(tmem, pal, s, t),
-            Kind::Tlut16 => self.sample_k::<3>(tmem, pal, s, t),
-            Kind::Tlut8 => self.sample_k::<4>(tmem, pal, s, t),
-            Kind::Ia8 => self.sample_k::<5>(tmem, pal, s, t),
-            Kind::I8 => self.sample_k::<6>(tmem, pal, s, t),
-            Kind::Tlut4 => self.sample_k::<7>(tmem, pal, s, t),
-            Kind::Ia4 => self.sample_k::<8>(tmem, pal, s, t),
-            Kind::I4 => self.sample_k::<9>(tmem, pal, s, t),
-        }
+        for_kind!(self.kind, K => self.sample_k::<K>(tmem, pal, s, t))
     }
 
     #[inline(never)]

@@ -16,9 +16,12 @@ mod raster;
 mod shared;
 mod span;
 mod tex;
+mod track;
 
 use shared::{Ram, Shared};
 pub use tex::Tile;
+pub(crate) use tex::rgba16;
+use track::{Track, overlap};
 
 /// TMEM's 4 KiB.
 pub type Tmem = [u8; 0x1000];
@@ -48,6 +51,16 @@ pub struct Image {
 }
 
 impl Image {
+    /// From the command that sets it.
+    fn new(c: u64) -> Image {
+        Image {
+            format: field(c, 53, 3),
+            size: field(c, 51, 2),
+            width: field(c, 32, 10) + 1,
+            addr: field(c, 0, 26),
+        }
+    }
+
     /// Bytes a pixel takes when drawn to.
     fn pixel_bytes(&self) -> u32 {
         match self.size {
@@ -143,6 +156,18 @@ impl Default for State {
     }
 }
 
+/// `bits` bits of a command word, from bit `at` up.
+fn field(c: u64, at: u32, bits: u32) -> u32 {
+    (c >> at & ((1 << bits) - 1)) as u32
+}
+
+/// The four coordinates of a command word that has them, in quarter pixels
+/// or texels: a tile's left, top, right and bottom, but a rectangle's right,
+/// bottom, left and top.
+fn bounds(c: u64) -> [u32; 4] {
+    [44, 32, 12, 0].map(|at| field(c, at, 12))
+}
+
 fn rgba(w: u64) -> [u8; 4] {
     (w as u32).to_be_bytes()
 }
@@ -164,160 +189,6 @@ pub struct Dp {
     track: Track,
     /// The states of jobs past the first, which `state` is.
     lanes: Vec<State>,
-}
-
-/// What the pending commands read and write, so that a command whose order
-/// against them matters waits for them. Jobs run the commands side by
-/// side, each on its own lines ([`State::owns`]), so between two commands
-/// only bytes that are on the same line of the same image keep their order.
-#[derive(Default)]
-struct Track {
-    /// The state that says where commands draw, as they set it.
-    color: Image,
-    z: u32,
-    texture: Image,
-    modes: u64,
-    /// The scissor's right and bottom, in quarter pixels.
-    right: u32,
-    bottom: u32,
-    /// What may be drawn to, an entry for each way its lines are laid out,
-    /// and what is loaded from.
-    drawn: Vec<Lines>,
-    loaded: Vec<Bytes>,
-    /// The pending draws can't be split into lines: one job runs them.
-    alone: bool,
-}
-
-/// A run of bytes in RDRAM: its start and end.
-type Bytes = (u32, u32);
-
-fn overlap(a: Bytes, b: Bytes) -> bool {
-    a.0 < b.1 && b.0 < a.1
-}
-
-/// `len` bytes of RDRAM at `addr`, which wraps at its 8 MiB.
-fn ram(addr: u32, len: u32) -> Bytes {
-    let at = addr & 0x7F_FFFF;
-    if at + len > 0x80_0000 {
-        return (0, 0x80_0000);
-    }
-    (at, at + len)
-}
-
-/// Lines of an image that commands may draw to.
-#[derive(Clone, Copy, PartialEq)]
-struct Lines {
-    /// Where line 0 is, and how far apart lines are.
-    addr: u32,
-    stride: u32,
-    bytes: Bytes,
-}
-
-impl Lines {
-    /// Whether the same memory is on other lines of `o`, so that different
-    /// jobs may draw it.
-    fn clashes(&self, o: &Lines) -> bool {
-        (self.addr, self.stride) != (o.addr, o.stride) && overlap(self.bytes, o.bytes)
-    }
-}
-
-/// What one command may draw to: the colour image, and the depth image if
-/// its modes use it.
-struct Target {
-    color: Lines,
-    z: Option<Lines>,
-    /// Its own lines share memory.
-    alone: bool,
-}
-
-impl Track {
-    /// What draw command `id` may draw to, within the scissor.
-    fn target(&self, id: u32) -> Target {
-        let cycle = (self.modes >> 52 & 3) as u32;
-        // Triangles in copy and fill modes draw the pixel at the scissor.
-        let right = if id < 0x10 && cycle >= draw::COPY {
-            (self.right >> 2) + 1
-        } else {
-            self.right.div_ceil(4)
-        };
-        let lines = |addr: u32, pixel: u32| {
-            let stride = self.color.width * pixel;
-            Lines {
-                addr,
-                stride,
-                bytes: ram(addr, (self.bottom >> 2) * stride + right * pixel),
-            }
-        };
-        let color = lines(self.color.addr, self.color.pixel_bytes());
-        // The depth test and update, which filling doesn't do.
-        let fills = cycle == draw::FILL && !matches!(id, 0x24 | 0x25);
-        let z = (!fills && self.modes & 0x30 != 0).then(|| lines(self.z & !1, 2));
-        // Past the image's width a line runs into the next.
-        let alone = right > self.color.width || z.is_some_and(|z| z.clashes(&color));
-        Target { color, z, alone }
-    }
-
-    /// Whether the pending commands must be drawn before one drawing to `t`.
-    fn clashes(&self, t: &Target) -> bool {
-        if !self.drawn.is_empty() && self.alone != t.alone {
-            return true;
-        }
-        [Some(t.color), t.z].iter().flatten().any(|l| {
-            // What is drawn to already was checked when it was first.
-            let known =
-                |d: &Lines| (d.addr, d.stride) == (l.addr, l.stride) && l.bytes.1 <= d.bytes.1;
-            !self.drawn.iter().any(known)
-                && (self.drawn.iter().any(|d| d.clashes(l))
-                    || self.loaded.iter().any(|&b| overlap(b, l.bytes)))
-        })
-    }
-
-    /// A command drawing to `t` is queued.
-    fn draws(&mut self, t: &Target) {
-        self.alone = t.alone;
-        for l in [Some(t.color), t.z].into_iter().flatten() {
-            match self
-                .drawn
-                .iter_mut()
-                .find(|d| (d.addr, d.stride) == (l.addr, l.stride))
-            {
-                Some(d) => d.bytes.1 = d.bytes.1.max(l.bytes.1),
-                None => self.drawn.push(l),
-            }
-        }
-    }
-
-    /// The bytes of the texture image a load command reads, if any.
-    fn load(&self, id: u32, c: u64) -> Option<Bytes> {
-        let f = |shift: u32| (c >> shift) as u32 & 0xFFF;
-        let (sl, tl, sh, th) = (f(44), f(32), f(12), f(0));
-        let t = self.texture;
-        if id == 0x30 {
-            let run = tex::TlutRun::new(&t, [sl, tl, sh, th])?;
-            return Some(ram(run.start, run.entries * run.step));
-        }
-        // Bytes to `n` texels, or to the end of the last of them.
-        let to = |n: u32| (n << t.size) >> 1;
-        let past = |n: u32| (n << t.size).div_ceil(2);
-        let (start, end) = match id {
-            // One run, in whole 64-bit words.
-            0x33 => {
-                let start = to(tl * t.width + sl);
-                let len = past((sh + 1).saturating_sub(sl)).next_multiple_of(8);
-                (start, start + len)
-            }
-            // Rows of a tile.
-            _ => {
-                let [sl, tl, sh, th] = [sl, tl, sh, th].map(|v| v >> 2);
-                if th < tl {
-                    return None;
-                }
-                let len = past((sh + 1).saturating_sub(sl));
-                (to(tl * t.width + sl), to(th * t.width + sl) + len)
-            }
-        };
-        (start < end).then(|| ram(t.addr + start, end - start))
-    }
 }
 
 /// A command's length in 64-bit words, by its number.
@@ -444,7 +315,6 @@ impl Dp {
     /// could touch the same memory out of order ([`Track`]).
     fn take(&mut self, id: u32, w: &[u64], rdram: &mut [u8]) {
         let c = w[0];
-        let f = |shift: u32, bits: u32| ((c >> shift) & ((1 << bits) - 1)) as u32;
         match id {
             0x08..=0x0F | 0x24 | 0x25 | 0x36 => {
                 let target = self.track.target(id);
@@ -461,22 +331,11 @@ impl Dp {
                     self.track.loaded.push(read);
                 }
             }
-            0x2D => (self.track.right, self.track.bottom) = (f(12, 12), f(0, 12)),
+            0x2D => [.., self.track.right, self.track.bottom] = bounds(c),
             0x2F => self.track.modes = c,
-            0x3D | 0x3F => {
-                let image = Image {
-                    format: f(53, 3),
-                    size: f(51, 2),
-                    width: f(32, 10) + 1,
-                    addr: f(0, 26),
-                };
-                if id == 0x3D {
-                    self.track.texture = image;
-                } else {
-                    self.track.color = image;
-                }
-            }
-            0x3E => self.track.z = f(0, 26),
+            0x3D => self.track.texture = Image::new(c),
+            0x3E => self.track.z = field(c, 0, 26),
+            0x3F => self.track.color = Image::new(c),
             _ => {}
         }
         self.pending.extend_from_slice(w);
@@ -499,10 +358,10 @@ impl Dp {
             self.state.band = (0, 1);
             self.state.execute_all(&pending, Ram::new(rdram));
         } else {
-            self.lanes.resize_with(jobs - 1, State::default);
-            for lane in &mut self.lanes {
-                lane.copy_from(&self.state);
-            }
+            let mut lanes = std::mem::take(&mut self.lanes);
+            lanes.resize_with(jobs - 1, State::default);
+            let lanes = lanes.into_iter().map(|lane| lane.like(&self.state));
+            self.lanes = lanes.collect();
             let states: Vec<std::sync::Mutex<&mut State>> = std::iter::once(&mut self.state)
                 .chain(self.lanes.iter_mut())
                 .map(std::sync::Mutex::new)
@@ -533,30 +392,28 @@ type OwnLines = std::iter::StepBy<std::ops::Range<i32>>;
 const MAX_JOBS: usize = 16;
 
 impl State {
-    /// A copy of `other`'s state (not its scratch space).
-    fn copy_from(&mut self, other: &State) {
-        self.tmem.copy_from_slice(&other.tmem[..]);
-        self.palette.copy_from_slice(&other.palette[..]);
-        self.palette_ia = other.palette_ia;
-        self.tiles = other.tiles;
-        self.color = other.color;
-        self.texture = other.texture;
-        self.z_addr = other.z_addr;
-        self.scissor = other.scissor;
-        self.modes = other.modes;
-        self.combine = other.combine;
-        self.fill = other.fill;
-        self.fog = other.fog;
-        self.blend = other.blend;
-        self.prim = other.prim;
-        self.env = other.env;
-        self.prim_lod_frac = other.prim_lod_frac;
-        self.prim_min_level = other.prim_min_level;
-        self.prim_z = other.prim_z;
-        self.prim_dz = other.prim_dz;
-        self.convert = other.convert;
-        self.noise = other.noise;
-        self.changed = true;
+    /// This state with everything a command can set as `other` has it, and
+    /// the buffers it had.
+    fn like(self, other: &State) -> State {
+        let State {
+            mut tmem,
+            mut palette,
+            cvg,
+            ready,
+            ..
+        } = self;
+        tmem.copy_from_slice(&other.tmem[..]);
+        palette.copy_from_slice(&other.palette[..]);
+        State {
+            tmem,
+            palette,
+            cvg,
+            ready,
+            changed: true,
+            #[cfg(test)]
+            together: Default::default(),
+            ..*other
+        }
     }
 
     /// The lines this state draws of those from `y0`, which isn't negative, up
@@ -582,7 +439,7 @@ impl State {
     fn execute(&mut self, id: u32, w: &[u64], rdram: Ram<'_>) {
         let s = self;
         let c = w[0];
-        let f = |shift: u32, bits: u32| ((c >> shift) & ((1 << bits) - 1)) as u32;
+        let f = |at: u32, bits: u32| field(c, at, bits);
         // Drawing, syncs, the scissor, the fill colour and the images leave
         // how pixels are treated as it was. Any other command may change it.
         if !matches!(id, 0x08..=0x0F | 0x24..=0x29 | 0x2D | 0x36 | 0x37 | 0x3D..=0x3F) {
@@ -592,6 +449,7 @@ impl State {
         if s.singly {
             s.changed = true;
         }
+        let tile = f(24, 3) as usize;
         match id {
             0x08..=0x0F => s.triangle(w, rdram),
             0x24 | 0x25 => s.texture_rectangle(w, id == 0x25, rdram),
@@ -601,54 +459,33 @@ impl State {
                     *k = ((v << 23) as i32) >> 23;
                 }
             }
-            0x2D => s.scissor = [f(44, 12), f(32, 12), f(12, 12), f(0, 12)],
+            0x2D => s.scissor = bounds(c),
             0x2E => {
                 s.prim_z = f(16, 16) as u16;
                 s.prim_dz = f(0, 16) as u16;
             }
             0x2F => s.modes = c,
-            0x30 => s.load_tlut(
-                f(24, 3) as usize,
-                [f(44, 12), f(32, 12), f(12, 12), f(0, 12)],
-                rdram,
-            ),
-            0x32 | 0x35 => {
-                let t = &mut s.tiles[f(24, 3) as usize];
-                if id == 0x32 {
-                    t.sl = f(44, 12);
-                    t.tl = f(32, 12);
-                    t.sh = f(12, 12);
-                    t.th = f(0, 12);
-                } else {
-                    t.format = f(53, 3);
-                    t.size = f(51, 2);
-                    t.line = f(41, 9);
-                    t.tmem = f(32, 9);
-                    t.palette = f(20, 4);
-                    t.ct = c >> 19 & 1 != 0;
-                    t.mt = c >> 18 & 1 != 0;
-                    t.mask_t = f(14, 4);
-                    t.shift_t = f(10, 4);
-                    t.cs = c >> 9 & 1 != 0;
-                    t.ms = c >> 8 & 1 != 0;
-                    t.mask_s = f(4, 4);
-                    t.shift_s = f(0, 4);
-                }
+            0x30 => s.load_tlut(tile, bounds(c), rdram),
+            0x32 => s.tiles[tile].set_bounds(bounds(c)),
+            0x33 => s.load_block(tile, bounds(c), rdram),
+            0x34 => s.load_tile(tile, bounds(c), rdram),
+            0x35 => {
+                let t = &mut s.tiles[tile];
+                t.format = f(53, 3);
+                t.size = f(51, 2);
+                t.line = f(41, 9);
+                t.tmem = f(32, 9);
+                t.palette = f(20, 4);
+                t.ct = f(19, 1) != 0;
+                t.mt = f(18, 1) != 0;
+                t.mask_t = f(14, 4);
+                t.shift_t = f(10, 4);
+                t.cs = f(9, 1) != 0;
+                t.ms = f(8, 1) != 0;
+                t.mask_s = f(4, 4);
+                t.shift_s = f(0, 4);
             }
-            0x33 => s.load_block(
-                f(24, 3) as usize,
-                f(44, 12),
-                f(32, 12),
-                f(12, 12),
-                f(0, 12),
-                rdram,
-            ),
-            0x34 => s.load_tile(
-                f(24, 3) as usize,
-                [f(44, 12), f(32, 12), f(12, 12), f(0, 12)],
-                rdram,
-            ),
-            0x36 => s.fill_rectangle([f(12, 12), f(0, 12), f(44, 12), f(32, 12)], rdram),
+            0x36 => s.fill_rectangle(bounds(c), rdram),
             0x37 => s.fill = c as u32,
             0x38 => s.fog = rgba(c),
             0x39 => s.blend = rgba(c),
@@ -659,20 +496,9 @@ impl State {
             }
             0x3B => s.env = rgba(c),
             0x3C => s.combine = c,
-            0x3D | 0x3F => {
-                let image = Image {
-                    format: f(53, 3),
-                    size: f(51, 2),
-                    width: f(32, 10) + 1,
-                    addr: f(0, 26),
-                };
-                if id == 0x3D {
-                    s.texture = image;
-                } else {
-                    s.color = image;
-                }
-            }
+            0x3D => s.texture = Image::new(c),
             0x3E => s.z_addr = f(0, 26),
+            0x3F => s.color = Image::new(c),
             // Syncs, keys, and no-ops.
             _ => {}
         }
@@ -1044,7 +870,7 @@ mod tests {
                 }
             } else {
                 // Whole words, every other of them on an odd line.
-                state.load_block(0, x, y, x + w - 1, 0x800, Ram::new(&mut rdram));
+                state.load_block(0, [x, y, x + w - 1, 0x800], Ram::new(&mut rdram));
                 for i in 0..w.next_multiple_of(8) as usize {
                     let at = tile * 8 + (i ^ if i / 8 % 2 == 1 { 4 } else { 0 });
                     tmem[at & 0xFFF] = rdram[src + i];

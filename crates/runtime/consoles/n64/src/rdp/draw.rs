@@ -2,12 +2,12 @@
 //! texture units, the colour combiner, alpha compare, the depth buffer and
 //! the blender into the framebuffer.
 
-use super::State;
 use super::eight::{Eight, four};
 use super::raster::{self, Prim, S, T, W, Z, sign};
 use super::shared::Ram;
 use super::span::{Along, RectTexture, Triangle};
-use super::tex::Sampler;
+use super::tex::{Sampler, rgba16};
+use super::{State, bounds, field};
 
 /// The cycle types of the other modes.
 const TWO_CYCLE: u32 = 1;
@@ -76,7 +76,7 @@ struct Combiner {
 }
 
 impl Combiner {
-    /// Whether the cycle reads its first texel input (`tex0` of [`Combiner::run`]).
+    /// Whether the cycle reads its first texel input.
     fn reads_tex0(&self) -> bool {
         self.rgb.iter().any(|i| matches!(i, In::Tex0 | In::Tex0A))
             || self.alpha.iter().any(|i| matches!(i, AIn::Tex0))
@@ -329,7 +329,7 @@ impl Setup {
         ((v ^ v >> 15).wrapping_mul(0x85EB_CA77) >> 24) as i32
     }
 
-    /// A texel of `tile` ([`State::sample`]).
+    /// A texel of `tile` ([`Sampler::sample`]).
     #[inline(always)]
     fn sample(&self, st: &State, tile: usize, s: i32, t: i32) -> [u8; 4] {
         self.samplers[tile].sample(&st.tmem, &st.palette, s, t)
@@ -468,9 +468,31 @@ impl State {
         [xh >> 2, yh >> 2, (xl + 3) >> 2, (yl + 3) >> 2]
     }
 
+    /// The pixels in the scissor of a rectangle whose command gives `bounds`:
+    /// left, top, right and bottom (exclusive).
+    fn rectangle(&self, bounds: [u32; 4]) -> [i32; 4] {
+        let [xl, yl, xh, yh] = bounds.map(|v| v as i32);
+        let [x0, y0, x1, y1] = self.clip();
+        // In fill and copy modes the far edges are inclusive.
+        let inclusive = self.cycle_type() >= COPY;
+        let past = |v: i32| (if inclusive { v + 4 } else { v + 3 }) >> 2;
+        [
+            x0.max(xh >> 2),
+            y0.max(yh >> 2),
+            x1.min(past(xl)),
+            y1.min(past(yl)),
+        ]
+    }
+
+    /// The address of a pixel of the colour image.
+    #[inline(always)]
+    pub(super) fn color_at(&self, x: i32, y: i32) -> u32 {
+        self.color.addr + (y as u32 * self.color.width + x as u32) * self.color.pixel_bytes()
+    }
+
     #[inline(always)]
     fn put_raw<const N: usize>(&self, rdram: Ram<'_>, x: i32, y: i32, bytes: [u8; N]) {
-        let a = self.color.addr + (y as u32 * self.color.width + x as u32) * N as u32;
+        let a = self.color_at(x, y);
         if rdram.put((a & 0x7F_FFFF) as usize, bytes) {
             return;
         }
@@ -480,33 +502,18 @@ impl State {
     }
 
     fn get_color(&self, rdram: Ram<'_>, x: i32, y: i32) -> [i32; 4] {
-        let n = self.color.pixel_bytes();
-        let a = (self.color.addr + (y as u32 * self.color.width + x as u32) * n) as usize;
-        let at = a & 0x7F_FFFF;
-        if n == 2
-            && let Some(p) = rdram.get(at)
-        {
-            let v = u16::from_be_bytes(p) as i32;
-            let c = |s: i32| {
-                let x = (v >> s) & 31;
-                x << 3 | x >> 2
-            };
-            return [c(11), c(6), c(1), if v & 1 != 0 { 255 } else { 0 }];
-        }
-        let b = |i: usize| rdram.get((a + i) & 0x7F_FFFF).map_or(0, |[b]| b) as i32;
-        match n {
+        let a = self.color_at(x, y) as usize;
+        let b = |i: usize| rdram.get((a + i) & 0x7F_FFFF).map_or(0, |[b]| b);
+        let c = match self.color.pixel_bytes() {
             4 => [b(0), b(1), b(2), b(3)],
             2 => {
-                let v = b(0) << 8 | b(1);
-                let c = |s: i32| {
-                    let x = (v >> s) & 31;
-                    x << 3 | x >> 2
-                };
-                [c(11), c(6), c(1), if v & 1 != 0 { 255 } else { 0 }]
+                let both = rdram.get(a & 0x7F_FFFF);
+                rgba16(u16::from_be_bytes(both.unwrap_or_else(|| [b(0), b(1)])))
             }
             // All three are the byte, and the coverage always reads as whole.
             _ => [b(0), b(0), b(0), 0xE0],
-        }
+        };
+        c.map(|v| v as i32)
     }
 
     fn put_color(&self, rdram: Ram<'_>, x: i32, y: i32, c: [i32; 4]) {
@@ -519,40 +526,19 @@ impl State {
             }
             // Memory takes 16 bits at a time, of red and green: a pixel at
             // an odd address is green.
-            _ => self.put_raw(rdram, x, y, [c[self.byte_at(x, y) as usize & 1] as u8]),
+            _ => self.put_raw(rdram, x, y, [c[self.color_at(x, y) as usize & 1] as u8]),
         }
-    }
-
-    /// The address of a pixel of an 8-bit image.
-    fn byte_at(&self, x: i32, y: i32) -> u32 {
-        self.color.addr + y as u32 * self.color.width + x as u32
     }
 
     pub(super) fn z_at(&self, x: i32, y: i32) -> usize {
         ((self.z_addr + (y as u32 * self.color.width + x as u32) * 2) & 0x7F_FFFE) as usize
     }
 
-    /// `FILL_RECTANGLE` over `[xh, yh, xl, yl]` (quarter pixels).
-    pub fn fill_rectangle(&mut self, r: [u32; 4], rdram: Ram<'_>) {
-        let [xh, yh, xl, yl] = r.map(|v| v as i32);
-        let [cx0, cy0, cx1, cy1] = self.clip();
-        let cycle = self.cycle_type();
-        // In fill and copy modes the far edges are inclusive.
-        let inclusive = cycle >= COPY;
-        let x1 = if inclusive {
-            (xl >> 2) + 1
-        } else {
-            (xl + 3) >> 2
-        };
-        let y1 = if inclusive {
-            (yl >> 2) + 1
-        } else {
-            (yl + 3) >> 2
-        };
-        let (x0, y0) = ((xh >> 2).max(cx0), (yh >> 2).max(cy0));
-        let (x1, y1) = (x1.min(cx1), y1.min(cy1));
+    /// `FILL_RECTANGLE`, whose command gives `bounds`.
+    pub fn fill_rectangle(&mut self, bounds: [u32; 4], rdram: Ram<'_>) {
+        let [x0, y0, x1, y1] = self.rectangle(bounds);
         self.noise = self.noise.wrapping_add(1);
-        if cycle == FILL {
+        if self.cycle_type() == FILL {
             for y in self.lines(y0, y1) {
                 self.fill_row(rdram, y, x0, x1);
             }
@@ -582,12 +568,10 @@ impl State {
         if x1 <= x0 {
             return;
         }
-        let bytes = self.color.pixel_bytes();
-        let first = y as u32 * self.color.width + x0 as u32;
-        let at = ((self.color.addr + first * bytes) & 0x7F_FFFF) as usize;
+        let at = (self.color_at(x0, y) & 0x7F_FFFF) as usize;
         // The fill colour goes over memory again and again, every four bytes.
         let fill = self.fill_at(at as u32);
-        let len = (x1 - x0) as usize * bytes as usize;
+        let len = (x1 - x0) as usize * self.color.pixel_bytes() as usize;
         if !rdram.fill(at, len, fill.to_be_bytes()) {
             for x in x0..x1 {
                 self.fill_pixel(rdram, x, y);
@@ -603,10 +587,8 @@ impl State {
     }
 
     pub(super) fn fill_pixel(&self, rdram: Ram<'_>, x: i32, y: i32) {
-        let bytes = self.color.pixel_bytes();
-        let pixel = y as u32 * self.color.width + x as u32;
-        let fill = self.fill_at(self.color.addr + pixel * bytes).to_be_bytes();
-        match bytes {
+        let fill = self.fill_at(self.color_at(x, y)).to_be_bytes();
+        match self.color.pixel_bytes() {
             4 => self.put_raw(rdram, x, y, fill),
             2 => self.put_raw(rdram, x, y, [fill[0], fill[1]]),
             _ => self.put_raw(rdram, x, y, [fill[0]]),
@@ -615,53 +597,31 @@ impl State {
 
     /// `TEXTURE_RECTANGLE` (and its flipped form, which swaps s and t).
     pub fn texture_rectangle(&mut self, w: &[u64], flip: bool, rdram: Ram<'_>) {
-        let c = w[0];
-        let f = |v: u64, shift: u32, bits: u32| ((v >> shift) & ((1 << bits) - 1)) as i32;
-        let (xl, yl, tile, xh, yh) = (
-            f(c, 44, 12),
-            f(c, 32, 12),
-            f(c, 24, 3),
-            f(c, 12, 12),
-            f(c, 0, 12),
-        );
-        let d = w[1];
-        let s0 = f(d, 48, 16) as i16 as i32;
-        let t0 = f(d, 32, 16) as i16 as i32;
-        let dsdx = f(d, 16, 16) as i16 as i32;
-        let dtdy = f(d, 0, 16) as i16 as i32;
-        let cycle = self.cycle_type();
-        let [cx0, cy0, cx1, cy1] = self.clip();
-        let inclusive = cycle >= COPY;
-        let x1 = if inclusive {
-            (xl >> 2) + 1
-        } else {
-            (xl + 3) >> 2
-        };
-        let y1 = if inclusive {
-            (yl >> 2) + 1
-        } else {
-            (yl + 3) >> 2
-        };
+        let bounds = bounds(w[0]);
+        let tile = field(w[0], 24, 3) as usize;
+        let [s0, t0, dsdx, dtdy] = [48, 32, 16, 0].map(|at| (w[1] >> at) as i16 as i32);
+        let [x0, y0, x1, y1] = self.rectangle(bounds);
+        // The rectangle's corner, which the scissor may cut.
+        let [_, _, left, top] = bounds.map(|v| (v >> 2) as i32);
         self.noise = self.noise.wrapping_add(1);
         let mut su = self.setup();
-        let (x0, x1) = ((xh >> 2).max(cx0), x1.min(cx1));
-        for y in self.lines((yh >> 2).max(cy0), y1.min(cy1)) {
-            // s5.10 steps on s10.5 coordinates, from the rectangle's corner.
-            let dy = y - (yh >> 2);
+        for y in self.lines(y0, y1) {
+            // s5.10 steps on s10.5 coordinates, from the corner.
+            let dy = y - top;
             // Where `along` steps on the line are in the texture.
             let place = |along: i32| {
                 let (a, b) = if flip { (dy, along) } else { (along, dy) };
                 (s0 + ((dsdx * a) >> 5), t0 + ((dtdy * b) >> 5))
             };
-            if cycle == COPY {
+            if self.cycle_type() == COPY {
                 let run = Run {
                     x: x0,
                     y,
                     way: 1,
-                    off: x0 - (xh >> 2),
+                    off: x0 - left,
                     length: x1 - x0,
                 };
-                self.copy_run(&su, rdram, tile as usize, run, place);
+                self.copy_run(&su, rdram, tile, run, place);
                 continue;
             }
             if let Some(row) = self.row(&su, rdram, y, x0, x1 - 1) {
@@ -669,7 +629,7 @@ impl State {
                 let along = |start: i32, step: i32| Along {
                     start,
                     step,
-                    from: xh >> 2,
+                    from: left,
                 };
                 let down = |start: i32, step: i32| along(start + ((step * dy) >> 5), 0);
                 let (s, t) = if flip {
@@ -677,18 +637,17 @@ impl State {
                 } else {
                     (along(s0, dsdx), down(t0, dtdy))
                 };
-                let tile = tile as usize;
                 self.rectangle_span(&mut su, rdram, row, Some(RectTexture { tile, s, t }));
                 continue;
             }
             for x in x0..x1 {
-                let (s, t) = place(x - (xh >> 2));
+                let (s, t) = place(x - left);
                 let frag = Fragment {
                     st: Some((s, t)),
                     z: (self.prim_z as u32) << 3,
                     cvg: 8,
-                    tile0: tile as usize,
-                    tile1: tile as usize + 1,
+                    tile0: tile,
+                    tile1: tile + 1,
                     // Without mipmapping the fraction reads as all ones.
                     lod_frac: if su.lod { 0 } else { 255 },
                     ..Fragment::default()
@@ -1245,54 +1204,40 @@ impl State {
                     continue;
                 }
             }
-            self.span_singly(&mut su, rdram, &p, (shaded, textured), &sp, y, &cvg);
+            self.span_singly(&mut su, rdram, &tri, &sp, y, &cvg);
         }
         self.cvg = cvg;
         self.ready = Some(su);
     }
 
-    /// Draw line `y` of the triangle `p`, whose pixels are `sp`, one by one
-    /// from the major edge to the minor, stepping the attributes.
+    /// Draw line `y` of a triangle, whose pixels are `sp`, one by one from the
+    /// major edge to the minor, stepping the attributes.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn span_singly(
         &self,
         su: &mut Setup,
         rdram: Ram<'_>,
-        p: &Prim,
-        (shaded, textured): (bool, bool),
+        tri: &Triangle,
         sp: &raster::Span,
         y: i32,
         cvg: &[u8],
     ) {
-        let cycle = self.cycle_type();
-        let m = self.modes;
-        let persp = m >> 51 & 1 != 0;
-        let (sharpen, detail) = (m >> 49 & 1 != 0, m >> 50 & 1 != 0);
-        let antialias = m >> 3 & 1 != 0;
-        let rcp = raster::reciprocals();
+        let (p, rcp, persp) = (tri.prim, tri.rcp, tri.persp);
+        let (sharpen, detail) = (tri.sharpen, tri.detail);
         let flip = p.flip;
         let xinc = if flip { 1 } else { -1 };
-        // The steps along a span, by which way it goes.
-        let step: [i32; 8] = std::array::from_fn(|i| {
-            let d = if i == Z { p.ddx[Z] } else { p.ddx[i] & !0x1F };
-            if flip { d } else { d.wrapping_neg() }
-        });
-        let down = [p.ddy[S] & !0x7FFF, p.ddy[T] & !0x7FFF, p.ddy[W] & !0x7FFF];
+        // The steps along the span, by which way it goes.
+        let step = tri.step.map(|d| if flip { d } else { d.wrapping_neg() });
+        let down = tri.down;
         let min_level = self.prim_min_level as i32;
-        // For partly covered pixels: shade and depth steps to a sample, in
-        // quarters of a pixel and quarter lines.
-        let sample_dx: [i32; 4] = std::array::from_fn(|i| sign((p.ddx[i] & !0x1F) >> 14, 13));
-        let sample_dy: [i32; 4] = std::array::from_fn(|i| sign(p.ddy[i] >> 14, 13));
-        let (zdx, zdy) = (sign(p.ddx[Z] >> 10, 22), sign(p.ddy[Z] >> 10, 22));
-        let (tile, tile_next) = (p.tile, p.tile + 1);
+        let tile = p.tile;
         let (length, off) = if flip {
             (sp.lx - sp.rx, sp.rx - sp.unscrx)
         } else {
             (sp.rx - sp.lx, sp.unscrx - sp.rx)
         };
         let mut a = sp.attr;
-        if cycle == COPY {
+        if self.cycle_type() == COPY {
             let run = Run {
                 x: sp.rx,
                 y,
@@ -1318,7 +1263,7 @@ impl State {
         for _ in 0..=length {
             'pixel: {
                 let c = cvg[x as usize & 1023];
-                if if antialias { c == 0 } else { c & 0x80 == 0 } {
+                if if tri.antialias { c == 0 } else { c & 0x80 == 0 } {
                     break 'pixel;
                 }
                 let full = c == 0xFF;
@@ -1328,7 +1273,7 @@ impl State {
                 let z = if full {
                     z >> 3
                 } else {
-                    ((z << 2) + ox * zdx + oy * zdy) >> 5
+                    ((z << 2) + ox * tri.z_dx + oy * tri.z_dy) >> 5
                 };
                 let z = match (z >> 17) & 3 {
                     2 => 0x3_FFFF,
@@ -1342,16 +1287,16 @@ impl State {
                     z,
                     cvg: c.count_ones() as i32,
                     tile0: tile,
-                    tile1: tile_next,
+                    tile1: tile + 1,
                     ..Fragment::default()
                 };
-                if shaded && su.shade {
+                if tri.shaded && su.shade {
                     for i in 0..4 {
                         // Bits 8 and 7 clamp: over 255, or under 0.
                         let v = if full {
                             a[i] >> 16
                         } else {
-                            ((a[i] >> 14 << 2) + ox * sample_dx[i] + oy * sample_dy[i]) >> 4
+                            ((a[i] >> 14 << 2) + ox * tri.sample_dx[i] + oy * tri.sample_dy[i]) >> 4
                         };
                         let v = v & 0x1FF;
                         frag.shade[i] = match v >> 7 {
@@ -1361,7 +1306,7 @@ impl State {
                         };
                     }
                 }
-                if textured {
+                if tri.textured {
                     let div = |s: i32, t: i32, w: i32| {
                         raster::divide(rcp, persp, s >> 16, t >> 16, w >> 16)
                     };
@@ -1459,7 +1404,7 @@ mod tests {
         };
         with(&mut st);
         rdram[..4].fill(0);
-        st.fill_rectangle([0, 0, 4, 4], Ram::new(rdram));
+        st.fill_rectangle([4, 4, 0, 0], Ram::new(rdram));
         rdram[0] != 0
     }
 
@@ -1865,7 +1810,7 @@ mod tests {
             ..State::default()
         };
         let mut rdram = [0; 8];
-        st.fill_rectangle([0, 0, 4, 4], Ram::new(&mut rdram));
+        st.fill_rectangle([4, 4, 0, 0], Ram::new(&mut rdram));
         rdram[0] as i32
     }
 
