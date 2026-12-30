@@ -63,6 +63,56 @@ pub mod video {
     }
 }
 
+/// The lines pictures covered of late, which the frame shows: a frame as tall
+/// as each picture would change size with every one that differs. The European
+/// Spyro: Year of the Dragon has two buffers that begin on the same line, one
+/// of 256 lines and one of 240, and a television shows both at one scale.
+#[derive(Default)]
+struct Covered {
+    /// First line and the one after the last, of this second's pictures and
+    /// of the second's before.
+    now: Option<(u32, u32)>,
+    before: Option<(u32, u32)>,
+    /// Pictures so far this second.
+    count: u32,
+    /// What the last frame showed: its lines, and its size.
+    shown: ((u32, u32), u32, u32),
+    /// Pictures since the last that reached all of it.
+    short: u32,
+}
+
+impl Covered {
+    /// The lines to show with a picture of `lines`, at most `most` of them.
+    fn with(&mut self, lines: (u32, u32), second: u32, most: u32) -> (u32, u32) {
+        let both = |a: (u32, u32), b: (u32, u32)| (a.0.min(b.0), a.1.max(b.1));
+        if self.count >= second {
+            self.before = self.now.take();
+            self.count = 0;
+        }
+        self.count += 1;
+        let now = self.now.map_or(lines, |n| both(n, lines));
+        let all = self.before.map_or(now, |b| both(b, now));
+        if all.1 - all.0 > most {
+            // The picture has moved too far to show both places.
+            *self = Covered::default();
+            self.now = Some(lines);
+            return lines;
+        }
+        self.now = Some(now);
+        all
+    }
+
+    /// Whether the lines a picture of `lines` doesn't reach keep what they
+    /// showed, in a frame of the lines `shown`, `w` by `h`: for a quarter of
+    /// a second, so that they don't flicker when every other picture has them.
+    fn keeps(&mut self, lines: (u32, u32), shown: ((u32, u32), u32, u32), second: u32) -> bool {
+        let same = self.shown == shown;
+        self.shown = shown;
+        self.short = if lines == shown.0 { 0 } else { self.short + 1 };
+        same && self.short <= second / 4
+    }
+}
+
 use crate::draw::{self, Mode, Paint, VRAM_H, VRAM_W, Varying, Vertex, Vram};
 use video::Timing;
 
@@ -95,6 +145,7 @@ pub struct Gpu {
     h_range: (u32, u32),
     v_range: (u32, u32),
     mode: u32,
+    covered: Covered,
     display_off: bool,
     dma_dir: u32,
     pub irq: bool,
@@ -134,6 +185,7 @@ impl Gpu {
             h_range: (0x200, 0xC00),
             v_range: (0x10, 0x100),
             mode: 0,
+            covered: Covered::default(),
             display_off: true,
             dma_dir: 0,
             irq: false,
@@ -277,8 +329,7 @@ impl Gpu {
         let x1 = self.h_range.0.clamp(start, end) / div * div;
         let x2 = self.h_range.1.clamp(x1, end) / div * div;
         let w = (((x2 - x1) / div + 2) & !3).max(4);
-        let (y1, y2) = self.v_range;
-        let lines = y2.saturating_sub(y1).clamp(1, self.timing.visible);
+        let lines = self.display_lines();
         let h = if self.mode & (1 << 5) != 0 && self.mode & (1 << 2) != 0 {
             lines * 2
         } else {
@@ -287,17 +338,43 @@ impl Gpu {
         (w, h)
     }
 
-    /// Copy the shown part of VRAM to the frame.
+    /// How many scanlines the display range covers.
+    fn display_lines(&self) -> u32 {
+        let (y1, y2) = self.v_range;
+        y2.saturating_sub(y1).clamp(1, self.timing.visible)
+    }
+
+    /// Copy the shown part of VRAM to the frame, which covers what pictures
+    /// have of late, black where they
+    /// no longer reach.
     fn present(&mut self) {
-        let (w, h) = self.display_size();
+        let (w, picture) = self.display_size();
+        let lines = self.display_lines();
+        let scale = picture / lines;
+        let top = self.v_range.0;
+        if self.display_off {
+            // A game can change the size behind this without it showing.
+            self.covered = Covered::default();
+        }
+        let second = self.timing.fps() as u32;
+        let reached = (top, top + lines);
+        let shown = self.covered.with(reached, second, self.timing.visible);
+        let h = (shown.1 - shown.0) * scale;
+        let keeps = self.covered.keeps(reached, (shown, w, h), second);
         self.frame_w = w;
         self.frame_h = h;
         self.frame.resize((w * h * 4) as usize, 0);
+        let stride = w as usize * 4;
+        let above = ((top - shown.0) * scale) as usize * stride;
+        let (above, rest) = self.frame.split_at_mut(above);
+        let (frame, below) = rest.split_at_mut(picture as usize * stride);
+        let black = |rows: &mut [u8]| rows.as_chunks_mut().0.fill([0, 0, 0, 0xFF]);
+        if !keeps {
+            black(above);
+            black(below);
+        }
         if self.display_off {
-            self.frame.fill(0);
-            for p in self.frame.as_chunks_mut::<4>().0 {
-                p[3] = 0xFF;
-            }
+            black(frame);
             return;
         }
         let depth24 = self.mode & (1 << 4) != 0;
@@ -305,7 +382,7 @@ impl Gpu {
         let len = if depth24 { w / 2 * 3 } else { w } as usize;
         let from = self.display_x as usize;
         let mut round = Vec::new();
-        for (y, out) in self.frame.chunks_exact_mut(w as usize * 4).enumerate() {
+        for (y, out) in frame.chunks_exact_mut(stride).enumerate() {
             let vy = (self.display_y as usize + y) % VRAM_H;
             let row = &self.vram[vy * VRAM_W..(vy + 1) * VRAM_W];
             let shown = match row.get(from..from + len) {
@@ -877,6 +954,40 @@ mod tests {
         g.gp1(0x0800_000B);
         g.gp1(0x06C7_E27E);
         assert_eq!(g.display_size(), (640, 256));
+    }
+
+    /// Pictures that differ in height don't change the frame's, nor flicker
+    /// where only some of them reach.
+    #[test]
+    fn the_frame_keeps_its_size() {
+        let mut g = Gpu::new(video::PAL);
+        g.vram.fill(0x7FFF);
+        g.gp1(0x0300_0000);
+        let mut show = |top: u32, bottom: u32| {
+            g.gp1(0x0700_0000 | bottom << 10 | top);
+            g.present();
+            let (frame, w, h) = g.frame();
+            let lit = |y: u32| frame[(y * w * 4) as usize] != 0;
+            let first = (0..h).position(lit).unwrap();
+            (h, first, (0..h).filter(|&y| lit(y)).count())
+        };
+        assert_eq!(show(39, 279), (240, 0, 240));
+        // Spyro: Year of the Dragon's two buffers.
+        for _ in 0..200 {
+            assert_eq!(show(39, 295), (256, 0, 256));
+            assert_eq!(show(39, 279), (256, 0, 256));
+        }
+        // Lines no picture reaches any more go black, then from the frame.
+        for _ in 0..20 {
+            show(41, 281);
+        }
+        assert_eq!(show(41, 281), (256, 2, 240));
+        for _ in 0..100 {
+            show(41, 281);
+        }
+        assert_eq!(show(41, 281), (240, 0, 240));
+        // Too far apart to show both.
+        assert_eq!(show(100, 340), (240, 0, 240));
     }
 
     /// Each pixel of the picture worked out on its own.

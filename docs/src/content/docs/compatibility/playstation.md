@@ -97,14 +97,16 @@ dithering; the mask bit; the drawing area and offset; flipped textured
 rectangles (the later GPU's E1 bits 12 and 13, which is the GPU the console
 reports); VRAM fills, copies, uploads and downloads. The display has every
 width, 480i, and 24-bit colour, and shows as much of each line and as many
-lines as the game's display ranges cover.
+lines as the game's display ranges cover. The frame is as tall as what they
+covered over the last second or two, so it keeps its size when a game's
+pictures differ, as those of the European Spyro: Year of the Dragon do.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
 | Drawing taking time | It is instant, and the GPU always reports ready, so scenes that would overload the hardware run smoother than on it |
-| Where the display ranges sit on the screen | Not done yet. The ranges set how much of VRAM shows, not where the picture sits on a TV: a game that moves its picture to centre it shows it in the same place, and a picture narrower than the mode's full line is stretched to fill the frame, not bordered |
+| Where the display ranges sit on the screen | Not done yet. The ranges set how much of VRAM shows, not where the picture sits on a TV: a game that moves its picture to centre it shows it in the same place after a second or two, and a picture narrower than the mode's full line is stretched to fill the frame, not bordered |
 | The texture cache and its clear command | Not done yet |
 | Bit-exact lines | Lines can differ slightly in place and shade. Triangles, quads and rectangles match a console in the [tests](#testing) |
 | Skipping lines while drawing to the display in interlace; alternating 262 and 263 line frames | Not done yet |
