@@ -120,6 +120,8 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
+        // Made here, before any drawing, as jobs must not allocate.
+        raster::reciprocals();
         let mut state = State {
             tmem: Box::new([0; 0x1000]),
             palette: Box::new([[0; 4]; 256]),
