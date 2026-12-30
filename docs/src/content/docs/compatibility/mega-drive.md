@@ -57,7 +57,7 @@ Not implemented:
 | --- | --- |
 | The prefetch queue | Not done yet. An instruction is read whole when it starts, so code that rewrites the instruction after it runs the new one, where hardware may run the old |
 | Memory refresh | Not done yet. The CPU gets 1 to 2% more time than on hardware |
-| Interrupts at their exact cycle in an instruction | They are taken between instructions |
+| Interrupts at their exact cycle in an instruction | They are taken between instructions, and one more runs after a write that turns a waiting interrupt on |
 | Bus errors and lock-ups | Unmapped addresses read as FFFF. On hardware some of them stop the console |
 | The startup ROM and lock of later consoles (TMSS) | The console is the first model, which has neither |
 

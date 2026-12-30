@@ -72,6 +72,9 @@ pub struct Machine {
     /// An interrupt may be due sooner than the last [`Next::Run`] said, or
     /// the Z80 wrote to RAM, where the 68000's code may be.
     pub replan: bool,
+    /// The instruction just run ended by turning on an interrupt that was
+    /// waiting, which the CPU sees too late to take it before the next one.
+    late: bool,
     /// From when to when a transfer to the VDP last had the 68000's bus.
     pub(crate) transfer_time: (u64, u64),
 }
@@ -90,6 +93,7 @@ impl Machine {
             region,
             clock: 0,
             replan: false,
+            late: false,
             transfer_time: (0, 0),
         }
     }
@@ -125,6 +129,10 @@ impl Machine {
             if std::mem::take(&mut self.vdp.frame_done) {
                 self.sound.run(self.clock);
                 return Ok(Next::FrameDone);
+            }
+            if std::mem::take(&mut self.late) {
+                // For one instruction.
+                return Ok(Next::Run(self.clock + 1));
             }
             let level = self.vdp.interrupt();
             if exception::takes(regs, level) {
@@ -332,7 +340,10 @@ impl Machine {
             },
             0xC0..0xE0 => {
                 let port = addr & 0x1E | byte.unwrap_or(0);
+                self.vdp.advance(t);
+                let before = self.vdp.interrupt();
                 let until = self.write_vdp(port, v, byte.is_some(), t);
+                self.late = self.vdp.interrupt() > before;
                 self.wait(t, until);
             }
             _ => {}
@@ -720,6 +731,57 @@ impl Genesis {
                 system = self.regs.get(isa::SYS);
             }
             self.step()?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A game of `code`, at 200, and `interrupt`, at 300.
+    fn game(code: &[u16], interrupt: &[u16]) -> Genesis {
+        let mut words = vec![0u16; 0x200];
+        words[1] = 0x8000;
+        words[3] = 0x200;
+        words[2 * 28 + 1] = 0x300;
+        words[2 * 30 + 1] = 0x300;
+        words[0x100..][..code.len()].copy_from_slice(code);
+        words[0x180..][..interrupt.len()].copy_from_slice(interrupt);
+        let mut rom: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        rom[0x100..0x200].fill(b' ');
+        rom[0x100..0x104].copy_from_slice(b"SEGA");
+        Genesis::new(&rom).unwrap()
+    }
+
+    /// Sesame Street Counting Cafe needs it.
+    #[test]
+    fn an_interrupt_turned_on_comes_after_an_instruction() {
+        // The instruction that turns it on, and what the handler finds in D0.
+        let cases: [(&[u16], u8); 4] = [
+            (&[0x3ABC, 0x8164], 1),         // move.w #8164,(a5)
+            (&[0x2ABC, 0x8F02, 0x8164], 1), // move.l #8F028164,(a5)
+            // Not in its last access.
+            (&[0x2ABC, 0x8164, 0x8F02], 0),
+            // Turned on by the CPU's mask: at once.
+            (&[0x3ABC, 0x8164, 0x7000, 0x46FC, 0x2300], 0),
+        ];
+        for (on, seen) in cases {
+            let masked = on.contains(&0x46FC);
+            let mut code = vec![0x4BF9, 0x00C0, 0x0004]; // lea C00004,a5
+            code.extend([0x3ABC, 0x8144]); // move.w #8144,(a5)
+            code.extend([0x46FC, if masked { 0x2700 } else { 0x2300 }]); // move #n,sr
+            // move.w (a5),d0; btst #7,d0; beq *-6: until it waits.
+            code.extend([0x3015, 0x0800, 0x0007, 0x67F8]);
+            code.push(0x7000); // moveq #0,d0
+            code.extend(on);
+            code.extend([0x7001, 0x7002, 0x60FE]); // moveq #1,d0; moveq #2,d0; bra *
+            // move.b d0,FF0001; rte
+            let mut g = game(&code, &[0x13C0, 0x00FF, 0x0001, 0x4E73]);
+            g.machine.ram[1] = 0xFF;
+            g.run_frame().unwrap();
+            g.run_frame().unwrap();
+            assert_eq!(g.machine.ram[1], seen, "{on:04x?}");
         }
     }
 }

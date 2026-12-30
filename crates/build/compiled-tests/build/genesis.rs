@@ -161,6 +161,12 @@ pub fn rom() -> Vec<u8> {
                 w.put(&[0x33FC, register, 0x00C0, 0x0004]);
             }
         }
+        if n % 64 == 32 {
+            // The interrupts off, so that they wait for the write above.
+            for register in [0x8004u16, 0x8144] {
+                w.put(&[0x33FC, register, 0x00C0, 0x0004]);
+            }
+        }
         let ram = IN_RAM + n / 8 % 50 * 0x80;
         let in_ram = n % 8 == 7;
         let mut source = 0;
