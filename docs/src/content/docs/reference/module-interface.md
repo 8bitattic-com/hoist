@@ -2,7 +2,7 @@
 title: Game module interface
 description: The hoist_* exports every game module provides.
 sidebar:
-  order: 2
+  order: 3
 ---
 
 Every module exports the same functions. All data passes through the
@@ -30,45 +30,107 @@ isolated page (served with `Cross-Origin-Opener-Policy: same-origin` and
 `Cross-Origin-Embedder-Policy: require-corp`). `web/js/module.js` is a host
 that does all this.
 
-A game on a disc gets the disc's sectors from the host: `hoist_run_frame`
-stops part way through a frame to ask for them, and carries on when called
-again. A game on several discs starts with the first in the drive, and the
-host changes discs with `hoist_media_insert`.
+## The order of calls
+
+To start a game:
+
+1. `hoist_abi_version`, to know that the rest is as here, and `hoist_info`.
+2. `hoist_gpu`, if the host [draws for modules](#drawing-on-the-gpu).
+3. `hoist_save` for each save slot, to fill it with what was saved.
+4. `hoist_set_threads` and `hoist_set_time`.
+5. `hoist_init`.
+
+Then for each frame, at the rate `hoist_info` gives:
+
+1. `hoist_input_buttons` and `hoist_input_axis`, for each port.
+2. `hoist_run_frame`. While it returns 1, supply the disc sectors the game waits
+   for, and call it again.
+3. The picture, the sound, and the save slots that changed.
+
+## Exports
 
 | Export | Meaning |
 | --- | --- |
 | `hoist_abi_version() -> u32` | Interface version (2) |
-| `hoist_info() -> ptr`, `hoist_info_len()` | JSON: hoist's version (`hoist`), the interface's (`abi`), console and model, title, the ROM's SHA-1 (`sha1`), video size, fps and format, audio rate, channels and format, each controller port's `device`, `buttons` and `axes`, save slots, and `media`: the sector size and, in `discs`, each disc's `files` (names and sizes, end to end), or null. `media.files` repeats the first disc's. Empty when the module couldn't start: see `hoist_error` |
+| `hoist_info() -> ptr`, `hoist_info_len()` | JSON, [described below](#hoist_info). Empty when the module couldn't start: see `hoist_error` |
+| `hoist_error() -> ptr`, `hoist_error_len()` | Last error text |
 | `hoist_set_threads(n) -> u32` | Run work the console can split on up to `n` threads, the calling one included; returns how many there are. Call before `hoist_init`. What the game does doesn't change with it, only how fast |
-| `hoist_init() -> i32` | Start; 0 on success, below 0 on failure. Fill save slots first |
+| `hoist_set_time(unix_seconds: f64)` | Wall-clock time for real-time clocks: call after filling save slots, before `hoist_init` |
+| `hoist_init() -> i32` | Start; 0 on success, below 0 on failure |
 | `hoist_reset()` | Power-cycle, keeping saves, which controllers are plugged in, and what is held on them |
 | `hoist_run_frame() -> i32` | Advance one video frame; 0 on success, 1 when the game waits for disc sectors (supply them, then call again to finish the frame), below 0 when the game can't go on |
-| `hoist_media_first() -> u32`, `hoist_media_count() -> u32` | The disc sectors the game waits for: the first, and how many from there it would like |
-| `hoist_media_next() -> i32` | Optional. The sector the drive is on its way to, or -1 when it isn't seeking. Ask after each frame: the game will most likely read from there, a PlayStation's in 0.05 to 0.9 seconds, so a host that loads from far away should start now |
-| `hoist_media_buffer(bytes) -> ptr`, `hoist_media_supply(first)` | Fill the buffer with whole sectors from `first`, of the disc in the drive, then hand them over |
-| `hoist_media_disc() -> i32` | The disc in the drive, or that it is closing on, from 0 as in `media.discs`; -1 with the lid open |
-| `hoist_media_insert(disc)` | Change discs: put `disc` in, opening the lid a while first if it is closed, or (-1) open the lid and leave it open |
-| `hoist_video() -> ptr`, `hoist_video_width()`, `hoist_video_height()` | RGBA8888 pixels |
-| `hoist_audio() -> ptr`, `hoist_audio_frames()` | Interleaved `f32` samples from the last frame |
-| `hoist_input_buttons(port, mask)`, `hoist_input_axis(port, axis, value)` | Controller input; button bit order and axis numbers from the port's `buttons` and `axes` in `hoist_info`. An axis value of ±32767 is full deflection |
-| `hoist_input_connect(port, connected)` | Optional. Plug a controller into the port (1) or unplug it (0), leaving the port empty as the console sees it. Every port starts with one plugged in; consoles with built-in controls ignore it |
-| `hoist_save(slot) -> ptr`, `hoist_save_size(slot)`, `hoist_save_dirty(slot)` | Save memory, which stays at one address; `dirty` returns 1 once per change |
-| `hoist_set_time(unix_seconds: f64)` | Wall-clock time for real-time clocks: call after filling save slots, before `hoist_init` |
-| `hoist_rumble(port) -> f32` | Controller vibration over the last frame, 0 to 1 |
-| `hoist_misses() -> ptr`, `hoist_misses_len()` | JSON: every instruction that was not compiled and ran through the interpreter, which builds learn from, and (`pages`) the pages of RAM they ran from, in base64: 4 KiB on the PlayStation and Nintendo 64, 256 bytes on the others, with a few bytes after for an instruction that runs past the end. It is a whole [misses file](./labels.md#misses-files). Each page's `ran` lists where its instructions started, as the console numbers code: on the Super NES, the CPU's mode (M, X and E) above the 24-bit address, as code in RAM decodes by it. Call `hoist_misses` first. Both work after the module crashed (a call ended in a trap), when nothing else does |
-| `hoist_misses_version() -> u32` | Changes whenever the misses do, so a host need only call `hoist_misses` then |
-| `hoist_error() -> ptr`, `hoist_error_len()` | Last error text |
-| `hoist_gpu(level) -> u32` | Optional. Draw through the host's GPU at up to `level` (below); returns the level the module uses. Call before `hoist_init` |
-| `hoist_gpu_ring() -> ptr`, `hoist_gpu_ring_len()` | Where the module writes its GPU work, at a level above 0 |
-| `hoist_gpu_shaders() -> ptr`, `hoist_gpu_shaders_len()` | JSON: the module's shaders, for its GPU work |
 
-Arguments and results are 32-bit integers, except where the table says `f32`
+Arguments and results are 32-bit integers, except where a table says `f32`
 or `f64`. A pointer is an offset into the module's memory.
 
 :::caution
 A call can grow the module's memory, and views made before it don't reach the
 new part. Hosts should call first, then create views from `memory.buffer`.
 :::
+
+### Picture, sound and controllers
+
+| Export | Meaning |
+| --- | --- |
+| `hoist_video() -> ptr`, `hoist_video_width()`, `hoist_video_height()` | RGBA8888 pixels. The size can change from frame to frame |
+| `hoist_audio() -> ptr`, `hoist_audio_frames()` | Interleaved `f32` samples from the last frame |
+| `hoist_input_buttons(port, mask)`, `hoist_input_axis(port, axis, value)` | Controller input; button bit order and axis numbers from the port's `buttons` and `axes` in `hoist_info`. An axis value of ±32767 is full deflection |
+| `hoist_input_connect(port, connected)` | Optional. Plug a controller into the port (1) or unplug it (0), leaving the port empty as the console sees it. Every port starts with one plugged in; consoles with built-in controls ignore it |
+| `hoist_rumble(port) -> f32` | Controller vibration over the last frame, 0 to 1 |
+
+### Saves
+
+| Export | Meaning |
+| --- | --- |
+| `hoist_save(slot) -> ptr`, `hoist_save_size(slot)` | A save slot's memory, which stays at one address, to read and to fill |
+| `hoist_save_dirty(slot) -> u32` | 1 once per change |
+
+`hoist_info` lists the slots. A real-time clock is one too.
+
+### Discs
+
+A game on a disc gets the disc's sectors from the host: `hoist_run_frame`
+stops part way through a frame to ask for them, and carries on when called
+again. A game on several discs starts with the first in the drive.
+
+| Export | Meaning |
+| --- | --- |
+| `hoist_media_first() -> u32`, `hoist_media_count() -> u32` | The disc sectors the game waits for: the first, and how many from there it would like. The host can supply fewer |
+| `hoist_media_buffer(bytes) -> ptr`, `hoist_media_supply(first)` | Fill the buffer with whole sectors from `first`, of the disc in the drive, then hand them over |
+| `hoist_media_next() -> i32` | Optional. The sector the drive is on its way to, or -1 when it isn't seeking. Ask after each frame: the game will most likely read from there, a PlayStation's in 0.05 to 0.9 seconds, so a host that loads from far away should start now |
+| `hoist_media_disc() -> i32` | The disc in the drive, or that it is closing on, from 0 as in `media.discs`; -1 with the lid open |
+| `hoist_media_insert(disc)` | Change discs: put `disc` in, opening the lid a while first if it is closed, or (-1) open the lid and leave it open |
+
+A host that loads discs over a network can read them in
+[hoist's own format](./disc-format.md).
+
+### Misses
+
+| Export | Meaning |
+| --- | --- |
+| `hoist_misses() -> ptr`, `hoist_misses_len()` | A whole [misses file](./labels.md#misses-files): every instruction that was not compiled and ran through the interpreter, and the pages of RAM they ran from. Call `hoist_misses` first. Both work after the module crashed (a call ended in a trap), when nothing else does |
+| `hoist_misses_version() -> u32` | Changes whenever the misses do, so a host need only call `hoist_misses` then |
+
+### GPU
+
+| Export | Meaning |
+| --- | --- |
+| `hoist_gpu(level) -> u32` | Optional. Draw through the host's GPU at up to `level` ([below](#drawing-on-the-gpu)); returns the level the module uses. Call before `hoist_init` |
+| `hoist_gpu_ring() -> ptr`, `hoist_gpu_ring_len()` | Where the module writes its GPU work, at a level above 0 |
+| `hoist_gpu_shaders() -> ptr`, `hoist_gpu_shaders_len()` | JSON: the module's shaders, for its GPU work |
+
+## hoist_info
+
+| Field | |
+| --- | --- |
+| `abi`, `hoist` | The interface's version, and hoist's |
+| `console`, `model` | The console's id, such as `gb`, and which one the game runs as, such as `cgb` or `pal` |
+| `title`, `sha1` | The game's name, and its ROM's SHA-1, to keep its saves and misses by |
+| `video` | `width`, `height`, `fps`, and `format` (`rgba8888`) |
+| `audio` | `sample_rate`, `channels`, and `format` (`f32`) |
+| `ports` | Each controller port: its `device`, the names of its `buttons` in bit order, from bit 0, and of its `axes`, numbered from 0 |
+| `saves` | Each save slot: its number (`slot`), `kind`, such as `cart_ram`, `memory_card` or `rtc`, `size` in bytes, and whether it has a `battery`, without which a console forgets it |
+| `media` | For a game on discs, the `sector_size` and the `discs`, each with its `files` (names and sizes, end to end). `files` repeats the first disc's. Otherwise null |
 
 ## Drawing on the GPU
 
@@ -82,9 +144,9 @@ takes the highest it can use, up to that:
 | 2 | WebGPU | May use compute shaders as well (no module does yet) |
 
 A module without `hoist_gpu` is at level 0. Above it, `hoist_video` may not
-hold the picture, and then the width and height are 0; offered with 256 added to the level, a
-module keeps handing over each picture as it makes it itself too, to check the
-GPU's against.
+hold the picture, and then the width and height are 0. Offered with 256 added to
+the level, a module also makes each picture itself and hands it over, to check
+the GPU's against.
 
 **Shaders.** `hoist_gpu_shaders` lists them (`shaders`), in the order
 draw commands number them. Each has its `name`, its `wgsl` and entry

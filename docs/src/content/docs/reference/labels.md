@@ -2,7 +2,7 @@
 title: Libraries and misses
 description: What a game's library holds, and the formats of its files and of misses files.
 sidebar:
-  order: 1
+  order: 2
 ---
 
 A game's library is what hoist knows of its code: two files beside its ROM,
@@ -51,7 +51,8 @@ A location's space and address are in hex:
 
 | Console | Space | Address |
 | --- | --- | --- |
-| Game Boy, NES, Master System, Game Gear | ROM bank | CPU address |
+| Game Boy, Master System, Game Gear | 16 KiB bank of the ROM | CPU address |
+| NES | 8 KiB bank of the ROM, whatever the board switches | CPU address |
 | Super NES | CPU mode the code runs in: bit 0 for an 8-bit accumulator, bit 1 for 8-bit index registers, bit 2 for emulation mode (the same bytes decode differently by mode) | Includes the bank: `03:808000` |
 | PlayStation | `00` for the BIOS | CPU address |
 | Mega Drive | 512 KiB bank of the ROM | CPU address |
@@ -93,9 +94,7 @@ in this format too, with no locations.
 On the Nintendo 64, the page at `04001000` is the RSP's instruction memory.
 
 `hoist learn` takes files that end in `.json`, of up to 64 MiB and 16,384 pages.
-A library holds as many pages, and up to 256 copies of one, enough for a game
-that loads many overlays at one address. Of code that rewrites itself, it keeps
-16 versions.
 It refuses one that is damaged, or names code the game can't run. A library
-holds as many pages, and up to 256 with different bytes at one address: `learn`
-says how many it left out.
+holds as many pages, and up to 256 with different bytes at one address, enough
+for a game that loads many overlays there: `learn` says how many it left out. Of
+code that rewrites itself, a library keeps 16 versions.

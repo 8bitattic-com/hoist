@@ -2,7 +2,7 @@
 title: Disc format
 description: How hoist pack stores a game's discs, for writing a player that loads them.
 sidebar:
-  order: 3
+  order: 4
 ---
 
 `hoist pack` stores a game's discs so that a player loads only the pieces the
@@ -134,6 +134,20 @@ It is JSON:
 Discs and blocks count from 0. The block after another on the disc is counted as
 any other is, so the counts say how often the game reads on and how often it
 jumps, and where to.
+
+A recording, which the [player](../guides/playing.md#disc-reads) downloads, is
+JSON too:
+
+| Field | |
+| --- | --- |
+| `format` | `hoist-reads-1` |
+| `sha1` | The game's, as in the index |
+| `runs` | `[frame, disc, first, count]` for each run of sectors the game asked for, in order |
+
+The player adds `console`, `title`, `fps`, `frames` (how many were run) and
+`sectors` (how many each disc has), which `hoist map` doesn't read. It takes
+files that end in `.json`, of up to 64 MiB, and refuses one that names sectors
+the discs don't have.
 
 `web/js/discmap.js` loads by it. From where the game is, it follows the counts
 to the likeliest blocks, taking the first four after each jump, and loads up to

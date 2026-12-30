@@ -28,6 +28,7 @@ PlayStation game's disc is loaded in pieces as the game asks, if it is
 [packed](./building.md#packing-discs), with its `.index` beside the module and
 named like it. Otherwise open its files as above. The server gives out only
 modules and packed discs, never ROMs or BIOSes, and only to this computer.
+Without `--games`, *Games* isn't there.
 
 To try a slower connection, `--delay 80 --speed 10` has each request for a disc
 wait 80 ms, and everything it loads come at 10 Mbit/s. The status line counts the
@@ -35,8 +36,8 @@ waits long enough to hear. The game stands still in each, so a slow connection
 can't make it go wrong. If the connection is lost it waits until it is back.
 
 `?game=games/psx/game.wasm` after the page's address opens a module at once. It
-can be on another server that allows it (CORS), which must answer range requests
-for discs.
+can be on another server, if that lets other sites read its files (CORS), and
+answers range requests for discs.
 
 ## Running a game
 
@@ -49,12 +50,10 @@ time: the lid opens for a few seconds, then closes on the disc picked, as
 a player would swap them. *Lid open* leaves it open.
 
 The page has to be served, not opened from disk: modules run on several
-threads, which share memory, and a browser only lets a page share memory when
-it is served with the headers `hoist serve` sends
-(`Cross-Origin-Opener-Policy: same-origin` and
-`Cross-Origin-Embedder-Policy: require-corp`). Current Chrome, Edge, Firefox
-and Safari do, on desktop and mobile (Safari from 16.4, on iOS too, for drawing
-from a worker).
+threads, which share memory, and a browser only lets a page do that when it is
+served with [the headers](../reference/module-interface.md) `hoist serve` sends.
+Current Chrome, Edge, Firefox and Safari do, on desktop and mobile (Safari from
+16.4, on iOS too, for drawing from a worker).
 
 ## Controls
 
@@ -95,8 +94,8 @@ from a worker).
 
 The game also pauses while its tab is out of sight.
 
-A gamepad works too. On consoles with two controller ports, a second
-gamepad plays player 2.
+A gamepad works too, beside the keyboard. On a console with several controller
+ports the first plays player 1, and each one after it the next player.
 
 A PlayStation has a DualShock in each port. It starts in digital mode, as
 the hardware does; the Analog button (M, or a gamepad's centre button)
@@ -112,8 +111,6 @@ right stick is the four C buttons.
 
 On a Mega Drive, a gamepad's left, bottom and right face buttons are A, B and
 C, and the left shoulder, the top button and the right shoulder are X, Y and Z.
-Players 3 and 4 of a J-Cart game (Micro Machines 2) have the third and fourth
-gamepads.
 
 Games on a cartridge with a tilt sensor (Kirby Tilt 'n' Tumble) are tilted
 with I, J, K and L (halfway), a gamepad's right stick, or by tilting a
@@ -123,8 +120,11 @@ phone or tablet with a motion sensor.
 
 When code the build did not compile runs, on the module's interpreter, the page
 lists these misses under *For the next build*. *Download* saves them as a
-misses file, and *Clear* empties the list once you have it. Keep these in any folder, for any number of games, then add a
-game's to its library and [build](./building.md) it again:
+misses file, and *Clear* empties the list once you have it. The list is kept
+until then, through reloads and new builds.
+
+Keep these files in any folder, for any number of games, then add a game's to its
+library and [build](./building.md) it again:
 
 ```sh
 cargo run --release -p hoist-cli -- learn --delete game.gbc misses
@@ -139,10 +139,8 @@ matching them by the ROM's SHA-1. It refuses those that are damaged or name
 code the game can't run, and adds the rest to the game's
 [library](../reference/labels.md), `game.labels` and `game.pages`.
 
-It prints the files it used on standard output, one to a line, and everything
-else on standard error. They are no longer needed, and `--delete` deletes them
-once the library has what they held. Refused files and other games' are never
-deleted. The exit code is 0, or 1 if any file was refused.
+The files it used are no longer needed, and `--delete` deletes them once the
+library has what they held. Refused files and other games' are never deleted.
 
 Until they are learned from, misses files hold the only copy of the RAM code
 they found. After that the library does, so back it up.
@@ -170,10 +168,21 @@ with `learn`, `--delete` deletes those it used.
 
 ## Saves
 
-Saves stay in the browser's local storage, with the misses not yet cleared,
-each under the ROM's SHA-1. It holds about 5 MB for all games together. When a
-save doesn't fit, the page says so and keeps trying until clearing misses
-makes room.
+A module keeps what the game's console would:
+
+| Console | Saves |
+| --- | --- |
+| Game Boy, NES, Super NES, Master System, Game Gear, Mega Drive, Game Boy Advance | The cartridge's save memory, and its clock |
+| Nintendo 64 | The cartridge's save memory, and a [Controller Pak](../compatibility/nintendo-64.md#controllers-and-saves) for each controller |
+| PlayStation | Two memory cards |
+
+The page stores them when they change, in the browser's local storage under the
+ROM's SHA-1, so they outlast a new build. Each game has its own Controller Paks
+and memory cards. The page can't export saves or import them.
+
+Local storage holds about 5 MB for all games together, with the misses not yet
+cleared. When a save doesn't fit, the page says so and keeps trying until
+clearing misses makes room.
 
 ## How the player works
 
@@ -200,7 +209,7 @@ and the title line says which. The GPU ones scale the frame to the
 canvas's real pixels with sharp bilinear filtering: every pixel stays a
 crisp block of the same size, blended only along its edges. Chrome on
 Linux offers WebGPU only on some GPUs without flags, so there it usually
-draws with WebGL2, which looks the same. `?screen=webgl2` (or `2d`)
+draws with WebGL2, which looks the same. `?screen=webgl2` (or `webgpu`, `2d`)
 after the page's address tries that one first.
 
 With WebGPU or WebGL2, a module can do some of its own drawing on the GPU
