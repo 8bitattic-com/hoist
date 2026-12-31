@@ -31,6 +31,7 @@ fn op16(op: u8, v: u32) -> Vec<u8> {
 }
 
 /// And with a 24-bit one.
+#[cfg(feature = "snes")]
 fn op24(op: u8, v: u32) -> Vec<u8> {
     vec![op, v as u8, (v >> 8) as u8, (v >> 16) as u8]
 }

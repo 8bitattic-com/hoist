@@ -198,7 +198,7 @@ impl Parser<'_> {
     }
 
     fn ws(&mut self) {
-        while self.s.get(self.i).is_some_and(|c| c.is_ascii_whitespace()) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             self.i += 1;
         }
     }
@@ -374,6 +374,10 @@ impl Parser<'_> {
 
     fn hex4(&mut self) -> Result<u32, String> {
         let digits = self.text.get(self.i..self.i + 4).ok_or("bad \\u escape")?;
+        // That would take a sign too.
+        if !digits.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("bad \\u escape".into());
+        }
         let n = u32::from_str_radix(digits, 16).map_err(|_| "bad \\u escape")?;
         self.i += 4;
         Ok(n)
@@ -421,6 +425,8 @@ mod tests {
             "[1] 2",
             "\"\\ud800\"",
             "\"\\é\"",
+            "\"\\u+123\"",
+            "[\u{c}1]",
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }

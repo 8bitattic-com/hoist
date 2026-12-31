@@ -78,5 +78,10 @@ jobs:
         run: |
           version=${GITHUB_REF_NAME#v}
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker buildx imagetools create -t "$IMAGE:$version" -t "$IMAGE:latest" \
+          # A fix to an old version leaves `latest` where it is.
+          tags=$(git ls-remote --refs --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" 'v*')
+          newest=$(sed -n 's|.*refs/tags/v\([0-9.]*\)$|\1|p' <<< "$tags" | sort -V | tail -n 1)
+          names=(-t "$IMAGE:$version")
+          if [ "$version" = "$newest" ]; then names+=(-t "$IMAGE:latest"); fi
+          docker buildx imagetools create "${names[@]}" \
             "$IMAGE:$version-amd64" "$IMAGE:$version-arm64"

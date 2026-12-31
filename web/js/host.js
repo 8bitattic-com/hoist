@@ -87,6 +87,7 @@ class Session {
     this.handedOverPages = new Map();
     this.misses = null;
     this.showIssues();
+    this.showDiscs();
     this.paused = false;
     this.turbo = false;
     this.rumbling = false;
@@ -130,6 +131,7 @@ class Session {
     this.store();
     this.ahead?.stop();
     for (const disc of this.discs ?? []) disc?.only([]);
+    for (const controls of this.players) controls.close();
     this.audio.close();
     this.game.onmessage = null;
     this.game.terminate();
@@ -277,7 +279,6 @@ class Session {
     try {
       let disc = this.discs?.[n];
       if (!disc) {
-        $("discButton").hidden = false;
         showStatus(`Open disc ${n + 1}'s files to carry on: ${discFiles(this.game.info.media, n)}.`);
         await new Promise((resolve) => { this.discOpened = resolve; });
         disc = this.discs[n];
@@ -313,9 +314,10 @@ class Session {
   }
 
   // Lists the game's discs to put in, when it has several, showing which
-  // is in.
+  // is in, and lets the player open those that aren't.
   showDiscs() {
     const discs = this.discs ?? [];
+    $("discButton").hidden = discs.every(Boolean);
     $("discPick").hidden = discs.length < 2;
     if (discs.length < 2) return;
     const select = $("discSelect");
@@ -330,7 +332,6 @@ class Session {
   changeDisc(n) {
     if (n >= 0 && !this.discs[n]) {
       showStatus(`Open disc ${n + 1}'s files first: ${discFiles(this.game.info.media, n)}.`);
-      $("discButton").hidden = false;
     } else {
       this.pendingMedia = n;
     }
@@ -353,6 +354,7 @@ class Session {
     }
     for (const i of added) this.discs[i] = opened[i];
     showStatus(`Opened ${added.map((i) => `disc ${i + 1}`).join(", ")}.`);
+    this.showDiscs();
     this.discOpened?.();
     this.discOpened = null;
   }

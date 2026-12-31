@@ -15,17 +15,19 @@ const KEYS = {
   KeyC: "c", KeyN: "mode",
 };
 // Standard gamepad mapping (https://w3c.github.io/gamepad/#remapping).
-const PAD = { 0: "a", 1: "b", 8: "select", 9: "start", 12: "up", 13: "down", 14: "left", 15: "right" };
+const PAD = {
+  0: "a", 1: "b", 4: "l", 5: "r", 8: "select", 9: "start", 12: "up", 13: "down", 14: "left", 15: "right",
+};
 // For a pad with four face buttons, by where each is: B at the bottom, A on
 // the right, Y on the left and X at the top, with the shoulder buttons, the
 // sticks' buttons and the centre button (a DualShock's Analog button).
 const PAD_FOUR = {
-  ...PAD, 0: "b", 1: "a", 2: "y", 3: "x", 4: "l", 5: "r", 6: "l2", 7: "r2", 10: "l3", 11: "r3", 16: "analog",
+  ...PAD, 0: "b", 1: "a", 2: "y", 3: "x", 6: "l2", 7: "r2", 10: "l3", 11: "r3", 16: "analog",
 };
 // For a Nintendo 64 controller: A at the bottom and B on the left, the
 // other two face buttons C-down and C-left, the triggers Z. The right
 // stick is the four C buttons (in `mask`).
-const PAD_N64 = { ...PAD, 0: "a", 2: "b", 1: "c_down", 3: "c_left", 4: "l", 5: "r", 6: "z", 7: "z" };
+const PAD_N64 = { ...PAD, 0: "a", 2: "b", 1: "c_down", 3: "c_left", 6: "z", 7: "z" };
 // For a Mega Drive controller: A, B and C along the left, bottom and right,
 // with X, Y and Z on the left shoulder, the top and the right shoulder.
 const PAD_GENESIS = { ...PAD, 2: "a", 0: "b", 1: "c", 4: "x", 3: "y", 5: "z", 8: "mode" };
@@ -62,10 +64,17 @@ class Controls {
     this.stickPad = !this.axisNames.includes("lx");
     // The latest motion sensor reading, once the device has sent one.
     this.motion = null;
+    // Ends the listening for it.
+    this.closed = new AbortController();
     if (this.axisNames.some((n) => AXES[n]?.motion)) this.listenForMotion();
   }
 
+  close() {
+    this.closed.abort();
+  }
+
   listenForMotion() {
+    const { signal } = this.closed;
     window.addEventListener("devicemotion", (e) => {
       const a = e.accelerationIncludingGravity;
       if (a?.x == null || a?.y == null) return;
@@ -73,12 +82,12 @@ class Controls {
       const t = ((window.screen.orientation?.angle ?? 0) * Math.PI) / 180;
       const [c, s] = [Math.cos(t), Math.sin(t)];
       this.motion = { x: (a.x * c - a.y * s) / 9.81, y: (a.x * s + a.y * c) / 9.81 };
-    });
+    }, { signal });
     // iOS asks the player first, and only from a click or key press.
     const motion = window.DeviceMotionEvent;
     if (motion?.requestPermission) {
       const once = () => motion.requestPermission().catch(() => {});
-      window.addEventListener("pointerdown", once, { once: true });
+      window.addEventListener("pointerdown", once, { once: true, signal });
     }
   }
 

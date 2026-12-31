@@ -375,15 +375,34 @@ pub extern "C" fn hoist_misses_len() -> u32 {
 /// Changes whenever the misses do, so a host need only fetch them then.
 #[unsafe(no_mangle)]
 pub extern "C" fn hoist_misses_version() -> u32 {
-    with_core(0, |c| c.misses().map_or(0, |m| m.version()) as u32)
+    with_crashed(|s| {
+        let misses = s.core.as_deref().and_then(|c| c.misses());
+        misses.map_or(0, |m| m.version()) as u32
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn hoist_error() -> *const u8 {
-    with(|s| s.error.as_ptr())
+    with_crashed(|s| s.error.as_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn hoist_error_len() -> u32 {
-    with(|s| s.error.len() as u32)
+    with_crashed(|s| s.error.len() as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_crash_leaves_can_be_read() {
+        // A trap ends a call without letting go of the state.
+        STATE.with(|s| std::mem::forget(s.borrow_mut()));
+        assert_eq!(hoist_misses_version(), 0);
+        assert!(hoist_error_len() > 0, "there is no game here");
+        assert!(!hoist_error().is_null());
+        hoist_misses();
+        assert_eq!(hoist_misses_len(), 0);
+    }
 }

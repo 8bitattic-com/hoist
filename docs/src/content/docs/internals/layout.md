@@ -65,4 +65,4 @@ Set `version` in `Cargo.toml`, build once so that `Cargo.lock` has it, and commi
 both. Then tag that commit with the version, such as `v0.2.0`, and push the tag.
 `.github/workflows/release.yml` checks that the two agree, runs the tests, and
 publishes the [Docker image](../guides/docker.md) for x86-64 and ARM64, as that
-version and as `latest`.
+version, and as `latest` unless a later version is tagged.
