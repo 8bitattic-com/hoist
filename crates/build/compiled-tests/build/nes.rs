@@ -409,6 +409,38 @@ pub fn namco163() -> Vec<u8> {
     rom
 }
 
+/// Everything an MMC1 does on the board with the most, SXROM: 512 KiB of ROM
+/// and 32 of RAM, all switched. Only the mode with the first bank fixed is
+/// left out, in which the game itself would go.
+pub fn sxrom() -> Vec<u8> {
+    let mut writes = Vec::new();
+    for i in 0..24 {
+        let v = mixed(i);
+        let (at, v) = match i % 4 {
+            0 => (0x8000, v & 0x13 | if v & 8 != 0 { 0xC } else { 0 }),
+            1 | 3 => (0xA000, v),
+            _ => (0xE000, v & 0xF),
+        };
+        // One bit at a time.
+        writes.extend((0..5).map(|bit| (at, v >> bit & 1)));
+        writes.push((0x6000 + (v as u16 & 7), v));
+        if i % 8 == 5 {
+            // Two bits, and start over.
+            writes.extend([(0xA000, 1), (0xA000, 1), (0xA000, 0x80)]);
+        }
+    }
+    let mut rom = board(&Board {
+        mapper: 1,
+        prg: 512,
+        writes,
+        reads: vec![0x6000, 0x6003, 0x6005],
+        ..Board::default()
+    });
+    rom[6] |= 2;
+    rom[10] = 0x90;
+    rom
+}
+
 /// The unofficial instructions that always do the same, each a few times with
 /// other registers and memory, in ROM and in the cartridge's RAM, where their
 /// operands are read as they run. What each leaves goes into one sum.

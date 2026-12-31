@@ -6,6 +6,7 @@ use crate::namco::{Namco163, Namco163Sound};
 use crate::region::Region;
 use crate::sunsoft::{Fme7, Sunsoft5b};
 use crate::vrc::{Vrc4, Vrc6, Vrc6Sound};
+use hoist_util::crc32::crc32;
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +57,8 @@ pub struct Header {
     pub battery: bool,
     pub trainer: bool,
     pub nes2: bool,
+    /// Bytes of RAM on the board, where the header says: NES 2.0's do.
+    pub ram_size: Option<usize>,
     pub region: Region,
 }
 
@@ -118,9 +121,44 @@ impl Header {
             battery: rom[6] & 2 != 0,
             trainer: rom[6] & 4 != 0,
             nes2,
+            // The RAM a battery keeps, and the rest.
+            ram_size: nes2.then(|| {
+                let size = |shift: u8| if shift == 0 { 0 } else { 64 << shift };
+                size(rom[10] >> 4) + size(rom[10] & 0xF)
+            }),
             region: if pal { Region::Pal } else { Region::Ntsc },
         })
     }
+}
+
+/// The RAM of the MMC1 boards with more than 8 KiB, by the CRC-32 of the ROM
+/// without its header: an iNES header doesn't say, and all of them saved in
+/// it. From NesCartDB, by way of MAME's and Mesen's lists.
+const MMC1_RAM: &[(u32, usize)] = &[
+    (0x2225_C20F, 0x4000), // Genghis Khan
+    (0x2B11_E0B0, 0x4000), // Nobunaga no Yabou: Zenkokuban (revision A)
+    (0x3F7A_D415, 0x4000), // Nobunaga no Yabou: Zenkokuban
+    (0x4642_DDA6, 0x4000), // Nobunaga's Ambition
+    (0x6377_CB75, 0x4000), // A Ressha de Ikou
+    (0xABBF_7217, 0x4000), // Sangokushi
+    (0xCCF3_5C02, 0x4000), // Sangokushi (revision A)
+    (0xC618_2024, 0x4000), // Romance of the Three Kingdoms
+    (0xFB69_743A, 0x4000), // Aoki Ookami to Shiroki Mejika: Genghis Khan
+    (0xB874_7ABF, 0x8000), // Best Play Pro Yakyuu Special
+    (0xC3DE_7C69, 0x8000), // Best Play Pro Yakyuu Special (revision A)
+    (0xC955_6B36, 0x8000), // Final Fantasy I, II
+    (0xD1E5_0064, 0x8000), // Dezaemon
+];
+
+/// The RAM of the MMC1 board of the ROM with the CRC-32 `crc`.
+fn mmc1_ram(crc: u32) -> usize {
+    let listed = MMC1_RAM.iter().find(|(c, _)| *c == crc);
+    listed.map_or(0x2000, |(_, size)| *size)
+}
+
+/// The size an MMC1 board's RAM comes in that has `size` bytes.
+fn mmc1_ram_for(size: usize) -> usize {
+    size.next_power_of_two().clamp(0x2000, 0x8000)
 }
 
 /// The boards whose one register is written anywhere from $8000 on.
@@ -303,7 +341,8 @@ pub struct Cartridge {
     chr_size: usize,
     /// Where what can be written starts.
     chr_ram: usize,
-    /// PRG RAM (battery-backed when the header says so): 8 KiB, or an MMC5's 64.
+    /// PRG RAM (battery-backed when the header says so): 8 KiB, 16 or 32 on
+    /// some MMC1 boards, or an MMC5's 64.
     pub prg_ram: Vec<u8>,
     pub prg_ram_dirty: bool,
     mapper: Mapper,
@@ -339,6 +378,11 @@ impl Cartridge {
     }
 
     pub fn new(rom: &[u8]) -> Result<Cartridge, CartError> {
+        Cartridge::of(rom, crc32)
+    }
+
+    /// The same, given how to get the CRC-32 of a ROM without its header.
+    fn of(rom: &[u8], crc: impl Fn(&[u8]) -> u32) -> Result<Cartridge, CartError> {
         let header = Header::parse(rom)?;
         let start = header.prg_offset();
         let prg_end = start + header.prg_size;
@@ -400,6 +444,10 @@ impl Cartridge {
             prg_ram: match &mapper {
                 // No game minds more than it has: nothing says how much that is.
                 Mapper::Mmc5(_) => vec![0; 0x10000],
+                Mapper::Mmc1 { .. } => {
+                    let listed = || mmc1_ram(crc(&rom[start..chr_end]));
+                    vec![0; header.ram_size.map_or_else(listed, mmc1_ram_for)]
+                }
                 _ => vec![0; 0x2000],
             },
             prg_ram_dirty: false,
@@ -479,6 +527,15 @@ impl Cartridge {
                 };
                 self.prg_map = std::array::from_fn(|w| p8((outer + halves[w / 2]) * 2 + w % 2));
                 let (chr0, chr1) = (*chr0 as usize, *chr1 as usize);
+                // Boards with more RAM than 8 KiB pick its bank with CHR
+                // bits their CHR is too small for: SXROM, SZROM and SOROM.
+                self.ram_map = 0x2000
+                    * match self.prg_ram.len() {
+                        0x8000 => chr0 >> 2 & 3,
+                        0x4000 if chr_len > 0x2000 => chr0 >> 4 & 1,
+                        0x4000 => chr0 >> 3 & 1,
+                        _ => 0,
+                    };
                 let tables = if control & 0x10 == 0 {
                     [chr0 & !1, chr0 | 1]
                 } else {
@@ -1191,6 +1248,46 @@ mod tests {
                 set(&mut c, 0xE000, bank);
                 assert_eq!(banks(&c), [first + bank, first + 15]);
             }
+        }
+    }
+
+    /// Banks of RAM, by which bits of the CHR register: 8 KiB apart in the
+    /// save, whether the header has the size or the list does.
+    #[test]
+    fn mmc1_switches_the_ram_of_boards_with_more() {
+        let banks = |mut r: Vec<u8>, nes2: Option<u8>, crc: u32| {
+            if let Some(sizes) = nes2 {
+                r[7] |= 8;
+                r[10] = sizes;
+            }
+            let mut c = Cartridge::of(&r, |_| crc).unwrap();
+            let mut cycle = 0;
+            for v in 0..32 {
+                for bit in 0..5 {
+                    cycle += 4;
+                    c.cpu_write(0xA000, v >> bit & 1, cycle);
+                }
+                // Each writes over the last one in its bank.
+                c.cpu_write(0x6005, v + 1, cycle);
+                assert_eq!(c.cpu_read(0x6005), Some(v + 1));
+            }
+            let banks = c.prg_ram.chunks(0x2000).map(|b| b[5] - 1);
+            banks.collect::<Vec<_>>()
+        };
+        let (sorom, szrom, sxrom) = (vec![0x17, 0x1F], vec![15, 31], vec![0x13, 0x17, 0x1B, 0x1F]);
+        for (chr, sizes, crc, expected) in [
+            (0, None, 0, vec![31]),
+            (0, None, 0x4642_DDA6, sorom.clone()),
+            (2, None, 0x6377_CB75, szrom.clone()),
+            (0, None, 0xC955_6B36, sxrom.clone()),
+            (0, Some(0x70), 0x4642_DDA6, vec![31]),
+            (0, Some(0x77), 0, sorom),
+            (2, Some(0x77), 0, szrom),
+            (0, Some(0x90), 0, sxrom),
+            (0, Some(0), 0, vec![31]),
+        ] {
+            let found = banks(rom(0x12, 16, chr), sizes, crc);
+            assert_eq!(found, expected, "{sizes:x?}, {crc:x}");
         }
     }
 

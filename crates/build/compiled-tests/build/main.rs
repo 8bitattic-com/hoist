@@ -230,6 +230,8 @@ fn main() {
         #[cfg(feature = "nes")]
         ("nes", "interrupts and sound, PAL", nes::pal),
         #[cfg(feature = "nes")]
+        ("nes", "SXROM", nes::sxrom),
+        #[cfg(feature = "nes")]
         ("nes", "UxROM", nes::uxrom),
         #[cfg(feature = "nes")]
         ("nes", "CNROM", nes::cnrom),

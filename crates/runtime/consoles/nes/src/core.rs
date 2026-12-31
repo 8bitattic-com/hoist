@@ -284,8 +284,12 @@ mod tests {
 
     #[test]
     fn a_saves_layout() {
+        // Bit after bit, bank 3 of an MMC1 with 32 KiB.
+        let mmc1 = [0, 0, 1, 1, 0].map(|bit| (0xA000, bit));
+        let mmc1 = [&mmc1[..], &[(0x6123, 7)]].concat();
         for (mapper, writes, at) in [
             (0, &[(0x6123, 7)][..], 0x123),
+            (1, &mmc1, 0x6123),
             // An MMC5's bank 3.
             (
                 5,
@@ -294,11 +298,12 @@ mod tests {
             ),
         ] {
             let mut rom = b"NES\x1A\x01\x01".to_vec();
-            rom.push(mapper << 4 | 2);
+            rom.extend([mapper << 4 | 2, 8, 0, 0, 0x90]);
             rom.resize(16 + 0x4000 + 0x2000, 0);
             let mut core = NesCore::new(rom.leak(), None, None).unwrap();
             let before = core.save_mut(0).unwrap().to_vec();
             for &(addr, v) in writes {
+                core.nes.machine.cycles += 4;
                 core.nes.machine.write8(addr, v);
             }
             check_save(&mut core, 0, ("cart_ram", 1), &before, &[(at, &[7])]);

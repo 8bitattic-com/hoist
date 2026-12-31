@@ -31,6 +31,7 @@ say why, and what was turned down.
 | [23](0023-one-command-one-folder.md) | Build a game with one command, from one folder to another | Accepted |
 | [24](0024-controllers-have-fixed-numbers.md) | Give controllers fixed numbers, apart from ports | Accepted |
 | [25](0025-nes-region-from-the-files-name.md) | Take a NES game's region from its file's name | Accepted |
+| [26](0026-list-mmc1-boards-with-more-ram.md) | List the few MMC1 games with more than 8 KiB of RAM | Accepted |
 
 ## Adding one
 

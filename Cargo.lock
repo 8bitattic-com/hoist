@@ -456,6 +456,7 @@ dependencies = [
  "hoist-ir",
  "hoist-isa-6502",
  "hoist-test-roms",
+ "hoist-util",
 ]
 
 [[package]]
