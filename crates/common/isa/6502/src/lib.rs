@@ -18,7 +18,7 @@ mod lift;
 
 use hoist_ir::{Inst, Isa, Reg, RegInfo};
 
-pub use lift::fixed_len;
+pub use lift::{fixed_len, is_official};
 
 pub const A: Reg = Reg(0);
 pub const X: Reg = Reg(1);
@@ -121,18 +121,19 @@ mod tests {
     }
 
     #[test]
-    fn official_opcodes_lift() {
-        let mut official = 0;
+    fn opcodes_that_always_do_the_same_lift() {
+        let (mut official, mut others) = (0, 0);
         for op in 0..=255u8 {
             let bytes = [op, 0x34, 0x12];
             let mut fetch = |a: u32| bytes.get(a as usize).copied().unwrap_or(0);
             let inst = Mos6502.lift(0, &mut fetch);
             assert!((1..=3).contains(&inst.len), "{op:02x}");
             if inst.exit != Exit::Illegal {
-                official += 1;
+                official += is_official(op) as u32;
+                others += !is_official(op) as u32;
             }
         }
-        assert_eq!(official, 151);
+        assert_eq!((official, others), (151, 86));
     }
 
     #[test]
@@ -143,6 +144,45 @@ mod tests {
         // sec ; lda #$50 ; sbc #$f0  => $60, C clear (borrow), V clear
         let (r, _, _) = run(&[0x38, 0xA9, 0x50, 0xE9, 0xF0], &[]);
         assert_eq!((r.get(A), r.get(FV), r.get(FC)), (0x60, 0, 0));
+    }
+
+    /// Those nestest doesn't have.
+    #[test]
+    fn unofficial_mixtures() {
+        let p = |r: &Registers| [FN, FV, FZ, FC].map(|f| r.get(f));
+        for (code, a, c, result, flags) in [
+            // anc: N goes to C too
+            ([0x0B, 0xF0], 0x8F, 0, 0x80, [1, 0, 0, 1]),
+            ([0x2B, 0x0F], 0xF0, 1, 0x00, [0, 0, 1, 0]),
+            // alr: and, then lsr
+            ([0x4B, 0x0F], 0xF7, 0, 0x03, [0, 0, 0, 1]),
+            ([0x4B, 0xF0], 0x8F, 1, 0x40, [0, 0, 0, 0]),
+            // arr: and, then ror, with C from bit 6, and V if bit 5 isn't it
+            ([0x6B, 0xFF], 0x80, 0, 0x40, [0, 1, 0, 1]),
+            ([0x6B, 0xFF], 0xC0, 1, 0xE0, [1, 0, 0, 1]),
+            ([0x6B, 0x7F], 0xC0, 0, 0x20, [0, 1, 0, 0]),
+            ([0x6B, 0x01], 0x01, 0, 0x00, [0, 0, 1, 0]),
+        ] {
+            let (r, _, cycles) = run(&code, &[(A, a), (FC, c)]);
+            let case = format!("{code:02x?} of {a:02x}, carry {c}");
+            assert_eq!((r.get(A), p(&r), cycles), (result, flags, 2), "{case}");
+        }
+        // axs: A and X, less the operand, whatever C is
+        for (a, x, less, result, flags) in [
+            (0xF3, 0x3F, 0x03, 0x30, [0, 0, 0, 1]),
+            (0x0F, 0xF1, 0x01, 0x00, [0, 0, 1, 1]),
+            (0x01, 0xFF, 0x02, 0xFF, [1, 0, 0, 0]),
+        ] {
+            for c in [0, 1] {
+                let (r, _, cycles) = run(&[0xCB, less], &[(A, a), (X, x), (FC, c)]);
+                assert_eq!((r.get(A), r.get(X), cycles), (a, result, 2));
+                assert_eq!(p(&r), flags, "{a:02x} {x:02x} {less:02x}");
+            }
+        }
+        // las $80ff,y, which reads its own first byte, and S with it
+        let (r, _, cycles) = run(&[0xBB, 0xFF, 0x7F], &[(Y, 1), (S, 0x9D)]);
+        assert_eq!([A, X, S].map(|x| r.get(x)), [0x99; 3]);
+        assert_eq!((p(&r), cycles), ([1, 0, 0, 0], 5));
     }
 
     #[test]

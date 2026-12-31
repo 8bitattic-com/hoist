@@ -91,8 +91,8 @@ Not implemented:
 
 ## CPU
 
-Implemented: all 151 official 6502 instructions, without decimal mode as on
-the 2A03, with page-crossing and branch cycles. NMI and IRQ are polled at
+Implemented: all 151 official 6502 instructions and the 86 unofficial ones that
+always do the same, without decimal mode as on the 2A03, with page-crossing and branch cycles. NMI and IRQ are polled at
 the second-to-last cycle, and the delayed I flag of `CLI`, `SEI` and `PLP`
 is modelled. OAM DMA and DMC DMA stall the CPU.
 
@@ -100,7 +100,7 @@ Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Unofficial opcodes | Not done yet. They stop the game with an error; a few licensed games use them, as do many homebrew and unlicensed ones |
+| The other 19 unofficial opcodes | 12 stop the CPU, and 7 depend on the chip or its temperature (`$8B`, `$93`, `$9B`, `$9C`, `$9E`, `$9F` and `$AB`). All stop the game with an error |
 | Memory accesses on their own cycles, and dummy reads | Not done yet. Accesses happen at the end of each instruction, so cycle-exact raster code can be a cycle or two off, and games relying on a dummy read's side effect behave differently |
 | NMI hijacking `BRK` or IRQ, and the delay after a taken branch that doesn't cross a page | Not done yet |
 | DMC DMA's 1 to 4 cycle stall, and its stray read double-clocking the controller | It always stalls 4 cycles |
@@ -183,7 +183,8 @@ power-on (on boards that switch 32 KiB at a time, those of every bank that has
 some), from the game's labels and from what
 [play found](../guides/playing.md#misses). It resolves indirect jumps whose
 targets are constant and, in games without labels from a disassembly, reads
-jump tables after dispatch routines (like Super Mario Bros.' `JumpEngine`).
+jump tables after dispatch routines (like Super Mario Bros.' `JumpEngine`). An
+unofficial opcode where a table points is taken for data.
 Code in RAM is compiled from the 256-byte pages of RAM modules keep of it, a
 routine at a time, with most operands read live so self-modifying code works; it
 runs only where RAM holds the routine's opcodes, branch offsets and the pointers
@@ -226,7 +227,7 @@ boards none is fixed, which costs some speed.
 
 | Suite | Passing |
 | --- | --- |
-| nestest | Cycle for cycle, over the official opcodes |
+| nestest | Cycle for cycle, official and unofficial opcodes |
 | Blargg `instr_test-v5` | The official opcodes |
 | Blargg `cpu_timing_test6`, `ppu_vbl_nmi`, `oam_read`, `sprite_hit_tests_2005`, `apu_test` 1–8, `mmc3_test_2` 1–5 (6 is for the MMC3A) | All |
 
@@ -234,12 +235,12 @@ Unit tests cover the region a name and a header give, each region's frame length
 and frame counter, headers and banks (SUROM's too), MMC2's and MMC4's switches as
 a line is drawn, the MMC5's banks, RAM, line counter, tiles, split and sound,
 the banks and bus conflicts of the boards with one register, instructions that
-cross banks, the vectors of 32 KiB banks, the FME-7's banks, interrupt and
+cross banks, the unofficial opcodes nestest doesn't have, the vectors of 32 KiB banks, the FME-7's banks, interrupt and
 sound, the VRC2's, VRC4's and VRC6's banks and interrupt, the
 VRC6's sound, the Namco 163's banks, interrupt, sound and RAM, the generated palette, an unplugged controller,
 and the interpreter's timing inside a compiled game.
 
-Not tested: unofficial opcodes, `cpu_interrupts_v2`, dummy reads, sprite
+Not tested: `cpu_interrupts_v2`, dummy reads, sprite
 overflow, PPU open bus, mid-frame palette changes and emphasis, mid-line
 effects, the mixer, PAL timing within a frame (the free suites are for NTSC), DMC
 DMA conflicts, the rest of MMC1, and battery
@@ -249,6 +250,7 @@ Compiled code is compared with the interpreter on nestest, the CPU, MMC3 and
 `ppu_vbl_nmi` ROMs, and made up games: two that change their code in RAM, on MMC3
 and MMC5 boards, one of interrupts and sound for each region, and one for each
 board but NROM and MMC1 to MMC5, which writes its registers over and over and
-runs code in every bank, with its interrupt on. See
+runs code in every bank, with its interrupt on. One more has every unofficial
+opcode, in ROM and in RAM. See
 [Testing](../guides/tests.md#comparing-compiled-code-with-the-interpreter).
 `crates/runtime/module/examples/diff.rs` does the same with one game.

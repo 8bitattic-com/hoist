@@ -2,14 +2,12 @@
 //! instruction against the reference log: registers, P, S and cycle count.
 //!
 //! Fetch the ROM and log with `scripts/fetch-test-roms.sh` (not committed).
-//! The log's first 5003 lines cover the official opcodes; the rest use
-//! unofficial ones, which are not lifted yet.
+//! The log's first 5003 lines cover the official opcodes, and the rest most
+//! of the others.
 
 use hoist_interp::{Bus, Registers, Scratch, execute};
 use hoist_ir::{Exit, Isa};
 use hoist_isa_6502::*;
-
-const OFFICIAL_LINES: usize = 5003;
 
 struct Nes {
     ram: [u8; 0x800],
@@ -44,7 +42,7 @@ fn field(line: &str, key: &str) -> u32 {
 }
 
 #[test]
-fn nestest_official_opcodes() {
+fn nestest() {
     let rom = hoist_test_roms::read("nes/nestest/nestest.nes");
     let log = String::from_utf8(hoist_test_roms::read("nes/nestest/nestest.log")).unwrap();
     let prg_banks = rom[4] as usize;
@@ -58,7 +56,7 @@ fn nestest_official_opcodes() {
     let mut scratch = Scratch::default();
     let (mut pc, mut cyc) = (0xC000u32, 7u32);
 
-    for (n, line) in log.lines().take(OFFICIAL_LINES).enumerate() {
+    for (n, line) in log.lines().enumerate() {
         let want_pc = u32::from_str_radix(&line[..4], 16).unwrap();
         let p = pack_p(
             regs.get(FC),

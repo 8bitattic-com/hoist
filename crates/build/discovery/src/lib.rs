@@ -58,6 +58,12 @@ pub trait Platform {
     /// Lift the instruction at `loc`, or `None` if there is no code there (out of range).
     fn lift(&self, loc: Loc) -> Option<Inst>;
 
+    /// Whether games have instructions such as the one at `loc`. One they
+    /// hardly ever have is a sign of data ([`Discovery::plausible`]).
+    fn likely(&self, _loc: Loc) -> bool {
+        true
+    }
+
     /// The state at an entry point or seed.
     fn seed_state(&self, loc: Loc) -> Self::State;
 
@@ -235,7 +241,7 @@ impl<'p, P: Platform> Discovery<'p, P> {
     }
 
     /// Follow fall-through from `loc` until the first jump or call; reject if it
-    /// decodes to an illegal opcode before then.
+    /// decodes to an illegal opcode, or an unlikely one, before then.
     pub fn plausible(&self, mut loc: Loc) -> bool {
         for _ in 0..64 {
             let Some(inst) = self.platform.lift(loc) else {
@@ -243,6 +249,7 @@ impl<'p, P: Platform> Discovery<'p, P> {
             };
             match inst.exit {
                 Exit::Illegal => return false,
+                _ if !self.platform.likely(loc) => return false,
                 Exit::Next | Exit::Branch { .. } | Exit::Halt | Exit::Stop => {}
                 // A call may not return here: jump-table helpers take the
                 // table that follows the call as their argument.

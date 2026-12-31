@@ -408,3 +408,84 @@ pub fn namco163() -> Vec<u8> {
     rom[6] |= 2; // a battery, for its RAM to be compared
     rom
 }
+
+/// The unofficial instructions that always do the same, each a few times with
+/// other registers and memory, in ROM and in the cartridge's RAM, where their
+/// operands are read as they run. What each leaves goes into one sum.
+pub fn unofficial() -> Vec<u8> {
+    const START: u16 = 0x8000;
+    /// Pages of RAM they change, and a part of the first page.
+    const DATA: u16 = 0x0500;
+    const LOW: u8 = 0x60;
+    /// Pointers to `DATA`, which nothing changes.
+    const POINTERS: u8 = 0xA0;
+    /// Those that stop the CPU or depend on its temperature.
+    const LEFT_OUT: [u8; 7] = [0x8B, 0x93, 0x9B, 0x9C, 0x9E, 0x9F, 0xAB];
+    let ops = (0..=255u8).filter(|op| match op & 3 {
+        3 => !LEFT_OUT.contains(op),
+        2 => matches!(op, 0x82 | 0xC2 | 0xE2) || op & 0x1F == 0x1A && !matches!(op, 0x9A | 0xBA),
+        1 => *op == 0x89,
+        _ => {
+            matches!(
+                op,
+                0x04 | 0x44 | 0x64 | 0x0C | 0x80 | 0xD4 | 0xF4 | 0xDC | 0xFC
+            ) || op & 0x80 == 0 && matches!(op & 0x1F, 0x14 | 0x1C)
+        }
+    });
+
+    let mut all = vec![0xBA, 0x86, 0x45]; // tsx; stx 45
+    for (i, op) in ops.chain([0x0C]).enumerate() {
+        let (a, x, y) = (mixed(i), mixed(i + 100) & 0xF, mixed(i + 200));
+        let column = op >> 2 & 7;
+        // With a base in the first page, an index stays in the part to change.
+        let y = if column == 5 { y & 0xF } else { y };
+        let carry = if a & 1 != 0 { 0x38 } else { 0x18 };
+        all.extend([0xA9, a, 0xA2, x, 0xA0, y, carry, op]);
+        match (op & 3, column) {
+            // The last reads the picture chip, which that changes.
+            _ if i == 86 => all.extend([0x02, 0x20]),
+            (2, 6) => {}
+            (3, 0 | 4) => all.push(POINTERS + (mixed(i + 300) & 0x3F)),
+            (_, 1 | 5) => all.push(LOW + (mixed(i + 300) & 0x1F)),
+            (_, 3) => all.extend((DATA + a as u16).to_le_bytes()),
+            (_, 7) => all.extend((DATA + 0xF8).to_le_bytes()),
+            (3, 6) => all.extend((DATA + a as u16).to_le_bytes()),
+            _ => all.push(mixed(i + 300)),
+        }
+        // php; sta 40; stx 41; tsx; stx 44; pla; sta 42; ldx 45; txs
+        all.extend([0x08, 0x85, 0x40, 0x86, 0x41, 0xBA, 0x86, 0x44]);
+        all.extend([0x68, 0x85, 0x42, 0xA6, 0x45, 0x9A]);
+        // lda 43; rol; adc 40; eor 41; adc 42; eor 44; sta 43
+        all.extend([0xA5, 0x43, 0x2A, 0x65, 0x40, 0x45, 0x41]);
+        all.extend([0x65, 0x42, 0x45, 0x44, 0x85, 0x43]);
+    }
+    all.push(0x60);
+
+    // sei; cld; ldx #FF; txs
+    let mut code = vec![0x78, 0xD8, 0xA2, 0xFF, 0x9A];
+    // ldx #5F; lda #5; sta A0,x; dex; bpl
+    code.extend([0xA2, 0x5F, 0xA9, 0x05, 0x95, POINTERS, 0xCA, 0x10, 0xFB]);
+    let copied = START + 0x100;
+    for page in 0..=(all.len() as u32 >> 8) {
+        // lda copied,x; sta 6000,x; inx; bne
+        code.extend([0xA2, 0x00]);
+        code.extend(op16(0xBD, copied as u32 + page * 0x100));
+        code.extend(op16(0x9D, 0x6000 + page * 0x100));
+        code.extend([0xE8, 0xD0, 0xF7]);
+    }
+    let again = START + code.len() as u16;
+    code.extend(op16(0x20, copied as u32));
+    // inc 10; ldx 10; sta 500,x; sta 600,x: other memory for the next
+    code.extend([0xE6, 0x10, 0xA6, 0x10]);
+    code.extend([op16(0x9D, 0x500), op16(0x9D, 0x600)].concat());
+    code.extend(op16(0x20, 0x6000));
+    code.extend(op16(0x4C, again as u32));
+    assert!(code.len() <= 0x100 && all.len() < 0x2000);
+
+    let mut rom = b"NES\x1a\x02\x01".to_vec();
+    rom.resize(0x10 + 0x8000 + 0x2000, 0);
+    place(&mut rom, 0x10, &code);
+    place(&mut rom, 0x110, &all);
+    place(&mut rom, 0x10 + 0x7FFC, &START.to_le_bytes());
+    rom
+}

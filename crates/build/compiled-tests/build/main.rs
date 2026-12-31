@@ -257,6 +257,8 @@ fn main() {
         ("nes", "VRC6b", nes::vrc6b),
         #[cfg(feature = "nes")]
         ("nes", "Namco 163", nes::namco163),
+        #[cfg(feature = "nes")]
+        ("nes", "unofficial instructions", nes::unofficial),
         #[cfg(feature = "snes")]
         ("snes", "changing code", ram::snes),
         #[cfg(feature = "snes")]

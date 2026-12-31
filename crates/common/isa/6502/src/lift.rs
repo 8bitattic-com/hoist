@@ -1,7 +1,9 @@
 //! 6502 instruction decoding and lifting to IR.
 //!
-//! Only the 151 official opcodes are lifted; the rest lift to
-//! [`Exit::Illegal`]. Cycle counts follow the standard 6502 tables.
+//! The 151 official opcodes are lifted, and the 86 others that do the same
+//! on every chip, as <https://www.nesdev.org/wiki/Programming_with_unofficial_opcodes>
+//! has them. The rest, which stop the CPU or depend on its temperature, lift
+//! to [`Exit::Illegal`]. Cycle counts follow the standard 6502 tables.
 
 use crate::{A, EXTRA, FC, FD, FI, FN, FV, FZ, S, X, Y};
 use hoist_ir::{BinOp, Builder, Exit, Inst, JumpKind, Reg, Temp};
@@ -40,6 +42,8 @@ enum Mn {
     Cld, Cli, Clv, Cmp, Cpx, Cpy, Dec, Dex, Dey, Eor, Inc, Inx, Iny, Jmp,
     Jsr, Lda, Ldx, Ldy, Lsr, Nop, Ora, Pha, Php, Pla, Plp, Rol, Ror, Rti,
     Rts, Sbc, Sec, Sed, Sei, Sta, Stx, Sty, Tax, Tay, Tsx, Txa, Txs, Tya,
+    // Not official.
+    Alr, Anc, Arr, Axs, Dcp, Isc, Las, Lax, Rla, Rra, Sax, Slo, Sre,
 }
 
 impl Mn {
@@ -55,18 +59,74 @@ impl Mn {
         }
     }
     fn is_store(self) -> bool {
-        matches!(self, Mn::Sta | Mn::Stx | Mn::Sty)
+        matches!(self, Mn::Sta | Mn::Stx | Mn::Sty | Mn::Sax)
     }
     fn is_rmw(self) -> bool {
         matches!(
             self,
             Mn::Asl | Mn::Lsr | Mn::Rol | Mn::Ror | Mn::Inc | Mn::Dec
-        )
+        ) || self.halves().is_some()
     }
+    /// The two official instructions that an unofficial one is: one that
+    /// changes memory, then one that has A and what it wrote.
+    fn halves(self) -> Option<(Mn, Mn)> {
+        Some(match self {
+            Mn::Slo => (Mn::Asl, Mn::Ora),
+            Mn::Rla => (Mn::Rol, Mn::And),
+            Mn::Sre => (Mn::Lsr, Mn::Eor),
+            Mn::Rra => (Mn::Ror, Mn::Adc),
+            Mn::Dcp => (Mn::Dec, Mn::Cmp),
+            Mn::Isc => (Mn::Inc, Mn::Sbc),
+            _ => return None,
+        })
+    }
+}
+
+/// Decode an unofficial opcode, if it does the same on every chip.
+fn decode_unofficial(op: u8) -> Option<(Mn, Mode)> {
+    use Mn::*;
+    use Mode::*;
+    let column = ((op >> 2) & 7) as usize;
+    Some(match op {
+        // Those that read nothing, an operand, or memory, for nothing.
+        0x1A | 0x3A | 0x5A | 0x7A | 0xDA | 0xFA => (Nop, Imp),
+        0x80 | 0x82 | 0x89 | 0xC2 | 0xE2 => (Nop, Imm),
+        0x04 | 0x44 | 0x64 => (Nop, Zp),
+        0x14 | 0x34 | 0x54 | 0x74 | 0xD4 | 0xF4 => (Nop, Zpx),
+        0x0C => (Nop, Abs),
+        0x1C | 0x3C | 0x5C | 0x7C | 0xDC | 0xFC => (Nop, Abx),
+        0x0B | 0x2B => (Anc, Imm),
+        0x4B => (Alr, Imm),
+        0x6B => (Arr, Imm),
+        0xCB => (Axs, Imm),
+        0xEB => (Sbc, Imm),
+        0x83 | 0x87 | 0x8F => (Sax, [Izx, Zp, Imm, Abs][column]),
+        0x97 => (Sax, Zpy),
+        0xA3 | 0xA7 | 0xAF | 0xB3 => (Lax, [Izx, Zp, Imm, Abs, Izy][column]),
+        0xB7 => (Lax, Zpy),
+        0xBF => (Lax, Aby),
+        0xBB => (Las, Aby),
+        // What is left of these rows has the modes of the "group one" ones.
+        _ if op & 3 == 3 && !(0x80..0xC0).contains(&op) => {
+            let mn = [Slo, Rla, Sre, Rra, Sax, Lax, Dcp, Isc][(op >> 5) as usize];
+            (mn, [Izx, Zp, Imm, Abs, Izy, Zpx, Aby, Abx][column])
+        }
+        _ => return None,
+    })
+}
+
+/// Whether `op` is one of the opcodes the CPU's makers describe. Hardly any
+/// game has another, so one is a sign that what is there isn't code.
+pub fn is_official(op: u8) -> bool {
+    decode_official(op).is_some()
 }
 
 /// Decode an opcode into its mnemonic and addressing mode.
 fn decode(op: u8) -> Option<(Mn, Mode)> {
+    decode_official(op).or_else(|| decode_unofficial(op))
+}
+
+fn decode_official(op: u8) -> Option<(Mn, Mode)> {
     use Mn::*;
     use Mode::*;
     // The eight "group one" ALU instructions share one layout: aaabbb01.
@@ -196,6 +256,7 @@ fn cycles(mn: Mn, mode: Mode) -> u32 {
         Abx | Aby if mn.is_rmw() => 7,
         Abx | Aby if mn.is_store() => 5,
         Abx | Aby => 4,
+        Izx | Izy if mn.is_rmw() => 8,
         Izx => 6,
         Izy if mn.is_store() => 6,
         Izy => 5,
@@ -409,6 +470,30 @@ impl Cx<'_> {
         self.nz(sum);
     }
 
+    /// The ALU instructions, but for `bit`, of `m`.
+    fn alu(&mut self, mn: Mn, m: Temp) {
+        match mn {
+            Mn::Ora | Mn::And | Mn::Eor => {
+                let a = self.b.get(A);
+                let op = match mn {
+                    Mn::Ora => BinOp::Or,
+                    Mn::And => BinOp::And,
+                    _ => BinOp::Xor,
+                };
+                let r = self.b.bin(op, a, m);
+                self.b.set(A, r);
+                self.nz(r);
+            }
+            Mn::Adc => self.adc(m),
+            Mn::Sbc => {
+                let inv = self.b.bin_k(BinOp::Xor, m, 0xFF);
+                self.adc(inv);
+            }
+            Mn::Cmp | Mn::Cpx | Mn::Cpy => self.compare(mn.register(), m),
+            _ => unreachable!(),
+        }
+    }
+
     fn compare(&mut self, reg: Reg, m: Temp) {
         let r = self.b.get(reg);
         let lt = self.b.bin(BinOp::LtU, r, m);
@@ -507,23 +592,6 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8, live: bool) -> I
                     cx.b.set(mn.register(), m);
                     cx.nz(m);
                 }
-                Mn::Ora | Mn::And | Mn::Eor => {
-                    let a = cx.b.get(A);
-                    let op = match mn {
-                        Mn::Ora => BinOp::Or,
-                        Mn::And => BinOp::And,
-                        _ => BinOp::Xor,
-                    };
-                    let r = cx.b.bin(op, a, m);
-                    cx.b.set(A, r);
-                    cx.nz(r);
-                }
-                Mn::Adc => cx.adc(m),
-                Mn::Sbc => {
-                    let inv = cx.b.bin_k(BinOp::Xor, m, 0xFF);
-                    cx.adc(inv);
-                }
-                Mn::Cmp | Mn::Cpx | Mn::Cpy => cx.compare(mn.register(), m),
                 Mn::Bit => {
                     let a = cx.b.get(A);
                     let r = cx.b.and(a, m);
@@ -534,7 +602,7 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8, live: bool) -> I
                     let v = cx.b.shr_k(m, 6);
                     cx.b.set(FV, v);
                 }
-                _ => unreachable!(),
+                _ => cx.alu(mn, m),
             }
             format!("{name} {text}")
         }
@@ -546,8 +614,85 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8, live: bool) -> I
             cx.b.store(a, v);
             format!("{name} {text}")
         }
+        Mn::Sax => {
+            let (at, text) = cx.address(mode, false);
+            let (a, x) = (cx.b.get(A), cx.b.get(X));
+            let v = cx.b.and(a, x);
+            cx.b.store(at, v);
+            format!("{name} {text}")
+        }
+
+        // ---- unofficial mixtures of loads and ALU ----
+        Mn::Lax | Mn::Las | Mn::Anc | Mn::Alr | Mn::Arr | Mn::Axs => {
+            let (m, text) = cx.operand(mode);
+            // All but the load AND it with a register, or two.
+            let v = match mn {
+                Mn::Lax => m,
+                Mn::Las => {
+                    let s = cx.b.get(S);
+                    cx.b.and(s, m)
+                }
+                Mn::Axs => {
+                    let (a, x) = (cx.b.get(A), cx.b.get(X));
+                    cx.b.and(a, x)
+                }
+                _ => {
+                    let a = cx.b.get(A);
+                    cx.b.and(a, m)
+                }
+            };
+            match mn {
+                Mn::Lax | Mn::Las => {
+                    for r in [A, X] {
+                        cx.b.set(r, v);
+                    }
+                    if mn == Mn::Las {
+                        cx.b.set(S, v);
+                    }
+                    cx.nz(v);
+                }
+                Mn::Anc => {
+                    cx.b.set(A, v);
+                    cx.nz(v);
+                    let c = cx.b.shr_k(v, 7);
+                    cx.b.set(FC, c);
+                }
+                Mn::Alr => {
+                    let r = cx.modify(Mn::Lsr, v);
+                    cx.b.set(A, r);
+                }
+                Mn::Arr => {
+                    let r = cx.modify(Mn::Ror, v);
+                    cx.b.set(A, r);
+                    // C is bit 6, and V whether bit 5 differs from it.
+                    let c = cx.b.shr_k(r, 6);
+                    cx.b.set(FC, c);
+                    let five = cx.b.shr_k(r, 5);
+                    let o = cx.b.xor(c, five);
+                    cx.b.set(FV, o);
+                }
+                _ => {
+                    cx.b.set(X, v);
+                    cx.compare(X, m);
+                    let r = cx.b.sub(v, m);
+                    let r = cx.b.and_k(r, 0xFF);
+                    cx.b.set(X, r);
+                }
+            }
+            format!("{name} {text}")
+        }
 
         // ---- read-modify-write ----
+        Mn::Slo | Mn::Rla | Mn::Sre | Mn::Rra | Mn::Dcp | Mn::Isc => {
+            let (first, second) = mn.halves().expect("it is two");
+            let (a, text) = cx.address(mode, false);
+            let v = cx.b.load(a);
+            cx.b.store(a, v);
+            let r = cx.modify(first, v);
+            cx.b.store(a, r);
+            cx.alu(second, r);
+            format!("{name} {text}")
+        }
         Mn::Asl | Mn::Lsr | Mn::Rol | Mn::Ror | Mn::Inc | Mn::Dec => {
             if mode == Mode::Acc {
                 let v = cx.b.get(A);
@@ -610,7 +755,11 @@ pub(crate) fn lift(addr: u32, fetch: &mut dyn FnMut(u32) -> u8, live: bool) -> I
             cx.b.set_const(r, v);
             name
         }
-        Mn::Nop => name,
+        Mn::Nop if mode == Mode::Imp => name,
+        Mn::Nop => {
+            let (_, text) = cx.operand(mode);
+            format!("{name} {text}")
+        }
 
         // ---- stack ----
         Mn::Pha => {

@@ -71,6 +71,10 @@ impl Platform for NesPlatform<'_> {
         Some(inst)
     }
 
+    fn likely(&self, loc: Loc) -> bool {
+        (self.byte(loc.space, loc.addr)).is_some_and(hoist_isa_6502::is_official)
+    }
+
     fn straight_on(&self, loc: Loc, inst: &Inst) -> Option<Loc> {
         let addr = inst.next_addr();
         if addr > 0xFFFF {
