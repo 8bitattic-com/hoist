@@ -298,18 +298,30 @@ pub fn differences(a: &mut dyn GameCore, b: &mut dyn GameCore) -> Vec<String> {
             halted(y.halted)
         ));
     }
+    if x.regs.len() != y.regs.len() {
+        diffs.push(format!("{} vs {} registers", x.regs.len(), y.regs.len()));
+    }
     for (i, (p, q)) in x.regs.iter().zip(&y.regs).enumerate() {
         if p != q {
             diffs.push(format!("register {i}: {p:x} vs {q:x}"));
         }
     }
     let (x, y) = (a.memories(), b.memories());
-    for ((name, x), (_, y)) in x.iter().zip(&y) {
-        if x != y {
-            diffs.push(format!("{name} {}", bytes_differ(x, y)));
+    let names = |memories: &[Memory<'_>]| memories.iter().map(|m| m.0).collect::<Vec<_>>();
+    let (p, q) = (names(&x), names(&y));
+    if p != q {
+        diffs.push(format!("memories {} vs {}", p.join(", "), q.join(", ")));
+    } else {
+        for ((name, x), (_, y)) in x.iter().zip(&y) {
+            if x != y {
+                diffs.push(format!("{name} {}", bytes_differ(x, y)));
+            }
         }
     }
-    if a.video().0 != b.video().0 {
+    let ((x, width, height), (y, w, h)) = (a.video(), b.video());
+    if (width, height) != (w, h) {
+        diffs.push(format!("picture ({width}x{height} vs {w}x{h})"));
+    } else if x != y {
         diffs.push("picture".into());
     }
     if a.audio() != b.audio() {
@@ -319,7 +331,14 @@ pub fn differences(a: &mut dyn GameCore, b: &mut dyn GameCore) -> Vec<String> {
             b.audio().len()
         ));
     }
-    for slot in a.info().saves.iter().map(|s| s.slot) {
+    let slots = |game: &dyn GameCore| game.info().saves.iter().map(|s| s.slot).collect();
+    let mut all: Vec<u32> = slots(a);
+    for slot in slots(b) {
+        if !all.contains(&slot) {
+            all.push(slot);
+        }
+    }
+    for slot in all {
         if a.save_mut(slot) != b.save_mut(slot) {
             diffs.push(format!("save memory {slot}"));
         }
@@ -363,12 +382,15 @@ pub trait Runtime {
 mod tests {
     use super::*;
 
-    /// A console with one register, 4 bytes of RAM and two saves.
+    /// A console with one register, 4 bytes of RAM and two saves, and perhaps
+    /// another register, memory and save.
     #[derive(Default)]
     struct Fake {
         reg: u64,
         ram: [u8; 4],
         saves: [[u8; 2]; 2],
+        more: bool,
+        width: u32,
     }
 
     impl GameCore for Fake {
@@ -387,14 +409,14 @@ mod tests {
                     channels: 2,
                 },
                 ports: Vec::new(),
-                saves: [0, 1]
+                saves: (0..2 + self.more as u32)
                     .map(|slot| SaveInfo {
                         slot,
                         kind: "memory_card",
                         size: 2,
                         battery: true,
                     })
-                    .into(),
+                    .collect(),
                 media: None,
             }
         }
@@ -403,13 +425,16 @@ mod tests {
             Ok(())
         }
         fn video(&self) -> (&[u8], u32, u32) {
-            (&[], 0, 0)
+            (&[], self.width, 0)
         }
         fn audio(&self) -> &[f32] {
             &[]
         }
         fn set_buttons(&mut self, _port: u32, _mask: u32) {}
         fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
+            if slot == 2 && self.more {
+                return Some(&mut []);
+            }
             self.saves.get_mut(slot as usize).map(|s| &mut s[..])
         }
         fn take_save_dirty(&mut self, _slot: u32) -> bool {
@@ -423,11 +448,15 @@ mod tests {
                 pc: 0,
                 halted: false,
                 cycles: 0,
-                regs: vec![self.reg],
+                regs: vec![self.reg; 1 + self.more as usize],
             }
         }
         fn memories(&self) -> Vec<Memory<'_>> {
-            vec![("RAM", Cow::Borrowed(&self.ram))]
+            let mut all: Vec<Memory<'_>> = vec![("RAM", Cow::Borrowed(&self.ram))];
+            if self.more {
+                all.push(("more RAM", Cow::Borrowed(&[])));
+            }
+            all
         }
     }
 
@@ -459,5 +488,31 @@ mod tests {
             ..Fake::default()
         };
         assert_eq!(against_new(second), ["save memory 1"]);
+        let wide = Fake {
+            width: 8,
+            ..Fake::default()
+        };
+        assert_eq!(against_new(wide), ["picture (8x0 vs 0x0)"]);
+        // What only one of them has, whichever it is.
+        let more = || Fake {
+            more: true,
+            ..Fake::default()
+        };
+        assert_eq!(
+            against_new(more()),
+            [
+                "2 vs 1 registers",
+                "memories RAM, more RAM vs RAM",
+                "save memory 2"
+            ]
+        );
+        assert_eq!(
+            differences(&mut Fake::default(), &mut more()),
+            [
+                "1 vs 2 registers",
+                "memories RAM vs RAM, more RAM",
+                "save memory 2"
+            ]
+        );
     }
 }

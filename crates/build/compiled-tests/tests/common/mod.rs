@@ -46,6 +46,14 @@ const REWRITTEN: &[(&str, usize)] = &[
     ("snes/cputest-full.sfc", 2),
 ];
 
+/// The ROMs that stop the console, which they test. `lemon.rs` checks the
+/// frame and the error.
+const STOPS: &[&str] = &[
+    "n64/CPUTest/Exceptions/Syscall/ExceptionSyscallDelay.n64",
+    "n64/CPUTest/Exceptions/Syscall/ExceptionSyscallDelay2.n64",
+    "n64/CPUTest/Exceptions/Trap/ExceptionTEQDelay.n64",
+];
+
 /// The ROM that has Pause pressed, every other frame.
 const PAUSED: &str = "sms/ports and Pause";
 const PAUSE: u32 = 0x40;
@@ -54,6 +62,7 @@ const PAUSE: u32 = 0x40;
 fn compare(rom: &Rom) -> Result<(), String> {
     let mut interpreted = (rom.start)(false)?;
     let mut compiled = (rom.start)(true)?;
+    let mut stopped = None;
     for f in 0..rom.frames {
         if rom.name == PAUSED {
             interpreted.set_buttons(0, PAUSE * (f & 1));
@@ -63,15 +72,21 @@ fn compare(rom: &Rom) -> Result<(), String> {
         if a != b {
             return Err(format!("frame {f}: {a:?}, compiled {b:?}"));
         }
-        // Some test what stops the console. It stops for good, part way
-        // through a frame, with each at a different point in its work.
-        if a.is_err() {
+        // It stops for good, part way through a frame, with each at a
+        // different point in its work.
+        if let Err(e) = a {
+            stopped = Some(format!("both stopped in frame {f}: {e}"));
             break;
         }
         let differ = differences(interpreted.as_mut(), compiled.as_mut());
         if !differ.is_empty() {
             return Err(format!("frame {f}: {}", differ.join("; ")));
         }
+    }
+    match (stopped, STOPS.contains(&rom.name)) {
+        (Some(why), false) => return Err(why),
+        (None, true) => return Err("should have stopped the console".into()),
+        _ => {}
     }
     // The same play found the code, so all of it should have been compiled:
     // what wasn't, the interpreter ran in both.
