@@ -22,6 +22,7 @@ pub mod ppu;
 pub mod rec;
 pub mod region;
 mod sunsoft;
+mod vrc;
 
 pub use crate::core::NesRuntime;
 pub use machine::Nes;

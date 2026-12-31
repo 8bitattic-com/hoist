@@ -4,6 +4,7 @@ use crate::apu::{Expansion, Mmc5Sound};
 use crate::mmc5::{Mmc5, Prg, TileFetch};
 use crate::region::Region;
 use crate::sunsoft::{Fme7, Sunsoft5b};
+use crate::vrc::Vrc4;
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +199,17 @@ pub trait Board {
     /// The banks it switches, `last` being the last there is.
     fn prg(&self, last: usize) -> [usize; 3];
 
+    /// The first window it never switches, as [`Cartridge::fixed_bank`]
+    /// numbers them.
+    fn fixed_from(&self) -> usize {
+        7
+    }
+
+    /// The same, but as games use the board.
+    fn usually_fixed_from(&self) -> usize {
+        self.fixed_from()
+    }
+
     /// What is at $6000.
     fn low(&self) -> Low {
         Low::Ram(0)
@@ -323,6 +335,7 @@ impl Cartridge {
                 chr: [[0; 2]; 2],
                 latch: [true; 2],
             },
+            m @ (21 | 22 | 23 | 25) => Mapper::Other(Box::new(Vrc4::new(m, header.submapper))),
             69 => Mapper::Other(Box::<Fme7>::default()),
             m => return Err(CartError::UnsupportedMapper(m)),
         };
@@ -894,6 +907,7 @@ impl Cartridge {
             (Mapper::Mmc5(_), 7) => Some(last),
             // MMC3: $C000 is the second-last in the usual mode.
             (Mapper::Mmc3 { .. }, 6) => Some(last - 1),
+            (Mapper::Other(board), 6) if board.usually_fixed_from() == 6 => Some(last - 1),
             _ => self.never_switched(window),
         }
     }
@@ -911,7 +925,8 @@ impl Cartridge {
             },
             Mapper::Mmc2 { mmc4: false, .. } => 5,
             Mapper::Mmc2 { mmc4: true, .. } => 6,
-            Mapper::Mmc3 { .. } | Mapper::Other(_) => 7,
+            Mapper::Mmc3 { .. } => 7,
+            Mapper::Other(board) => board.fixed_from(),
             Mapper::Mmc1 { .. } | Mapper::Mmc5(_) => return None,
         };
         (window >= first).then(|| (self.prg_map[window - 4] / 0x2000) as u16)

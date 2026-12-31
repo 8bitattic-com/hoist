@@ -266,3 +266,64 @@ pub fn fme7() -> Vec<u8> {
         ..Board::default()
     })
 }
+
+/// The interrupt of the VRC4 and later, by the addresses of its registers:
+/// writes that start it, by lines or by cycles.
+fn vrc_irq(latch: &[u16], control: u16, by_cycle: bool) -> Vec<(u16, u8)> {
+    // Low four bits first, where it is in two halves.
+    let lines = [(latch[0], 0x8), (*latch.last().unwrap(), 0xF)];
+    let cycles = [(latch[0], 0x0), (*latch.last().unwrap(), 0x2)];
+    let count = if by_cycle { cycles } else { lines };
+    let mode = if by_cycle { 7 } else { 3 };
+    // Off first, or one of a few cycles would leave no time for the rest.
+    let off = [(control, 0)];
+    [&off, &count[..latch.len()], &[(control, mode)]].concat()
+}
+
+/// Everything a VRC4 does, or a VRC2, which has a part of its registers.
+/// `lines` are the addresses of a register's four, from the first.
+fn vrc4(mapper: u8, lines: [u16; 4]) -> Vec<u8> {
+    let at = |r: u16| (r & 0xF000) + lines[r as usize & 3];
+    let start = |by_cycle| vrc_irq(&[at(0xF000), at(0xF001)], at(0xF002), by_cycle);
+    let mut writes = Vec::new();
+    for i in 0..64 {
+        let v = mixed(i);
+        writes.push(match i % 8 {
+            0 => (at(0x8000), v),
+            1 => (at(0xA000), v),
+            2 => (at(0x9000), v & 3),
+            3 => (at(0x9002), v & 2),
+            _ => (
+                at(0xB000 + (v as u16 & 3) * 0x1000 + (i as u16 >> 3 & 3)),
+                v,
+            ),
+        });
+        if i % 16 == 7 {
+            writes.extend(start(i % 32 == 7));
+        }
+    }
+    board(&Board {
+        mapper,
+        prg: 256,
+        chr: 256,
+        writes,
+        acknowledge: vec![(at(0xF003), 0)],
+        ..Board::default()
+    })
+}
+
+pub fn vrc4c() -> Vec<u8> {
+    vrc4(21, [0, 0x40, 0x80, 0xC0])
+}
+
+pub fn vrc4d() -> Vec<u8> {
+    vrc4(25, [0, 8, 4, 12])
+}
+
+pub fn vrc4e() -> Vec<u8> {
+    vrc4(23, [0, 4, 8, 12])
+}
+
+pub fn vrc2a() -> Vec<u8> {
+    vrc4(22, [0, 2, 1, 3])
+}
