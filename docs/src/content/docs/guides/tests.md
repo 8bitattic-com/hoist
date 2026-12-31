@@ -59,7 +59,7 @@ ROMs don't reach:
 | Super NES | One, the same, one of timer interrupts, with code that turns interrupts off and on and waits for them, and one that reads the controllers |
 | Master System | One, the same, and one that reads the picture's line all the time, also in its interrupts |
 | Mega Drive | Random instructions, a Z80 that changes the 68000's code, code that changes its own bank, `STOP` with interrupts of both kinds, and one with a picture and sound |
-| PlayStation | Random instructions, some of which change their own code |
+| PlayStation | Random instructions, some of which change their own code, and one that talks to the controllers and memory cards |
 | Nintendo 64 | Random FPU instructions, an RSP that reads what the CPU keeps writing, code the TLB maps, code loaded to one address after another, and one each that saves in SRAM, flash and EEPROM |
 
 The ones that read the controllers do it with everything that can be plugged in,

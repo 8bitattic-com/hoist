@@ -226,13 +226,19 @@ two motors to the bytes each read sends; before that the small motor works
 the older way. /ACK is a short pulse after each byte, as on hardware: the
 kernel's controller code waits for it to end.
 
+A Multitap can take the DualShock's place in either port or both, with four
+DualShocks, which games read one at a time or all together. In the second port
+they are controllers 4 to 7. Crash Team Racing lets four players in with one, and
+Micro Machines V3 eight with two.
+
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
 | A plain digital pad, or an empty card slot | Not done yet. Every card slot has a card, so a game asking which card to save to always finds two. A port can be left empty through the module interface, though the test host has no control for it |
+| Memory cards in a Multitap's slots B to D | Not done yet. They are empty, and the port's own card is in slot A |
 | The DualShock's watchdog, and the 5Ah byte changing after the Analog button | Not done yet. A pad left unread doesn't reset |
-| Mouse, GunCon, NeGcon, wheels, multitap, link cable | Not done yet |
+| Mouse, GunCon, NeGcon, wheels, link cable | Not done yet |
 
 ## Compiled code
 
@@ -287,12 +293,13 @@ register writes within a sample and transfers.
 Not run: the longest (`spu`, a minute and a half, whose 53 cases pass too), and those
 that need a console's recording to compare with.
 
-Unit tests cover the R3000 instructions, including delay slots, unaligned
-access and exceptions, plus some for the memory map, DMA, GTE, GPU, drive, timers
-and their sync modes, controllers, memory cards, SPU and MDEC. In the build they
-cover cue sheets, playlists, the disc's file system, `.sbi` files, and how pages
-of RAM are split into versions.
+Unit tests cover the R3000 instructions, including delay slots, unaligned access
+and exceptions, plus some for the memory map, DMA, GTE, GPU, drive, timers and
+their sync modes, controllers, the Multitap, memory cards, SPU and MDEC. In the
+build they cover cue sheets, playlists, the disc's file system, `.sbi` files,
+and how pages of RAM are split into versions.
 
-Compiled code is compared with the interpreter on OpenBIOS and on a made up game
-of random instructions, some of which rewrite the code that runs: see
+Compiled code is compared with the interpreter on OpenBIOS and on two made up
+games, one of random instructions, some of which rewrite the code that runs, and
+one that talks to the controllers and memory cards: see
 [Testing](../guides/tests.md#comparing-compiled-code-with-the-interpreter).

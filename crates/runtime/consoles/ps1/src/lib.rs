@@ -23,6 +23,7 @@ pub mod gpu;
 pub mod gte;
 pub mod machine;
 pub mod mdec;
+mod multitap;
 pub mod rec;
 pub mod sio;
 pub mod spu;

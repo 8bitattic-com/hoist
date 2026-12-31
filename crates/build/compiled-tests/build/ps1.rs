@@ -451,6 +451,111 @@ pub fn random() -> Vec<u8> {
     image(bios)
 }
 
+/// Talks to the devices in both ports all the time, and keeps what they
+/// answered: pads, a Multitap's one at a time and all together, and cards.
+pub fn controllers() -> Vec<u8> {
+    const KEPT: u32 = 0x8001_0000;
+    const PORT: u32 = 8;
+    const TABLE: u32 = 9;
+    const TO: u32 = 10;
+    const SELECT: u32 = 11;
+    const LEFT: u32 = 12;
+    const V: u32 = 13;
+    const SUM: u32 = 14;
+    const WAIT: u32 = 15;
+    let mut w = Writer {
+        bios: Vec::new(),
+        random: Random(0),
+    };
+    // What to send, each with its length: all four pads get the bytes given.
+    let all = |pad: [u8; 8]| [&[1, 0x42, 1][..], &pad.repeat(4)].concat();
+    let config = |on| [0x43, 0, on, 0, 0, 0, 0, 0];
+    let sends = [
+        vec![1, 0x42, 0, 0, 0, 0, 0, 0, 0, 0],
+        vec![3, 0x42, 0, 0, 0],
+        vec![1, 0x42, 1, 0, 0],
+        all(config(1)),
+        all([0x44, 0, 1, 3, 0, 0, 0, 0]), // the sticks on
+        all([0x4D, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFF]),
+        all(config(0)),
+        all([0x42, 0, 1, 0x80, 0, 0, 0, 0]), // both motors
+        all([0; 8]),
+        vec![1, 0x42, 1, 0, 0],
+        vec![1, 0x43, 0, 1, 0],
+        vec![1, 0x42, 1, 0, 0],
+        vec![4, 0x42, 0, 0, 0, 0, 0, 0, 0, 0],
+        vec![0x81, 0x53, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        vec![0x82, 0x53, 0, 0],
+    ];
+    let first = w.here();
+    w.set(PORT, 0x1F80_1040);
+    w.set(SUM, 0);
+    let again = w.here();
+    let table = w.here();
+    w.set(TABLE, 0);
+    w.set(TO, KEPT);
+    let send = w.here();
+    w.put(&[
+        immediate(0x24, TABLE, SELECT, 0),       // lbu SELECT,(TABLE)
+        immediate(0x24, TABLE, LEFT, 1),         // lbu LEFT,1(TABLE)
+        immediate(0x09, TABLE, TABLE, 2),        // addiu TABLE,2
+        special(0, 0, SELECT, SELECT) | 13 << 6, // sll SELECT,13
+        immediate(0x0D, SELECT, SELECT, 0x1013), // ori SELECT,0x1013
+        immediate(0x29, PORT, 0, 0xA),           // sh 0,0xA(PORT)
+        immediate(0x29, PORT, SELECT, 0xA),      // sh SELECT,0xA(PORT)
+    ]);
+    let byte = w.here();
+    w.put(&[
+        immediate(0x24, TABLE, V, 0),     // lbu V,(TABLE)
+        immediate(0x09, TABLE, TABLE, 1), // addiu TABLE,1
+        immediate(0x28, PORT, V, 0),      // sb V,(PORT)
+        immediate(0x25, PORT, V, 4),      // lhu V,4(PORT)
+        NOP,
+        immediate(0x0C, V, V, 2),                  // andi V,2
+        immediate(0x04, V, 0, -4i32 as u32),       // beqz V,-4
+        immediate(0x0D, 0, WAIT, 15),              // ori WAIT,0,15
+        immediate(0x05, WAIT, 0, -1i32 as u32),    // bnez WAIT,*
+        immediate(0x09, WAIT, WAIT, -1i32 as u32), // addiu WAIT,-1
+        // Whether it wants more, then what it answered.
+        immediate(0x25, PORT, V, 4),
+        NOP,
+        special(0x21, SUM, V, SUM),  // addu SUM,V
+        immediate(0x24, PORT, V, 0), // lbu V,(PORT)
+        NOP,
+        special(0x21, SUM, V, SUM),
+        special(0, 0, SUM, WAIT) | 5 << 6,         // sll WAIT,SUM,5
+        special(0x02, 0, SUM, SUM) | 27 << 6,      // srl SUM,27
+        special(0x25, SUM, WAIT, SUM),             // or SUM,WAIT
+        immediate(0x28, TO, V, 0),                 // sb V,(TO)
+        immediate(0x09, TO, TO, 1),                // addiu TO,1
+        immediate(0x09, LEFT, LEFT, -1i32 as u32), // addiu LEFT,-1
+    ]);
+    let branch = |w: &mut Writer, reg: u32, to: u32| {
+        let back = (to as i32 - w.here() as i32 - 4) / 4;
+        w.put(&[immediate(0x05, reg, 0, back as u32), NOP]); // bnez
+    };
+    branch(&mut w, LEFT, byte);
+    w.put(&[immediate(0x24, TABLE, V, 0), NOP]); // lbu V,(TABLE), FF at the end
+    w.put(&[immediate(0x0E, V, V, 0xFF)]); // xori V,FF
+    branch(&mut w, V, send);
+    w.set(NEXT, again);
+    w.put(&[jr(NEXT), NOP]);
+    let at = w.here();
+    w.patch(table, at);
+    assert_eq!(first, BIOS);
+
+    let mut bios: Vec<u8> = w.bios.iter().flat_map(|w| w.to_le_bytes()).collect();
+    for port in [0, 1] {
+        for bytes in &sends {
+            bios.extend([port, bytes.len() as u8]);
+            bios.extend(bytes);
+        }
+    }
+    bios.push(0xFF);
+    bios.resize(SIZE, 0);
+    image(bios)
+}
+
 /// The image of a console with `bios`, and a blank disc in.
 pub fn image(bios: Vec<u8>) -> Vec<u8> {
     const SECTORS: u32 = 100;

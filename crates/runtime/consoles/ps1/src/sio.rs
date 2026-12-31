@@ -1,6 +1,5 @@
-//! The controller and memory card ports (SIO0): a DualShock and a memory
-//! card in each. The second port's DualShock is controller 4: the numbers
-//! between are for more on the first.
+//! The controller and memory card ports (SIO0): a memory card in each, and a
+//! DualShock, or a [`Multitap`] with four.
 //!
 //! A byte the CPU sends is answered after the time the serial transfer
 //! takes, and a device that wants the next byte pulses /ACK low a little
@@ -13,6 +12,7 @@
 //! and maps its two motors to the bytes the game sends with each read;
 //! until then the small motor works the older way, on its own.
 
+use crate::multitap::Multitap;
 use hoist_core::Plugs;
 use std::collections::VecDeque;
 
@@ -36,9 +36,11 @@ pub const MOTORS: [&str; 2] = ["large", "small"];
 
 /// Controller ports, each with a memory card slot.
 pub const PORTS: usize = 2;
-/// The numbers each port has for controllers. A pad in the port itself has
-/// the first.
+/// The numbers each port has for controllers: a Multitap's places. A pad in
+/// the port itself has the first.
 pub const PLACES: usize = 4;
+/// A Multitap's number for the host among what goes into a port: a pad is 0.
+const MULTITAP: u32 = 1;
 
 pub const CARD_SIZE: usize = 128 * 1024;
 
@@ -52,7 +54,10 @@ const ACK_PULSE: u64 = 100;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Device {
     None,
-    Pad,
+    /// The pad with this number.
+    Pad(usize),
+    /// All of a Multitap's pads.
+    All,
     Card,
     /// No device, or one that has given its last byte: the rest of the
     /// transfer is ignored.
@@ -145,6 +150,17 @@ impl Pad {
         };
     }
 
+    /// What it says it is.
+    pub fn id(&self) -> u8 {
+        if self.config {
+            0xF3
+        } else if self.analog {
+            0x73
+        } else {
+            0x41
+        }
+    }
+
     /// The reply to the transfer's first byte after the address: its
     /// command. Returns the reply and whether the pad goes on.
     fn command(&mut self, cmd: u8) -> (u8, bool) {
@@ -159,14 +175,7 @@ impl Pad {
         self.cmd = cmd;
         self.in_config = self.config;
         self.len = if self.config || self.analog { 9 } else { 5 };
-        let id = if self.config {
-            0xF3
-        } else if self.analog {
-            0x73
-        } else {
-            0x41
-        };
-        (id, true)
+        (self.id(), true)
     }
 
     /// The reply to the transfer's byte `i` after the 5Ah one, which the
@@ -256,7 +265,7 @@ impl Pad {
     }
 
     /// One byte of a transfer, from the command on (`step` 1).
-    fn byte(&mut self, step: usize, byte: u8) -> (u8, bool) {
+    pub fn byte(&mut self, step: usize, byte: u8) -> (u8, bool) {
         if step == 1 {
             return self.command(byte);
         }
@@ -299,6 +308,8 @@ pub struct Sio {
     pub pads: [Pad; PORTS * PLACES],
     /// What is plugged in. An empty port answers nothing.
     plugs: Plugs<PORTS, { PORTS * PLACES }>,
+    /// Each port's Multitap, for when it has one.
+    multitaps: [Multitap; PORTS],
     pub cards: [Card; PORTS],
     ctrl: u16,
     mode: u16,
@@ -327,6 +338,7 @@ impl Sio {
         Sio {
             pads: Default::default(),
             plugs: Plugs::default(),
+            multitaps: Default::default(),
             cards: Default::default(),
             ctrl: 0,
             mode: 0,
@@ -450,7 +462,8 @@ impl Sio {
         self.pending = Some((clock + time, reply, ack));
     }
 
-    /// Put a DualShock into `port` (device 0), or leave it empty.
+    /// Put `device` into `port`, or leave it empty. The memory card stays: with
+    /// a Multitap it is in the first of its slots.
     pub fn plug(&mut self, port: u32, device: Option<u32>) {
         self.replug(|plugs| plugs.plug(port, device));
     }
@@ -460,20 +473,32 @@ impl Sio {
         self.replug(|plugs| plugs.connect(controller, connected));
     }
 
-    /// Change what is plugged in. A pad that comes or goes loses its power.
+    /// Change what is plugged in. What comes, goes or moves loses its power,
+    /// and its part in a transfer.
     fn replug(&mut self, change: impl FnOnce(&mut Plugs<PORTS, { PORTS * PLACES }>)) {
-        let before = [0, 1].map(|port| self.has_pad(port));
+        let before = self.plugs;
         change(&mut self.plugs);
-        for (port, before) in before.into_iter().enumerate() {
-            if self.has_pad(port) != before {
-                self.pads[port * PLACES].power_cycle();
+        for n in 0..self.pads.len() {
+            if place(&self.plugs, n) != place(&before, n) {
+                self.pads[n].power_cycle();
+                if self.device == Device::Pad(n) {
+                    self.device = Device::Gone;
+                }
+            }
+        }
+        for port in 0..PORTS {
+            if self.plugs.device(port) != before.device(port) {
+                self.multitaps[port] = Multitap::default();
+                if self.device == Device::All && self.port() == port {
+                    self.device = Device::Gone;
+                }
             }
         }
     }
 
-    /// Whether a pad is plugged into `port` itself.
-    fn has_pad(&self, port: usize) -> bool {
-        self.plugs.has(port, 0, port * PLACES)
+    /// The selected port.
+    fn port(&self) -> usize {
+        (self.ctrl >> 13 & 1) as usize
     }
 
     /// Take the memory cards and controllers of `old`, a console that has
@@ -488,19 +513,39 @@ impl Sio {
 
     /// One byte of the conversation with the device in the selected port.
     fn exchange(&mut self, byte: u8) -> (u8, bool) {
-        let port = (self.ctrl >> 13 & 1) as usize;
+        let port = self.port();
+        let multitap = self.plugs.device(port) == Some(MULTITAP);
         let step = self.step;
         self.step += 1;
         if step == 0 {
-            self.device = match byte {
-                0x01 if self.has_pad(port) => Device::Pad,
-                0x81 => Device::Card,
+            // Only a Multitap has places past the first. The cards in those
+            // aren't there.
+            let pad = matches!(byte, 0x01..=0x04).then(|| port * PLACES + byte as usize - 1);
+            let all = multitap && self.multitaps[port].begin(pad.is_some());
+            self.device = match pad {
+                Some(_) if all => Device::All,
+                Some(n) if place(&self.plugs, n).is_some() => Device::Pad(n),
+                None if byte == 0x81 => Device::Card,
                 _ => Device::Gone,
             };
             return (0xFF, self.device != Device::Gone);
         }
         let (reply, more) = match self.device {
-            Device::Pad => self.pads[port * PLACES].byte(step, byte),
+            Device::Pad(n) => {
+                if multitap && step == 2 {
+                    self.multitaps[port].ask(byte);
+                }
+                self.pads[n].byte(step, byte)
+            }
+            Device::All => {
+                let plugs = &self.plugs;
+                let mut pads = (0..)
+                    .zip(&mut self.pads)
+                    .skip(port * PLACES)
+                    .map(|(n, pad)| place(plugs, n).map(|_| pad));
+                let pads = std::array::from_fn(|_| pads.next().flatten());
+                self.multitaps[port].byte(step, byte, pads)
+            }
             Device::Card => self.cards[port].byte(step, byte),
             _ => (0xFF, false),
         };
@@ -509,6 +554,15 @@ impl Sio {
         }
         (reply, more)
     }
+}
+
+/// Which device the pad with number `n` is plugged into, if it is there.
+fn place(plugs: &Plugs<PORTS, { PORTS * PLACES }>, n: usize) -> Option<u32> {
+    let port = n / PLACES;
+    let first = n.is_multiple_of(PLACES);
+    let device = plugs.device(port)?;
+    let there = plugs.has(port, device, n) && (device == MULTITAP || first);
+    there.then_some(device)
 }
 
 impl Card {
@@ -794,5 +848,147 @@ mod tests {
                 assert_eq!(s.rx.len(), bytes, "{control:x} {arrived}");
             }
         }
+    }
+
+    /// A transfer with the Multitap in the first port, each byte of which is
+    /// wanted but for the last. Returns what is past the address.
+    fn tap(s: &mut Sio, bytes: &[u8]) -> Vec<u8> {
+        s.write(0, 0x1F80_104A, 0);
+        s.write(0, 0x1F80_104A, 0x1003);
+        let mut out = Vec::new();
+        for (i, &b) in bytes.iter().enumerate() {
+            s.write(0, 0x1F80_1040, b as u32);
+            let (at, byte, ack) = s.pending.take().unwrap();
+            assert!(at > 0);
+            out.push(byte);
+            assert_eq!(ack, i + 1 < bytes.len(), "byte {i} of {bytes:02x?}");
+        }
+        out.split_off(1)
+    }
+
+    /// A long transfer that gives each pad these commands.
+    fn all(ask: u8, pads: [[u8; 8]; 4]) -> Vec<u8> {
+        [&[1, 0x42, ask][..], &pads.concat()].concat()
+    }
+
+    const NONE: [u8; 8] = [0xFF; 8];
+    const READ: [u8; 8] = [0x42, 0, 0, 0, 0, 0, 0, 0];
+
+    #[test]
+    fn a_multitap_has_a_pad_in_each_place() {
+        let mut s = Sio::new();
+        for (n, pad) in s.pads[..4].iter_mut().enumerate() {
+            pad.set_buttons(1 << (4 + n));
+        }
+        // A pad in the port itself knows only its own address.
+        assert!(tap(&mut s, &[2]).is_empty());
+        s.plug(0, Some(MULTITAP));
+        for n in 0..4 {
+            let r = tap(&mut s, &[1 + n, 0x42, 0, 0, 0]);
+            assert_eq!(r, [0x41, 0x5A, 0xFF ^ 0x10 << n, 0xFF]);
+        }
+        s.connect(2, false);
+        assert!(tap(&mut s, &[3]).is_empty());
+        assert!(tap(&mut s, &[5]).is_empty());
+        // Of the cards, only the first is there.
+        let r = tap(&mut s, &[0x81, b'S', 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(r[8], 0x80);
+        for card in 0x82..=0x84 {
+            assert!(tap(&mut s, &[card]).is_empty());
+        }
+        // The other port has a pad of its own.
+        s.pads[4].set_buttons(1 << 3);
+        let r = pad(&mut s, true, &[0x01, 0x42, 1, 0, 0]);
+        assert_eq!(r[1..], [0x41, 0x5A, 0xF7, 0xFF]);
+        let r = pad(&mut s, true, &[0x01, 0x42, 0, 0, 0]);
+        assert_eq!(r[1..3], [0x41, 0x5A]);
+    }
+
+    #[test]
+    fn a_multitap_gives_all_its_pads_when_asked() {
+        let mut s = Sio::new();
+        s.plug(0, Some(MULTITAP));
+        s.connect(2, false);
+        s.pads[0].set_buttons(1 << 4);
+        s.pads[3].set_buttons(1 << 7 | 1 << 16); // left, and to analog mode
+        // Asked for in one transfer, they come in the next.
+        assert_eq!(tap(&mut s, &[1, 0x42, 1, 0, 0])[0], 0x41);
+        let r = tap(&mut s, &all(0, [READ; 4]));
+        assert_eq!(r[..2], [0x80, 0x5A]);
+        assert_eq!(r[2..10], [0x41, 0x5A, 0xEF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(r[10..18], [0x41, 0x5A, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(r[18..26], NONE);
+        assert_eq!(r[26..], [0x73, 0x5A, 0x7F, 0xFF, 0x80, 0x80, 0x80, 0x80]);
+        // Not asked for again, they don't.
+        assert_eq!(tap(&mut s, &[1, 0x42, 0, 0, 0])[0], 0x41);
+        assert_eq!(tap(&mut s, &[1, 0x42, 0, 0, 0])[0], 0x41);
+        // A card's transfer between makes no difference.
+        tap(&mut s, &[1, 0x42, 1, 0, 0]);
+        tap(&mut s, &[0x81, b'S', 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(tap(&mut s, &all(0, [READ; 4]))[0], 0x80);
+        // Anything but a read ends early, and the pads hear nothing of it.
+        let r = tap(&mut s, &[1, 0x42, 1, 0, 0]);
+        assert_eq!(r[..2], [0x41, 0x5A]);
+        assert_eq!(tap(&mut s, &[1, 0x43, 0, 1]), [0x80, 0x5A, 0xFF]);
+        assert_eq!(tap(&mut s, &[1, 0x42, 0, 0, 0])[0], 0x41);
+        // Asked for by any of the pads, and with none left there is nothing
+        // past what the Multitap is.
+        tap(&mut s, &[4, 0x42, 1, 0, 0, 0, 0, 0, 0]);
+        for n in 0..4 {
+            s.connect(n, false);
+        }
+        assert_eq!(tap(&mut s, &[1, 0x42, 0]), [0x80, 0x5A]);
+    }
+
+    #[test]
+    fn a_multitaps_pads_take_their_commands_a_transfer_late() {
+        let mut s = Sio::new();
+        s.plug(0, Some(MULTITAP));
+        tap(&mut s, &[1, 0x42, 1, 0, 0]);
+        let config = |on| [0x43, 0, on, 0, 0, 0, 0, 0];
+        // The second pad alone goes to config mode, analog mode, and back.
+        let second = |command| all(1, [READ, command, READ, READ]);
+        tap(&mut s, &second(config(1)));
+        assert_eq!(s.pads[1].id(), 0x41, "not sent yet");
+        tap(&mut s, &second([0x44, 0, 1, 3, 0, 0, 0, 0]));
+        assert_eq!(s.pads[1].id(), 0xF3);
+        tap(&mut s, &second([0x4D, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFF]));
+        tap(&mut s, &second(config(0)));
+        tap(&mut s, &second([0x42, 0, 1, 0x80, 0, 0, 0, 0]));
+        let r = tap(&mut s, &all(1, [[0; 8]; 4]));
+        assert_eq!(r[10], 0x73);
+        assert_eq!(s.pads[1].motors(), [0x80 as f32 / 255.0, 1.0]);
+        assert_eq!(s.pads[0].motors(), [0.0; 2]);
+        // Zeros are no command: the pads refuse them, and the transfer ends.
+        assert_eq!(tap(&mut s, &[1, 0x42, 1, 0]), [0x80, 0x5A, 0x41]);
+        // It then starts over with reads.
+        assert_eq!(tap(&mut s, &all(0, [READ; 4]))[10], 0x73);
+    }
+
+    #[test]
+    fn a_device_changed_in_a_transfer_ends_it() {
+        let begin = |s: &mut Sio, bytes: &[u8]| {
+            s.write(0, 0x1F80_104A, 0);
+            s.write(0, 0x1F80_104A, 0x1003);
+            talk(s, bytes)
+        };
+        let mut s = Sio::new();
+        s.pads[0].set_buttons(1 << 16 | 1 << 4);
+        begin(&mut s, &[0x01, 0x42, 0]);
+        s.plug(0, Some(MULTITAP));
+        assert_eq!(talk(&mut s, &[0; 4]), [0xFF; 4]);
+        assert_eq!(s.pads[0].id(), 0x41, "it lost its power");
+        // The Multitap's long transfer, and what it was asked for.
+        begin(&mut s, &[0x01, 0x42, 1, 0, 0]);
+        begin(&mut s, &[0x01, 0x42, 1, 0, 0]);
+        s.plug(0, Some(0));
+        assert_eq!(talk(&mut s, &[0; 40]), [0xFF; 40]);
+        s.plug(0, Some(MULTITAP));
+        let r = begin(&mut s, &[0x01, 0x42, 0, 0, 0]);
+        assert_eq!(r, [0xFF, 0x41, 0x5A, 0xEF, 0xFF], "still held");
+        // The card's goes on: it is the same card.
+        begin(&mut s, &[0x81, b'S', 0, 0]);
+        s.plug(0, None);
+        assert_eq!(talk(&mut s, &[0; 6])[5], 0x80);
     }
 }

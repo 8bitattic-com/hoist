@@ -8,7 +8,7 @@ use crate::rec::{Compiled, Program};
 use crate::sio::{AXES, BUTTONS, CARD_SIZE, MOTORS, PLACES, PORTS};
 use crate::spu::SAMPLE_RATE;
 use hoist_core::game::{
-    AudioInfo, ControllerInfo, GameInfo, MediaInfo, PortInfo, SaveInfo, VideoInfo,
+    AudioInfo, ControllerInfo, DeviceInfo, GameInfo, MediaInfo, PortInfo, SaveInfo, VideoInfo,
 };
 use hoist_core::ram_code::PageLog;
 use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime, to_bytes};
@@ -77,12 +77,21 @@ impl GameCore for Ps1Core {
             },
             ports: (0..PORTS)
                 .map(|port| {
-                    PortInfo::pad(ControllerInfo {
-                        number: (port * PLACES) as u32,
-                        buttons: BUTTONS.to_vec(),
-                        axes: AXES.to_vec(),
-                        motors: MOTORS.to_vec(),
-                    })
+                    let device = |name, places| DeviceInfo {
+                        name,
+                        controllers: (port * PLACES..)
+                            .take(places)
+                            .map(|n| ControllerInfo {
+                                number: n as u32,
+                                buttons: BUTTONS.to_vec(),
+                                axes: AXES.to_vec(),
+                                motors: MOTORS.to_vec(),
+                            })
+                            .collect(),
+                    };
+                    PortInfo {
+                        devices: vec![device("pad", 1), device("multitap", PLACES)],
+                    }
                 })
                 .collect(),
             saves: (0..PORTS as u32)
@@ -349,5 +358,19 @@ mod tests {
         assert_eq!(read(sio, 1), Some([0x41, 0x5A, 0xF7, 0xFF]));
         core.connect(4, false);
         assert_eq!(read(&mut core.ps1.machine.sio, 1), None);
+        // A Multitap stays too, and what is held in it.
+        core.plug(0, Some(1));
+        core.set_buttons(3, 1 << 3);
+        core.reset();
+        core.set_buttons(0, 0);
+        let sio = &mut core.ps1.machine.sio;
+        sio.write(0, 0x1F80_104A, 0);
+        sio.write(0, 0x1F80_104A, 3);
+        let got = [4, 0x42, 0, 0].map(|byte: u32| {
+            sio.write(0, 0x1F80_1040, byte);
+            sio.run(100_000);
+            sio.read(0x1F80_1040)
+        });
+        assert_eq!(got, [0xFF, 0x41, 0x5A, 0xF7]);
     }
 }

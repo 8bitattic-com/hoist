@@ -285,6 +285,8 @@ fn main() {
         ("genesis", "colours", genesis::colours),
         #[cfg(feature = "ps1")]
         ("ps1", "random instructions", ps1::random),
+        #[cfg(feature = "ps1")]
+        ("ps1", "controllers", ps1::controllers),
         #[cfg(feature = "n64")]
         ("n64", "random instructions", n64::random),
         #[cfg(feature = "n64")]
