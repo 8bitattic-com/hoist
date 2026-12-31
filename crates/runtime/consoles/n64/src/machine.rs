@@ -639,6 +639,8 @@ impl Machine {
         match p {
             _ if pu < RDRAM_SIZE => be(&self.rdram[..], pu),
             0x0400_0000..=0x0403_FFFF => {
+                // What a running RSP has done by now.
+                self.run_rsp();
                 let (mem, a) = self.sp.mem(p);
                 be(mem, a)
             }
@@ -696,6 +698,7 @@ impl Machine {
                 self.code.written(p);
             }
             0x0400_0000..=0x0403_FFFF => {
+                self.run_rsp();
                 let (mem, a) = self.sp.mem(p);
                 put_word(mem, a);
                 if p & 0x1000 != 0 {
@@ -1005,5 +1008,32 @@ mod tests {
             assert!(m.rdram[below].iter().all(|&b| b == 4));
             assert!(m.si.busy_until.is_some(), "it still ends, and interrupts");
         }
+    }
+
+    /// The CPU sees what a running RSP has done by now in its memories, and
+    /// what it writes there comes after that.
+    #[test]
+    fn the_rsps_memories_are_up_to_date() {
+        let mut m = Machine::new(vec![0; 0x1000].leak()).unwrap();
+        // loop: addiu r1,r1,1; sw r1,0(r0); j loop; sw r1,4(r0)
+        for (i, w) in [0x2421_0001, 0xAC01_0000, 0x0800_0000, 0xAC01_0004]
+            .into_iter()
+            .enumerate()
+        {
+            m.write(0xA400_1000 + 4 * i as u32, Size::Word, w);
+        }
+        m.write(0xA408_0000, Size::Word, 0);
+        m.write(0xA404_0010, Size::Word, 1); // let it run
+        let mut last = 0;
+        for _ in 0..3 {
+            m.clock += 600;
+            let count = m.read(0xA400_0000, Size::Word);
+            assert!(count > last + 50, "{count} after {last}");
+            last = count;
+        }
+        m.clock += 600;
+        m.write(0xA400_0000, Size::Word, 0);
+        assert!(m.sp.dmem[4..8] > last.to_be_bytes()[..]);
+        assert_eq!(m.sp.dmem[..4], [0; 4]);
     }
 }
