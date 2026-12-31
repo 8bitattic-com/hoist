@@ -14,9 +14,16 @@ mod n64;
 mod ps1;
 #[cfg(any(feature = "gb", feature = "nes", feature = "snes", feature = "sms"))]
 mod ram;
-#[cfg(any(feature = "genesis", feature = "n64", feature = "ps1"))]
+#[cfg(any(
+    feature = "genesis",
+    feature = "n64",
+    feature = "ps1",
+    feature = "snes"
+))]
 mod random;
 mod roms;
+#[cfg(feature = "snes")]
+mod snes;
 
 use hoist_core::{GameCore, Runtime};
 use hoist_toolchain::{Console, SavedPlay};
@@ -218,6 +225,8 @@ fn main() {
         ("nes", "changing code, MMC5", ram::nes_mmc5),
         #[cfg(feature = "snes")]
         ("snes", "changing code", ram::snes),
+        #[cfg(feature = "snes")]
+        ("snes", "interrupts", snes::interrupts),
         #[cfg(feature = "sms")]
         ("sms", "changing code", ram::sms),
         #[cfg(feature = "sms")]
@@ -229,6 +238,8 @@ fn main() {
         #[cfg(feature = "genesis")]
         ("genesis", "banks changed under the code", genesis::banks),
         #[cfg(feature = "genesis")]
+        ("genesis", "interrupts", genesis::interrupts),
+        #[cfg(feature = "genesis")]
         ("genesis", "colours", genesis::colours),
         #[cfg(feature = "ps1")]
         ("ps1", "random instructions", ps1::random),
@@ -236,6 +247,16 @@ fn main() {
         ("n64", "random instructions", n64::random),
         #[cfg(feature = "n64")]
         ("n64", "CPU and RSP side by side", n64::side_by_side),
+        #[cfg(feature = "n64")]
+        ("n64", "code the TLB maps", n64::mapped),
+        #[cfg(feature = "n64")]
+        ("n64", "code that moves", n64::moved),
+        #[cfg(feature = "n64")]
+        ("n64", "saves in SRAM", n64::sram),
+        #[cfg(feature = "n64")]
+        ("n64", "saves in flash", n64::flash),
+        #[cfg(feature = "n64")]
+        ("n64", "saves in EEPROM", n64::eeprom),
     ];
     for &(console, what, rom) in made {
         let path = out.join(format!("{console} {what}"));
@@ -244,7 +265,8 @@ fn main() {
             console,
             name: format!("{console}/{what}"),
             path,
-            frames: 60,
+            // Of the Nintendo 64's, each has far more instructions.
+            frames: if console == "n64" { 30 } else { 60 },
         });
     }
 

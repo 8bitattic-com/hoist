@@ -11,6 +11,7 @@ impl Random {
         self.0
     }
 
+    #[allow(dead_code)]
     pub fn one_in(&mut self, n: u32) -> bool {
         self.next().is_multiple_of(n)
     }

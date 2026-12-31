@@ -268,6 +268,6 @@ Unit tests cover the save memories, the Controller Paks, the joybus, the TLB,
 the FPU and the VI, among others.
 
 Compiled code is compared with the interpreter on some of PeterLemon's tests and
-on two made up games, one of random FPU instructions and one whose RSP reads
-what the CPU keeps writing: see
+on made up games: random FPU instructions, an RSP that reads what the CPU keeps
+writing, code the TLB maps, code that moves, and saves of each kind: see
 [Testing](../guides/tests.md#comparing-compiled-code-with-the-interpreter).

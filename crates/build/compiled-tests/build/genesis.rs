@@ -4,8 +4,8 @@
 //! run one after another for ever. Interrupts come as they will. An instruction
 //! that fails, as one that reads a word from an odd address does, goes on to
 //! the next block. In [`z80`], the Z80 changes the 68000's code as it runs.
-//! In [`banks`], the 68000 changes the bank it runs from. [`colours`] is the
-//! one with a picture and sound.
+//! In [`banks`], the 68000 changes the bank it runs from. [`interrupts`] waits
+//! for them. [`colours`] is the one with a picture and sound.
 
 use crate::random::Random;
 use hoist_genesis::cpu::lift;
@@ -269,6 +269,87 @@ pub fn colours() -> Vec<u8> {
         w.patch(vector * 4, interrupt);
     }
     image(&w.rom, b"COLOURS")
+}
+
+/// Random steps that wait for an interrupt with `STOP`, for either of the
+/// VDP's or only the frame's, which keep changing when they come. In user mode
+/// the instruction fails instead. The handlers note where the picture is, so
+/// that it shows if one came at another time.
+pub fn interrupts() -> Vec<u8> {
+    const STEPS: u32 = 500;
+    let mut w = Writer {
+        rom: vec![0; START as usize / 2],
+        random: Random(0x0BAD_CAFE),
+    };
+    // add.w C00008,d6; rol.w #1,d6
+    let place = [0xDC79, 0x00C0, 0x0008, 0xE35E];
+    let line = w.here();
+    w.put(&[0x5280]); // addq.l #1,d0
+    w.put(&place);
+    w.put(&[0x4E73]); // rte
+    let frame = w.here();
+    w.put(&[0x5281]); // addq.l #1,d1
+    w.put(&place);
+    w.put(&[0x4E73]); // rte
+    let failed = w.here();
+    w.put(&[0x5282]); // addq.l #1,d2
+    w.put(&place);
+    w.put(&[0x58AF, 0x0002, 0x4E73]); // addq.l #4,2(sp), past it; rte
+    let supervisor = w.here();
+    w.put(&[0x0057, 0x2000, 0x4E73]); // ori.w #2000,(sp); rte
+
+    let first = w.here();
+    let vdp = |w: &mut Writer, v: u16| w.put(&[0x33FC, v, 0x00C0, 0x0004]);
+    vdp(&mut w, 0x8014); // its lines' interrupt
+    vdp(&mut w, 0x8164); // the picture, and the frame's
+    let again = w.here();
+    for _ in 0..STEPS {
+        // Level 4 is the line's, and 6 the frame's.
+        let mask = w.random.pick(&[0, 1, 2, 3, 3, 3, 3, 3, 3, 4, 5]) << 8;
+        match w.random.next() % 16 {
+            0 => {
+                let v = w.random.pick(&[0x8004, 0x8014, 0x8014, 0x8014, 0x8014]);
+                vdp(&mut w, v);
+            }
+            1 | 2 => {
+                let lines = w.random.next() as u16 % 20;
+                vdp(&mut w, 0x8A00 | lines);
+            }
+            // move #mask,sr
+            3 | 4 => w.put(&[0x46FC, 0x2000 | mask]),
+            5 => w.put(&[0x46FC, 0x2700]),
+            // stop #mask, with any flags
+            6..9 => {
+                let flags = w.random.next() as u16 & 0x1F;
+                w.put(&[0x4E72, 0x2000 | mask | flags]);
+            }
+            // Into user mode, by it or before it: move #mask,sr; addq.w #1,d3;
+            // stop; and back: trap #0.
+            9 => w.put(&[0x4E72, mask, 0x4E40]),
+            10 => w.put(&[0x46FC, mask, 0x5243, 0x4E72, 0x2000 | mask, 0x4E40]),
+            11 => w.put(&place),
+            // move.w #n,d7; dbra d7,*
+            12 | 13 => {
+                let n = w.random.next() as u16 % 100;
+                w.put(&[0x3E3C, n, 0x51CF, 0xFFFE]);
+            }
+            _ => w.put(&[0x5244, 0xD744]), // addq.w #1,d4; addx.w d4,d3
+        }
+    }
+    w.long(0x4EF9, again); // jmp
+
+    w.patch(0, STACK);
+    w.patch(4, first);
+    for vector in 2..64 {
+        let by = match vector {
+            28 => line,
+            30 => frame,
+            32 => supervisor,
+            _ => failed,
+        };
+        w.patch(vector * 4, by);
+    }
+    image(&w.rom, b"INTERRUPTS")
 }
 
 /// Code past 4 MiB that puts another bank where it is itself, so that what

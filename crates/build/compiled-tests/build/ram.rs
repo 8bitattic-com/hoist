@@ -26,7 +26,7 @@ struct Cpu {
 }
 
 /// Instructions with a 16-bit operand.
-fn op16(op: u8, v: u32) -> Vec<u8> {
+pub fn op16(op: u8, v: u32) -> Vec<u8> {
     vec![op, v as u8, (v >> 8) as u8]
 }
 
@@ -118,7 +118,7 @@ impl Game {
     }
 }
 
-fn place(rom: &mut [u8], at: usize, bytes: &[u8]) {
+pub fn place(rom: &mut [u8], at: usize, bytes: &[u8]) {
     rom[at..at + bytes.len()].copy_from_slice(bytes);
 }
 

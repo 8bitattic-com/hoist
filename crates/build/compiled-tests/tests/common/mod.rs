@@ -30,8 +30,9 @@ pub fn start<R: Runtime>(
 
 /// The most instructions of a ROM the interpreter may be left with, where it
 /// has any: code in RAM that keeps rewriting itself, which isn't compiled in
-/// more than a few versions. That's slower, but not wrong.
-const REWRITTEN: &[(&str, usize)] = &[
+/// more than a few versions, and a Nintendo 64's branches at the end of a page
+/// the TLB maps, as what follows can be anywhere. That's slower, but not wrong.
+const INTERPRETED: &[(&str, usize)] = &[
     ("gb/blargg/cpu_instrs/cpu_instrs.gb", 27),
     ("gb/blargg/instr_timing/instr_timing.gb", 4),
     ("gb/blargg/interrupt_time/interrupt_time.gb", 1),
@@ -41,6 +42,7 @@ const REWRITTEN: &[(&str, usize)] = &[
         43,
     ),
     ("gba/fuzzarm/THUMB_Any.gba", 1),
+    ("n64/code the TLB maps", 12),
     ("nes/cpu/cpu_timing_test.nes", 10),
     ("nes/cpu/official_only.nes", 4),
     ("snes/cputest-full.sfc", 2),
@@ -91,7 +93,7 @@ fn compare(rom: &Rom) -> Result<(), String> {
     // The same play found the code, so all of it should have been compiled:
     // what wasn't, the interpreter ran in both.
     let missed = compiled.misses().map_or(Vec::new(), |m| m.locations());
-    let known = REWRITTEN.iter().find(|(name, _)| *name == rom.name);
+    let known = INTERPRETED.iter().find(|(name, _)| *name == rom.name);
     if missed.len() > known.map_or(0, |k| k.1) {
         let some: Vec<String> = missed.iter().take(8).map(|l| l.to_string()).collect();
         return Err(format!(

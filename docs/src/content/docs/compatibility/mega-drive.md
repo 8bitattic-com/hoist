@@ -163,5 +163,5 @@ counters, interrupts, sprite limits, shadow and highlight and colour changes.
 Not tested against a suite: the VDP and the sound chips as a whole, as no
 suitable test ROMs could be fetched. Compiled code is compared with the
 interpreter in made up games, one of random instructions, one whose Z80 changes
-the 68000's code in RAM and one that changes the bank it runs from, and per game
-with `crates/runtime/module/examples/diff.rs`.
+the 68000's code in RAM, one that changes the bank it runs from and one that
+waits for interrupts, and per game with `crates/runtime/module/examples/diff.rs`.

@@ -41,8 +41,9 @@ GitHub runs the same tests on every push to `main`, a job for each console
 `hoist-compiled-tests` builds some of the test ROMs as `hoist build` does a
 game, runs each both ways at once, and compares them after every frame: the
 picture, sound and saves, the CPU's registers and cycles, and the console's
-memories and other processors, such as the Nintendo 64's FPU. The PlayStation's
-is OpenBIOS, up to its menu. The Mega Drive has no free one that suits.
+memories and other processors, such as the Nintendo 64's FPU. A ROM may only stop
+the console if it is listed as one that tests that. The PlayStation's is
+OpenBIOS, up to its menu. The Mega Drive has no free one that suits.
 
 They also run `hoist build` itself on one game for each console, and play the
 module in Node with the web player's code for modules and discs
@@ -54,11 +55,11 @@ ROMs don't reach:
 | Console | Made up games |
 | --- | --- |
 | Game Boy, NES | Two each, which change their own code in RAM |
-| Super NES | One, the same |
+| Super NES | One, the same, and one of timer interrupts, with code that turns interrupts off and on and waits for them |
 | Master System | One, the same, and one that reads the picture's line all the time, also in its interrupts |
-| Mega Drive | Random instructions, a Z80 that changes the 68000's code, code that changes its own bank, and one with a picture and sound |
+| Mega Drive | Random instructions, a Z80 that changes the 68000's code, code that changes its own bank, `STOP` with interrupts of both kinds, and one with a picture and sound |
 | PlayStation | Random instructions, some of which change their own code |
-| Nintendo 64 | Random FPU instructions, and an RSP that reads what the CPU keeps writing |
+| Nintendo 64 | Random FPU instructions, an RSP that reads what the CPU keeps writing, code the TLB maps, code loaded to one address after another, and one each that saves in SRAM, flash and EEPROM |
 
 These tests are part of `cargo test --release`; for one console:
 

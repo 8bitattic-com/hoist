@@ -181,8 +181,8 @@ mapping, the APU boot protocol and timers, the DSP, and the H/V timer's IRQs.
 Not tested: DMA and HDMA, NMI timing, ExHiROM and
 PAL timing; there are no timing or PPU test ROMs.
 
-Compiled code is compared with the interpreter on both test ROMs and on a made
-up game that changes its code in RAM, by its own stores, DMA, HDMA and an
-interrupt: see
+Compiled code is compared with the interpreter on both test ROMs and on two made
+up games: one that changes its code in RAM, by its own stores, DMA, HDMA and an
+interrupt, and one of timer interrupts, `WAI` and turning interrupts off: see
 [Testing](../guides/tests.md#comparing-compiled-code-with-the-interpreter).
 `crates/runtime/module/examples/diff.rs` does the same with one game.
