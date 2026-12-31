@@ -23,6 +23,10 @@ use std::collections::VecDeque;
 const SECTOR_TIME: u64 = CLOCK_HZ / 75;
 /// Cycles before a command's first response.
 const ACK_DELAY: u64 = 25_000;
+/// Cycles between an interrupt's acknowledgement and the next interrupt, at
+/// least. Consoles have a small delay there, in which a request for data still
+/// gets the last interrupt's sector (psx-spx); its length is DuckStation's.
+const NEXT_IRQ: u64 = 1_000;
 /// Stereo samples of drive audio kept for the SPU (a quarter second).
 const AUDIO_MAX: usize = 44_100 / 4;
 /// How long the lid stays open to change discs: games need to see it open
@@ -112,6 +116,8 @@ pub struct Cdrom {
     irq_enable: u8,
     irq_flags: u8,
     queue: VecDeque<Irq>,
+    /// When the next can be delivered, for a while after an acknowledgement.
+    irq_from: Option<u64>,
     /// The command being processed, and when it answers.
     command: Option<(u64, u8, Vec<u8>)>,
     /// A command's second response: when, and its type and bytes.
@@ -181,6 +187,7 @@ impl Cdrom {
             irq_enable: 0,
             irq_flags: 0,
             queue: VecDeque::new(),
+            irq_from: None,
             command: None,
             second: None,
             second_drops: false,
@@ -264,7 +271,11 @@ impl Cdrom {
             Lid::Swapping { at, .. } => at,
             _ => u64::MAX,
         };
-        a.min(b).min(c).min(d).min(self.spin_up.unwrap_or(u64::MAX))
+        [a, b, c, d]
+            .into_iter()
+            .chain(self.spin_up)
+            .chain(self.irq_from)
+            .fold(u64::MAX, u64::min)
     }
 
     /// Change the disc at `now`: open the lid and leave it open (`None`),
@@ -403,9 +414,10 @@ impl Cdrom {
         self.deliver()
     }
 
-    /// Deliver the next queued interrupt once the last is acknowledged.
+    /// Deliver the next queued interrupt, if the last was acknowledged long
+    /// enough ago.
     fn deliver(&mut self) -> bool {
-        if self.irq_flags & 7 != 0 {
+        if self.irq_flags & 7 != 0 || self.irq_from.is_some() {
             return false;
         }
         let Some(irq) = self.queue.pop_front() else {
@@ -432,7 +444,10 @@ impl Cdrom {
             if next > clock {
                 break;
             }
-            if self.command.as_ref().is_some_and(|c| c.0 == next) {
+            if self.irq_from == Some(next) {
+                self.irq_from = None;
+                irq |= self.deliver();
+            } else if self.command.as_ref().is_some_and(|c| c.0 == next) {
                 let (_, cmd, params) = self.command.take().unwrap_or_default();
                 irq |= self.execute(next, cmd, &params, disc);
             } else if self.second.as_ref().is_some_and(|c| c.0 == next) {
@@ -1067,15 +1082,15 @@ impl Cdrom {
                 false
             }
             (3, 1) => {
+                let waited = self.irq_flags & 7 != 0;
                 self.irq_flags &= !(v & 0x1F);
                 if v & 0x40 != 0 {
                     self.params.clear();
                 }
-                if self.irq_flags & 7 == 0 {
-                    self.deliver()
-                } else {
-                    false
+                if waited && self.irq_flags & 7 == 0 {
+                    self.irq_from = Some(clock + NEXT_IRQ);
                 }
+                false
             }
             (2, 2) => {
                 self.pending_volume[0] = v;
@@ -1574,8 +1589,10 @@ mod tests {
         assert_eq!((cd.irq_flags & 7, cd.sector[100]), (1, 0));
         // Then comes the newest, and nothing after it.
         ack(&mut cd);
+        cd.run(first + 20 * SECTOR_TIME, d, ds);
         assert_eq!((cd.irq_flags & 7, cd.sector[100]), (1, 20));
         ack(&mut cd);
+        cd.run(first + 20 * SECTOR_TIME, d, ds);
         assert_eq!(cd.irq_flags & 7, 0);
         // One read in time is not missed.
         cd.run(first + 21 * SECTOR_TIME, d, ds);
@@ -1641,5 +1658,33 @@ mod tests {
                 vec![0x01, 0x01, 0x00, 0x02, 0x20, 0x2C, 0x81],
             ]
         );
+    }
+
+    /// With another sector waiting, a game that acknowledges one before it
+    /// asks for its data still gets that one's.
+    #[test]
+    fn a_sector_waits_a_little_after_the_last() {
+        let (d, ds) = (&mut None, &Discs::default());
+        let mut cd = Cdrom::new();
+        cd.irq_enable = 0x1F;
+        let sector = |n: u8| Some(vec![n; SECTOR].into_boxed_slice());
+        assert!(cd.raise(1, vec![1], sector(1)));
+        assert!(!cd.raise(1, vec![2], sector(2)));
+        let ask = |cd: &mut Cdrom, clock| {
+            cd.index = 0;
+            cd.write(clock, 3, 0);
+            cd.write(clock, 3, 0x80);
+            cd.read(2)
+        };
+        let now = 5_000;
+        cd.index = 1;
+        assert!(!cd.write(now, 3, 0x1F));
+        assert!(!cd.run(now + NEXT_IRQ - 1, d, ds));
+        assert_eq!((cd.irq_flags, cd.read(1)), (0, 1));
+        assert_eq!(ask(&mut cd, now + NEXT_IRQ - 1), 1);
+        assert_eq!(cd.next_event(), now + NEXT_IRQ);
+        assert!(cd.run(now + NEXT_IRQ, d, ds));
+        assert_eq!((cd.irq_flags, cd.read(1)), (1, 2));
+        assert_eq!(ask(&mut cd, now + NEXT_IRQ), 2);
     }
 }

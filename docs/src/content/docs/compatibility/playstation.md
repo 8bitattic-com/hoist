@@ -192,7 +192,7 @@ Not implemented:
 | Gap | Why not |
 | --- | --- |
 | `Forward`, `Backward`, `SetSession` and `Reset` | Not done yet. The drive accepts them and does nothing |
-| Exact drive timing | Pauses, stops, changes of speed and spinning up take the times measured on consoles, but a command's acknowledgement is a fixed delay, and seeks are fitted to the few times measured. Games sensitive to drive timing may desync streaming or loading |
+| Exact drive timing | Pauses, stops, changes of speed and spinning up take the times measured on consoles, but a command's acknowledgement is a fixed delay, the short one before an interrupt that waited for the last is DuckStation's, and seeks are fitted to the few times measured. Games sensitive to drive timing may desync streaming or loading |
 | Muting XA audio alone (`ADPMUTE`) | Not done yet. `Mute` works, for all the drive's audio |
 | `Play` after an automatic pause at a track's end | It goes on to the next track. A console's stays at the end of the old one, and pauses again at once |
 | XA audio's resampling filter, and a deeper drive audio buffer | XA audio is resampled linearly, and at most a quarter second of drive audio is held, so audio can drop out if the drive gets ahead |

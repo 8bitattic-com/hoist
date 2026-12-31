@@ -389,6 +389,7 @@ impl Sio {
                     self.rx.clear();
                     self.irq_flag = false;
                     self.end_transfer();
+                    self.pending = None;
                     return;
                 }
                 if v & 0x10 != 0 {
@@ -405,10 +406,16 @@ impl Sio {
         }
     }
 
+    /// The device is let go of, so won't pulse /ACK. A byte on its way still
+    /// arrives.
     fn end_transfer(&mut self) {
         self.step = 0;
         self.device = Device::None;
+        self.ack_at = None;
         self.ack_until = None;
+        if let Some((.., ack)) = &mut self.pending {
+            *ack = false;
+        }
     }
 
     fn send(&mut self, clock: u64, byte: u8) {
@@ -728,5 +735,30 @@ mod tests {
         s.connect(0, true);
         let r = pad(&mut s, false, &[0x01, 0x42, 0, 0, 0]);
         assert_eq!(r[1], 0x41);
+    }
+
+    /// A transfer the game drops leaves the next no /ACK, and after a reset
+    /// no byte either.
+    #[test]
+    fn a_dropped_transfer_leaves_nothing() {
+        const RESET: u32 = 0x40;
+        const DESELECT: u32 = 0x1001;
+        for (control, bytes) in [(RESET, 0), (DESELECT, 1)] {
+            // Before the byte arrives, and between it and its /ACK.
+            for arrived in [false, true] {
+                let mut s = Sio::new();
+                s.write(0, 0x1F80_104A, 0x1003);
+                s.write(0, 0x1F80_1040, 0x01);
+                let at = s.pending.unwrap().0;
+                let now = if arrived { at + 10 } else { at - 10 };
+                s.run(now);
+                s.write(now, 0x1F80_104A, control);
+                s.write(now, 0x1F80_104A, 0x1003);
+                assert!(!s.run(at + 1));
+                assert!(!s.run(at + ACK_DELAY));
+                assert_eq!(s.read(0x1F80_1044) & 1 << 7, 0);
+                assert_eq!(s.rx.len(), bytes, "{control:x} {arrived}");
+            }
+        }
     }
 }

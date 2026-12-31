@@ -78,7 +78,8 @@ pub fn protected(path: &str) -> Option<String> {
 /// The discs with LibCrypt, by serial number, as redump.org lists them. Two
 /// are left out: SLES-02402 (Mánager de Liga) and SLES-03189 (102 Dalmatians)
 /// were sold without it too, under the same numbers, and those discs have no
-/// `.sbi` to ask for.
+/// `.sbi` to ask for. The English Final Fantasy VIII has both SCES and SLES
+/// numbers there.
 #[rustfmt::skip]
 const PROTECTED: &[(&str, &[u32])] = &[
     ("SCED", &[
@@ -87,9 +88,10 @@ const PROTECTED: &[(&str, &[u32])] = &[
     ("SCES", &[
         311, 1431, 1444, 1492, 1493, 1494, 1495, 1516, 1517, 1518, 1519, 1564,
         1695, 1700, 1701, 1702, 1703, 1704, 1763, 1882, 1909, 1979, 2004, 2005,
-        2006, 2007, 2028, 2029, 2030, 2031, 2104, 2105, 2181, 2182, 2184, 2185,
-        2222, 2264, 2269, 2290, 2365, 2366, 2367, 2368, 2369, 2430, 2431, 2432,
-        2433, 2487, 2488, 2489, 2490, 2491, 2544, 2545, 2546, 2834, 2835,
+        2006, 2007, 2028, 2029, 2030, 2031, 2080, 2104, 2105, 2181, 2182, 2184,
+        2185, 2222, 2264, 2269, 2290, 2365, 2366, 2367, 2368, 2369, 2430, 2431,
+        2432, 2433, 2487, 2488, 2489, 2490, 2491, 2544, 2545, 2546, 2834, 2835,
+        12080, 22080, 32080,
     ]),
     ("SLED", &[
         1340,
@@ -148,10 +150,11 @@ mod tests {
 
     #[test]
     fn protected_discs_are_known_by_their_serial() {
-        // MediEvil, and the third disc of Final Fantasy VIII.
+        // MediEvil, and the third disc of Final Fantasy VIII, by both numbers.
         assert_eq!(protected("SCES_003.11").as_deref(), Some("SCES-00311"));
         let third = protected("GAME\\sles_220.80");
         assert_eq!(third.as_deref(), Some("SLES-22080"));
+        assert_eq!(protected("SCES_220.80").as_deref(), Some("SCES-22080"));
         // Metal Gear Solid.
         assert_eq!(protected("SLES_013.70"), None);
         assert_eq!(protected("SLUS_003.11"), None);
