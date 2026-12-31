@@ -17,7 +17,8 @@ pub struct Pad {
     pub buttons: u16,
     /// The level of the line that selects what it answers.
     th: bool,
-    /// How often that has risen since it started over.
+    /// How often that has risen since it started over: past the third, it
+    /// answers as a three-button one until then.
     rises: u8,
     changed: u64,
 }
@@ -44,7 +45,7 @@ impl Pad {
         self.changed = t;
         self.th = th;
         if th {
-            self.rises = (self.rises + 1) % 5;
+            self.rises = (self.rises + 1).min(4);
         }
     }
 
@@ -129,9 +130,19 @@ mod tests {
             seen.push(!pad.read(i * 100) & 0x3F);
         }
         assert_eq!(seen, [0x11, 0x2D, 0x11, 0x2D, 0x11, 0x2F, 0x14, 0x20]);
+        // Then as a three-button one, however often it is asked.
+        for i in 8..30u64 {
+            pad.select(i % 2 == 0, i * 100);
+            let seen = !pad.read(i * 100) & 0x3F;
+            assert_eq!(seen, [0x11, 0x2D][i as usize % 2]);
+        }
         // Left alone, it starts over.
-        pad.select(true, 1000);
-        assert_eq!(!pad.read(1000 + 2 * TIMEOUT) & 0x3F, 0x11);
+        let later = 3000 + 2 * TIMEOUT;
+        assert_eq!(!pad.read(later) & 0x3F, 0x2D);
+        for i in 0..4u64 {
+            pad.select(i % 2 == 0, later + i * 100);
+        }
+        assert_eq!(!pad.read(later + 300) & 0x3F, 0x2F);
     }
 
     #[test]

@@ -136,6 +136,8 @@ Never compiled:
 
 - The Z80's program: the interpreter is fast enough for it.
 - Code run while tracing, and instructions that raise an address error.
+- In a game larger than 4 MiB, an instruction that goes on in the next 512 KiB
+  bank, as the game can switch that one.
 - Code in the same 8 KiB of the cartridge's space as battery RAM or an EEPROM,
   while that is switched on.
 - Code that rewrites itself: a module keeps at most 16 copies of a page,

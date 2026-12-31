@@ -616,21 +616,25 @@ impl Genesis {
             return lift();
         };
         let loc = cpu::rom_loc(bank, pc);
-        if let Some(misses) = &mut self.misses {
-            misses.ran.insert(loc);
-        }
         if self.rom_code.is_empty() {
             self.rom_code.resize(m.cart.rom().len() / 2, None);
         }
         let slot = &mut self.rom_code[cpu::rom_offset(loc) as usize / 2];
-        match slot {
+        let inst = match slot {
             Some(inst) if inst.addr == pc => inst.clone(),
             _ => {
                 let inst = lift();
+                if m.cart.splits(pc, inst.len) {
+                    return inst;
+                }
                 *slot = Some(inst.clone());
                 inst
             }
+        };
+        if let Some(misses) = &mut self.misses {
+            misses.ran.insert(loc);
         }
+        inst
     }
 
     /// Run one instruction, which no interrupt comes before.
@@ -786,6 +790,26 @@ mod tests {
             g.run_frame().unwrap();
             g.run_frame().unwrap();
             assert_eq!(g.machine.ram[1], seen, "{on:04x?}");
+        }
+    }
+
+    /// An instruction that goes on in the next 512 KiB is read again after
+    /// another bank is put there.
+    #[test]
+    fn an_instruction_across_two_banks_changes_with_them() {
+        let mut rom = vec![0u8; 0x50_0000];
+        rom[0x100..0x200].fill(b' ');
+        rom[0x100..0x104].copy_from_slice(b"SEGA");
+        // move.l #$1111xxxx,d0
+        rom[0x7_FFFC..0x8_0000].copy_from_slice(&[0x20, 0x3C, 0x11, 0x11]);
+        rom[0x8_0000..0x8_0002].fill(0x22);
+        rom[0x48_0000..0x48_0002].fill(0x33);
+        let mut g = Genesis::new(&rom).unwrap();
+        for (bank, value) in [(1, 0x1111_2222), (9, 0x1111_3333), (1, 0x1111_2222)] {
+            g.machine.write8(0xA1_30F3, bank);
+            g.pc = 0x7_FFFC;
+            g.step().unwrap();
+            assert_eq!(g.regs.get(isa::d(0)), value);
         }
     }
 }

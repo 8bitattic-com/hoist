@@ -10,7 +10,7 @@
 //! ([`Value`]): a jump to one is a jump to any of the table's.
 
 use hoist_discovery::{CodeMap, Discovery, Loc, Origin, Platform, RAM_SPACE, State, agree};
-use hoist_genesis::cart::{BANK, Cartridge};
+use hoist_genesis::cart::{BANK, Cartridge, SPACE};
 use hoist_genesis::cpu;
 use hoist_ir::{BinOp, Exit, Inst, JumpKind, Op, Size};
 use hoist_isa_68000 as isa;
@@ -19,8 +19,6 @@ use std::collections::BTreeMap;
 
 /// Most entries read from one table.
 const TABLE_MAX: u32 = 512;
-/// The cartridge's part of the address space.
-const SPACE: u32 = 0x40_0000;
 
 /// What is known of a value, beside nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -305,6 +303,9 @@ impl Platform for GenesisPlatform<'_> {
             return None;
         }
         let mut inst = lift_rom(self.cart, loc);
+        if self.cart.splits(loc.addr, inst.len) {
+            return None;
+        }
         if inst.asm.starts_with("dc.w") {
             // It only raises an exception. A game may mean to, but data read
             // as code is far likelier.

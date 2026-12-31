@@ -6,6 +6,8 @@ use hoist_util::crc32::crc32;
 
 /// The CPU's 4 MiB of cartridge space is mapped in banks of this size.
 pub const BANK: u32 = 0x8_0000;
+/// The cartridge's space: a larger ROM moves its banks about in it.
+pub const SPACE: u32 = 0x40_0000;
 /// What compiled code runs on within, without asking which bank it is in.
 pub const BLOCK: u32 = 0x2000;
 /// The most bytes an instruction has.
@@ -462,6 +464,13 @@ impl Cartridge {
         (!ram || clear(self.ram_range))
             && eeprom.is_none_or(|(w, _)| clear((w.range.0.min(w.data_out.0) & !1, w.range.1)))
             && (!self.j_cart || last < 0x38_0000)
+    }
+
+    /// Whether the instruction of `len` bytes at `addr` goes on in the next
+    /// slot of a cartridge that moves banks: what it is then depends on
+    /// both.
+    pub fn splits(&self, addr: u32, len: u32) -> bool {
+        self.rom_len > SPACE as usize && addr % BANK + len > BANK
     }
 
     /// The whole ROM, padded.

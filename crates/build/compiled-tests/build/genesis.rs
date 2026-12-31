@@ -354,12 +354,14 @@ pub fn interrupts() -> Vec<u8> {
 
 /// Code past 4 MiB that puts another bank where it is itself, so that what
 /// comes next is that one's: two banks, each going on in the other. Then code
-/// in the 512 KiB that battery RAM is switched over the start of, and off.
+/// in the 512 KiB that battery RAM is switched over the start of, and off. And
+/// an instruction across two banks, the second of them switched.
 pub fn banks() -> Vec<u8> {
     const BANK: usize = 0x8_0000;
     const REGISTER: u32 = 0xA1_30F3; // of the second 512 KiB
     const RAM: u32 = 0x20_0000;
     const BESIDE_RAM: u32 = RAM + 0x4000;
+    const ACROSS: u32 = 6 * BANK as u32 - 4;
     let mut w = Writer {
         rom: vec![0; START as usize / 2],
         random: Random(0),
@@ -376,6 +378,12 @@ pub fn banks() -> Vec<u8> {
     for on in [1, 0] {
         w.put(&[0x13FC, on, 0x00A1, 0x30F1]); // move.b #on,A130F1
         w.long(0x4EB9, BESIDE_RAM); // jsr
+    }
+    // Not the bank that comes next in the ROM first.
+    for bank in [7, 6] {
+        // move.b #bank,A130FD: of the seventh 512 KiB
+        w.put(&[0x13FC, bank, 0x00A1, 0x30FD]);
+        w.long(0x4EB9, ACROSS); // jsr
     }
     w.long(0x4EF9, first); // jmp
     w.patch(0, STACK);
@@ -402,6 +410,12 @@ pub fn banks() -> Vec<u8> {
     ];
     let at = BESIDE_RAM as usize / 2;
     w.rom[at..at + beside.len()].copy_from_slice(&beside);
+    let at = ACROSS as usize / 2;
+    w.rom[at..at + 2].copy_from_slice(&[0xD8BC, 1]); // add.l #$1xxxx,d4
+    for (bank, low) in [(6, 0x1234), (7, 0x5678)] {
+        let at = bank * BANK / 2;
+        w.rom[at..at + 2].copy_from_slice(&[low, 0x4E75]); // rts
+    }
     let mut rom = image(&w.rom, b"BANKS");
     // 8 KiB with a battery, on the odd addresses.
     rom[0x1B0..0x1BC].copy_from_slice(b"RA\xF8\x20\0\x20\0\x01\0\x20\x3F\xFF");
