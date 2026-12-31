@@ -173,15 +173,18 @@ Not implemented:
 
 ## Input and accessories
 
-Implemented: two standard controllers, either of which can be unplugged
-through the module interface (an empty port reads 0s). In the test host a
-second gamepad plays player 2.
+Implemented: two standard controllers, and the Four Score, which has a plug for
+each port: the first brings controllers 1 and 3, the second 2 and 4, each with
+the signature games know it by. Gauntlet II lets four players in with it.
+Controllers can be unplugged through the module interface, and an empty port
+reads 0s.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Zapper (Duck Hunt, Hogan's Alley), Four Score, Power Pad, Arkanoid controller, R.O.B., Famicom microphone | Not done yet |
+| Zapper (Duck Hunt, Hogan's Alley), Power Pad, Arkanoid controller, R.O.B., Famicom microphone | Not done yet |
+| The Four Score's turbo buttons and its switch for two players | Not done yet. It always has four |
 | Famicom Disk System, VS System, PlayChoice-10 | Not done yet. VS dumps on supported boards boot, but with wrong colours and no coin input |
 
 ## Compiled code
@@ -245,8 +248,8 @@ the banks and bus conflicts of the boards with one register, instructions that
 cross banks, the unofficial opcodes nestest doesn't have, the vectors of 32 KiB
 banks, the FME-7's banks, interrupt and sound, the VRC2's, VRC4's and VRC6's
 banks and interrupt, the VRC6's sound, the Namco 163's banks, interrupt, sound
-and RAM, the generated palette, an unplugged controller, and the interpreter's
-timing inside a compiled game.
+and RAM, the generated palette, an unplugged controller, the Four Score, and the
+interpreter's timing inside a compiled game.
 
 Not tested: `cpu_interrupts_v2`, dummy reads, sprite overflow, PPU open bus,
 mid-frame palette changes and emphasis, mid-line effects, the mixer, PAL timing
@@ -258,6 +261,6 @@ Compiled code is compared with the interpreter on nestest, the CPU, MMC3 and
 and MMC5 boards, one of interrupts and sound for each region, and one for each
 board but NROM and MMC2 to MMC5, which writes its registers over and over and
 runs code in every bank, with its interrupt on. One more has every unofficial
-opcode, in ROM and in RAM. See
+opcode, in ROM and in RAM, and another reads the controllers. See
 [Testing](../guides/tests.md#comparing-compiled-code-with-the-interpreter).
 `crates/runtime/module/examples/diff.rs` does the same with one game.

@@ -4,7 +4,9 @@ use crate::machine::{BUTTONS, Nes};
 use crate::ppu::{HEIGHT, WIDTH};
 use crate::rec::{Compiled, RunFn};
 use crate::region::Region;
-use hoist_core::game::{AudioInfo, ControllerInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::game::{
+    AudioInfo, ControllerInfo, DeviceInfo, GameInfo, PortInfo, SaveInfo, VideoInfo,
+};
 use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime, Tv};
 
 pub use crate::apu::SAMPLE_RATE;
@@ -42,13 +44,26 @@ impl NesCore {
 
 impl GameCore for NesCore {
     fn info(&self) -> GameInfo {
-        let pad = |number| {
-            PortInfo::pad(ControllerInfo {
+        let controllers = |numbers: &[u32]| {
+            let pad = |&number| ControllerInfo {
                 number,
                 buttons: BUTTONS.to_vec(),
                 axes: vec![],
                 motors: vec![],
-            })
+            };
+            numbers.iter().map(pad).collect()
+        };
+        let port = |n: u32| PortInfo {
+            devices: vec![
+                DeviceInfo {
+                    name: "pad",
+                    controllers: controllers(&[n]),
+                },
+                DeviceInfo {
+                    name: "four-score",
+                    controllers: controllers(&[n, n + 2]),
+                },
+            ],
         };
         let cart = &self.nes.machine.cart;
         let save = |slot, kind, size: usize| SaveInfo {
@@ -79,7 +94,7 @@ impl GameCore for NesCore {
                 sample_rate: SAMPLE_RATE,
                 channels: 1,
             },
-            ports: vec![pad(0), pad(1)],
+            ports: vec![port(0), port(1)],
             saves,
             media: None,
         }
@@ -143,11 +158,11 @@ impl GameCore for NesCore {
     }
 
     fn plug(&mut self, port: u32, device: Option<u32>) {
-        self.nes.machine.plugs.plug(port, device);
+        self.nes.machine.plug(port as usize, device);
     }
 
     fn connect(&mut self, controller: u32, connected: bool) {
-        self.nes.machine.plugs.connect(controller, connected);
+        self.nes.machine.connect(controller, connected);
     }
 
     fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
@@ -248,8 +263,10 @@ mod tests {
         };
         let mut core = game(2);
         core.set_buttons(0, 0x81);
+        core.set_buttons(2, 5);
         core.connect(1, false);
-        core.plug(0, None);
+        core.plug(0, Some(1));
+        core.plug(1, None);
         let controllers = core.nes.machine.controllers();
         core.nes.machine.cart.prg_ram_dirty = true;
         core.nes.machine.cart.prg_ram[0] = 0x12;
@@ -260,7 +277,7 @@ mod tests {
             "the host hadn't kept it yet"
         );
         assert_eq!(core.nes.machine.controllers(), controllers);
-        assert_eq!(controllers.0, [0x81, 0]);
+        assert_eq!(controllers.0, [0x81, 0, 5, 0]);
         // A Namco 163 has a second memory the battery keeps.
         let mut rom = b"NES\x1A\x01\x01\x32\x10".to_vec();
         rom.resize(16 + 0x4000 + 0x2000, 0);

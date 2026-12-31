@@ -55,12 +55,15 @@ ROMs don't reach:
 | Console | Made up games |
 | --- | --- |
 | Game Boy | Two, which change their own code in RAM |
-| NES | Two, the same, one of interrupts of every kind and sound, on an NTSC and a PAL console, one for most boards that writes their registers over and over and runs code in every bank, and one of the unofficial instructions |
+| NES | Two, the same, one of interrupts of every kind and sound, on an NTSC and a PAL console, one for most boards that writes their registers over and over and runs code in every bank, one of the unofficial instructions, and one that reads the controllers |
 | Super NES | One, the same, and one of timer interrupts, with code that turns interrupts off and on and waits for them |
 | Master System | One, the same, and one that reads the picture's line all the time, also in its interrupts |
 | Mega Drive | Random instructions, a Z80 that changes the 68000's code, code that changes its own bank, `STOP` with interrupts of both kinds, and one with a picture and sound |
 | PlayStation | Random instructions, some of which change their own code |
 | Nintendo 64 | Random FPU instructions, an RSP that reads what the CPU keeps writing, code the TLB maps, code loaded to one address after another, and one each that saves in SRAM, flash and EEPROM |
+
+The ones that read the controllers do it with everything that can be plugged in,
+which changes while they read.
 
 These tests are part of `cargo test --release`; for one console:
 

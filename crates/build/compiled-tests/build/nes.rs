@@ -521,3 +521,33 @@ pub fn unofficial() -> Vec<u8> {
     place(&mut rom, 0x10 + 0x7FFC, &START.to_le_bytes());
     rom
 }
+
+/// Reads the controllers all the time, further than any device answers, and
+/// keeps what it read.
+pub fn controllers() -> Vec<u8> {
+    const START: u32 = 0xC000;
+    let mut code = vec![0x78, 0xD8]; // sei; cld
+    let again = START + code.len() as u32;
+    // Also once with the strobe up.
+    code.extend([0xA9, 1]);
+    code.extend([op16(0x8D, 0x4016), op16(0xAD, 0x4016)].concat());
+    code.extend([0x85, 0x12, 0xA9, 0]);
+    code.extend(op16(0x8D, 0x4016));
+    code.extend([0xA2, 0]); // ldx #0
+    let read = code.len();
+    for (port, to, sum) in [(0x4016, 0x200, 0x10), (0x4017, 0x280, 0x11)] {
+        code.extend([op16(0xAD, port), op16(0x9D, to)].concat()); // lda; sta to,x
+        code.extend([0x65, sum, 0x2A, 0x85, sum]); // adc; rol; sta
+    }
+    code.extend([0xE8, 0xE0, 40, 0xD0]); // inx; cpx #40; bne
+    code.push((read as u8).wrapping_sub(code.len() as u8 + 1));
+    code.extend(op16(0x4C, again)); // jmp
+
+    let mut rom = vec![0; 0x10 + 0x4000 + 0x2000];
+    place(&mut rom, 0, b"NES\x1A\x01\x01");
+    place(&mut rom, 0x10, &code);
+    for vector in [0x3FFA, 0x3FFC, 0x3FFE] {
+        place(&mut rom, 0x10 + vector, &(START as u16).to_le_bytes());
+    }
+    rom
+}

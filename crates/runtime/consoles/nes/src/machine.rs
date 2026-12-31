@@ -22,15 +22,26 @@ use std::collections::HashMap;
 /// masks, which is the order the pad shifts them out.
 pub const BUTTONS: [&str; 8] = ["a", "b", "select", "start", "up", "down", "left", "right"];
 
+/// Controllers there can be: the first two are in the ports themselves, or a
+/// Four Score's with the others.
+pub const PADS: usize = 4;
+/// What goes into a port, by its number for the host. A Four Score has a plug
+/// for each, which has two of its controllers: 0 and 2, and 1 and 3.
+const PAD: u32 = 0;
+const FOUR_SCORE: u32 = 1;
+/// What each of the Four Score's plugs sends after them, the lowest bit first.
+const SIGNATURES: [u32; 2] = [0x08, 0x04];
+
 pub struct Machine {
     pub cart: Cartridge,
     pub ppu: Ppu,
     pub apu: Apu,
     pub ram: [u8; 0x800],
-    pads: [u8; 2],
-    /// A controller is plugged into each port.
-    pub plugs: Plugs<2, 2>,
-    shift: [u8; 2],
+    pads: [u8; PADS],
+    /// What is plugged in.
+    plugs: Plugs<2, PADS>,
+    /// What each port has left to send, the lowest bit first.
+    shift: [u32; 2],
     strobe: bool,
     /// CPU cycles since power-on, including the instruction being run.
     pub cycles: u64,
@@ -50,7 +61,7 @@ impl Machine {
             ppu,
             apu,
             ram: [0; 0x800],
-            pads: [0; 2],
+            pads: [0; PADS],
             plugs: Plugs::default(),
             shift: [0; 2],
             strobe: false,
@@ -90,35 +101,66 @@ impl Machine {
 
     /// The buttons held on each controller, and what is plugged in:
     /// what outlives the console being switched off.
-    pub fn controllers(&self) -> ([u8; 2], Plugs<2, 2>) {
+    pub fn controllers(&self) -> ([u8; PADS], Plugs<2, PADS>) {
         (self.pads, self.plugs)
     }
 
-    pub fn set_controllers(&mut self, (pads, plugs): ([u8; 2], Plugs<2, 2>)) {
+    pub fn set_controllers(&mut self, (pads, plugs): ([u8; PADS], Plugs<2, PADS>)) {
         self.pads = pads;
         self.plugs = plugs;
     }
 
     pub fn set_buttons(&mut self, controller: usize, mask: u8) {
-        if controller < 2 {
-            self.pads[controller] = mask;
+        if let Some(pad) = self.pads.get_mut(controller) {
+            *pad = mask;
             if self.strobe {
-                self.shift[controller] = mask;
+                self.load(controller % 2);
             }
         }
     }
 
+    /// Put `device` into `port`, or leave it empty. It sends nothing until the
+    /// game's next strobe.
+    pub fn plug(&mut self, port: usize, device: Option<u32>) {
+        if port < 2 && self.plugs.device(port) != device {
+            self.plugs.plug(port as u32, device);
+            self.shift[port] = 0;
+            if self.strobe {
+                self.load(port);
+            }
+        }
+    }
+
+    pub fn connect(&mut self, controller: u32, connected: bool) {
+        self.plugs.connect(controller, connected);
+    }
+
+    /// The strobe has the devices in `port` take what is held.
+    fn load(&mut self, port: usize) {
+        let held = |n: usize| self.pads[n] as u32;
+        // Ones follow what a device has to send.
+        self.shift[port] = if self.plugs.device(port) == Some(FOUR_SCORE) {
+            let two = [port, port + 2].map(|n| {
+                let there = self.plugs.has(port, FOUR_SCORE, n);
+                if there { held(n) } else { 0 }
+            });
+            two[0] | two[1] << 8 | SIGNATURES[port] << 16 | 0xFF << 24
+        } else {
+            held(port) | !0xFF
+        };
+    }
+
     fn read_pad(&mut self, port: usize) -> u8 {
-        if !self.plugs.has(port, 0, port) {
+        let four = self.plugs.device(port) == Some(FOUR_SCORE);
+        if !four && !self.plugs.has(port, PAD, port) {
             // Nothing drives the data line.
             return 0x40;
         }
         if self.strobe {
-            self.shift[port] = self.pads[port];
+            self.load(port);
         }
-        let bit = self.shift[port] & 1;
-        // After eight reads an official pad returns 1s.
-        self.shift[port] = (self.shift[port] >> 1) | 0x80;
+        let bit = self.shift[port] as u8 & 1;
+        self.shift[port] = self.shift[port] >> 1 | 1 << 31;
         // The upper bits are open bus: on a console, the high byte of the address.
         bit | 0x40
     }
@@ -294,7 +336,8 @@ impl Bus for Machine {
             0x4016 => {
                 self.strobe = v & 1 != 0;
                 if self.strobe {
-                    self.shift = self.pads;
+                    self.load(0);
+                    self.load(1);
                 }
             }
             0x4000..=0x4013 | 0x4015 | 0x4017 => {
@@ -525,12 +568,12 @@ mod tests {
         // goes on sending 0s.
         let pad = [1, 0, 0, 0, 0, 0, 0, 0, 1, 1];
         assert_eq!(read(&mut m), pad);
-        m.plugs.connect(1, false);
+        m.connect(1, false);
         assert_eq!(read(&mut m), [0; 10]);
-        m.plugs.connect(1, true);
-        m.plugs.plug(1, None);
+        m.connect(1, true);
+        m.plug(1, None);
         assert_eq!(read(&mut m), [0; 10]);
-        m.plugs.plug(1, Some(0));
+        m.plug(1, Some(0));
         assert_eq!(read(&mut m), pad);
     }
 
@@ -576,6 +619,44 @@ mod tests {
             let first = irq(&mut nes);
             assert_eq!(irq(&mut nes) - first, sequence, "region {region}");
         }
+    }
+
+    #[test]
+    fn a_four_score_sends_its_four_controllers_and_what_it_is() {
+        let mut rom = b"NES\x1a\x01\x01".to_vec();
+        rom.resize(16 + 0x4000 + 0x2000, 0);
+        let mut m = Nes::new(&rom).unwrap().machine;
+        for (n, held) in [0x81, 0x42, 0x24, 0x18].into_iter().enumerate() {
+            m.set_buttons(n, held);
+        }
+        let read = |m: &mut Machine| -> [u32; 2] {
+            m.write8(0x4016, 1);
+            m.write8(0x4016, 0);
+            [0x4016, 0x4017].map(|port| (0..32).fold(0, |v, n| v | (m.read8(port) as u32 & 1) << n))
+        };
+        assert_eq!(read(&mut m), [0xFFFF_FF81, 0xFFFF_FF42]);
+        m.plug(0, Some(FOUR_SCORE));
+        assert_eq!(read(&mut m), [0xFF08_2481, 0xFFFF_FF42], "one of its plugs");
+        m.plug(1, Some(FOUR_SCORE));
+        assert_eq!(read(&mut m), [0xFF08_2481, 0xFF04_1842]);
+        m.connect(0, false);
+        m.connect(3, false);
+        assert_eq!(read(&mut m), [0xFF08_2400, 0xFF04_0042]);
+        m.connect(0, true);
+        // Changed part way, it sends nothing more until it is asked again.
+        m.write8(0x4016, 1);
+        m.write8(0x4016, 0);
+        assert_eq!(m.read8(0x4016) & 1, 1);
+        m.plug(0, Some(PAD));
+        assert!((0..31).all(|_| m.read8(0x4016) & 1 == 0));
+        assert_eq!(read(&mut m)[0], 0xFFFF_FF81);
+        // But with the strobe up, it does at once.
+        m.write8(0x4016, 1);
+        m.plug(0, Some(FOUR_SCORE));
+        m.set_buttons(2, 0xFF);
+        m.write8(0x4016, 0);
+        let sent = (0..16).fold(0, |v, n| v | (m.read8(0x4016) as u32 & 1) << n);
+        assert_eq!(sent, 0xFF81);
     }
 
     #[test]

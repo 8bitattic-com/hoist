@@ -261,6 +261,8 @@ fn main() {
         ("nes", "Namco 163", nes::namco163),
         #[cfg(feature = "nes")]
         ("nes", "unofficial instructions", nes::unofficial),
+        #[cfg(feature = "nes")]
+        ("nes", "controllers", nes::controllers),
         #[cfg(feature = "snes")]
         ("snes", "changing code", ram::snes),
         #[cfg(feature = "snes")]
@@ -303,8 +305,13 @@ fn main() {
             console,
             name: format!("{console}/{what}"),
             path,
-            // Of the Nintendo 64's, each has far more instructions.
-            frames: if console == "n64" { 30 } else { 60 },
+            frames: match (console, what) {
+                // Each has far more instructions.
+                ("n64", _) => 30,
+                // Time for everything that can be plugged in.
+                (_, "controllers") => 240,
+                _ => 60,
+            },
         });
     }
 

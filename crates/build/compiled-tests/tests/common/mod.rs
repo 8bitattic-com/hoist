@@ -60,6 +60,32 @@ const STOPS: &[&str] = &[
 const PAUSED: &str = "sms/ports and Pause";
 const PAUSE: u32 = 0x40;
 
+/// The ROMs that read the controllers, with each device in turn in each port.
+const CONTROLLERS: &str = "/controllers";
+/// How many frames each stays in: longer than a pass through the ROM's reads.
+const PLUGGED: u32 = 8;
+
+/// Hold some buttons in frame `f`, and after [`PLUGGED`] frames put the next
+/// devices in: each of the first port's with each of the second's, or none.
+/// The ROMs read all the time, so this can be in the middle of it.
+fn use_controllers(core: &mut dyn GameCore, f: u32) {
+    let ports = core.info().ports;
+    if f.is_multiple_of(PLUGGED) {
+        let mut n = f / PLUGGED;
+        for (port, p) in (0..).zip(&ports) {
+            // Past the last there is none.
+            let choices = p.devices.len() as u32 + 1;
+            core.plug(port, Some(n % choices).filter(|&d| d + 1 < choices));
+            n /= choices;
+        }
+    }
+    for c in ports.iter().flat_map(|p| p.controllers()) {
+        let held = (f + 1).wrapping_mul(0x9E37_79B1 ^ c.number) >> 8;
+        core.set_buttons(c.number, held);
+        core.connect(c.number, held & 0x70_0000 != 0);
+    }
+}
+
 /// Compare `rom`'s two runs.
 fn compare(rom: &Rom) -> Result<(), String> {
     let mut interpreted = (rom.start)(false)?;
@@ -69,6 +95,10 @@ fn compare(rom: &Rom) -> Result<(), String> {
         if rom.name == PAUSED {
             interpreted.set_buttons(0, PAUSE * (f & 1));
             compiled.set_buttons(0, PAUSE * (f & 1));
+        }
+        if rom.name.ends_with(CONTROLLERS) {
+            use_controllers(interpreted.as_mut(), f);
+            use_controllers(compiled.as_mut(), f);
         }
         let (a, b) = (interpreted.run_frame(), compiled.run_frame());
         if a != b {
