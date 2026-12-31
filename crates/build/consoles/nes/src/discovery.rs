@@ -27,7 +27,7 @@ impl<'a> NesPlatform<'a> {
 
     /// A PRG byte of `bank` as seen at CPU address `addr`.
     fn byte(&self, bank: u16, addr: u32) -> Option<u8> {
-        if !(0x8000..=0xFFFF).contains(&addr) {
+        if addr > 0xFFFF {
             return None;
         }
         self.cart
@@ -38,7 +38,7 @@ impl<'a> NesPlatform<'a> {
 
     /// The bank whose bytes code at `from` sees at `addr`.
     fn bank_at(&self, from: Loc, addr: u32) -> Option<u16> {
-        if !(0x8000..=0xFFFF).contains(&addr) {
+        if addr > 0xFFFF {
             return None;
         }
         let own = (from.space != RAM_SPACE).then_some((from.space, window(from.addr)));
@@ -138,7 +138,7 @@ const VECTORS: [u16; 3] = [NMI_VECTOR, RESET_VECTOR, IRQ_VECTOR];
 /// interrupt takes those of the bank that is there. Some may not be vectors.
 fn every_banks_vectors(cart: &Cartridge) -> Vec<Loc> {
     const TOP: u32 = 0xE000;
-    if cart.switched_together() != 4 {
+    if cart.switched_with(7).len() != 4 {
         return Vec::new();
     }
     let platform = NesPlatform::new(cart);

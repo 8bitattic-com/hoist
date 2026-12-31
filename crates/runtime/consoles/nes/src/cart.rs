@@ -1,7 +1,10 @@
 //! iNES cartridges: the header, PRG and CHR memory, and the mapper.
 
+use crate::apu::{Expansion, Mmc5Sound};
 use crate::mmc5::{Mmc5, Prg, TileFetch};
 use crate::region::Region;
+use crate::sunsoft::{Fme7, Sunsoft5b};
+use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mirroring {
@@ -18,6 +21,16 @@ impl Mirroring {
             Mirroring::Horizontal
         } else {
             Mirroring::Vertical
+        }
+    }
+
+    /// As most boards number them.
+    pub(crate) fn numbered(n: u8) -> Self {
+        match n & 3 {
+            0 => Mirroring::Vertical,
+            1 => Mirroring::Horizontal,
+            2 => Mirroring::SingleLow,
+            _ => Mirroring::SingleHigh,
         }
     }
 
@@ -173,6 +186,44 @@ enum Mapper {
     },
     /// Mapper 5 (Nintendo MMC5).
     Mmc5(Box<Mmc5>),
+    Other(Box<dyn Board>),
+}
+
+/// A board with 8 KiB banks of PRG ROM at $8000, $A000 and $C000, the last
+/// one at $E000, and an interrupt that counts CPU cycles or nothing.
+pub trait Board {
+    /// CPU write from $8000 on, on CPU cycle `cycle`.
+    fn write(&mut self, addr: u16, v: u8, cycle: u64);
+
+    /// The banks it switches, `last` being the last there is.
+    fn prg(&self, last: usize) -> [usize; 3];
+
+    /// What is at $6000.
+    fn low(&self) -> Low {
+        Low::Ram(0)
+    }
+
+    /// Whether that can be ROM.
+    fn low_can_be_rom(&self) -> bool {
+        false
+    }
+
+    /// The 1 KiB banks of patterns.
+    fn chr(&self) -> [usize; 8];
+
+    fn mirroring(&self) -> Mirroring;
+
+    /// When it raised its IRQ (CPU cycle), until acknowledged, or will if
+    /// nothing is written until then.
+    fn irq_at(&self) -> Option<u64>;
+}
+
+/// What a board has at $6000, by 8 KiB bank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Low {
+    Ram(usize),
+    Rom(usize),
+    Nothing,
 }
 
 impl Mapper {
@@ -214,6 +265,10 @@ pub struct Cartridge {
     prg_banks: [Option<u16>; 4],
     /// Offset into the RAM of the window at $6000.
     ram_map: usize,
+    /// Whether RAM is there, on a board that may have something else, and the
+    /// ROM bank that is.
+    low_ram: bool,
+    low_bank: Option<u16>,
     /// Offsets into CHR of the eight 1 KiB windows at $0000-$1FFF.
     chr_map: [usize; 8],
     /// The same for the background beside 8x16 sprites, on an MMC5.
@@ -268,6 +323,7 @@ impl Cartridge {
                 chr: [[0; 2]; 2],
                 latch: [true; 2],
             },
+            69 => Mapper::Other(Box::<Fme7>::default()),
             m => return Err(CartError::UnsupportedMapper(m)),
         };
         let chr_ram = header.chr_size == 0;
@@ -291,6 +347,8 @@ impl Cartridge {
             prg_map: [0; 4],
             prg_banks: [None; 4],
             ram_map: 0,
+            low_ram: true,
+            low_bank: None,
             chr_map: [0; 8],
             background_map: [0; 8],
             irq_at: None,
@@ -412,6 +470,21 @@ impl Cartridge {
                 }
                 self.chr_map = chr.map(c1);
             }
+            Mapper::Other(board) => {
+                let [a, b, c] = board.prg(last8);
+                self.prg_map = [a, b, c, last8].map(p8);
+                self.chr_map = board.chr().map(c1);
+                self.mirroring = board.mirroring();
+                let low = board.low();
+                self.low_ram = matches!(low, Low::Ram(_));
+                self.low_bank = match low {
+                    Low::Rom(bank) => Some((p8(bank) / 0x2000) as u16),
+                    _ => None,
+                };
+                if let Low::Ram(bank) = low {
+                    self.ram_map = bank * 0x2000 % self.prg_ram.len();
+                }
+            }
         }
         self.prg_banks = self
             .prg_map
@@ -422,7 +495,7 @@ impl Cartridge {
         match &self.mapper {
             Mapper::Mmc1 { prg, .. } => prg & 0x10 == 0,
             Mapper::Mmc3 { ram_enabled, .. } => *ram_enabled,
-            _ => true,
+            _ => self.low_ram,
         }
     }
 
@@ -454,11 +527,14 @@ impl Cartridge {
         self.prg_ram[at - self.prg.len()]
     }
 
-    /// CPU read at $4020-$5FFF, or of RAM that is off.
+    /// CPU read at $4020-$7FFF, where RAM isn't.
     #[cold]
     #[inline(never)]
     fn expansion_read(&self, addr: u16) -> Option<u8> {
-        self.mmc5()?.read(addr)
+        match self.code_bank(addr) {
+            Some(bank) => Some(self.prg[bank as usize * 0x2000 + (addr as usize & 0x1FFF)]),
+            None => self.mmc5()?.read(addr),
+        }
     }
 
     /// The cartridge's RAM from `addr` to its window's end, if it is there.
@@ -525,6 +601,11 @@ impl Cartridge {
         match &mut self.mapper {
             // The MMC5's are lower down.
             Mapper::Nrom | Mapper::Mmc5(_) => {}
+            Mapper::Other(board) => {
+                board.write(addr, v, cycle);
+                let region = self.header.region;
+                self.irq_at = board.irq_at().map(|cycle| region.dots(cycle));
+            }
             Mapper::Latch {
                 board: Latch::Camerica,
                 ..
@@ -620,6 +701,7 @@ impl Cartridge {
     pub fn code_bank(&self, addr: u16) -> Option<u16> {
         match addr {
             0x8000.. => self.prg_banks[(addr as usize - 0x8000) >> 13],
+            0x6000.. => self.low_bank,
             _ => None,
         }
     }
@@ -675,6 +757,15 @@ impl Cartridge {
     pub(crate) fn mmc5(&self) -> Option<&Mmc5> {
         match &self.mapper {
             Mapper::Mmc5(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// The sound chip on the board, if it has one.
+    pub(crate) fn sound(&self) -> Option<Box<dyn Expansion>> {
+        match self.header.mapper {
+            5 => Some(Box::<Mmc5Sound>::default()),
+            69 => Some(Box::<Sunsoft5b>::default()),
             _ => None,
         }
     }
@@ -820,31 +911,34 @@ impl Cartridge {
             },
             Mapper::Mmc2 { mmc4: false, .. } => 5,
             Mapper::Mmc2 { mmc4: true, .. } => 6,
-            Mapper::Mmc3 { .. } => 7,
+            Mapper::Mmc3 { .. } | Mapper::Other(_) => 7,
             Mapper::Mmc1 { .. } | Mapper::Mmc5(_) => return None,
         };
         (window >= first).then(|| (self.prg_map[window - 4] / 0x2000) as u16)
     }
 
-    /// How many windows switch together, which keeps the banks in them side
-    /// by side.
-    pub fn switched_together(&self) -> usize {
+    /// The windows that switch together with `window`, which keeps the banks
+    /// in them side by side.
+    pub fn switched_with(&self, window: usize) -> Range<usize> {
+        let pair = window & !1..(window & !1) + 2;
+        let one = window..window + 1;
         match &self.mapper {
-            Mapper::Mmc1 { .. } | Mapper::Mmc2 { mmc4: true, .. } => 2,
+            _ if !(4..8).contains(&window) => one,
+            Mapper::Mmc1 { .. } | Mapper::Mmc2 { mmc4: true, .. } => pair,
             Mapper::Latch { board, .. } => match board {
-                Latch::Uxrom | Latch::Camerica => 2,
-                Latch::Axrom | Latch::ColorDreams | Latch::Gxrom if self.prg.len() > 0x8000 => 4,
-                _ => 1,
+                Latch::Uxrom | Latch::Camerica => pair,
+                Latch::Axrom | Latch::ColorDreams | Latch::Gxrom if self.prg.len() > 0x8000 => 4..8,
+                _ => one,
             },
-            _ => 1,
+            _ => one,
         }
     }
 
     /// The bank in `window` while the window `own` holds `bank`, if they
     /// switch together.
     fn beside(&self, bank: u16, own: usize, window: usize) -> Option<u16> {
-        let together = self.switched_together();
-        (own / together == window / together).then(|| bank + window as u16 - own as u16)
+        let together = self.switched_with(own).contains(&window);
+        together.then(|| bank + window as u16 - own as u16)
     }
 
     /// The bank the window after `window` holds for certain while `window`
@@ -857,14 +951,22 @@ impl Cartridge {
 
     /// Whether the board can put PRG `bank` (8 KiB) in `window`.
     pub fn can_map(&self, bank: u16, window: usize) -> bool {
-        let together = self.switched_together();
+        let together = self.switched_with(window);
         match self.never_switched(window) {
             Some(fixed) => bank == fixed,
             None => {
-                window >= 4
+                window >= self.first_window()
                     && (bank as usize) < self.prg.len() / 0x2000
-                    && bank as usize % together == window % together
+                    && bank as usize % together.len() == window - together.start
             }
+        }
+    }
+
+    /// The first window that can hold PRG ROM.
+    pub fn first_window(&self) -> usize {
+        match &self.mapper {
+            Mapper::Other(board) if board.low_can_be_rom() => 3,
+            _ => 4,
         }
     }
 

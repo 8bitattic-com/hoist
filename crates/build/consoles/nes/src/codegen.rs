@@ -150,6 +150,11 @@ fn root_rs(cart: &Cartridge, banks: &[u16], out: &mut Program) -> String {
         .map(|w| cart.never_switched(w))
         .map(|f| f.map_or("usize::MAX".to_string(), |b| b.to_string()))
         .collect();
+    let together: Vec<String> = (0..9)
+        .map(|w| cart.switched_with(w))
+        .map(|r| format!("({}, {})", r.start, r.end))
+        .collect();
+    let first = cart.first_window() * 0x2000;
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -160,10 +165,13 @@ fn root_rs(cart: &Cartridge, banks: &[u16], out: &mut Program) -> String {
          const PRG: usize = {prg_offset};\n\
          /// The bank each window always holds, where the board never switches it.\n\
          const FIXED: [usize; 8] = [{}];\n\
-         /// How many windows switch together, with banks that follow each other.\n\
-         const TOGETHER: usize = {};\n",
+         /// For each, the first of the windows that switch together with it, with\n\
+         /// banks that follow each other, and the one after the last.\n\
+         const TOGETHER: [(usize, usize); 9] = [{}];\n\
+         /// Where ROM can be from.\n\
+         const FIRST: u32 = {first:#x};\n",
         fixed.join(", "),
-        cart.switched_together()
+        together.join(", ")
     );
     s.push_str(
         r#"/// Read a byte. Code compiled for bank `B` in window `W` reads the windows
@@ -172,9 +180,9 @@ fn root_rs(cart: &Cartridge, banks: &[u16], out: &mut Program) -> String {
 #[inline(always)]
 fn rd<const B: usize, const W: usize>(cx: &mut Ctx, a: u32) -> u32 {
     let a = a & 0xFFFF;
-    if a >= 0x8000 {
+    if a >= FIRST {
         let w = a as usize >> 13;
-        if w / TOGETHER == W / TOGETHER {
+        if w >= TOGETHER[W].0 && w < TOGETHER[W].1 {
             return ROM[PRG + (B + w - W) * 0x2000 + (a as usize & 0x1FFF)] as u32;
         }
         if FIXED[w] != usize::MAX {
@@ -189,12 +197,12 @@ fn rd<const B: usize, const W: usize>(cx: &mut Ctx, a: u32) -> u32 {
     let banked = banks.iter().map(|b| format!("b{b:03x}"));
     let mut s = out.declare(&s, banked.chain(["ram".into()]));
     s.push_str(
-        "pub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {\n    let a = pc & 0xFFFF;\n    if a >= 0x8000 {\n        return match cx.bank(a as u16) {\n",
+        "pub fn run(cx: &mut Ctx, r: &mut [u32; 16], pc: u32) -> u32 {\n    let a = pc & 0xFFFF;\n    if a >= FIRST {\n        return match cx.bank(a as u16) {\n",
     );
     for b in banks {
         let _ = writeln!(s, "            {b} => b{b:03x}::run(cx, r, pc),");
     }
-    if cart.can_map_ram(0x8000) {
+    if cart.can_map_ram(first as u16) {
         s.push_str("            hoist_nes::rec::RAM_SPACE => ram::run(cx, r, pc),\n");
     }
     s.push_str("            _ => pc,\n        };\n    }\n    ram::run(cx, r, pc)\n}\n");

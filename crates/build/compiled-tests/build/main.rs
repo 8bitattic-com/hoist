@@ -241,6 +241,8 @@ fn main() {
         ("nes", "GxROM", nes::gxrom),
         #[cfg(feature = "nes")]
         ("nes", "Camerica", nes::camerica),
+        #[cfg(feature = "nes")]
+        ("nes", "FME-7", nes::fme7),
         #[cfg(feature = "snes")]
         ("snes", "changing code", ram::snes),
         #[cfg(feature = "snes")]

@@ -64,12 +64,17 @@ pub fn pal() -> Vec<u8> {
 }
 
 /// A board to try.
+#[derive(Default)]
 struct Board {
     mapper: u8,
     submapper: u8,
     /// KiB of each.
     prg: usize,
     chr: usize,
+    /// Code to run first.
+    setup: Vec<u8>,
+    /// Whether to run what is at $6000 too.
+    low: bool,
     /// What to write to its registers, over and over. After each, a routine
     /// in every window runs, whatever bank is there now.
     writes: Vec<(u16, u8)>,
@@ -93,7 +98,7 @@ fn board(b: &Board) -> Vec<u8> {
     let jsr = |at: usize| op16(0x20, at as u32);
     // The subroutine that calls them all, and reads.
     let mut visit = vec![];
-    for window in [0x8000, 0xA000, 0xC000, 0xE000] {
+    for window in (0x6000..0x10000).step_by(BANK).skip(!b.low as usize) {
         visit.extend(jsr(window + ROUTINE));
     }
     for &at in &b.reads {
@@ -119,6 +124,7 @@ fn board(b: &Board) -> Vec<u8> {
     for (at, v) in [(0x4017, 0x40), (0x2001, 0x1E), (0x2000, 0x88)] {
         code.extend(set(at, v));
     }
+    code.extend(&b.setup);
     code.push(0x58); // cli
     let again = start + code.len();
     for &(at, v) in &b.writes {
@@ -184,8 +190,7 @@ fn latch(mapper: u8, submapper: u8, prg: usize, chr: usize) -> Vec<u8> {
         prg,
         chr,
         writes: writes.collect(),
-        reads: vec![],
-        acknowledge: vec![],
+        ..Board::default()
     })
 }
 
@@ -211,4 +216,53 @@ pub fn gxrom() -> Vec<u8> {
 
 pub fn camerica() -> Vec<u8> {
     latch(71, 0, 256, 0)
+}
+
+/// Numbers from 0 to 255, as if random.
+fn mixed(i: usize) -> u8 {
+    ((i * i * 7 + i * 0x4D) >> 3) as u8
+}
+
+/// Code that copies the routine of the last bank to `to`.
+fn copy_routine(to: u32) -> Vec<u8> {
+    // ldx #1F; lda E010,x; sta to,x; dex; bpl
+    let copy = [op16(0xBD, 0xE010), op16(0x9D, to)].concat();
+    [&[0xA2, 0x1F][..], &copy, &[0xCA, 0x10, 0xF7]].concat()
+}
+
+/// ROM and RAM at $6000, with code in both, and the 5B's sound.
+pub fn fme7() -> Vec<u8> {
+    let register = |r: u8, v: u8| [(0x8000, r), (0xA000, v)];
+    let interrupt = [register(15, 2), register(13, 0x81)].concat();
+    let mut writes = Vec::new();
+    for i in 0..48 {
+        let v = mixed(i);
+        writes.extend(register(
+            (i % 13) as u8,
+            if i % 13 == 8 { v & 0x3F } else { v },
+        ));
+        writes.extend([(0xC000, i as u8 % 14), (0xE000, v)]);
+        if i % 8 == 5 {
+            writes.extend(register(8, 0xC0));
+            // One may have come between the two writes above, and left this
+            // off.
+            writes.extend(&interrupt);
+        }
+    }
+    let ram = register(8, 0xC0).map(|(at, v)| set(at, v)).concat();
+    board(&Board {
+        mapper: 69,
+        prg: 128,
+        chr: 256,
+        setup: [
+            ram,
+            copy_routine(0x6010),
+            interrupt.iter().flat_map(|&(at, v)| set(at, v)).collect(),
+        ]
+        .concat(),
+        low: true,
+        writes,
+        acknowledge: interrupt,
+        ..Board::default()
+    })
 }

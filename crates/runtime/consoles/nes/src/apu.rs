@@ -398,19 +398,29 @@ impl Mmc5Sound {
     /// CPU cycles between clocks of the envelopes and lengths, about 241 a
     /// second, whatever $4017 has the console's own do.
     const FRAME: u64 = 7424;
+}
 
-    pub fn read(&mut self, addr: u16) -> u8 {
-        if addr == 0x5015 {
-            let on = |p: &Pulse| (p.length > 0) as u8;
-            on(&self.pulses[0]) | on(&self.pulses[1]) << 1
-        } else {
-            let irq = self.irq.take().is_some();
-            ((irq && self.irq_enabled) as u8) << 7
+impl Expansion for Mmc5Sound {
+    /// What is written at $5000-$5015.
+    fn takes(&self, addr: u16) -> bool {
+        (0x5000..0x5100).contains(&addr)
+    }
+
+    fn read(&mut self, addr: u16) -> Option<u8> {
+        match addr {
+            0x5010 => {
+                let irq = self.irq.take().is_some();
+                Some(((irq && self.irq_enabled) as u8) << 7)
+            }
+            0x5015 => {
+                let on = |p: &Pulse| (p.length > 0) as u8;
+                Some(on(&self.pulses[0]) | on(&self.pulses[1]) << 1)
+            }
+            _ => None,
         }
     }
 
-    /// CPU write at $5000-$5015, on CPU cycle `cycle`.
-    pub fn write(&mut self, addr: u16, v: u8, cycle: u64) {
+    fn write(&mut self, addr: u16, v: u8, cycle: u64) {
         match addr {
             0x5001 | 0x5005 => {}
             0x5000..=0x5007 => self.pulses[addr as usize >> 2 & 1].write(addr, v),
@@ -437,12 +447,10 @@ impl Mmc5Sound {
             _ => {}
         }
     }
-
     fn irq_at(&self) -> Option<u64> {
         self.irq.filter(|_| self.irq_enabled)
     }
 
-    /// As [`Pulse::holds`].
     fn holds(&self) -> u64 {
         let [a, b] = &self.pulses;
         self.timer.min(a.holds()).min(b.holds())
@@ -466,17 +474,58 @@ impl Mmc5Sound {
 
     /// Its channels are as loud as the console's, the wrong way up. The level
     /// is as loud as the DMC's at the DMC's loudest, and goes on to twice that.
-    fn output(&self, pulse_table: &[f32; 31], tnd_table: &[f32]) -> f32 {
+    fn output(&self, mixer: &Mixer) -> f32 {
         let [a, b] = &self.pulses;
-        let level = self.level as f32 * (tnd_table[127] / 127.0);
-        -(pulse_table[(a.output() + b.output()) as usize] + level)
+        let level = self.level as f32 * (mixer.tnd[127] / 127.0);
+        -(mixer.pulse[(a.output() + b.output()) as usize] + level)
+    }
+}
+
+/// A cartridge's own channels, mixed with the console's.
+pub trait Expansion {
+    /// Whether it has a register at `addr`.
+    fn takes(&self, addr: u16) -> bool;
+
+    /// CPU write to one, on CPU cycle `cycle`.
+    fn write(&mut self, addr: u16, v: u8, cycle: u64);
+
+    /// CPU read of one. `None` is open bus.
+    fn read(&mut self, _addr: u16) -> Option<u8> {
+        None
+    }
+
+    /// CPU cycles its output stays as it is, if nothing is written.
+    fn holds(&self) -> u64;
+
+    fn advance(&mut self, n: u64);
+
+    fn output(&self, mixer: &Mixer) -> f32;
+
+    /// When it raised its IRQ (CPU cycle), while it stays raised.
+    fn irq_at(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// What the console's channels put out, by the sum of their levels.
+pub struct Mixer {
+    /// The two pulses.
+    pub pulse: [f32; 31],
+    /// The triangle's three times, the noise's twice, and the DMC's.
+    pub tnd: Vec<f32>,
+}
+
+impl Mixer {
+    /// The console's pulse at its loudest, to measure other channels by.
+    pub fn loudest_pulse(&self) -> f32 {
+        self.pulse[15]
     }
 }
 
 pub struct Apu {
     rates: &'static Rates,
-    /// The cartridge's own channels, on an MMC5.
-    pub mmc5: Option<Box<Mmc5Sound>>,
+    /// The cartridge's own channels, on a board that has some.
+    pub expansion: Option<Box<dyn Expansion>>,
     p1: Pulse,
     p2: Pulse,
     tri: Triangle,
@@ -503,8 +552,7 @@ pub struct Apu {
     hp440: (f32, f32),
     /// Mono samples produced since the last [`Apu::take_samples`].
     pub samples: Vec<f32>,
-    pulse_table: [f32; 31],
-    tnd_table: Vec<f32>,
+    mixer: Mixer,
 }
 
 impl Default for Apu {
@@ -524,14 +572,14 @@ impl Apu {
             Region::Ntsc => &NTSC,
             Region::Pal => &PAL,
         };
-        let pulse_table = std::array::from_fn(|n| {
+        let pulse = std::array::from_fn(|n| {
             if n == 0 {
                 0.0
             } else {
                 95.52 / (8128.0 / n as f32 + 100.0)
             }
         });
-        let tnd_table = (0..203)
+        let tnd = (0..203)
             .map(|n| {
                 if n == 0 {
                     0.0
@@ -542,7 +590,7 @@ impl Apu {
             .collect();
         Apu {
             rates,
-            mmc5: None,
+            expansion: None,
             p1: Pulse::default(),
             p2: Pulse {
                 second: true,
@@ -578,8 +626,7 @@ impl Apu {
             hp90: (0.0, 0.0),
             hp440: (0.0, 0.0),
             samples: Vec::with_capacity(1024),
-            pulse_table,
-            tnd_table,
+            mixer: Mixer { pulse, tnd },
         }
     }
 
@@ -621,14 +668,14 @@ impl Apu {
     }
 
     /// When the APU's IRQ output went high (CPU cycle), if it is high, or
-    /// that of the MMC5's sound.
+    /// that of the cartridge's channels.
     pub fn irq_at(&self) -> Option<u64> {
         let first = |a: Option<u64>, b: Option<u64>| match (a, b) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
         let own = first(self.frame_irq, self.dmc_irq);
-        match &self.mmc5 {
+        match &self.expansion {
             Some(s) => first(own, s.irq_at()),
             None => own,
         }
@@ -833,9 +880,9 @@ impl Apu {
         let tnd = 3 * self.tri.output() as usize
             + 2 * self.noise.output() as usize
             + self.dmc.level as usize;
-        let own = self.pulse_table[p] + self.tnd_table[tnd];
-        match &self.mmc5 {
-            Some(s) => own + s.output(&self.pulse_table, &self.tnd_table),
+        let own = self.mixer.pulse[p] + self.mixer.tnd[tnd];
+        match &self.expansion {
+            Some(s) => own + s.output(&self.mixer),
             None => own,
         }
     }
@@ -865,7 +912,7 @@ impl Apu {
                 n = n.min(self.tri.timer.max(1));
             }
             n = n.min(self.noise.holds()).min(self.dmc.timer.max(1));
-            if let Some(s) = &self.mmc5 {
+            if let Some(s) = &self.expansion {
                 n = n.min(s.holds());
             }
 
@@ -888,7 +935,7 @@ impl Apu {
                 self.tri.timer -= n;
             }
             self.noise.advance(n);
-            if let Some(s) = &mut self.mmc5 {
+            if let Some(s) = &mut self.expansion {
                 s.advance(n);
             }
             if self.dmc.timer <= n {
@@ -939,8 +986,57 @@ impl Apu {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn mixer() -> Mixer {
+        Apu::new().mixer
+    }
+
+    /// What `sound` puts out on each of the next `n` cycles.
+    pub(crate) fn play(sound: &mut dyn Expansion, mixer: &Mixer, n: u64) -> Vec<f32> {
+        let each = |_| {
+            let v = sound.output(mixer);
+            sound.advance(1);
+            v
+        };
+        (0..n).map(each).collect()
+    }
+
+    /// Check that a cartridge's channels put out the same when only the
+    /// changes they say are coming are looked at as when every cycle is,
+    /// whatever a game may write. `write` makes a write of a random number.
+    pub(crate) fn no_change_is_missed_by(
+        new: impl Fn() -> Box<dyn Expansion>,
+        write: impl Fn(u32) -> (u16, u8),
+    ) {
+        let mixer = mixer();
+        let (mut each, mut jumps) = (new(), new());
+        let mut seed = 0x2545_F491u32;
+        let mut loudest = 0f32;
+        for i in 0..3000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let (addr, v) = write(seed >> 4);
+            for sound in [&mut each, &mut jumps] {
+                sound.write(addr, v, 0);
+            }
+            let n = [3, 40, 700, 9000][seed as usize & 3] + (seed >> 2 & 3) as u64;
+            let wanted = play(each.as_mut(), &mixer, n);
+            let mut seen = Vec::new();
+            while seen.len() < wanted.len() {
+                let left = (wanted.len() - seen.len()) as u64;
+                let k = jumps.holds().min(left);
+                assert_ne!(k, 0);
+                seen.resize(seen.len() + k as usize, jumps.output(&mixer));
+                jumps.advance(k);
+            }
+            assert!(seen == wanted, "after write {i}, of {v:x} at {addr:x}");
+            loudest = wanted.iter().fold(loudest, |a, v| a.max(v.abs()));
+        }
+        assert!(loudest > 0.1);
+    }
 
     /// Run `apu` to `to`, catching up `step` cycles at a time, as a CPU
     /// that syncs it at every instruction does.
@@ -1024,7 +1120,7 @@ mod tests {
         let cart = Cartridge::new(&rom).unwrap();
         let play = |console: bool, mmc5: bool, period: u16| {
             let mut apu = Apu::new();
-            apu.mmc5 = Some(Default::default());
+            apu.expansion = Some(Box::<Mmc5Sound>::default());
             // The triangle's steady level dies away first.
             apu.run_to(200_000, &cart);
             apu.take_samples();
@@ -1039,7 +1135,7 @@ mod tests {
                     apu.write(0x4000 + reg, v, &cart);
                 }
                 if mmc5 {
-                    apu.mmc5.as_mut().unwrap().write(0x5000 + reg, v, 0);
+                    apu.expansion.as_mut().unwrap().write(0x5000 + reg, v, 0);
                 }
             }
             apu.run_to(400_000, &cart);
@@ -1063,7 +1159,7 @@ mod tests {
         assert_eq!(s.irq_at(), Some(20));
         assert_eq!(
             (s.read(0x5010), s.irq_at(), s.read(0x5010)),
-            (0x80, None, 0)
+            (Some(0x80), None, Some(0))
         );
     }
 
@@ -1076,7 +1172,7 @@ mod tests {
         let cart = Cartridge::new(&rom).unwrap();
         let run = |step: u64| {
             let mut apu = Apu::new();
-            apu.mmc5 = Some(Default::default());
+            apu.expansion = Some(Box::<Mmc5Sound>::default());
             let mut seed = 0x2545_F491u32;
             let mut at = 0;
             let mut seen = Vec::new();
@@ -1098,7 +1194,7 @@ mod tests {
                 };
                 apu.write(addr, v, &cart);
                 // The MMC5's the same way, a little less often.
-                let sound = apu.mmc5.as_mut().unwrap();
+                let sound = apu.expansion.as_mut().unwrap();
                 match r >> 12 & 0x1F {
                     a @ 0..=7 => sound.write(0x5000 + a as u16, v, 0),
                     8 => sound.write(0x5011, v, 0),

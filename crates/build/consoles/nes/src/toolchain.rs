@@ -76,7 +76,7 @@ impl Console for NesConsole {
         let cart = Cartridge::new(rom).map_err(|e| e.to_string())?;
         Ok(Box::new(move |loc| match (loc.space, loc.addr) {
             (RAM_SPACE, addr) => addr < 0x10000 && cart.can_map_ram(addr as u16),
-            (bank, 0x8000..=0xFFFF) => cart.can_map(bank, discovery::window(loc.addr)),
+            (bank, 0..=0xFFFF) => cart.can_map(bank, discovery::window(loc.addr)),
             _ => false,
         }))
     }
@@ -196,6 +196,7 @@ fn mapper_name(m: u16) -> &'static str {
         10 => "MMC4",
         11 => "Color Dreams",
         66 => "GxROM",
+        69 => "FME-7",
         71 => "Camerica",
         _ => "other",
     }

@@ -44,7 +44,7 @@ impl Machine {
         ppu.watched = cart.watches_fetches();
         ppu.tells_lines = cart.mmc5().is_some();
         let mut apu = Apu::of(region);
-        apu.mmc5 = cart.mmc5().map(|_| Default::default());
+        apu.expansion = cart.sound();
         Machine {
             cart,
             ppu,
@@ -195,15 +195,20 @@ impl Machine {
         lo | hi << 8
     }
 
-    /// Read one of the MMC5's registers, or its RAM.
+    /// Whether the cartridge's own sound chip has a register at `addr`.
+    fn is_sound(&self, addr: u16) -> bool {
+        (self.apu.expansion.as_ref()).is_some_and(|sound| sound.takes(addr))
+    }
+
+    /// Read a register of the cartridge's, or an MMC5's RAM.
     #[inline(never)]
-    fn read_mmc5(&mut self, addr: u16) -> u8 {
+    fn read_low(&mut self, addr: u16) -> u8 {
         let v = match addr {
-            0x5010 | 0x5015 => {
+            _ if self.is_sound(addr) => {
                 self.sync_apu();
-                self.apu.mmc5.as_mut().map(|s| s.read(addr))
+                self.apu.expansion.as_mut().and_then(|s| s.read(addr))
             }
-            0x5204 => {
+            0x5204 if self.cart.mmc5().is_some() => {
                 self.sync();
                 Some(self.cart.mmc5_status())
             }
@@ -212,17 +217,25 @@ impl Machine {
         v.unwrap_or((addr >> 8) as u8)
     }
 
+    /// Write a register of the cartridge's, or an MMC5's RAM. Mapper
+    /// registers can switch CHR banks or change the scanline IRQ: the picture
+    /// chip must be up to date first.
+    fn write_registers(&mut self, addr: u16, v: u8) {
+        if self.apu.expansion.is_some() {
+            self.write_sound(addr, v);
+        }
+        self.sync();
+        self.cart.cpu_write(addr, v, self.cycles)
+    }
+
     #[inline(never)]
-    fn write_mmc5(&mut self, addr: u16, v: u8) {
-        if addr < 0x5100 {
+    fn write_sound(&mut self, addr: u16, v: u8) {
+        if self.is_sound(addr) {
             self.sync_apu();
             let cycles = self.apu.cycles;
-            if let Some(sound) = &mut self.apu.mmc5 {
+            if let Some(sound) = &mut self.apu.expansion {
                 sound.write(addr, v, cycles);
             }
-        } else {
-            self.sync();
-            self.cart.cpu_write(addr, v, self.cycles);
         }
     }
 
@@ -257,7 +270,7 @@ impl Bus for Machine {
             }
             // Open bus: the high byte of the address is what the bus last held.
             0x4000..=0x401F => (addr >> 8) as u8,
-            0x5000..=0x5FFF if self.cart.mmc5().is_some() => self.read_mmc5(addr),
+            0x4020..=0x5FFF => self.read_low(addr),
             _ => self.cart.cpu_read(addr).unwrap_or((addr >> 8) as u8),
         }
     }
@@ -282,14 +295,8 @@ impl Bus for Machine {
                 self.apu.write(addr, v, &self.cart);
             }
             0x4018..=0x401F => {}
-            0x5000..=0x5FFF if self.cart.mmc5().is_some() => self.write_mmc5(addr, v),
-            0x8000.. => {
-                // Mapper registers can switch CHR banks or change the scanline
-                // IRQ: the picture chip must be up to date first.
-                self.sync();
-                self.cart.cpu_write(addr, v, self.cycles)
-            }
-            _ => self.cart.cpu_write(addr, v, self.cycles),
+            0x6000..=0x7FFF => self.cart.cpu_write(addr, v, self.cycles),
+            _ => self.write_registers(addr, v),
         }
     }
 }

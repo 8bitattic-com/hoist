@@ -6,7 +6,7 @@ sidebar:
 ---
 
 Runs NTSC and PAL games on NROM, UxROM, CNROM, AxROM, GxROM, Color Dreams,
-Camerica and MMC1 to MMC5 boards.
+Camerica, MMC1 to MMC5 and FME-7 boards.
 
 Each section below lists what is implemented, then what isn't and why.
 
@@ -26,10 +26,11 @@ Each section below lists what is implemented, then what isn't and why.
 | MMC5 (5) | Supported, with its sound, but for the gaps below |
 | MMC2 (9) | Supported |
 | MMC4 (10) | Supported, but tried with no game: only unit tests cover it |
+| FME-7 (69) | Supported, with ROM or RAM at `$6000`, its interrupt and the 5B's sound |
 | Every other mapper | Refused: the build stops with an error |
 
-None of the games here is on a CNROM, AxROM, Color Dreams, GxROM or Camerica
-board, so only unit tests and made up games cover those. On some boards the ROM
+None of the games here is on a CNROM, AxROM, Color Dreams, GxROM, Camerica or
+FME-7 board, so only unit tests and made up games cover those. On some boards the ROM
 answers a write too, which ANDs the two. A NES 2.0 submapper says which do.
 Without one, a CNROM's or a GxROM's does, and the other boards' don't.
 
@@ -45,7 +46,6 @@ The mappers that aren't supported rule out, among others:
 | --- | --- |
 | BNROM (34) | Deadly Towers |
 | RAMBO-1 (64) | Shinobi, Klax |
-| FME-7 (69) | Batman: Return of the Joker, Gimmick! |
 | VRC2, 4, 6, 7, Namco 163 | Many Konami and Namco Famicom games |
 | TxSROM (118), TQROM (119) | Armadillo, Pro Sport Hockey, Pin\*Bot, High Speed |
 
@@ -137,11 +137,16 @@ the non-linear mixer. The
 MMC5's two pulse channels and its 8-bit level are mixed in. Output is 48 kHz
 mono.
 
+The Sunsoft 5B's three square waves, noise and envelope are mixed in too, as loud
+as they were measured to be: a wave is 2.4 dB below the console's loudest pulse
+at volume 12, and 3 dB more or less for each step.
+
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Expansion audio (FDS, VRC6, VRC7, Namco 163, Sunsoft 5B) | Their boards aren't supported |
+| Expansion audio (FDS, VRC6, VRC7, Namco 163) | Their boards aren't supported |
+| The 5B amplifier's compression | Not done yet. Several loud channels at once come out louder than on hardware |
 | The output low-pass | Not done yet. The sound is brighter than hardware |
 | DMC start delay after a `$4015` write; the frame counter's power-on state | DMC starts at once, and the frame counter starts at 0 |
 
@@ -192,7 +197,8 @@ Never compiled:
   instructions they agree on.
 - An instruction whose operand runs past the end of an 8 KiB window into one
   that switches separately, whose bytes can change: at `$BFFF` on MMC1, at
-  `$9FFF` and `$BFFF` on MMC3, and at `$9FFF`, `$BFFF` and `$DFFF` on MMC5.
+  `$9FFF` and `$BFFF` on MMC3, at `$9FFF`, `$BFFF` and `$DFFF` on MMC5, and at
+  `$7FFF`, `$9FFF` and `$BFFF` on FME-7.
 
 Compiled code reads the windows that switch with its own, and those the board
 keeps fixed, straight from the ROM. On MMC1 and MMC5
@@ -213,7 +219,8 @@ Unit tests cover the region a name and a header give, each region's frame length
 and frame counter, headers and banks (SUROM's too), MMC2's and MMC4's switches as
 a line is drawn, the MMC5's banks, RAM, line counter, tiles, split and sound,
 the banks and bus conflicts of the boards with one register, instructions that
-cross banks, the vectors of 32 KiB banks, the generated palette, an unplugged controller,
+cross banks, the vectors of 32 KiB banks, the FME-7's banks, interrupt and
+sound, the generated palette, an unplugged controller,
 and the interpreter's timing inside a compiled game.
 
 Not tested: unofficial opcodes, `cpu_interrupts_v2`, dummy reads, sprite
@@ -225,7 +232,7 @@ saves.
 Compiled code is compared with the interpreter on nestest, the CPU, MMC3 and
 `ppu_vbl_nmi` ROMs, and made up games: two that change their code in RAM, on MMC3
 and MMC5 boards, one of interrupts and sound for each region, and one for each
-of the boards with one register, which writes its register over and over and
-runs code in every bank. See
+board but NROM and MMC1 to MMC5, which writes its registers over and over and
+runs code in every bank, with its interrupt on. See
 [Testing](../guides/tests.md#comparing-compiled-code-with-the-interpreter).
 `crates/runtime/module/examples/diff.rs` does the same with one game.

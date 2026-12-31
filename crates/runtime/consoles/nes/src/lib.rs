@@ -1,7 +1,8 @@
 //! The NES / Famicom runtime every NES module embeds. The console's
 //! part of the build is `hoist-nes-build`.
 //!
-//! - [`cart`]: iNES cartridges and mappers; the MMC5 has a file of its own.
+//! - [`cart`]: iNES cartridges and mappers; the MMC5 and boards with sound
+//!   have files of their own.
 //! - [`region`]: NTSC and PAL consoles.
 //! - [`ppu`]: the picture chip, and [`palette`], its colours as RGB.
 //! - [`apu`]: the sound chip.
@@ -20,6 +21,7 @@ pub mod palette;
 pub mod ppu;
 pub mod rec;
 pub mod region;
+mod sunsoft;
 
 pub use crate::core::NesRuntime;
 pub use machine::Nes;
