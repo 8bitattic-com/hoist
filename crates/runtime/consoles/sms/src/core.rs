@@ -1,11 +1,11 @@
 //! [`GameCore`] for the Master System and Game Gear.
 
-use crate::header::{Mapper, Model};
+use crate::header::{Mapper, Model, Standard};
 use crate::machine::{BUTTONS, Console};
 use crate::psg::{SAMPLE_RATE, clock_rate};
 use crate::rec::{Compiled, RunFn};
 use hoist_core::game::{AudioInfo, ControllerInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
-use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Plugs, Runtime};
+use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Plugs, Runtime, Tv};
 
 pub struct SmsCore {
     rom: &'static [u8],
@@ -142,6 +142,22 @@ impl GameCore for SmsCore {
     fn video(&self) -> (&[u8], u32, u32) {
         let (pixels, width, height) = self.console.machine.vdp.picture();
         (pixels, width as u32, height as u32)
+    }
+
+    /// The Master System's as on a television, with three dots to every two of
+    /// the CPU's clocks. The Game Gear's pixels are taken for square.
+    fn video_aspect(&self) -> f32 {
+        let (_, width, height) = self.video();
+        let (width, height) = (f64::from(width), f64::from(height));
+        if self.is_game_gear() {
+            return (width / height) as f32;
+        }
+        let standard = self.console.header.standard;
+        let tv = match standard {
+            Standard::Ntsc => Tv::Ntsc,
+            Standard::Pal => Tv::Pal,
+        };
+        tv.aspect(width, clock_rate(standard) as f64 * 1.5, height)
     }
 
     fn audio(&self) -> &[f32] {
@@ -311,6 +327,20 @@ mod tests {
         core.plug(0, Some(0));
         core.connect(1, true);
         assert_eq!(held(&core), [START as u8 | 1, 2]);
+    }
+
+    /// Pixels are 8:7 on an NTSC television, and 1.386 on a PAL one.
+    #[test]
+    fn the_picture_has_its_screens_shape() {
+        let mut core = SmsCore::new(game(), None, None).unwrap();
+        let mut aspect = |standard, model| {
+            core.console.header.standard = standard;
+            core.console.header.model = model;
+            core.video_aspect() * 192.0 / 256.0
+        };
+        assert!((aspect(Standard::Ntsc, Model::MasterSystem) - 8.0 / 7.0).abs() < 1e-4);
+        assert!((aspect(Standard::Pal, Model::MasterSystem) - 1.3862).abs() < 1e-4);
+        assert_eq!(aspect(Standard::Ntsc, Model::GameGear), 1.0);
     }
 
     #[test]

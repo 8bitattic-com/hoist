@@ -257,6 +257,11 @@ impl Machine {
     }
 
     /// Frames per second: the master clock over a frame's clocks.
+    /// The picture's dots a second.
+    pub fn dot_hz(&self) -> f64 {
+        self.master_hz as f64 / 4.0
+    }
+
     pub fn fps(&self) -> f64 {
         self.master_hz as f64 / (LINE * self.lines as u64) as f64
     }

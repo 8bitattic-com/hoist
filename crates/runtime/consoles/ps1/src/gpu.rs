@@ -6,6 +6,8 @@
 /// whole numbers, time here is in units of a seventh of a GPU clock (an
 /// eleventh of a CPU cycle).
 pub mod video {
+    use hoist_core::Tv;
+
     pub const UNITS_PER_CYCLE: u64 = 11;
     pub const UNITS_PER_GPU_CLOCK: u64 = 7;
 
@@ -22,6 +24,9 @@ pub mod video {
         pub visible: u32,
         /// The GPU clocks of a line that can show picture, from and to.
         pub active: (u32, u32),
+        pub tv: Tv,
+        /// GPU clocks a second, for how wide a television shows a dot.
+        pub hz: u32,
     }
 
     pub const NTSC: Timing = Timing {
@@ -29,15 +34,19 @@ pub mod video {
         lines: 263,
         visible: 240,
         active: (488, 3288),
+        tv: Tv::Ntsc,
+        hz: 53_693_175,
     };
 
-    /// PAL's GPU clock is a little slower than NTSC's (53.20 against
-    /// 53.22 MHz); the CPU's times 11/7 serves for both.
+    /// For the time things take, the CPU's clock times 11/7 (53.22 MHz)
+    /// serves as both standards' GPU clock.
     pub const PAL: Timing = Timing {
         line_clocks: 3406,
         lines: 314,
         visible: 288,
         active: (488, 3300),
+        tv: Tv::Pal,
+        hz: 53_203_425,
     };
 
     impl Timing {
@@ -53,6 +62,13 @@ pub mod video {
         /// The first clock at which `line` lines have started.
         pub const fn clock_of_line(self, line: u64) -> u64 {
             (line * self.line_units()).div_ceil(UNITS_PER_CYCLE)
+        }
+
+        /// The shape on a television of a picture `dots` wide, of `div` GPU
+        /// clocks each, and `lines` tall.
+        pub fn aspect(self, dots: u32, div: u64, lines: u32) -> f32 {
+            let dot_hz = self.hz as f64 / div as f64;
+            self.tv.aspect(dots.into(), dot_hz, lines.into())
         }
 
         /// Frames per second.
@@ -223,6 +239,8 @@ pub struct Gpu {
     frame: Vec<u8>,
     frame_w: u32,
     frame_h: u32,
+    /// The frame's width over its height, on a television.
+    pub aspect: f32,
 }
 
 impl Gpu {
@@ -256,6 +274,7 @@ impl Gpu {
             frame: vec![0; 320 * 240 * 4],
             frame_w: 320,
             frame_h: 240,
+            aspect: timing.aspect(320, 8, 240),
         }
     }
 
@@ -418,6 +437,7 @@ impl Gpu {
         let [keeps_above, keeps_below] = self.covered.keeps(reached, (shown, w, h), second);
         self.frame_w = w;
         self.frame_h = h;
+        self.aspect = self.timing.aspect(w, self.dot_div(), shown.1 - shown.0);
         self.frame.resize((w * h * 4) as usize, 0);
         let stride = w as usize * 4;
         // The picture's lines that the frame has.
@@ -985,6 +1005,35 @@ mod tests {
         g.gp1(0x0800_000B);
         g.gp1(0x06C7_E27E);
         assert_eq!(g.display_size(), (640, 256));
+    }
+
+    /// A line's dots fill the same part of a television's width in every mode,
+    /// 480 lines the same height as 240, and a narrow picture is narrow.
+    #[test]
+    fn the_frame_has_a_televisions_shape() {
+        let aspect = |timing, mode: u32, clocks: u32| {
+            let mut g = Gpu::new(timing);
+            g.gp1(0x0800_0000 | mode);
+            g.gp1(0x0600_0000 | (600 + clocks) << 12 | 600);
+            g.gp1(0x0700_0000 | (16 + 240) << 10 | 16);
+            g.present();
+            g.aspect
+        };
+        // Pixels are 8:7 at 256 dots.
+        let ntsc = 256.0 / 240.0 * 8.0 / 7.0;
+        for mode in [0, 1, 2, 3, 0x24, 0x27] {
+            let got = aspect(video::NTSC, mode, 2560);
+            assert!((got - ntsc).abs() < 1e-4, "mode {mode:x}: {got}");
+        }
+        let pal = aspect(video::PAL, 1, 2560);
+        assert!((pal - 256.0 / 240.0 * 1.3862).abs() < 1e-4);
+        assert_eq!(
+            aspect(video::NTSC, 1, 1280),
+            aspect(video::NTSC, 1, 2560) / 2.0
+        );
+        // 368 dots of 7 clocks.
+        let got = aspect(video::NTSC, 0x40, 368 * 7);
+        assert!((got - ntsc * 368.0 * 7.0 / 2560.0).abs() < 1e-4);
     }
 
     /// Pictures that differ in height don't change the frame's, nor flicker

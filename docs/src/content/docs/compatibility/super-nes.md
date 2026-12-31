@@ -101,7 +101,6 @@ Not implemented:
 | VRAM, OAM and CGRAM blocked during display | Not done yet. A game that writes late shows fewer glitches than on hardware, or different ones |
 | Sprite overflow flags on lines drawn without sprites | Not done yet |
 | Brightness on the hardware's curve | It is a linear scale |
-| Aspect correction | The picture is shown with square pixels, about 12% narrower than on an NTSC TV |
 
 ## Audio
 

@@ -495,7 +495,7 @@ function hoistScreen() {
   };
   const next = self.requestAnimationFrame ? (f) => requestAnimationFrame(f) : (f) => setTimeout(f, 16);
 
-  // Sizes the canvas to the largest of the frame's aspect that fits the
+  // Sizes the canvas to the largest of the picture's shape that fits the
   // space the page has for it, in device pixels.
   const resize = () => {
     if (!size || backend.fixedSize) return false;
@@ -744,12 +744,17 @@ class Screen {
     if (this.space) this.worker.postMessage({ type: "size", ...this.space, aspect: this.aspect });
   }
 
-  // A port for a game's worker to send its frames through, replacing the
-  // last game's; `width` and `height` give the picture's shape.
-  connect(width, height) {
-    this.aspect = width / height;
-    this.canvas.style.aspectRatio = `${width} / ${height}`;
+  // Shows pictures at this width over their height.
+  shape(aspect) {
+    if (aspect === this.aspect) return;
+    this.aspect = aspect;
+    this.canvas.style.aspectRatio = aspect;
     this.sendSize();
+  }
+
+  // A port for a game's worker to send its frames through, replacing the
+  // last game's.
+  connect() {
     const channel = new MessageChannel();
     this.worker.postMessage({ type: "source", port: channel.port2 }, [channel.port2]);
     return channel.port1;

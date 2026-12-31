@@ -89,7 +89,7 @@ Not implemented:
 | Video memory written while a line is shown | A line's tiles and sprites are read when it starts |
 | The first Master System's and the Mark III's differences: the table address bit that Japanese Ys needs, sprites that only half double | It is always a Master System 2. The Game Gear and later Master Systems are alike in these |
 | The border | Only the picture is shown. Its left column, which most scrolling games blank, shows in the border's colour |
-| The pictures of a television or the Game Gear's screen: blur, colour bleed, pixel shape | Pixels are shown square and clean, though a Master System's were wider |
+| The pictures of a television or the Game Gear's screen: blur and colour bleed | Pixels are shown clean. The Game Gear's are taken for square |
 
 ## Audio
 

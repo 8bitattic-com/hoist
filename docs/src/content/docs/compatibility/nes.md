@@ -100,7 +100,7 @@ Not implemented:
 | Sprite overflow's scan bug | Overflow is idealised, and set a line late |
 | The colour shown while rendering is off, `$2007` accesses and `$2004` reads during rendering, OAM decay | Not done yet |
 | PAL and Dendy timing; RGB palettes for VS System and PlayChoice | NTSC only, so PAL releases run fast with high music |
-| Overscan crop and aspect correction | The full 256×240 is shown with square pixels, so the top and bottom 8 lines TVs hide are visible, and the picture is about 12% narrower than on a TV |
+| Overscan crop | The full 256×240 is shown, so the top and bottom 8 lines TVs hide are visible |
 
 ## Audio
 

@@ -13,6 +13,7 @@
 use crate::cart::Region;
 use crate::machine::CPU_HZ;
 use crate::rdp::rgba16;
+use hoist_core::Tv;
 use hoist_core::gpu::{self, Batch, Ring};
 
 /// The VI's clock, which counts out lines.
@@ -64,6 +65,8 @@ pub struct Vi {
     pub pixels: Vec<u8>,
     pub width: u32,
     pub height: u32,
+    /// Its width over its height on a television, whatever draws it.
+    pub aspect: f32,
     /// Where the VI hands its pictures to the host's GPU, when it draws on it.
     pub gpu: Option<Gpu>,
 }
@@ -104,6 +107,7 @@ struct Picture {
     bytes: usize,
     width: u32,
     height: u32,
+    aspect: f32,
 }
 
 impl Picture {
@@ -111,6 +115,23 @@ impl Picture {
     fn at(&self, x: usize, y: usize) -> usize {
         (self.origin + (y * self.stride + x) * self.bytes) & 0x7F_FFFF & !(self.bytes - 1)
     }
+}
+
+fn hz(region: Region) -> u64 {
+    match region {
+        Region::Ntsc => NTSC_HZ,
+        Region::Pal => PAL_HZ,
+    }
+}
+
+/// The width over the height of a picture that covers `dots` of a line, as
+/// `H_VIDEO` counts them (four clocks each), and `lines` of a field.
+fn shape(region: Region, dots: f64, lines: f64) -> f32 {
+    let tv = match region {
+        Region::Ntsc => Tv::Ntsc,
+        Region::Pal => Tv::Pal,
+    };
+    tv.aspect(dots, hz(region) as f64 / 4.0, lines)
 }
 
 impl Vi {
@@ -123,16 +144,14 @@ impl Vi {
             pixels: vec![0; 320 * 240 * 4],
             width: 320,
             height: 240,
+            aspect: shape(region, 640.0, 240.0),
             gpu: None,
         }
     }
 
     /// The VI clock's rate.
     pub fn hz(&self) -> u64 {
-        match self.region {
-            Region::Ntsc => NTSC_HZ,
-            Region::Pal => PAL_HZ,
-        }
+        hz(self.region)
     }
 
     /// Half-lines in a frame: `V_SYNC` once set, else the standard's.
@@ -220,13 +239,27 @@ impl Vi {
             return None;
         }
         // The vertical range counts half-lines.
+        let width = ((h1 - h0) * x_scale / 1024).clamp(1, 1024);
+        let height = ((v1 - v0) / 2 * y_scale / 1024).clamp(1, 1024);
+        // What part of the screen those pixels fill.
+        let dots = f64::from(width) * 1024.0 / f64::from(x_scale);
+        let lines = f64::from(height) * 1024.0 / f64::from(y_scale);
         Some(Picture {
             origin: self.regs[ORIGIN] as usize,
             stride,
             bytes: if depth == 3 { 4 } else { 2 },
-            width: ((h1 - h0) * x_scale / 1024).clamp(1, 1024),
-            height: ((v1 - v0) / 2 * y_scale / 1024).clamp(1, 1024),
+            width,
+            height,
+            aspect: shape(self.region, dots, lines),
         })
+    }
+
+    /// Take the size and shape of the picture about to be made. A blank one
+    /// keeps the last one's.
+    fn resize(&mut self, picture: &Option<Picture>) {
+        if let Some(p) = picture {
+            (self.width, self.height, self.aspect) = (p.width, p.height, p.aspect);
+        }
     }
 
     /// Show a field: render it, or hand it to the host's GPU, or both.
@@ -252,13 +285,11 @@ impl Vi {
     /// and lines as the video ranges cover at the scale registers' scale.
     pub fn render(&mut self, rdram: &[u8]) {
         let picture = self.picture();
-        if let Some(p) = &picture {
-            (self.width, self.height) = (p.width, p.height);
-        }
+        self.resize(&picture);
         let (w, h) = (self.width, self.height);
         self.pixels.resize((w * h * 4) as usize, 0);
         let Some(p) = picture else {
-            // Blank: keep the size, show black.
+            // Blank: show black.
             for px in self.pixels.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&[0, 0, 0, 0xFF]);
             }
@@ -280,16 +311,13 @@ impl Vi {
     }
 
     /// Hand the picture to the host's GPU, if the VI draws on it: the
-    /// pixels it shows, as RDRAM holds them, for `vi.wgsl`. A blank one
-    /// keeps the last one's size, as [`Vi::render`]'s does.
+    /// pixels it shows, as RDRAM holds them, for `vi.wgsl`.
     pub fn draw(&mut self, rdram: &[u8]) {
         if self.gpu.is_none() {
             return;
         }
         let picture = self.picture();
-        if let Some(p) = &picture {
-            (self.width, self.height) = (p.width, p.height);
-        }
+        self.resize(&picture);
         let (w, h) = (self.width, self.height);
         let Some(g) = &mut self.gpu else { return };
         let b = &mut g.batch;
@@ -418,6 +446,39 @@ mod tests {
         assert_eq!(show(both(), 3, (320, 240)), (320, 240));
         assert_eq!(show(only(), 3, (640, 480)), (0, 0));
         assert_eq!(show(None, 3, (640, 480)), (640, 480));
+    }
+
+    /// The shape is that of the part of the screen the ranges cover, however
+    /// many pixels fill it, and whoever draws them.
+    #[test]
+    fn the_shape_is_that_of_the_ranges() {
+        let rdram = vec![0u8; 8 << 20];
+        let shape = |region, gpu, (x_scale, y_scale), dots: u32, half_lines: u32| {
+            let mut vi = Vi::new(region);
+            vi.gpu = gpu;
+            vi.regs[CONTROL] = 2;
+            vi.regs[WIDTH] = 640;
+            vi.regs[H_VIDEO] = 108 << 16 | (108 + dots);
+            vi.regs[V_VIDEO] = 37 << 16 | (37 + half_lines);
+            (vi.regs[X_SCALE], vi.regs[Y_SCALE]) = (x_scale, y_scale);
+            vi.show(&rdram);
+            // Black in between.
+            vi.regs[CONTROL] = 0;
+            vi.show(&rdram);
+            vi.aspect
+        };
+        // 640 of a line's dots are nearly the whole of a television's width.
+        let whole = shape(Region::Ntsc, None, (512, 1024), 640, 480);
+        assert!((whole - 4.0 / 3.0 * 1.0084).abs() < 1e-4);
+        assert_eq!(whole, Vi::new(Region::Ntsc).aspect);
+        assert_eq!(shape(Region::Ntsc, None, (1024, 2048), 640, 480), whole);
+        let gpu = Some(Gpu::new(false));
+        assert_eq!(shape(Region::Ntsc, gpu, (1024, 2048), 640, 480), whole);
+        // Fewer lines, for a wide picture.
+        let wide = shape(Region::Ntsc, None, (512, 1024), 640, 360);
+        assert!((wide - whole * 4.0 / 3.0).abs() < 1e-4);
+        let pal = shape(Region::Pal, None, (512, 1024), 640, 576);
+        assert!((pal - 640.0 / 576.0 * 1.1882).abs() < 1e-4);
     }
 
     #[test]

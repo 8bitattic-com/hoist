@@ -3,8 +3,8 @@
 //
 //   node play.js <web/js> <game.wasm> <frames> <threads> <misses.json>
 //
-// Prints a line for each frame, with its picture's size and the SHA-1s of the
-// picture and the sound, and writes the misses. What is pressed is up to the
+// Prints a line for each frame, with its picture's size and shape and the SHA-1s
+// of the picture and the sound, and writes the misses. What is pressed is up to the
 // frame's number: `pressed` in module.rs has to be the same.
 "use strict";
 const fs = require("node:fs");
@@ -71,7 +71,7 @@ async function main() {
     }
     const { pixels, width, height } = game.videoView();
     const samples = game.audioView() ?? new Float32Array();
-    out.push(`${width}x${height} ${sha1(pixels)} ${sha1(samples)}\n`);
+    out.push(`${width}x${height} ${game.aspect()} ${sha1(pixels)} ${sha1(samples)}\n`);
   }
   fs.writeFileSync(misses, JSON.stringify(game.misses()));
   await new Promise((done) => process.stdout.write(out.join(""), done));

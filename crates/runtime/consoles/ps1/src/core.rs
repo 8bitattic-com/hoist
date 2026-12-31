@@ -166,6 +166,10 @@ impl GameCore for Ps1Core {
         self.ps1.machine.gpu.frame()
     }
 
+    fn video_aspect(&self) -> f32 {
+        self.ps1.machine.gpu.aspect
+    }
+
     fn audio(&self) -> &[f32] {
         &self.audio
     }

@@ -1,7 +1,7 @@
 //! What every game module and console runtime share: the [`GameCore`] a
 //! runtime implements, the [`Runtime`] that starts it, and the [`GameInfo`]
 //! a module describes itself with; what is plugged into its ports
-//! ([`Plugs`]); code locations ([`Loc`]); the [`files`] the test host, modules and builds pass between them; drawing
+//! ([`Plugs`]); the shape of its picture on a television ([`Tv`]); code locations ([`Loc`]); the [`files`] the test host, modules and builds pass between them; drawing
 //! on the host's GPU ([`gpu`]); what a module's interpreter ran for want of
 //! compiled code ([`misses`]), with the pages of RAM code it keeps for builds
 //! ([`pages`]), and how that is
@@ -21,6 +21,7 @@ pub mod pages;
 pub mod plugs;
 pub mod ram_code;
 pub mod routine;
+pub mod tv;
 
 pub use game::{
     ABI_VERSION, CpuState, GameCore, GameInfo, MediaInfo, Memory, Runtime, VERSION, differences,
@@ -29,3 +30,4 @@ pub use game::{
 pub use loc::{Loc, RAM_SPACE};
 pub use misses::{Misses, Pages};
 pub use plugs::Plugs;
+pub use tv::Tv;

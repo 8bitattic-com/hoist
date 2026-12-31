@@ -206,6 +206,9 @@ class GameModule {
     return { pixels: new Uint8Array(this.memory.buffer, p, width * height * 4), width, height };
   }
 
+  // The width over the height at which to show the picture, whoever draws it.
+  aspect() { return this.w.hoist_video_aspect(); }
+
   // Draw through the host's GPU at up to `level`: the level the module uses
   // (0 for modules that never do).
   gpu(level) { return this.w.hoist_gpu?.(level) ?? 0; }

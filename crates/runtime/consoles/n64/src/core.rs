@@ -135,6 +135,10 @@ impl GameCore for N64Core {
         self.n64.machine.vi.video()
     }
 
+    fn video_aspect(&self) -> f32 {
+        self.n64.machine.vi.aspect
+    }
+
     fn audio(&self) -> &[f32] {
         &self.audio
     }

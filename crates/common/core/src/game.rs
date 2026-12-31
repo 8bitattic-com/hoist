@@ -255,6 +255,13 @@ pub trait GameCore {
     /// RGBA8888 pixels of the last frame, with its width and height: as many
     /// pixels as those say, so 0 by 0 when only the GPU draws the picture.
     fn video(&self) -> (&[u8], u32, u32);
+    /// The width over the height at which to show the last frame's whole
+    /// picture, whoever draws it: as a television does ([`crate::Tv`]), or
+    /// with square pixels on a console with its own screen.
+    fn video_aspect(&self) -> f32 {
+        let (_, width, height) = self.video();
+        width as f32 / height.max(1) as f32
+    }
     /// Interleaved samples produced by the last frame.
     fn audio(&self) -> &[f32];
     /// Hold the buttons in `mask` on `controller`. What is held on one is
@@ -379,6 +386,10 @@ pub fn differences(a: &mut dyn GameCore, b: &mut dyn GameCore) -> Vec<String> {
     } else if x != y {
         diffs.push("picture".into());
     }
+    let (x, y) = (a.video_aspect(), b.video_aspect());
+    if x != y {
+        diffs.push(format!("the picture's shape ({x} vs {y})"));
+    }
     if a.audio() != b.audio() {
         diffs.push(format!(
             "sound ({} vs {} samples)",
@@ -458,6 +469,7 @@ mod tests {
         saves: [[u8; 2]; 2],
         more: bool,
         width: u32,
+        aspect: f32,
         rumble: f32,
     }
 
@@ -499,6 +511,9 @@ mod tests {
         }
         fn video(&self) -> (&[u8], u32, u32) {
             (&[], self.width, 0)
+        }
+        fn video_aspect(&self) -> f32 {
+            self.aspect
         }
         fn audio(&self) -> &[f32] {
             &[]
@@ -578,6 +593,11 @@ mod tests {
             ..Fake::default()
         };
         assert_eq!(against_new(wide), ["picture (8x0 vs 0x0)"]);
+        let shape = Fake {
+            aspect: 1.5,
+            ..Fake::default()
+        };
+        assert_eq!(against_new(shape), ["the picture's shape (1.5 vs 0)"]);
         let shaking = Fake {
             rumble: 0.5,
             ..Fake::default()

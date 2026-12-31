@@ -55,7 +55,7 @@ function hoistWorker() {
     }
     const req = current;
     current = null;
-    const out = { type: "frame", tag: req.tag, rumble: game.rumble(), disc: game.mediaDisc(), seeking: game.mediaNext(), saves: [] };
+    const out = { type: "frame", tag: req.tag, aspect: game.aspect(), rumble: game.rumble(), disc: game.mediaDisc(), seeking: game.mediaNext(), saves: [] };
     for (const slot of slots) {
       if (!game.saveDirty(slot)) continue;
       const data = game.save(slot);
@@ -119,7 +119,7 @@ function hoistWorker() {
         for (const [slot, data] of msg.saves) game.loadSave(slot, data);
         game.setThreads(msg.threads);
         game.init();
-        postMessage({ type: "ready", disc: game.mediaDisc(), gpu: gpuLevel });
+        postMessage({ type: "ready", aspect: game.aspect(), disc: game.mediaDisc(), gpu: gpuLevel });
         break;
       case "frame":
         current = msg;

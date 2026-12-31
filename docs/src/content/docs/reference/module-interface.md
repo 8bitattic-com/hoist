@@ -51,7 +51,7 @@ Then for each frame, at the rate `hoist_info` gives:
 1. `hoist_input_buttons` and `hoist_input_axis`, for each controller.
 2. `hoist_run_frame`. While it returns 1, supply the disc sectors the game waits
    for, and call it again.
-3. The picture, the sound, and the save slots that changed.
+3. The picture and its shape, the sound, and the save slots that changed.
 
 ## Exports
 
@@ -79,7 +79,22 @@ new part. Hosts should call first, then create views from `memory.buffer`.
 | Export | Meaning |
 | --- | --- |
 | `hoist_video() -> ptr`, `hoist_video_width()`, `hoist_video_height()` | RGBA8888 pixels. The size can change from frame to frame |
+| `hoist_video_aspect() -> f32` | The width over the height at which to show the picture, [below](#the-pictures-shape). It can change from frame to frame too |
 | `hoist_audio() -> ptr`, `hoist_audio_frames()` | Interleaved `f32` samples from the last frame |
+
+#### The picture's shape
+
+Consoles for a television count out a line's pixels each at its own rate, so their
+pixels aren't square: a NES's are 8 wide to 7 tall on an NTSC television, and wider
+on a PAL one. `hoist_video_aspect` gives the shape the whole picture has there,
+from the console's pixel clock. It isn't always 4:3, as a picture seldom fills the
+screen's lines from edge to edge: a host shows the picture at this shape, and
+doesn't stretch it to the screen's. It has nothing to do with how many pixels the
+picture has: a PlayStation's is the same at 320 pixels across and at 640. On
+consoles with a screen of their own it is that of square pixels.
+
+It is there before the first frame, and also when only the GPU draws the
+picture and `hoist_video` has none.
 
 ### Ports and controllers
 
@@ -175,7 +190,8 @@ takes the highest it can use, up to that:
 | 2 | WebGPU | May use compute shaders as well (no module does yet) |
 
 A module without `hoist_gpu` is at level 0. Above it, `hoist_video` may not
-hold the picture, and then the width and height are 0. Offered with 256 added to
+hold the picture, and then the width and height are 0. `hoist_video_aspect` still
+gives its shape. Offered with 256 added to
 the level, a module also makes each picture itself and hands it over, to check
 the GPU's against.
 

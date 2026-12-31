@@ -261,6 +261,12 @@ pub extern "C" fn hoist_video_height() -> u32 {
     with_core(0, |c| c.video().2)
 }
 
+/// The width over the height at which to show the picture.
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_video_aspect() -> f32 {
+    with_core(1.0, |c| c.video_aspect())
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn hoist_audio() -> *const f32 {
     with_core(std::ptr::null(), |c| c.audio().as_ptr())

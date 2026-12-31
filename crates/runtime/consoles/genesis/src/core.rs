@@ -9,7 +9,7 @@ use crate::vdp::WIDTH;
 use crate::ym2612::SAMPLE;
 use hoist_core::game::{AudioInfo, ControllerInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
 use hoist_core::pages::PageLog;
-use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime, to_bytes};
+use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime, Tv, to_bytes};
 
 pub struct GenesisCore {
     genesis: Genesis,
@@ -141,6 +141,20 @@ impl GameCore for GenesisCore {
         (&self.pixels, self.size.0, self.size.1)
     }
 
+    fn video_aspect(&self) -> f32 {
+        let m = &self.genesis.machine;
+        let tv = match m.region {
+            Region::Europe => Tv::Pal,
+            _ => Tv::Ntsc,
+        };
+        let (width, height) = self.size;
+        // Master clocks to a dot, by the width.
+        let dot = if width == 320 { 8.0 } else { 10.0 };
+        // Two rows to a line in the interlaced mode that doubles them.
+        let lines = if height > 240 { height / 2 } else { height };
+        tv.aspect(width.into(), m.hz() as f64 / dot, lines.into())
+    }
+
     fn audio(&self) -> &[f32] {
         &self.audio
     }
@@ -218,5 +232,34 @@ impl Runtime for GenesisRuntime {
         program: Option<RunFn>,
     ) -> Result<Box<dyn GameCore>, String> {
         Ok(Box::new(GenesisCore::new(rom, title, program)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every size a picture has fills the same part of a television's width,
+    /// and doubling its lines leaves its shape.
+    #[test]
+    fn the_picture_has_a_televisions_shape() {
+        let mut rom = vec![0; 0x1000];
+        rom[0x100..0x200].fill(b' ');
+        rom[0x100..0x104].copy_from_slice(b"SEGA");
+        let mut core = GenesisCore::new(rom.leak(), None, None).unwrap();
+        let mut aspect = |region, size| {
+            core.genesis.machine.region = region;
+            core.size = size;
+            core.video_aspect()
+        };
+        for (region, pixel) in [(Region::Americas, 8.0 / 7.0), (Region::Europe, 1.3862)] {
+            let all = 256.0 / 224.0 * pixel;
+            for size in [(256, 224), (320, 224), (256, 448), (320, 448)] {
+                assert!((aspect(region, size) - all).abs() < 1e-4, "{size:?}");
+            }
+            let tall = aspect(region, (320, 240));
+            assert!((tall - all * 224.0 / 240.0).abs() < 1e-4);
+            assert_eq!(aspect(region, (320, 480)), tall);
+        }
     }
 }

@@ -116,7 +116,7 @@ Not implemented:
 | Gap | Why not |
 | --- | --- |
 | Drawing taking time | It is instant, and the GPU always reports ready, so scenes that would overload the hardware run smoother than on it |
-| Where the display ranges sit on the screen | Not done yet. The ranges set how much of VRAM shows, not where the picture sits on a TV: a game that moves its picture to centre it shows it in the same place after a second or two, and a picture narrower than the mode's full line is stretched to fill the frame, not bordered |
+| Where the display ranges sit on the screen | Not done yet. The ranges set how much of VRAM shows, not where the picture sits on a TV: a game that moves its picture to centre it shows it in the same place after a second or two. A picture narrower than the mode's full line has a narrower [shape](../reference/module-interface.md#the-pictures-shape), without borders |
 | The texture cache and its clear command | Not done yet |
 | Bit-exact lines | Lines can differ slightly in place and shade. Triangles, quads and rectangles match a console in the [tests](#testing) |
 | Skipping lines while drawing to the display in interlace; alternating 262 and 263 line frames | Not done yet |

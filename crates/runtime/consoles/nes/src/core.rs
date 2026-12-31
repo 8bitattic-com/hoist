@@ -4,11 +4,15 @@ use crate::machine::{BUTTONS, Nes};
 use crate::ppu::{HEIGHT, WIDTH};
 use crate::rec::{Compiled, RunFn};
 use hoist_core::game::{AudioInfo, ControllerInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
-use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime};
+use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime, Tv};
 
 /// NTSC frame rate: 1.789773 MHz / 29780.5 cycles.
 pub const FPS: f64 = 60.0988;
 pub use crate::apu::SAMPLE_RATE;
+
+/// The PPU's dots a second: three to a CPU cycle, so 1.5 to a cycle of the
+/// colour carrier (315/88 MHz).
+const DOT_HZ: f64 = 315e6 / 88.0 * 1.5;
 
 pub struct NesCore {
     rom: &'static [u8],
@@ -113,6 +117,10 @@ impl GameCore for NesCore {
         (self.nes.framebuffer(), WIDTH, HEIGHT)
     }
 
+    fn video_aspect(&self) -> f32 {
+        Tv::Ntsc.aspect(WIDTH.into(), DOT_HZ, HEIGHT.into())
+    }
+
     fn audio(&self) -> &[f32] {
         &self.audio
     }
@@ -195,6 +203,15 @@ impl Runtime for NesRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pixels are 8:7 on an NTSC television.
+    #[test]
+    fn the_picture_has_a_televisions_shape() {
+        let mut rom = b"NES\x1A\x01\x01".to_vec();
+        rom.resize(16 + 0x4000 + 0x2000, 0);
+        let core = NesCore::new(rom.leak(), None, None).unwrap();
+        assert_eq!(core.video_aspect(), 256.0 / 240.0 * 8.0 / 7.0);
+    }
 
     #[test]
     fn a_reset_leaves_what_is_outside_the_console() {

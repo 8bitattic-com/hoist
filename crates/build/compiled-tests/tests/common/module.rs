@@ -154,7 +154,8 @@ fn interpret(core: &mut dyn GameCore, game: &Game) -> Vec<String> {
         let sound: Vec<u8> = core.audio().iter().flat_map(|s| s.to_le_bytes()).collect();
         let (pixels, width, height) = core.video();
         format!(
-            "{width}x{height} {} {}",
+            "{width}x{height} {} {} {}",
+            f64::from(core.video_aspect()),
             sha1::hex_digest(pixels),
             sha1::hex_digest(&sound)
         )
@@ -182,7 +183,7 @@ fn play(dir: &Path, game: &Game, expected: &[String], misses: &Path) {
     for (f, (module, interpreter)) in played.iter().zip(expected).enumerate() {
         assert_eq!(
             module, interpreter,
-            "frame {f}: its size, picture and sound, in the module and on the interpreter"
+            "frame {f}: its size, shape, picture and sound, in the module and on the interpreter"
         );
     }
 }

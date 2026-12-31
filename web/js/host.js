@@ -62,7 +62,7 @@ class Session {
     this.input = SharedInput.create(info.ports);
     this.auto = false;
     this.autoStopping = false;
-    const port = screen.connect(info.video.width, info.video.height);
+    const port = screen.connect();
     game.post({
       type: "init", saves: this.saves.stored(), threads: RemoteGame.threads(), audio: audio.ring.shared,
       input: this.input.shared, screen: port, gpu, check: params.has("check"),
@@ -241,6 +241,7 @@ class Session {
     if (!this.running && msg.type !== "misses") return;
     switch (msg.type) {
       case "ready":
+        screen.shape(msg.aspect);
         this.disc = msg.disc;
         this.gpu = msg.gpu;
         this.showTitle();
@@ -273,6 +274,7 @@ class Session {
     if (msg.auto) this.next = msg.tag + 1;
     else this.inFlight--;
     this.frames++;
+    screen.shape(msg.aspect);
     for (const [slot, data] of msg.saves) this.saves.note(slot, data);
     const on = msg.rumble.some((c) => c.strengths.some((s) => s > 0));
     if (on || this.rumbling) {

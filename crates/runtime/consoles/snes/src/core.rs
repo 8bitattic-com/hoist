@@ -1,11 +1,12 @@
 //! [`GameCore`] for the Super NES.
 
 use crate::apu::SAMPLE_RATE;
+use crate::cart::Region;
 use crate::machine::{BUTTONS, Snes};
 use crate::ppu::{HEIGHT, WIDTH};
 use crate::rec::{Compiled, RunFn};
 use hoist_core::game::{AudioInfo, ControllerInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
-use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime, to_bytes};
+use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime, Tv, to_bytes};
 
 pub struct SnesCore {
     rom: &'static [u8],
@@ -62,8 +63,8 @@ impl GameCore for SnesCore {
         GameInfo {
             console: "snes",
             model: match cart.header.region {
-                crate::cart::Region::Ntsc => "ntsc",
-                crate::cart::Region::Pal => "pal",
+                Region::Ntsc => "ntsc",
+                Region::Pal => "pal",
             },
             title: self.title.clone(),
             video: VideoInfo {
@@ -114,6 +115,14 @@ impl GameCore for SnesCore {
 
     fn video(&self) -> (&[u8], u32, u32) {
         (self.snes.framebuffer(), WIDTH, HEIGHT)
+    }
+
+    fn video_aspect(&self) -> f32 {
+        let tv = match self.snes.machine.cart.header.region {
+            Region::Ntsc => Tv::Ntsc,
+            Region::Pal => Tv::Pal,
+        };
+        tv.aspect(WIDTH.into(), self.snes.machine.dot_hz(), HEIGHT.into())
     }
 
     fn audio(&self) -> &[f32] {
@@ -197,17 +206,27 @@ impl Runtime for SnesRuntime {
 mod tests {
     use super::*;
 
+    /// A cartridge with the least its header needs, and no code to speak of.
+    fn game(board: u8, country: u8) -> SnesCore {
+        let mut rom = vec![0; 0x8000];
+        rom[0x7FC0..0x7FD5].fill(b' ');
+        rom[0x7FD5..0x7FDA].copy_from_slice(&[0x20, board, 0x08, 1, country]);
+        rom[0x7FDC..0x7FE0].copy_from_slice(&[0xFF, 0xFF, 0, 0]);
+        rom[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+        SnesCore::new(rom.leak(), None, None).unwrap()
+    }
+
+    /// Pixels are 8:7 on an NTSC television, and 1.386 on a PAL one.
+    #[test]
+    fn the_picture_has_a_televisions_shape() {
+        let pixels = |country| game(1, country).video_aspect() * 224.0 / 256.0;
+        assert!((pixels(1) - 8.0 / 7.0).abs() < 1e-4);
+        assert!((pixels(2) - 1.3862).abs() < 1e-4);
+    }
+
     #[test]
     fn a_reset_leaves_what_is_outside_the_console() {
-        // The least a cartridge's header needs, and no code to speak of.
-        let game = |board| {
-            let mut rom = vec![0; 0x8000];
-            rom[0x7FC0..0x7FD5].fill(b' ');
-            rom[0x7FD5..0x7FDA].copy_from_slice(&[0x20, board, 0x08, 1, 0x01]);
-            rom[0x7FDC..0x7FE0].copy_from_slice(&[0xFF, 0xFF, 0, 0]);
-            rom[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
-            SnesCore::new(rom.leak(), None, None).unwrap()
-        };
+        let game = |board| game(board, 0x01);
         let mut core = game(2);
         core.set_buttons(0, 0x801);
         core.connect(1, false);
