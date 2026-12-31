@@ -195,6 +195,13 @@ impl Machine {
         lo | hi << 8
     }
 
+    /// The sound chip's RAM, if the cartridge's battery keeps it, and whether
+    /// the game has written it.
+    pub fn battery_sound(&mut self) -> Option<(&mut [u8], &mut bool)> {
+        let sound = self.apu.expansion.as_mut()?;
+        sound.save().filter(|_| self.cart.has_battery())
+    }
+
     /// Whether the cartridge's own sound chip has a register at `addr`.
     fn is_sound(&self, addr: u16) -> bool {
         (self.apu.expansion.as_ref()).is_some_and(|sound| sound.takes(addr))
@@ -212,7 +219,7 @@ impl Machine {
                 self.sync();
                 Some(self.cart.mmc5_status())
             }
-            _ => self.cart.cpu_read(addr),
+            _ => self.cart.low_read(addr, self.cycles),
         };
         v.unwrap_or((addr >> 8) as u8)
     }

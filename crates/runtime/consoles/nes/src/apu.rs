@@ -505,6 +505,12 @@ pub trait Expansion {
     fn irq_at(&self) -> Option<u64> {
         None
     }
+
+    /// RAM of its own that a cartridge's battery keeps, and whether the CPU
+    /// has written it.
+    fn save(&mut self) -> Option<(&mut [u8], &mut bool)> {
+        None
+    }
 }
 
 /// What the console's channels put out, by the sum of their levels.

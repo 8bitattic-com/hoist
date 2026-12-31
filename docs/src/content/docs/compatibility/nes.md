@@ -6,8 +6,8 @@ sidebar:
 ---
 
 Runs NTSC and PAL games on NROM, UxROM, CNROM, AxROM, GxROM, Color Dreams,
-Camerica, MMC1 to MMC5, FME-7, VRC2, VRC4 and VRC6
-boards.
+Camerica, MMC1 to MMC5, FME-7, VRC2, VRC4, VRC6
+and Namco 163 boards.
 
 Each section below lists what is implemented, then what isn't and why.
 
@@ -30,10 +30,11 @@ Each section below lists what is implemented, then what isn't and why.
 | FME-7 (69) | Supported, with ROM or RAM at `$6000`, its interrupt and the 5B's sound |
 | VRC2 (22, 23, 25), VRC4 (21, 23, 25) | Supported, with the VRC4's interrupt; the 2 KiB of RAM some boards have is 8 KiB, always on |
 | VRC6 (24, 26) | Supported, with its interrupt, nametables in ROM and sound |
+| Namco 163 (19) | Supported, with its interrupt, nametables in ROM, sound, and the sound chip's RAM, which some games save in |
 | Every other mapper | Refused: the build stops with an error |
 
 None of the games here is on a CNROM, AxROM, Color Dreams, GxROM, Camerica,
-FME-7, VRC2, VRC4 or VRC6 board, so only unit tests and made up games cover those. On some boards the ROM
+FME-7, VRC2, VRC4, VRC6 or Namco 163 board, so only unit tests and made up games cover those. On some boards the ROM
 answers a write too, which ANDs the two. A NES 2.0 submapper says which do.
 Without one, a CNROM's or a GxROM's does, and the other boards' don't. A submapper
 also says which address lines a VRC2's or VRC4's registers are on. Without one,
@@ -42,7 +43,7 @@ those of all of its mapper's boards work, on a VRC4.
 iNES and NES 2.0 headers are read, with horizontal, vertical,
 single-screen and four-screen mirroring. Boards get 8 KiB of save RAM at
 `$6000` (MMC5 boards 64 KiB, in banks), saved when the header says it has a
-battery, and 8 KiB of CHR RAM when they have no CHR ROM. A ROM shorter than its
+battery, as is the Namco 163's sound RAM, and 8 KiB of CHR RAM when they have no CHR ROM. A ROM shorter than its
 header says is refused.
 
 The mappers that aren't supported rule out, among others:
@@ -51,7 +52,7 @@ The mappers that aren't supported rule out, among others:
 | --- | --- |
 | BNROM (34) | Deadly Towers |
 | RAMBO-1 (64) | Shinobi, Klax |
-| VRC7, Namco 163 | Many Konami and Namco Famicom games |
+| VRC7, Namco 175 and 340 (210) | Many Konami and Namco Famicom games |
 | TxSROM (118), TQROM (119) | Armadillo, Pro Sport Hockey, Pin\*Bot, High Speed |
 
 Not implemented:
@@ -67,6 +68,7 @@ Not implemented:
 | The MMC5's sound port in read mode (`$5010` bit 0) | No game is known to use it. The level then stays as it is |
 | The MMC5A's timer and pins (`$5207`–`$520A`) and `$5800` | No game is known to need them: Just Breed writes `$5800`, which has nothing on it. They read as open bus |
 | How the MMC5 watches the CPU's bus | It is taken to see `$2000` and `$2001` through their mirrors too, and to restart its line counter when the CPU takes an NMI, but not when a game reads `$FFFA` or `$FFFB` itself |
+| Namco 175 and 340 games whose header says 163 | Many old dumps have the wrong number. They get the 163's registers, so the wrong nametables, and can't write their RAM |
 | Trainers | Skipped rather than loaded at `$7000`, so old hacked dumps that need them fail |
 | Boards without save RAM | Every board gets 8 KiB, even NROM and UxROM. A mislabelled dump without the battery bit loses its saves |
 
@@ -147,11 +149,16 @@ The Sunsoft 5B's three square waves, noise and envelope are mixed in too, as lou
 as they were measured to be: a wave is 2.4 dB below the console's loudest pulse
 at volume 12, and 3 dB more or less for each step.
 
+The Namco 163's eight channels are mixed at once, where the chip puts out one at a
+time: that whines when all are on. How loud they are differs by board, and only a
+NES 2.0 submapper says it. Without one, a channel is 6 times as loud as the
+console's pulse, when it is alone.
+
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Expansion audio (FDS, VRC7, Namco 163) | Their boards aren't supported |
+| Expansion audio (FDS, VRC7) | Their boards aren't supported |
 | The 5B amplifier's compression | Not done yet. Several loud channels at once come out louder than on hardware |
 | The output low-pass | Not done yet. The sound is brighter than hardware |
 | DMC start delay after a `$4015` write; the frame counter's power-on state | DMC starts at once, and the frame counter starts at 0 |
@@ -204,7 +211,8 @@ Never compiled:
 - An instruction whose operand runs past the end of an 8 KiB window into one
   that switches separately, whose bytes can change: at `$BFFF` on MMC1, at
   `$9FFF` and `$BFFF` on MMC3, at `$9FFF`, `$BFFF` and `$DFFF` on MMC5, and at
-  `$7FFF`, `$9FFF` and `$BFFF` on FME-7, at `$9FFF` and `$BFFF` on VRC4, and at
+  `$7FFF`, `$9FFF` and `$BFFF` on FME-7 and
+  Namco 163, at `$9FFF` and `$BFFF` on VRC4, and at
   `$BFFF` on VRC6.
 
 Compiled code reads the windows that switch with its own, and those the board
@@ -228,7 +236,7 @@ a line is drawn, the MMC5's banks, RAM, line counter, tiles, split and sound,
 the banks and bus conflicts of the boards with one register, instructions that
 cross banks, the vectors of 32 KiB banks, the FME-7's banks, interrupt and
 sound, the VRC2's, VRC4's and VRC6's banks and interrupt, the
-VRC6's sound, the generated palette, an unplugged controller,
+VRC6's sound, the Namco 163's banks, interrupt, sound and RAM, the generated palette, an unplugged controller,
 and the interpreter's timing inside a compiled game.
 
 Not tested: unofficial opcodes, `cpu_interrupts_v2`, dummy reads, sprite

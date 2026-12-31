@@ -371,3 +371,40 @@ pub fn vrc6a() -> Vec<u8> {
 pub fn vrc6b() -> Vec<u8> {
     vrc6(26, [0, 2, 1, 3])
 }
+
+/// Everything a Namco 163 does: banks, the counter and the sound's RAM, which
+/// are read too.
+pub fn namco163() -> Vec<u8> {
+    let mut writes = Vec::new();
+    for i in 0..80 {
+        let v = mixed(i);
+        writes.push(match i % 8 {
+            0 => (0xE000, v & 0xBF),
+            1 => (0xE800, v),
+            2 => (0xF000, v),
+            3 => (0xF800, v | 0x80),
+            4 | 5 => (0x4800, v),
+            // The nametables' too, and at times the console's memory.
+            6 => (0x8000 + (i as u16 >> 3) * 0x800, v),
+            _ => (0xD000 + (v as u16 & 1) * 0x800, 0xE0 | v),
+        });
+        if i % 16 == 7 {
+            writes.extend([(0x5000, v), (0x5800, 0xFC)]);
+        }
+        if i % 16 == 9 {
+            // Eight channels, or fewer, at their loudest.
+            writes.extend([(0xF800, 0x7F), (0x4800, v | 0xF)]);
+        }
+    }
+    let mut rom = board(&Board {
+        mapper: 19,
+        prg: 256,
+        chr: 256,
+        writes,
+        reads: vec![0x4800, 0x5000, 0x5800],
+        acknowledge: vec![(0x5800, 0xFD)],
+        ..Board::default()
+    });
+    rom[6] |= 2; // a battery, for its RAM to be compared
+    rom
+}

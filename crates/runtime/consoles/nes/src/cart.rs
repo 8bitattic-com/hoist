@@ -2,6 +2,7 @@
 
 use crate::apu::{Expansion, Mmc5Sound};
 use crate::mmc5::{Mmc5, Prg, TileFetch};
+use crate::namco::{Namco163, Namco163Sound};
 use crate::region::Region;
 use crate::sunsoft::{Fme7, Sunsoft5b};
 use crate::vrc::{Vrc4, Vrc6, Vrc6Sound};
@@ -196,6 +197,19 @@ pub trait Board {
     /// CPU write from $8000 on, on CPU cycle `cycle`.
     fn write(&mut self, addr: u16, v: u8, cycle: u64);
 
+    /// CPU write at $4020-$5FFF.
+    fn write_low(&mut self, _addr: u16, _v: u8, _cycle: u64) {}
+
+    /// CPU read at $4020-$5FFF. `None` is open bus.
+    fn read_low(&self, _addr: u16, _cycle: u64) -> Option<u8> {
+        None
+    }
+
+    /// Whether the RAM at `addr` can be written, if it is there.
+    fn ram_writable(&self, _addr: u16) -> bool {
+        true
+    }
+
     /// The banks it switches, `last` being the last there is.
     fn prg(&self, last: usize) -> [usize; 3];
 
@@ -363,6 +377,7 @@ impl Cartridge {
             },
             m @ (21 | 22 | 23 | 25) => Mapper::Other(Box::new(Vrc4::new(m, header.submapper))),
             m @ (24 | 26) => Mapper::Other(Box::new(Vrc6::new(m))),
+            19 => Mapper::Other(Box::<Namco163>::default()),
             69 => Mapper::Other(Box::<Fme7>::default()),
             m => return Err(CartError::UnsupportedMapper(m)),
         };
@@ -587,6 +602,14 @@ impl Cartridge {
         self.prg_ram[at - self.prg.len()]
     }
 
+    /// CPU read at $4020-$5FFF, on CPU cycle `cycle`.
+    pub fn low_read(&self, addr: u16, cycle: u64) -> Option<u8> {
+        match &self.mapper {
+            Mapper::Other(board) => board.read_low(addr, cycle),
+            _ => self.cpu_read(addr),
+        }
+    }
+
     /// CPU read at $4020-$7FFF, where RAM isn't.
     #[cold]
     #[inline(never)]
@@ -620,6 +643,7 @@ impl Cartridge {
                 let writable = match &self.mapper {
                     Mapper::Mmc3 { ram_writable, .. } => *ram_writable,
                     Mapper::Mmc5(m) => m.ram_writable(),
+                    Mapper::Other(board) => board.ram_writable(addr),
                     _ => true,
                 };
                 if self.prg_ram_enabled() && writable {
@@ -645,6 +669,7 @@ impl Cartridge {
                 self.mapper_write(addr, v, cycle);
                 self.update_banks();
             }
+            _ if let Mapper::Other(_) = self.mapper => self.mapper_write(addr, v, cycle),
             _ => {}
         }
     }
@@ -662,7 +687,10 @@ impl Cartridge {
             // The MMC5's are lower down.
             Mapper::Nrom | Mapper::Mmc5(_) => {}
             Mapper::Other(board) => {
-                board.write(addr, v, cycle);
+                match addr {
+                    0x8000.. => board.write(addr, v, cycle),
+                    _ => board.write_low(addr, v, cycle),
+                }
                 let region = self.header.region;
                 self.irq_at = board.irq_at().map(|cycle| region.dots(cycle));
             }
@@ -845,9 +873,15 @@ impl Cartridge {
         match self.header.mapper {
             5 => Some(Box::<Mmc5Sound>::default()),
             m @ (24 | 26) => Some(Box::new(Vrc6Sound::new(m))),
+            19 => Some(Box::new(Namco163Sound::new(self.header.submapper))),
             69 => Some(Box::<Sunsoft5b>::default()),
             _ => None,
         }
+    }
+
+    /// The size of the sound chip's RAM, where the battery keeps that too.
+    pub fn sound_ram(&self) -> Option<usize> {
+        (self.header.mapper == 19).then_some(0x80)
     }
 
     /// Have the MMC5, if that is the board, do something that may raise or

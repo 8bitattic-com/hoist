@@ -51,17 +51,18 @@ impl GameCore for NesCore {
             })
         };
         let cart = &self.nes.machine.cart;
-        let saves = if cart.has_battery() {
-            vec![SaveInfo {
-                slot: 0,
-                kind: "cart_ram",
-                version: 1,
-                size: cart.prg_ram.len() as u32,
-                battery: true,
-            }]
-        } else {
-            vec![]
+        let save = |slot, kind, size: usize| SaveInfo {
+            slot,
+            kind,
+            version: 1,
+            size: size as u32,
+            battery: true,
         };
+        let mut saves = Vec::new();
+        if cart.has_battery() {
+            saves.push(save(0, "cart_ram", cart.prg_ram.len()));
+            saves.extend(cart.sound_ram().map(|size| save(1, "sound_ram", size)));
+        }
         GameInfo {
             console: "nes",
             model: match cart.header.region {
@@ -91,12 +92,18 @@ impl GameCore for NesCore {
             let cart = &mut self.nes.machine.cart;
             (std::mem::take(&mut cart.prg_ram), cart.prg_ram_dirty)
         });
+        let sound = self.nes.machine.battery_sound();
+        let sound = sound.map(|(ram, dirty)| (ram.to_vec(), *dirty));
         let controllers = self.nes.machine.controllers();
         let misses = self.nes.misses.take();
         self.nes = Nes::new(self.rom).expect("ROM parsed before");
         if let Some(old) = old {
             let cart = &mut self.nes.machine.cart;
             (cart.prg_ram, cart.prg_ram_dirty) = old;
+        }
+        if let (Some(old), Some(new)) = (sound, self.nes.machine.battery_sound()) {
+            new.0.copy_from_slice(&old.0);
+            *new.1 = old.1;
         }
         self.nes.machine.set_controllers(controllers);
         self.nes.misses = misses;
@@ -144,13 +151,21 @@ impl GameCore for NesCore {
     }
 
     fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
-        let cart = &mut self.nes.machine.cart;
-        (slot == 0 && cart.has_battery()).then_some(cart.prg_ram.as_mut_slice())
+        let m = &mut self.nes.machine;
+        match slot {
+            0 => (m.cart.has_battery()).then_some(m.cart.prg_ram.as_mut_slice()),
+            1 => Some(m.battery_sound()?.0),
+            _ => None,
+        }
     }
 
     fn take_save_dirty(&mut self, slot: u32) -> bool {
-        let cart = &mut self.nes.machine.cart;
-        slot == 0 && std::mem::take(&mut cart.prg_ram_dirty)
+        let m = &mut self.nes.machine;
+        match slot {
+            0 => std::mem::take(&mut m.cart.prg_ram_dirty),
+            1 => (m.battery_sound()).is_some_and(|(_, dirty)| std::mem::take(dirty)),
+            _ => false,
+        }
     }
 
     fn misses(&self) -> Option<&Misses<dyn Pages>> {
@@ -246,6 +261,20 @@ mod tests {
         );
         assert_eq!(core.nes.machine.controllers(), controllers);
         assert_eq!(controllers.0, [0x81, 0]);
+        // A Namco 163 has a second memory the battery keeps.
+        let mut rom = b"NES\x1A\x01\x01\x32\x10".to_vec();
+        rom.resize(16 + 0x4000 + 0x2000, 0);
+        let mut core = NesCore::new(rom.leak(), None, None).unwrap();
+        let sizes = core.info().saves.iter().map(|s| s.size).collect::<Vec<_>>();
+        assert_eq!(sizes, [0x2000, 0x80]);
+        assert!(!core.take_save_dirty(1));
+        core.save_mut(1).unwrap()[5] = 0x34;
+        for (at, v) in [(0xF800, 6), (0x4800, 0x56)] {
+            core.nes.machine.write8(at, v);
+        }
+        core.reset();
+        assert_eq!(core.save_mut(1).unwrap()[5..7], [0x34, 0x56]);
+        assert!(core.take_save_dirty(1) && !core.take_save_dirty(1));
         // RAM without a battery loses what it held.
         let mut core = game(0);
         core.nes.machine.cart.prg_ram[0] = 0x12;
@@ -274,5 +303,14 @@ mod tests {
             }
             check_save(&mut core, 0, ("cart_ram", 1), &before, &[(at, &[7])]);
         }
+        // A Namco 163's sound RAM, written from an address in it on.
+        let mut rom = b"NES\x1A\x01\x01\x32\x10".to_vec();
+        rom.resize(16 + 0x4000 + 0x2000, 0);
+        let mut core = NesCore::new(rom.leak(), None, None).unwrap();
+        let before = core.save_mut(1).unwrap().to_vec();
+        for (addr, v) in [(0xF800, 0x80 | 0x23), (0x4800, 7), (0x4800, 8)] {
+            core.nes.machine.write8(addr, v);
+        }
+        check_save(&mut core, 1, ("sound_ram", 1), &before, &[(0x23, &[7, 8])]);
     }
 }

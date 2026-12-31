@@ -17,6 +17,7 @@ pub mod cart;
 pub mod core;
 pub mod machine;
 mod mmc5;
+mod namco;
 pub mod palette;
 pub mod ppu;
 pub mod rec;

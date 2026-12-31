@@ -201,6 +201,7 @@ All are at version 1:
 | --- | --- |
 | `cart_ram` | The RAM's bytes from its first address on, bank after bank. RAM on one half of a Mega Drive's bus has only its own bytes, next to each other. An MBC2's half-bytes have a byte each, of which only the low half counts |
 | `flash`, `eeprom` | The chip's bytes from its first address on, bank after bank. Those of an EEPROM that sends whole blocks or bytes are in the order it sends them. An MBC7's 16-bit words have their low byte first. A Game Boy Advance's EEPROM has 8 KiB, of which a game with the small one uses the first 512 bytes |
+| `sound_ram` | The 128 bytes of a Namco 163's sound RAM, from address 0 on, in a slot of its own beside `cart_ram` |
 | `memory_card`, `controller_pak` | The card's or pak's bytes from its first address on, file system and all |
 | `rtc` | 24 bytes, below |
 
