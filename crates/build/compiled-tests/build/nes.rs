@@ -270,14 +270,15 @@ pub fn fme7() -> Vec<u8> {
 /// The interrupt of the VRC4 and later, by the addresses of its registers:
 /// writes that start it, by lines or by cycles.
 fn vrc_irq(latch: &[u16], control: u16, by_cycle: bool) -> Vec<(u16, u8)> {
-    // Low four bits first, where it is in two halves.
-    let lines = [(latch[0], 0x8), (*latch.last().unwrap(), 0xF)];
-    let cycles = [(latch[0], 0x0), (*latch.last().unwrap(), 0x2)];
-    let count = if by_cycle { cycles } else { lines };
-    let mode = if by_cycle { 7 } else { 3 };
+    let (count, mode) = if by_cycle { (0x20, 7) } else { (0xF8, 3) };
     // Off first, or one of a few cycles would leave no time for the rest.
     let off = [(control, 0)];
-    [&off, &count[..latch.len()], &[(control, mode)]].concat()
+    let count: &[(u16, u8)] = match *latch {
+        // The low four bits first, and the high ones.
+        [low, high] => &[(low, count), (high, count >> 4)],
+        _ => &[(latch[0], count)],
+    };
+    [&off, count, &[(control, mode)]].concat()
 }
 
 /// Everything a VRC4 does, or a VRC2, which has a part of its registers.
@@ -326,4 +327,47 @@ pub fn vrc4e() -> Vec<u8> {
 
 pub fn vrc2a() -> Vec<u8> {
     vrc4(22, [0, 2, 1, 3])
+}
+
+/// Everything a VRC6 does. `lines` are as [`vrc4`]'s.
+fn vrc6(mapper: u8, lines: [u16; 4]) -> Vec<u8> {
+    let at = |r: u16| (r & 0xF000) + lines[r as usize & 3];
+    let mut writes = Vec::new();
+    for i in 0..80 {
+        let v = mixed(i);
+        writes.push(match i % 8 {
+            0 => (at(0x8000), v),
+            1 => (at(0xC000), v),
+            2 => (at(0xB003), v | 0x80),
+            3 => (
+                at(0x9000 + (v as u16 & 3) * 0x1000 + (v as u16 >> 2 & 3)),
+                v,
+            ),
+            4 => (at(0x9002 + (v as u16 & 1) * 0x1000), v | 0x80),
+            5 => (at(0xB002), v | 0x80),
+            _ => (
+                at(0xD000 + (v as u16 & 1) * 0x1000 + (i as u16 >> 3 & 3)),
+                v,
+            ),
+        });
+        if i % 16 == 7 {
+            writes.extend(vrc_irq(&[at(0xF000)], at(0xF001), i % 32 == 7));
+        }
+    }
+    board(&Board {
+        mapper,
+        prg: 256,
+        chr: 256,
+        writes,
+        acknowledge: vec![(at(0xF002), 0)],
+        ..Board::default()
+    })
+}
+
+pub fn vrc6a() -> Vec<u8> {
+    vrc6(24, [0, 1, 2, 3])
+}
+
+pub fn vrc6b() -> Vec<u8> {
+    vrc6(26, [0, 2, 1, 3])
 }

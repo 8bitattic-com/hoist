@@ -6,7 +6,8 @@ sidebar:
 ---
 
 Runs NTSC and PAL games on NROM, UxROM, CNROM, AxROM, GxROM, Color Dreams,
-Camerica, MMC1 to MMC5, FME-7, VRC2 and VRC4 boards.
+Camerica, MMC1 to MMC5, FME-7, VRC2, VRC4 and VRC6
+boards.
 
 Each section below lists what is implemented, then what isn't and why.
 
@@ -28,10 +29,11 @@ Each section below lists what is implemented, then what isn't and why.
 | MMC4 (10) | Supported, but tried with no game: only unit tests cover it |
 | FME-7 (69) | Supported, with ROM or RAM at `$6000`, its interrupt and the 5B's sound |
 | VRC2 (22, 23, 25), VRC4 (21, 23, 25) | Supported, with the VRC4's interrupt; the 2 KiB of RAM some boards have is 8 KiB, always on |
+| VRC6 (24, 26) | Supported, with its interrupt, nametables in ROM and sound |
 | Every other mapper | Refused: the build stops with an error |
 
 None of the games here is on a CNROM, AxROM, Color Dreams, GxROM, Camerica,
-FME-7, VRC2 or VRC4 board, so only unit tests and made up games cover those. On some boards the ROM
+FME-7, VRC2, VRC4 or VRC6 board, so only unit tests and made up games cover those. On some boards the ROM
 answers a write too, which ANDs the two. A NES 2.0 submapper says which do.
 Without one, a CNROM's or a GxROM's does, and the other boards' don't. A submapper
 also says which address lines a VRC2's or VRC4's registers are on. Without one,
@@ -49,7 +51,7 @@ The mappers that aren't supported rule out, among others:
 | --- | --- |
 | BNROM (34) | Deadly Towers |
 | RAMBO-1 (64) | Shinobi, Klax |
-| VRC6, VRC7, Namco 163 | Many Konami and Namco Famicom games |
+| VRC7, Namco 163 | Many Konami and Namco Famicom games |
 | TxSROM (118), TQROM (119) | Armadillo, Pro Sport Hockey, Pin\*Bot, High Speed |
 
 Not implemented:
@@ -140,6 +142,7 @@ the non-linear mixer. The
 MMC5's two pulse channels and its 8-bit level are mixed in. Output is 48 kHz
 mono.
 
+The VRC6's two pulses and sawtooth are mixed in, a pulse as loud as the console's.
 The Sunsoft 5B's three square waves, noise and envelope are mixed in too, as loud
 as they were measured to be: a wave is 2.4 dB below the console's loudest pulse
 at volume 12, and 3 dB more or less for each step.
@@ -148,7 +151,7 @@ Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Expansion audio (FDS, VRC6, VRC7, Namco 163) | Their boards aren't supported |
+| Expansion audio (FDS, VRC7, Namco 163) | Their boards aren't supported |
 | The 5B amplifier's compression | Not done yet. Several loud channels at once come out louder than on hardware |
 | The output low-pass | Not done yet. The sound is brighter than hardware |
 | DMC start delay after a `$4015` write; the frame counter's power-on state | DMC starts at once, and the frame counter starts at 0 |
@@ -201,7 +204,8 @@ Never compiled:
 - An instruction whose operand runs past the end of an 8 KiB window into one
   that switches separately, whose bytes can change: at `$BFFF` on MMC1, at
   `$9FFF` and `$BFFF` on MMC3, at `$9FFF`, `$BFFF` and `$DFFF` on MMC5, and at
-  `$7FFF`, `$9FFF` and `$BFFF` on FME-7, and at `$9FFF` and `$BFFF` on VRC4.
+  `$7FFF`, `$9FFF` and `$BFFF` on FME-7, at `$9FFF` and `$BFFF` on VRC4, and at
+  `$BFFF` on VRC6.
 
 Compiled code reads the windows that switch with its own, and those the board
 keeps fixed, straight from the ROM. On MMC1 and MMC5
@@ -223,7 +227,8 @@ and frame counter, headers and banks (SUROM's too), MMC2's and MMC4's switches a
 a line is drawn, the MMC5's banks, RAM, line counter, tiles, split and sound,
 the banks and bus conflicts of the boards with one register, instructions that
 cross banks, the vectors of 32 KiB banks, the FME-7's banks, interrupt and
-sound, the VRC2's and VRC4's banks and interrupt, the generated palette, an unplugged controller,
+sound, the VRC2's, VRC4's and VRC6's banks and interrupt, the
+VRC6's sound, the generated palette, an unplugged controller,
 and the interpreter's timing inside a compiled game.
 
 Not tested: unofficial opcodes, `cpu_interrupts_v2`, dummy reads, sprite

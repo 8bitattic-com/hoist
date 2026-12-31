@@ -302,6 +302,7 @@ mod tests {
         const CAMERICA: u8 = 71;
         const VRC2: u8 = 22;
         const VRC4: u8 = 23;
+        const VRC6: u8 = 24;
         for (mapper, space, addr, next) in [
             // 16 KiB banks: both halves switch together.
             (UXROM, 2, 0x9FFE, Some(3)),
@@ -325,6 +326,9 @@ mod tests {
             (VRC2, 2, 0xBFFE, Some(6)),
             (VRC4, 2, 0xBFFE, None),
             (VRC4, 6, 0xDFFE, Some(7)),
+            (VRC6, 2, 0x9FFE, Some(3)),
+            (VRC6, 3, 0xBFFE, None),
+            (VRC6, 6, 0xDFFE, Some(7)),
         ] {
             // `clc; lda #n`, with n in the other bank.
             let start = Loc { space, addr };

@@ -129,7 +129,7 @@ impl Envelope {
 
 /// Run a timer that starts again from `period` when it runs out for `n`
 /// cycles. Returns how many times it ran out.
-fn count_down(timer: &mut u64, n: u64, period: u64) -> u64 {
+pub(crate) fn count_down(timer: &mut u64, n: u64, period: u64) -> u64 {
     // It has yet to be set when the console starts.
     let first = (*timer).max(1);
     if n < first {

@@ -251,6 +251,10 @@ fn main() {
         ("nes", "VRC4e", nes::vrc4e),
         #[cfg(feature = "nes")]
         ("nes", "VRC2a", nes::vrc2a),
+        #[cfg(feature = "nes")]
+        ("nes", "VRC6a", nes::vrc6a),
+        #[cfg(feature = "nes")]
+        ("nes", "VRC6b", nes::vrc6b),
         #[cfg(feature = "snes")]
         ("snes", "changing code", ram::snes),
         #[cfg(feature = "snes")]

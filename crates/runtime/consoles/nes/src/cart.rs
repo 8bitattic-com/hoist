@@ -4,7 +4,7 @@ use crate::apu::{Expansion, Mmc5Sound};
 use crate::mmc5::{Mmc5, Prg, TileFetch};
 use crate::region::Region;
 use crate::sunsoft::{Fme7, Sunsoft5b};
-use crate::vrc::Vrc4;
+use crate::vrc::{Vrc4, Vrc6, Vrc6Sound};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +210,11 @@ pub trait Board {
         self.fixed_from()
     }
 
+    /// Whether $8000 and $A000 switch as one 16 KiB bank.
+    fn first_is_pair(&self) -> bool {
+        false
+    }
+
     /// What is at $6000.
     fn low(&self) -> Low {
         Low::Ram(0)
@@ -220,14 +225,29 @@ pub trait Board {
         false
     }
 
-    /// The 1 KiB banks of patterns.
-    fn chr(&self) -> [usize; 8];
-
-    fn mirroring(&self) -> Mirroring;
+    fn pictures(&self) -> Pictures;
 
     /// When it raised its IRQ (CPU cycle), until acknowledged, or will if
     /// nothing is written until then.
     fn irq_at(&self) -> Option<u64>;
+}
+
+/// What a board has the picture chip see.
+pub enum Pictures {
+    /// 1 KiB banks of patterns, and the console's nametables.
+    Banks([usize; 8], Mirroring),
+    /// 1 KiB banks for the patterns, then for the four nametables, of either
+    /// kind of memory.
+    Pages([Page; 12]),
+}
+
+/// A 1 KiB bank of memory the picture chip can see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    /// The cartridge's.
+    Chr(usize),
+    /// One of the console's two.
+    Console(usize),
 }
 
 /// What a board has at $6000, by 8 KiB bank.
@@ -262,9 +282,13 @@ impl Mapper {
 pub struct Cartridge {
     pub header: Header,
     prg: Box<[u8]>,
-    /// CHR ROM, or 8 KiB of CHR RAM when the cartridge has none.
+    /// CHR ROM, or 8 KiB of CHR RAM when the cartridge has none. On a board
+    /// that has [`Pictures::Pages`], the console's 2 KiB follow.
     chr: Vec<u8>,
-    chr_ram: bool,
+    /// How much is the cartridge's.
+    chr_size: usize,
+    /// Where what can be written starts.
+    chr_ram: usize,
     /// PRG RAM (battery-backed when the header says so): 8 KiB, or an MMC5's 64.
     pub prg_ram: Vec<u8>,
     pub prg_ram_dirty: bool,
@@ -283,7 +307,9 @@ pub struct Cartridge {
     low_bank: Option<u16>,
     /// Offsets into CHR of the eight 1 KiB windows at $0000-$1FFF.
     chr_map: [usize; 8],
-    /// The same for the background beside 8x16 sprites, on an MMC5.
+    /// The same for the nametables, on a board that has [`Pictures::Pages`].
+    nametables: Option<[usize; 4]>,
+    /// The same as `chr_map` for the background beside 8x16 sprites, on an MMC5.
     background_map: [usize; 8],
     /// When the cartridge raised its IRQ line (in PPU dots), until acknowledged.
     pub irq_at: Option<u64>,
@@ -336,17 +362,25 @@ impl Cartridge {
                 latch: [true; 2],
             },
             m @ (21 | 22 | 23 | 25) => Mapper::Other(Box::new(Vrc4::new(m, header.submapper))),
+            m @ (24 | 26) => Mapper::Other(Box::new(Vrc6::new(m))),
             69 => Mapper::Other(Box::<Fme7>::default()),
             m => return Err(CartError::UnsupportedMapper(m)),
         };
-        let chr_ram = header.chr_size == 0;
+        let mut chr = rom[prg_end..chr_end].to_vec();
+        let chr_ram = chr.len();
+        if chr.is_empty() {
+            chr = vec![0; 0x2000];
+        }
+        let chr_size = chr.len();
+        if let Mapper::Other(board) = &mapper
+            && let Pictures::Pages(_) = board.pictures()
+        {
+            chr.resize(chr_size + 0x800, 0);
+        }
         let mut cart = Cartridge {
             prg: rom[start..prg_end].into(),
-            chr: if chr_ram {
-                vec![0; 0x2000]
-            } else {
-                rom[prg_end..chr_end].to_vec()
-            },
+            chr,
+            chr_size,
             chr_ram,
             prg_ram: match &mapper {
                 // No game minds more than it has: nothing says how much that is.
@@ -363,6 +397,7 @@ impl Cartridge {
             low_ram: true,
             low_bank: None,
             chr_map: [0; 8],
+            nametables: None,
             background_map: [0; 8],
             irq_at: None,
             a12: false,
@@ -375,7 +410,7 @@ impl Cartridge {
     /// Recompute the bank windows from the mapper's registers.
     fn update_banks(&mut self) {
         let prg_len = self.prg.len();
-        let chr_len = self.chr.len();
+        let chr_len = self.chr_size;
         // A bank number, in units of `size`, as an offset (wrapping at the memory's size).
         let p8 = |n: usize| (n * 0x2000) % prg_len;
         let c1 = |n: usize| (n * 0x400) % chr_len;
@@ -486,8 +521,20 @@ impl Cartridge {
             Mapper::Other(board) => {
                 let [a, b, c] = board.prg(last8);
                 self.prg_map = [a, b, c, last8].map(p8);
-                self.chr_map = board.chr().map(c1);
-                self.mirroring = board.mirroring();
+                match board.pictures() {
+                    Pictures::Banks(banks, mirroring) => {
+                        self.chr_map = banks.map(c1);
+                        self.mirroring = mirroring;
+                    }
+                    Pictures::Pages(pages) => {
+                        let at = pages.map(|page| match page {
+                            Page::Chr(bank) => c1(bank),
+                            Page::Console(n) => chr_len + n * 0x400,
+                        });
+                        self.chr_map = std::array::from_fn(|i| at[i]);
+                        self.nametables = Some(std::array::from_fn(|i| at[8 + i]));
+                    }
+                }
                 let low = board.low();
                 self.low_ram = matches!(low, Low::Ram(_));
                 self.low_bank = match low {
@@ -741,16 +788,35 @@ impl Cartridge {
         match (addr, self.mmc5()) {
             (0..=0x1FFF, _) => self.chr[self.chr_at(addr, tall)],
             (_, Some(m)) => m.nametable_read(vram, addr),
-            _ => vram[self.nametable_index(addr)],
+            _ => self.nametable_read(vram, addr),
+        }
+    }
+
+    /// Where nametable address `addr` is in `chr`, on a board that has
+    /// [`Pictures::Pages`].
+    fn nametable_at(&self, addr: u16) -> Option<usize> {
+        let page = self.nametables?[addr as usize >> 10 & 3];
+        Some(page + (addr as usize & 0x3FF))
+    }
+
+    /// The byte at nametable address `addr`, on any board but an MMC5. `vram`
+    /// is the console's own memory.
+    pub fn nametable_read(&self, vram: &[u8], addr: u16) -> u8 {
+        match self.nametable_at(addr) {
+            Some(at) => self.chr[at],
+            None => vram[self.nametable_index(addr)],
         }
     }
 
     /// $2007 writes them.
     pub fn ppu_write(&mut self, vram: &mut [u8], addr: u16, v: u8, tall: bool) {
+        let at = match addr {
+            0..=0x1FFF => Some(self.chr_at(addr, tall)),
+            _ => self.nametable_at(addr),
+        };
         match &mut self.mapper {
-            _ if addr < 0x2000 => {
-                if self.chr_ram {
-                    let at = self.chr_at(addr, tall);
+            _ if let Some(at) = at => {
+                if at >= self.chr_ram {
                     self.chr[at] = v;
                 }
             }
@@ -778,6 +844,7 @@ impl Cartridge {
     pub(crate) fn sound(&self) -> Option<Box<dyn Expansion>> {
         match self.header.mapper {
             5 => Some(Box::<Mmc5Sound>::default()),
+            m @ (24 | 26) => Some(Box::new(Vrc6Sound::new(m))),
             69 => Some(Box::<Sunsoft5b>::default()),
             _ => None,
         }
@@ -940,6 +1007,7 @@ impl Cartridge {
         match &self.mapper {
             _ if !(4..8).contains(&window) => one,
             Mapper::Mmc1 { .. } | Mapper::Mmc2 { mmc4: true, .. } => pair,
+            Mapper::Other(board) if board.first_is_pair() && window < 6 => pair,
             Mapper::Latch { board, .. } => match board {
                 Latch::Uxrom | Latch::Camerica => pair,
                 Latch::Axrom | Latch::ColorDreams | Latch::Gxrom if self.prg.len() > 0x8000 => 4..8,

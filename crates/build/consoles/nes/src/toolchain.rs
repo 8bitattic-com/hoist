@@ -197,6 +197,7 @@ fn mapper_name(m: u16) -> &'static str {
         11 => "Color Dreams",
         21 => "VRC4",
         22 => "VRC2",
+        24 | 26 => "VRC6",
         23 | 25 => "VRC2 or VRC4",
         66 => "GxROM",
         69 => "FME-7",

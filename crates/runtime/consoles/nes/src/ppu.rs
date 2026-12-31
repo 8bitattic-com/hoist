@@ -596,9 +596,9 @@ impl Ppu {
             });
             let given = given.and_then(|f| cart.mmc5_tile(&self.vram[..], &f));
             let (pal, lo, hi) = given.unwrap_or_else(|| {
-                let tile = self.vram[cart.nametable_index(v)] as u16;
+                let tile = cart.nametable_read(&self.vram[..], v) as u16;
                 let at_addr = 0x23C0 | (v & 0x0C00) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07);
-                let at = self.vram[cart.nametable_index(at_addr)];
+                let at = cart.nametable_read(&self.vram[..], at_addr);
                 let shift = ((v >> 4) & 4) | (v & 2);
                 let (lo, hi) = self.pattern::<WATCHED>(table + tile * 16 + fine_y, cart);
                 ((at >> shift) & 3, lo, hi)

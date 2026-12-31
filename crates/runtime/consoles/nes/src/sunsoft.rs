@@ -3,7 +3,7 @@
 //! <https://www.nesdev.org/wiki/Sunsoft_5B_audio>.
 
 use crate::apu::{Expansion, Mixer};
-use crate::cart::{Board, Low, Mirroring};
+use crate::cart::{Board, Low, Mirroring, Pictures};
 
 /// Sixteen registers, written by number, and a counter of CPU cycles.
 #[derive(Default)]
@@ -76,12 +76,9 @@ impl Board for Fme7 {
         true
     }
 
-    fn chr(&self) -> [usize; 8] {
-        self.chr.map(usize::from)
-    }
-
-    fn mirroring(&self) -> Mirroring {
-        Mirroring::numbered(self.mirroring)
+    fn pictures(&self) -> Pictures {
+        let chr = self.chr.map(usize::from);
+        Pictures::Banks(chr, Mirroring::numbered(self.mirroring))
     }
 
     fn irq_at(&self) -> Option<u64> {
