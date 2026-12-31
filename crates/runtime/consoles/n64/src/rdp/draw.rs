@@ -504,7 +504,7 @@ impl State {
     }
 
     /// The scissor as whole pixels: left, top, right and bottom (exclusive).
-    fn clip(&self) -> [i32; 4] {
+    pub(super) fn clip(&self) -> [i32; 4] {
         let [xh, yh, xl, yl] = self.scissor.map(|v| v as i32);
         [xh >> 2, yh >> 2, (xl + 3) >> 2, (yl + 3) >> 2]
     }
@@ -1312,7 +1312,10 @@ impl State {
             }
             if cycle != COPY {
                 raster::coverage(&sp, p.flip, &mut cvg);
-                if let Some(row) = self.row(&su, rdram, y, x0, x1) {
+                // An edge held to the scissor is at the pixel past it, which
+                // isn't covered, and may be another job's.
+                let last = x1.min(self.clip()[2] - 1);
+                if let Some(row) = self.row(&su, rdram, y, x0, last) {
                     self.triangle_span(&mut su, rdram, &tri, &sp, &cvg, row);
                     continue;
                 }

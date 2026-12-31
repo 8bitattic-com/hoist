@@ -573,8 +573,11 @@ impl Platform for SnesPlatform<'_> {
         let ev = eval::eval(inst, &mut state.consts, &load);
         let mode = Mode::from_bits(loc.space);
         match self.byte(loc.addr) {
-            // php
-            Some(0x08) if state.pushed.len() < PUSHED_MAX => {
+            // php: the last few are kept.
+            Some(0x08) => {
+                if state.pushed.len() == PUSHED_MAX {
+                    state.pushed.remove(0);
+                }
                 state.pushed.push((mode.m as u32, mode.x as u32));
             }
             // plp: the flags the matching php saved. (Emulation mode keeps
@@ -752,6 +755,20 @@ mod tests {
                 .iter()
                 .all(|m| !map.contains(at(m.bits(), 0x8003)))
         );
+    }
+
+    #[test]
+    fn the_last_modes_pushed_are_the_ones_kept() {
+        // clc ; xce ; php, as often as is tracked ; rep #$30 ; php ;
+        // sep #$30 ; plp ; lda #$1234 ; stp
+        let mut code = vec![0x18, 0xFB];
+        code.extend([0x08; PUSHED_MAX]);
+        code.extend([0xC2, 0x30, 0x08, 0xE2, 0x30, 0x28]);
+        let after = 0x8000 + code.len() as u32;
+        code.extend([0xA9, 0x34, 0x12, 0xDB]);
+        let map = discover(&rom(&code), &[], &[]).unwrap();
+        assert_eq!(map.insts.get(&at(0, after)), Some(&3));
+        assert!(!map.contains(at(3, after)));
     }
 
     #[test]

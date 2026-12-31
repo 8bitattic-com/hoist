@@ -135,7 +135,7 @@ Never compiled:
 
 - The Z80's program: the interpreter is fast enough for it.
 - Code run while tracing, and instructions that raise an address error.
-- Code in the same 512 KiB of the cartridge's space as battery RAM or an EEPROM,
+- Code in the same 8 KiB of the cartridge's space as battery RAM or an EEPROM,
   while that is switched on.
 - Code that rewrites itself: a module keeps at most 16 copies of a page,
   and where more than 8 versions of a routine were at one place, the build

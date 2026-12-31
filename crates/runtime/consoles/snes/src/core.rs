@@ -79,15 +79,19 @@ impl GameCore for SnesCore {
     }
 
     fn reset(&mut self) {
-        // Battery RAM survives a reset, and the controllers stay as they are;
-        // the rest of the console starts over.
-        let ram = std::mem::take(&mut self.snes.machine.cart.sram);
-        let dirty = self.snes.machine.cart.sram_dirty;
+        // RAM with a battery keeps what it holds, and the controllers stay as
+        // they are; the rest starts over.
+        let old = self.snes.machine.cart.header.battery().then(|| {
+            let cart = &mut self.snes.machine.cart;
+            (std::mem::take(&mut cart.sram), cart.sram_dirty)
+        });
         let controllers = self.snes.machine.controllers();
         let misses = self.snes.misses.take();
         self.snes = Snes::new(self.rom).expect("ROM parsed before");
-        self.snes.machine.cart.sram = ram;
-        self.snes.machine.cart.sram_dirty = dirty;
+        if let Some(old) = old {
+            let cart = &mut self.snes.machine.cart;
+            (cart.sram, cart.sram_dirty) = old;
+        }
         self.snes.machine.set_controllers(controllers);
         self.snes.misses = misses;
         self.compiled = self.compiled.take().map(|c| c.restart(&self.snes));
@@ -189,20 +193,31 @@ mod tests {
     #[test]
     fn a_reset_leaves_what_is_outside_the_console() {
         // The least a cartridge's header needs, and no code to speak of.
-        let mut rom = vec![0; 0x8000];
-        rom[0x7FC0..0x7FD5].fill(b' ');
-        rom[0x7FD5..0x7FDA].copy_from_slice(&[0x20, 0, 0x08, 0, 0x01]);
-        rom[0x7FDC..0x7FE0].copy_from_slice(&[0xFF, 0xFF, 0, 0]);
-        rom[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
-        let mut core = SnesCore::new(rom.leak(), None, None).unwrap();
+        let game = |board| {
+            let mut rom = vec![0; 0x8000];
+            rom[0x7FC0..0x7FD5].fill(b' ');
+            rom[0x7FD5..0x7FDA].copy_from_slice(&[0x20, board, 0x08, 1, 0x01]);
+            rom[0x7FDC..0x7FE0].copy_from_slice(&[0xFF, 0xFF, 0, 0]);
+            rom[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+            SnesCore::new(rom.leak(), None, None).unwrap()
+        };
+        let mut core = game(2);
         core.set_buttons(0, 0x801);
         core.connect(1, false);
         core.snes.machine.cart.sram_dirty = true;
+        core.snes.machine.cart.sram[0] = 0x12;
         core.reset();
+        assert_eq!(core.snes.machine.cart.sram[0], 0x12);
         assert!(
             core.snes.machine.cart.sram_dirty,
             "the host hadn't kept it yet"
         );
         assert_eq!(core.snes.machine.controllers(), ([0x801, 0], [true, false]));
+        // RAM without a battery loses what it held.
+        let mut core = game(1);
+        let new = core.snes.machine.cart.sram.clone();
+        core.snes.machine.cart.sram[0] = 0x12;
+        core.reset();
+        assert!(core.snes.machine.cart.sram == new);
     }
 }

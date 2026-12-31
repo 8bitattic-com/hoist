@@ -6,6 +6,10 @@ use hoist_util::crc32::crc32;
 
 /// The CPU's 4 MiB of cartridge space is mapped in banks of this size.
 pub const BANK: u32 = 0x8_0000;
+/// What compiled code runs on within, without asking which bank it is in.
+pub const BLOCK: u32 = 0x2000;
+/// The most bytes an instruction has.
+const INSTRUCTION: u32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Region {
@@ -437,13 +441,27 @@ impl Cartridge {
     }
 
     /// The bank of ROM that `addr`, in the cartridge's space, reaches, or
-    /// `None` where something else may answer.
+    /// `None` where something else may answer: anywhere in the same
+    /// [`BLOCK`], as compiled code runs on within one.
     #[inline]
     pub fn bank(&self, addr: u32) -> Option<u32> {
         match self.slots[(addr >> 19) as usize & 7] {
             Slot::Rom(base) => Some(base / BANK),
-            Slot::Mixed(_) => None,
+            Slot::Mixed(base) => self.only_rom(addr).then_some(base / BANK),
         }
+    }
+
+    /// Whether only the ROM answers in the block at `addr`, and to the last
+    /// instruction there, which can end past it.
+    fn only_rom(&self, addr: u32) -> bool {
+        let first = addr & !(BLOCK - 1);
+        let last = first + BLOCK - 1 + INSTRUCTION;
+        let clear = |(start, end): (u32, u32)| last < start || first > end;
+        let ram = self.ram_on && !self.ram.is_empty();
+        let eeprom = self.eeprom.as_ref().filter(|_| self.ram_on);
+        (!ram || clear(self.ram_range))
+            && eeprom.is_none_or(|(w, _)| clear((w.range.0.min(w.data_out.0) & !1, w.range.1)))
+            && (!self.j_cart || last < 0x38_0000)
     }
 
     /// The whole ROM, padded.
@@ -638,6 +656,11 @@ mod tests {
         c.write(0x20_0002, 0x1234, None);
         assert_eq!(c.read(0x20_0002, none), 0xFF34);
         assert_eq!(c.save_mut()[1], 0x34);
+        // Code elsewhere in the slot is still the ROM's.
+        assert_eq!(c.bank(0x20_0000), None);
+        assert_eq!(c.bank(0x20_3FFE), None);
+        assert_eq!(c.bank(0x20_4000), Some(4));
+        assert_eq!(c.bank(0x27_FFFE), Some(4));
         c.write_register(0xA1_30F1, 3);
         c.write(0x20_0002, 0x7878, Some(1));
         assert_eq!(c.save_mut()[1], 0x34);

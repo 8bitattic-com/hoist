@@ -79,15 +79,19 @@ impl GameCore for NesCore {
     }
 
     fn reset(&mut self) {
-        // Battery RAM survives a reset, and the controllers stay as they are;
-        // the rest of the console starts over.
-        let ram = std::mem::take(&mut self.nes.machine.cart.prg_ram);
-        let dirty = self.nes.machine.cart.prg_ram_dirty;
+        // RAM with a battery keeps what it holds, and the controllers stay as
+        // they are; the rest starts over.
+        let old = self.nes.machine.cart.has_battery().then(|| {
+            let cart = &mut self.nes.machine.cart;
+            (std::mem::take(&mut cart.prg_ram), cart.prg_ram_dirty)
+        });
         let controllers = self.nes.machine.controllers();
         let misses = self.nes.misses.take();
         self.nes = Nes::new(self.rom).expect("ROM parsed before");
-        self.nes.machine.cart.prg_ram = ram;
-        self.nes.machine.cart.prg_ram_dirty = dirty;
+        if let Some(old) = old {
+            let cart = &mut self.nes.machine.cart;
+            (cart.prg_ram, cart.prg_ram_dirty) = old;
+        }
         self.nes.machine.set_controllers(controllers);
         self.nes.misses = misses;
         self.compiled = self.compiled.take().map(|c| c.restart(&self.nes));
@@ -188,17 +192,28 @@ mod tests {
     #[test]
     fn a_reset_leaves_what_is_outside_the_console() {
         // A cartridge of one 16 KiB bank, and no code to speak of.
-        let mut rom = b"NES\x1A\x01\x01".to_vec();
-        rom.resize(16 + 0x4000 + 0x2000, 0);
-        let mut core = NesCore::new(rom.leak(), None, None).unwrap();
+        let game = |battery| {
+            let mut rom = b"NES\x1A\x01\x01".to_vec();
+            rom.push(battery);
+            rom.resize(16 + 0x4000 + 0x2000, 0);
+            NesCore::new(rom.leak(), None, None).unwrap()
+        };
+        let mut core = game(2);
         core.set_buttons(0, 0x81);
         core.connect(1, false);
         core.nes.machine.cart.prg_ram_dirty = true;
+        core.nes.machine.cart.prg_ram[0] = 0x12;
         core.reset();
+        assert_eq!(core.nes.machine.cart.prg_ram[0], 0x12);
         assert!(
             core.nes.machine.cart.prg_ram_dirty,
             "the host hadn't kept it yet"
         );
         assert_eq!(core.nes.machine.controllers(), ([0x81, 0], [true, false]));
+        // RAM without a battery loses what it held.
+        let mut core = game(0);
+        core.nes.machine.cart.prg_ram[0] = 0x12;
+        core.reset();
+        assert_eq!(core.nes.machine.cart.prg_ram[0], 0);
     }
 }

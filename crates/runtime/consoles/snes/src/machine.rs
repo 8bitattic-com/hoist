@@ -576,7 +576,8 @@ impl Machine {
             0x4202 => self.wrmpya = v,
             0x4203 => {
                 self.rdmpy = self.wrmpya as u16 * v as u16;
-                self.rddiv = (v as u16) << 8 | self.wrmpya as u16;
+                // Multiplying shifts the multiplier through it.
+                self.rddiv = v as u16;
             }
             0x4204 => self.wrdiv = (self.wrdiv & 0xFF00) | v as u16,
             0x4205 => self.wrdiv = (self.wrdiv & 0x00FF) | (v as u16) << 8,
@@ -1231,6 +1232,22 @@ mod tests {
 
     fn write(m: &mut Machine, a: u16, v: u8) {
         m.write_io(a, v);
+    }
+
+    #[test]
+    fn multiplying_and_dividing_share_registers() {
+        let mut m = machine();
+        let read = |m: &mut Machine, a| m.read_cpu(a) as u32 | (m.read_cpu(a + 1) as u32) << 8;
+        write(&mut m, 0x4202, 0x12);
+        write(&mut m, 0x4203, 0x34);
+        assert_eq!(read(&mut m, 0x4216), 0x12 * 0x34);
+        // The multiplier is left where a quotient goes.
+        assert_eq!(read(&mut m, 0x4214), 0x34);
+        for (a, v) in [(0x4204, 0x10), (0x4205, 0x27), (0x4206, 7)] {
+            write(&mut m, a, v);
+        }
+        assert_eq!(read(&mut m, 0x4214), 10_000 / 7);
+        assert_eq!(read(&mut m, 0x4216), 10_000 % 7);
     }
 
     #[test]

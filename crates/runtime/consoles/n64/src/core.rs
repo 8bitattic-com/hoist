@@ -28,8 +28,8 @@ impl N64Core {
     /// Start `rom`, in the console's byte order.
     ///
     /// Without a `program` the interpreter runs. With one, code that was not
-    /// compiled still runs, through the interpreter. It records where, and
-    /// keeps the pages of RAM it ran from, either way.
+    /// compiled still runs, through the interpreter, which records where, and
+    /// keeps the pages of RAM it ran from.
     pub fn new(
         rom: &'static [u8],
         title: Option<String>,
@@ -37,7 +37,9 @@ impl N64Core {
     ) -> Result<Self, String> {
         let header = Header::parse(rom).ok_or("not an N64 ROM image")?;
         let mut n64 = N64::new(Machine::new(rom)?);
-        n64.machine.misses = Some(Misses::new(PageLog::new(RDRAM_SIZE)));
+        n64.machine.misses = program
+            .is_some()
+            .then(|| Misses::new(PageLog::new(RDRAM_SIZE)));
         let compiled = program.map(|p| Compiled::new(p, &mut n64));
         Ok(N64Core {
             rom,
@@ -263,6 +265,7 @@ mod tests {
         rom[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
         rom[0x3B..0x3F].copy_from_slice(b"NHOE");
         let mut core = N64Core::new(rom.leak(), None, None).unwrap();
+        assert!(core.misses().is_none(), "nothing is compiled to miss");
         core.set_buttons(0, 0x81);
         core.set_axis(0, 1, -5000);
         core.connect(3, false);

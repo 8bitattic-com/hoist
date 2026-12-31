@@ -272,10 +272,13 @@ pub fn colours() -> Vec<u8> {
 }
 
 /// Code past 4 MiB that puts another bank where it is itself, so that what
-/// comes next is that one's: two banks, each going on in the other.
+/// comes next is that one's: two banks, each going on in the other. Then code
+/// in the 512 KiB that battery RAM is switched over the start of, and off.
 pub fn banks() -> Vec<u8> {
     const BANK: usize = 0x8_0000;
     const REGISTER: u32 = 0xA1_30F3; // of the second 512 KiB
+    const RAM: u32 = 0x20_0000;
+    const BESIDE_RAM: u32 = RAM + 0x4000;
     let mut w = Writer {
         rom: vec![0; START as usize / 2],
         random: Random(0),
@@ -288,6 +291,10 @@ pub fn banks() -> Vec<u8> {
     for bank in [8, 9] {
         set(&mut w, bank);
         w.long(0x4EB9, BANK as u32); // jsr
+    }
+    for on in [1, 0] {
+        w.put(&[0x13FC, on, 0x00A1, 0x30F1]); // move.b #on,A130F1
+        w.long(0x4EB9, BESIDE_RAM); // jsr
     }
     w.long(0x4EF9, first); // jmp
     w.patch(0, STACK);
@@ -307,7 +314,17 @@ pub fn banks() -> Vec<u8> {
         let at = bank * BANK / 2;
         w.rom[at..at + code.rom.len()].copy_from_slice(&code.rom);
     }
-    image(&w.rom, b"BANKS")
+    // move.w #999,d2
+    // loop: move.b d2,RAM+1; add.b RAM+1,d3; dbra d2,loop; rts
+    let beside = [
+        0x343C, 999, 0x13C2, 0x0020, 1, 0xD639, 0x0020, 1, 0x51CA, 0xFFF2, 0x4E75,
+    ];
+    let at = BESIDE_RAM as usize / 2;
+    w.rom[at..at + beside.len()].copy_from_slice(&beside);
+    let mut rom = image(&w.rom, b"BANKS");
+    // 8 KiB with a battery, on the odd addresses.
+    rom[0x1B0..0x1BC].copy_from_slice(b"RA\xF8\x20\0\x20\0\x01\0\x20\x3F\xFF");
+    rom
 }
 
 /// Loops in RAM that read a register of the hardware, which catches the Z80 up,

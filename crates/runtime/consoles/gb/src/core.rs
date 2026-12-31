@@ -132,7 +132,9 @@ impl GameCore for GbCore {
         let misses = self.gb.cpu.misses.take();
         self.gb = GameBoy::new(self.rom).expect("ROM parsed before");
         self.gb.cpu.misses = misses;
-        if self.gb.machine.cart.ram.len() == ram.len() {
+        // Without a battery, it starts over too.
+        let cart = &self.gb.machine.cart;
+        if cart.has_battery() && cart.ram.len() == ram.len() {
             self.gb.machine.cart.ram = ram;
             self.gb.machine.cart.ram_dirty = dirty;
         }
@@ -276,11 +278,15 @@ mod tests {
 
     /// A game with an MBC3 clock that loops where it starts.
     fn core() -> GbCore {
+        // MBC3 with a timer, RAM and a battery.
+        game(0x10)
+    }
+
+    fn game(cartridge: u8) -> GbCore {
         let mut rom = vec![0; 0x8000];
         rom[0x100..0x102].copy_from_slice(&[0x18, 0xFE]);
-        // MBC3 with a timer, RAM and a battery; 8 KiB of RAM.
-        rom[0x147] = 0x10;
-        rom[0x149] = 0x02;
+        rom[0x147] = cartridge;
+        rom[0x149] = 0x02; // 8 KiB of RAM
         rom[0x14D] = rom[0x134..0x14D]
             .iter()
             .fold(0u8, |c, b| c.wrapping_sub(*b).wrapping_sub(1));
@@ -319,5 +325,11 @@ mod tests {
         assert_eq!(core.gb.machine.controls().0, 0x81);
         // Held, not pressed again.
         assert_eq!(core.gb.machine.iflag, fresh);
+        // MBC3 with RAM and no battery: it loses what it held.
+        let mut core = game(0x12);
+        let new = core.gb.machine.cart.ram.clone();
+        core.gb.machine.cart.ram[0] = 0x12;
+        core.reset();
+        assert!(core.gb.machine.cart.ram == new);
     }
 }

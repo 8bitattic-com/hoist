@@ -116,6 +116,8 @@ impl<'a> GenesisPlatform<'a> {
             }
             (BinOp::Add, Some(Past(t)), Some(Known(k))) => Some(Past(t.wrapping_add(k))),
             (BinOp::Add, Some(Past(t)), _) => Some(Past(t)),
+            // A word with zeros above it, when the whole register is added.
+            (BinOp::Add, Some(Known(k)), Some(Word(t))) => Some(Relative(k, t)),
             // The base comes first in an indexed address.
             (BinOp::Add, Some(Known(k)), _) if (0x200..SPACE).contains(&k) => Some(Past(k)),
             (BinOp::Add, _, Some(Known(k))) if table(k) => Some(Past(k)),
@@ -131,8 +133,14 @@ impl<'a> GenesisPlatform<'a> {
                 Some(Known(isa::ADDRESS)),
             ) => Some(v),
             (BinOp::Or, Some(High), Some(Word(t))) => Some(LowWord(t)),
+            (BinOp::Or, Some(Known(0)), Some(Word(t))) => Some(Word(t)),
+            (BinOp::Or, Some(Known(k)), Some(Word(t))) if k & 0xFFFF == 0 => Some(LowWord(t)),
             // The time of an access, above its address.
-            (BinOp::Or, Some(Past(t)), Some(Known(k))) if k & isa::ADDRESS == 0 => Some(Past(t)),
+            (BinOp::Or, Some(v @ (Past(_) | Relative(..))), Some(Known(k)))
+                if k & isa::ADDRESS == 0 =>
+            {
+                Some(v)
+            }
             (BinOp::Shl, Some(Word(t) | LowWord(t) | Offset(t)), Some(Known(16))) => {
                 Some(HighWord(t))
             }
@@ -162,8 +170,13 @@ impl<'a> GenesisPlatform<'a> {
                     let v = match (temps[addr.0 as usize], size) {
                         (Some(Known(a)), Size::Half) => self.word(loc, a & isa::ADDRESS).map(Known),
                         (Some(Known(a)), Size::Word) => self.long(loc, a & isa::ADDRESS).map(Known),
-                        (Some(Past(a)), Size::Half) => Some(Word(a & isa::ADDRESS)),
-                        (Some(Past(a)), Size::Word) => Some(Long(a & isa::ADDRESS)),
+                        // By an index or an offset from another table.
+                        (Some(Past(a) | Relative(a, _)), Size::Half) => {
+                            Some(Word(a & isa::ADDRESS))
+                        }
+                        (Some(Past(a) | Relative(a, _)), Size::Word) => {
+                            Some(Long(a & isa::ADDRESS))
+                        }
                         _ => None,
                     };
                     temps[dst.0 as usize] = v;
@@ -410,6 +423,31 @@ mod tests {
         ];
         assert!(found(&code, 0x20C) && found(&code, 0x210));
         assert!(!found(&code, 0x208));
+    }
+
+    /// As [`reads_a_table_of_offsets`], after `moveq #0,d1` or `#-1`.
+    #[test]
+    fn reads_offsets_into_a_register_that_was_known() {
+        for (known, jump) in [(0x7200, 0x1002), (0x7200, 0x1802), (0x72FF, 0x1002)] {
+            let code = [
+                known, 0x323B, 0x0006, 0x4EFB, jump, 0x0004, 0x0008, 0x4E71, 0x4E75, 0x4E71, 0x4E75,
+            ];
+            assert!(found(&code, 0x20E) && found(&code, 0x212), "{jump:x}");
+            assert!(!found(&code, 0x20A));
+        }
+    }
+
+    /// A word from a table, that picks from the next one.
+    #[test]
+    fn reads_a_table_picked_from_by_another() {
+        // moveq #0,d1 ; move.w $214(pc,d0.w),d1 ; lea $218(pc),a0 ;
+        // movea.l (a0,d1.l),a1 ; jmp (a1) ; nop ; dc.w 0, 4 ; dc.l $220, $222 ;
+        // rts ; rts
+        let code = [
+            0x7200, 0x323B, 0x0010, 0x41FA, 0x0010, 0x2270, 0x1800, 0x4ED1, 0x4E71, 0x4E71, 0, 4,
+            0, 0x0220, 0, 0x0222, 0x4E75, 0x4E75,
+        ];
+        assert!(found(&code, 0x220) && found(&code, 0x222));
     }
 
     #[test]

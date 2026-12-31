@@ -225,8 +225,11 @@ impl State {
     /// framebuffer has 8 bits a pixel.
     pub(super) fn row(&self, su: &Setup, ram: Ram<'_>, y: i32, x0: i32, x1: i32) -> Option<Row> {
         #[cfg(test)]
-        if self.singly {
-            return None;
+        {
+            assert!(x1 < self.clip()[2], "past the scissor");
+            if self.singly {
+                return None;
+            }
         }
         let bytes = self.color.pixel_bytes();
         if bytes == 1 || x1 < x0 {

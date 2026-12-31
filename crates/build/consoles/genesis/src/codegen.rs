@@ -17,7 +17,7 @@ use hoist_codegen::regions::{Generated, Program, Space};
 use hoist_codegen::{Target, Val, reg_name};
 use hoist_discovery::play::RamRoutine;
 use hoist_discovery::{CodeMap, RAM_SPACE};
-use hoist_genesis::cart::Cartridge;
+use hoist_genesis::cart::{BLOCK, Cartridge};
 use hoist_genesis::cpu::{self, CYCLE};
 use hoist_ir::{Exit, Inst, RegInfo, Size, sets};
 use hoist_isa_68000 as isa;
@@ -29,7 +29,7 @@ struct Code;
 
 /// Bits of an address within one file. Files are small because rustc looks at
 /// all of a file again for some of its lines.
-const FILE_BITS: u32 = 13;
+const FILE_BITS: u32 = BLOCK.trailing_zeros();
 
 /// How an instruction reaches memory: it is left, undone, where that fails.
 struct Bus {

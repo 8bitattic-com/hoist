@@ -100,15 +100,19 @@ impl GameCore for SmsCore {
     }
 
     fn reset(&mut self) {
-        // The cartridge's RAM survives a reset, and the controllers stay as
+        // RAM with a battery keeps what it holds, and the controllers stay as
         // they are; the rest starts over.
         let buttons = self.console.machine.buttons();
-        let dirty = self.console.machine.cart.ram_dirty;
-        let ram = std::mem::take(&mut self.console.machine.cart.ram);
+        let old = self.saves().then(|| {
+            let cart = &mut self.console.machine.cart;
+            (std::mem::take(&mut cart.ram), cart.ram_dirty)
+        });
         let misses = self.console.cpu.misses.take();
         self.console = Console::new(self.rom).expect("ROM parsed before");
-        self.console.machine.cart.ram = ram;
-        self.console.machine.cart.ram_dirty = dirty;
+        if let Some(old) = old {
+            let cart = &mut self.console.machine.cart;
+            (cart.ram, cart.ram_dirty) = old;
+        }
         self.console.machine.hold(buttons);
         self.console.cpu.misses = misses;
         self.compiled = self.compiled.take().map(|c| c.restart(&self.console.cpu));
@@ -298,5 +302,9 @@ mod tests {
         assert_eq!(core.save_mut(0).unwrap()[..1], [8]);
         assert_eq!(core.save_mut(0).unwrap()[0x7FFF], 0x12);
         assert_eq!(core.save_mut(1), None);
+        // Codemasters' RAM has no battery: it loses what it held.
+        core.console.header.mapper = Mapper::Codemasters;
+        core.reset();
+        assert_eq!(core.console.machine.cart.ram[0x7FFF], 0);
     }
 }

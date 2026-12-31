@@ -70,7 +70,10 @@ impl Sio {
                         }
                     }
                     // Not being the first, it can't start one.
-                    Some(2) => self.control &= !START,
+                    Some(2) => {
+                        self.control &= !START;
+                        self.done = u64::MAX;
+                    }
                     _ => self.done = u64::MAX,
                 }
             }
@@ -91,5 +94,22 @@ impl Sio {
             self.data[..2].fill(0xFFFF);
         }
         self.control & 0x4000 != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn several_players_end_a_transfer_under_way() {
+        let mut s = Sio::default();
+        s.write(0x134, 0, 0);
+        // 32 bits, by its own clock.
+        s.write(0x128, 0x5081, 100);
+        assert_eq!(s.done, 100 + 32 * 64);
+        s.write(0x128, 0x6003, 200);
+        assert_eq!(s.done, u64::MAX);
+        assert_eq!(s.read(0x128), Some(0x600F));
     }
 }

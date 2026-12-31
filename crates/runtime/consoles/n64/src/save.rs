@@ -7,7 +7,7 @@ use crate::machine::CPU_HZ;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveKind {
     Eeprom(usize),
-    /// Past 32 KiB, in banks of that size 256 KiB apart.
+    /// Three chips are banks 256 KiB apart.
     Sram(usize),
     Flash(Chip),
 }
@@ -27,6 +27,8 @@ const SRAM: SaveKind = SaveKind::Sram(BANK);
 const FLASH: SaveKind = SaveKind::Flash(Chip::Mx29l1101);
 /// An SRAM chip.
 const BANK: usize = 0x8000;
+/// The size whose chips are banks.
+const BANKED: usize = 3 * BANK;
 /// A flash chip.
 const FLASH_SIZE: usize = 0x2_0000;
 
@@ -52,7 +54,7 @@ const GAMES: [(SaveKind, &str); 6] = [
         "CFZ CPS CZL NA2 NAL NB5 NFZ NG6 NGP NHY NIB NJ5 NJG NKG NMF NOB NP4 NP6 NPA NPE NPM \
          NPS NRE NRI NS4 NSI NTE NUM NUT NVB NVP NW2 NWL NWX NYW NZL",
     ),
-    (SaveKind::Sram(3 * BANK), "CDZ"),
+    (SaveKind::Sram(BANKED), "CDZ"),
     (
         SaveKind::Flash(Chip::Mx29l1100),
         "NAF NCC NCK NJF NM6 NPF NPN NZS",
@@ -72,7 +74,7 @@ impl SaveKind {
                 1 => Some(EEPROM_4K),
                 2 => Some(EEPROM_16K),
                 3 => Some(SRAM),
-                4 => Some(SaveKind::Sram(3 * BANK)),
+                4 => Some(SaveKind::Sram(BANKED)),
                 5 => Some(FLASH),
                 6 => Some(SaveKind::Sram(4 * BANK)),
                 _ => None,
@@ -241,12 +243,12 @@ impl Save {
 
     /// Where SRAM has byte `p` of domain 2.
     fn sram(&self, p: u32) -> Option<usize> {
-        let p = p as usize;
-        if self.data.len() == BANK {
-            return Some(p % BANK);
+        let (p, size) = (p as usize, self.data.len());
+        if size != BANKED {
+            return Some(p % size);
         }
         let (bank, at) = (p >> 18, p & 0x3_FFFF);
-        (at < BANK && bank < self.data.len() / BANK).then_some(bank * BANK + at)
+        (at < BANK && bank < size / BANK).then_some(bank * BANK + at)
     }
 
     /// Byte `i` of a read that starts at `p` in domain 2, or `None` if
@@ -421,6 +423,13 @@ mod tests {
             assert_eq!(s.read(nowhere, 0, 0), None);
         }
         assert!(!s.dirty);
+        // Homebrew's largest is one run.
+        let mut s = Save::new(kind(b"NED\0", 0x60).unwrap());
+        for (at, v) in [(0x8000, 1), (0x1_FFFF, 2)] {
+            s.write(at, &[v], 0);
+            assert_eq!(s.data[at as usize], v);
+            assert_eq!(s.read(at, 0, 0), Some(v));
+        }
     }
 
     #[test]

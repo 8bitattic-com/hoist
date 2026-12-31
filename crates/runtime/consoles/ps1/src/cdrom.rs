@@ -51,6 +51,8 @@ const NOTHING_TO_DO: u64 = 7_400;
 /// Error codes, after a status with its error bit.
 const LID_OPENED: u8 = 0x08;
 const NOT_READY: u8 = 0x80;
+/// The wrong number of parameters, as is said of a MotorOn with it on.
+const NOT_NOW: u8 = 0x20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Drive {
@@ -114,6 +116,8 @@ pub struct Cdrom {
     command: Option<(u64, u8, Vec<u8>)>,
     /// A command's second response: when, and its type and bytes.
     second: Option<(u64, u8, Vec<u8>)>,
+    /// That is a Stop's, which the next command drops.
+    second_drops: bool,
     drive: Drive,
     /// When the drive next needs a look (end of seek, next sector).
     drive_at: u64,
@@ -179,6 +183,7 @@ impl Cdrom {
             queue: VecDeque::new(),
             command: None,
             second: None,
+            second_drops: false,
             drive: Drive::Idle,
             drive_at: u64::MAX,
             motor: true,
@@ -746,6 +751,9 @@ impl Cdrom {
         let param = |i: usize| p.get(i).copied().unwrap_or(0);
         let stat = self.stat();
         let ack = |s: &mut Self, resp: Vec<u8>| s.raise(3, resp, None);
+        if std::mem::take(&mut self.second_drops) {
+            self.second = None;
+        }
         let later = |s: &mut Self, delay: u64, kind: u8, resp: Vec<u8>| {
             s.second = Some((now + delay, kind, resp));
         };
@@ -801,6 +809,7 @@ impl Cdrom {
                 }
                 r
             }
+            0x07 if self.motor => self.raise(5, vec![stat | 1, NOT_NOW], None),
             0x07 => {
                 self.start_motor(now);
                 let r = ack(self, vec![stat]);
@@ -820,6 +829,7 @@ impl Cdrom {
                     2,
                     vec![self.stat()],
                 );
+                self.second_drops = true;
                 r
             }
             // Refused until the head is there.
@@ -1278,6 +1288,38 @@ mod tests {
             let got = answers(&mut cd, at * 11 + SPIN_UP, d, ds);
             assert_eq!(got, [(2, vec![2])]);
         }
+    }
+
+    #[test]
+    fn starting_a_disc_that_spins_fails() {
+        let discs = two_discs();
+        let (d, ds) = (&mut discs.disc(0), &discs);
+        d.as_mut().unwrap().supply(0, &[0; 100 * SECTOR]);
+        let mut cd = Cdrom::new();
+        cd.irq_enable = 0x1F;
+        ask(&mut cd, 0, 0x06, CLOCK_HZ, d, ds);
+        // The read goes on.
+        let got = ask(&mut cd, CLOCK_HZ, 0x07, CLOCK_HZ + SECTOR_TIME * 4, d, ds);
+        assert!(got.contains(&(5, vec![0x23, 0x20])));
+        assert!(got.iter().filter(|g| g.0 == 1).count() >= 3);
+        assert!(got.iter().all(|g| matches!(g.0, 1 | 5)));
+    }
+
+    #[test]
+    fn a_command_drops_the_end_of_a_stop() {
+        let discs = two_discs();
+        let (d, ds) = (&mut discs.disc(0), &discs);
+        let mut cd = Cdrom::new();
+        cd.irq_enable = 0x1F;
+        let got = ask(&mut cd, 0, 0x08, 100_000, d, ds);
+        assert_eq!(got, [(3, vec![2])]);
+        let got = ask(&mut cd, 100_000, 0x01, CLOCK_HZ * 2, d, ds);
+        assert_eq!(got, [(3, vec![0])]);
+        // Not another command's: GetID's comes after a Getstat too.
+        cd.motor = true;
+        ask(&mut cd, CLOCK_HZ * 2, 0x1A, CLOCK_HZ * 2 + 40_000, d, ds);
+        let got = ask(&mut cd, CLOCK_HZ * 2 + 40_000, 0x01, CLOCK_HZ * 3, d, ds);
+        assert!(got.iter().any(|g| g.0 == 2));
     }
 
     #[test]
