@@ -266,14 +266,19 @@ const UNCODED_J_CARTS: &[(u32, Option<Kind>)] = &[
 ];
 
 /// Battery RAM the header leaves out or has wrong, by product code: its last
-/// address. It starts at 200001, on the odd bytes.
+/// address. It starts at 200001, on the odd bytes. Where the size isn't sure,
+/// it is the 32 KiB of the largest chip used: a game only sees more than it
+/// asks for.
 const RAM: &[(&str, u32)] = &[
     ("ACLD007", 0x20_0FFF),  // Winter Challenge
+    ("ACLD012", 0x20_FFFF),  // HardBall III
     ("T-26013", 0x20_3FFF),  // Psy-O-Blade
     ("T-50086", 0x20_3FFF),  // PGA Tour Golf
+    ("T-50166", 0x20_FFFF),  // Might and Magic: Gates to Another World
     ("T-50286", 0x20_3FFF),  // Buck Rogers: Countdown to Doomsday
     ("T-172026", 0x20_FFFF), // Triple Play 96
     ("T-172116", 0x20_FFFF), // Triple Play: Gold Edition
+    ("T-172196", 0x20_FFFF), // Madden NFL 98
 ];
 
 /// Product codes of the cartridges whose battery RAM is always over the ROM,
@@ -732,8 +737,14 @@ mod tests {
 
     #[test]
     fn listed_cartridges_have_what_their_header_leaves_out() {
-        for (code, bytes) in [("ACLD007-00", 0x800), ("T-50086-00", 0x2000)] {
-            let mut c = Cartridge::new(&image(0x10_0000, code, "UE")).unwrap();
+        for (code, len, bytes) in [
+            ("ACLD007-00", 0x10_0000, 0x800),
+            ("T-50086-00", 0x10_0000, 0x2000),
+            ("ACLD012-00", 0x20_0000, 0x8000),
+            ("T-50166-01", 0xC_0000, 0x8000),
+            ("T-172196-00", 0x20_0000, 0x8000),
+        ] {
+            let mut c = Cartridge::new(&image(len, code, "UE")).unwrap();
             assert_eq!(c.save(), Some(("cart_ram", bytes)));
             c.write(0x20_0002, 0x1234, None);
             assert_eq!(c.read(0x20_0002, none), 0xFF34);
