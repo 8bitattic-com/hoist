@@ -34,8 +34,8 @@ struct Bank {
 }
 
 struct NesTarget {
-    /// The bank and window (0-3 for $8000-$E000) the code was compiled for;
-    /// window 4 for RAM code, which folds nothing of its own.
+    /// The bank and window (4-7 for $8000-$E000) the code was compiled for;
+    /// window 8 for RAM code, which folds nothing of its own.
     bank: usize,
     window: usize,
     /// The routine the instruction is in ([`Space::target`]), in RAM.
@@ -71,9 +71,9 @@ impl Space for Bank {
         NesTarget {
             bank: self.bank as usize,
             window: if self.ram {
-                4
+                8
             } else {
-                (inst.addr as usize - 0x8000) >> 13
+                discovery::window(inst.addr)
             },
             routine: routine.map(str::to_string),
         }
@@ -146,7 +146,7 @@ pub fn lift_ram(r: &RamRoutine) -> Vec<Inst> {
 
 fn root_rs(cart: &Cartridge, banks: &[u16], out: &mut Program) -> String {
     let prg_offset = cart.header.prg_offset();
-    let fixed: Vec<String> = (0..4)
+    let fixed: Vec<String> = (0..8)
         .map(|w| cart.never_switched(w))
         .map(|f| f.map_or("usize::MAX".to_string(), |b| b.to_string()))
         .collect();
@@ -158,20 +158,24 @@ fn root_rs(cart: &Cartridge, banks: &[u16], out: &mut Program) -> String {
          use crate::ROM;\n\
          /// Where PRG ROM starts in the iNES file.\n\
          const PRG: usize = {prg_offset};\n\
-         /// The bank each PRG window always holds, where the board never switches it.\n\
-         const FIXED: [usize; 4] = [{}];\n",
-        fixed.join(", ")
+         /// The bank each window always holds, where the board never switches it.\n\
+         const FIXED: [usize; 8] = [{}];\n\
+         /// How many windows switch together, with banks that follow each other.\n\
+         const TOGETHER: usize = {};\n",
+        fixed.join(", "),
+        cart.switched_together()
     );
     s.push_str(
-        r#"/// Read a byte. Code compiled for bank `B` in window `W` reads its own
-/// window, and windows the board never switches, straight from the ROM.
+        r#"/// Read a byte. Code compiled for bank `B` in window `W` reads the windows
+/// that switch with its own, and those the board never switches, straight from
+/// the ROM.
 #[inline(always)]
 fn rd<const B: usize, const W: usize>(cx: &mut Ctx, a: u32) -> u32 {
     let a = a & 0xFFFF;
     if a >= 0x8000 {
-        let w = (a as usize - 0x8000) >> 13;
-        if w == W {
-            return ROM[PRG + B * 0x2000 + (a as usize & 0x1FFF)] as u32;
+        let w = a as usize >> 13;
+        if w / TOGETHER == W / TOGETHER {
+            return ROM[PRG + (B + w - W) * 0x2000 + (a as usize & 0x1FFF)] as u32;
         }
         if FIXED[w] != usize::MAX {
             return ROM[PRG + FIXED[w] * 0x2000 + (a as usize & 0x1FFF)] as u32;

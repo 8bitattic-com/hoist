@@ -55,7 +55,7 @@ ROMs don't reach:
 | Console | Made up games |
 | --- | --- |
 | Game Boy | Two, which change their own code in RAM |
-| NES | Two, the same, and one of interrupts of every kind and sound, on an NTSC and a PAL console |
+| NES | Two, the same, one of interrupts of every kind and sound, on an NTSC and a PAL console, and one for most boards that writes their registers over and over and runs code in every bank |
 | Super NES | One, the same, and one of timer interrupts, with code that turns interrupts off and on and waits for them |
 | Master System | One, the same, and one that reads the picture's line all the time, also in its interrupts |
 | Mega Drive | Random instructions, a Z80 that changes the 68000's code, code that changes its own bank, `STOP` with interrupts of both kinds, and one with a picture and sound |

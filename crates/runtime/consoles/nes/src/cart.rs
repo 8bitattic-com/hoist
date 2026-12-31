@@ -20,11 +20,21 @@ impl Mirroring {
             Mirroring::Vertical
         }
     }
+
+    fn single(high: bool) -> Self {
+        if high {
+            Mirroring::SingleHigh
+        } else {
+            Mirroring::SingleLow
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Header {
     pub mapper: u16,
+    /// Which of a mapper's boards it is, if a NES 2.0 header says: 0 if not.
+    pub submapper: u8,
     pub prg_size: usize,
     pub chr_size: usize,
     pub mirroring: Mirroring,
@@ -86,6 +96,7 @@ impl Header {
         };
         Ok(Header {
             mapper,
+            submapper: if nes2 { rom[8] >> 4 } else { 0 },
             prg_size: prg * 0x4000,
             chr_size: chr * 0x2000,
             mirroring,
@@ -97,10 +108,35 @@ impl Header {
     }
 }
 
+/// The boards whose one register is written anywhere from $8000 on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Latch {
+    /// Mapper 2: a 16 KiB bank at $8000, the last one fixed.
+    Uxrom,
+    /// Mapper 3: an 8 KiB pattern bank.
+    Cnrom,
+    /// Mapper 7: a 32 KiB bank, and which nametable is everywhere.
+    Axrom,
+    /// Mapper 11: a 32 KiB bank and an 8 KiB pattern bank.
+    ColorDreams,
+    /// Mapper 66: the same, the other way round.
+    Gxrom,
+    /// Mapper 71 (Camerica): as UxROM, written from $C000 on. Fire Hawk's
+    /// board also has a register for which nametable is everywhere.
+    Camerica,
+}
+
 /// Mapper state. Only the cartridge types in use are listed.
 enum Mapper {
     /// Mapper 0: no banking.
     Nrom,
+    Latch {
+        board: Latch,
+        value: u8,
+        /// The ROM answers a write too: what is written is ANDed with the
+        /// byte that is there.
+        conflicts: bool,
+    },
     /// Mapper 1 (Nintendo MMC1): a serial shift register feeds four registers.
     Mmc1 {
         shift: u8,
@@ -113,8 +149,6 @@ enum Mapper {
         /// right after another (the second write of a read-modify-write).
         last_write: u64,
     },
-    /// Mapper 2: one switchable 16 KiB bank, the last one fixed.
-    Uxrom { bank: u8 },
     /// Mappers 9 and 10 (Nintendo MMC2 and MMC4): two 4 KiB pattern banks for
     /// each table. Which one is there depends on which of tiles $FD and $FE
     /// the picture chip last fetched from that table.
@@ -141,6 +175,27 @@ enum Mapper {
     Mmc5(Box<Mmc5>),
 }
 
+impl Mapper {
+    fn latch(mapper: u16, submapper: u8) -> Mapper {
+        // A header may say whether the ROM answers. Without that, a CNROM's
+        // does, as some games need, and a GxROM's always does. The rest have
+        // games on boards of either kind, which write the byte that is there.
+        let (board, conflicts) = match mapper {
+            2 => (Latch::Uxrom, submapper == 2),
+            3 => (Latch::Cnrom, submapper != 1),
+            7 => (Latch::Axrom, submapper == 2),
+            11 => (Latch::ColorDreams, submapper == 2),
+            66 => (Latch::Gxrom, true),
+            _ => (Latch::Camerica, false),
+        };
+        Mapper::Latch {
+            board,
+            value: 0,
+            conflicts,
+        }
+    }
+}
+
 pub struct Cartridge {
     pub header: Header,
     prg: Box<[u8]>,
@@ -152,8 +207,8 @@ pub struct Cartridge {
     pub prg_ram_dirty: bool,
     mapper: Mapper,
     mirroring: Mirroring,
-    /// Offsets into PRG of the four 8 KiB windows at $8000, $A000, $C000, $E000.
-    /// One from past its end is into the RAM, which an MMC5 can have there.
+    /// Offsets into PRG of the four 8 KiB windows from $8000 on. One from past
+    /// its end is into the RAM, which an MMC5 can have there.
     prg_map: [usize; 4],
     /// The ROM bank in each, or `None` for RAM.
     prg_banks: [Option<u16>; 4],
@@ -195,7 +250,7 @@ impl Cartridge {
                 prg: 0,
                 last_write: u64::MAX,
             },
-            2 => Mapper::Uxrom { bank: 0 },
+            m @ (2 | 3 | 7 | 11 | 66 | 71) => Mapper::latch(m, header.submapper),
             4 => Mapper::Mmc3 {
                 select: 0,
                 regs: [0, 2, 4, 5, 6, 7, 0, 1],
@@ -259,10 +314,26 @@ impl Cartridge {
                 self.prg_map = [p8(0), p8(1), p8(2), p8(3)];
                 self.chr_map = std::array::from_fn(c1);
             }
-            Mapper::Uxrom { bank } => {
-                let b = *bank as usize * 2;
-                self.prg_map = [p8(b), p8(b + 1), p8(last8 - 1), p8(last8)];
-                self.chr_map = std::array::from_fn(c1);
+            Mapper::Latch { board, value, .. } => {
+                let v = *value as usize;
+                let (prg, chr) = match board {
+                    Latch::Uxrom => (v, 0),
+                    Latch::Camerica => (v & 0xF, 0),
+                    Latch::Cnrom => (0, v),
+                    Latch::Axrom => (v & 7, 0),
+                    Latch::ColorDreams => (v & 3, v >> 4),
+                    Latch::Gxrom => (v >> 4 & 3, v & 3),
+                };
+                self.prg_map = match board {
+                    Latch::Uxrom | Latch::Camerica => {
+                        [p8(prg * 2), p8(prg * 2 + 1), p8(last8 - 1), p8(last8)]
+                    }
+                    _ => std::array::from_fn(|w| p8(prg * 4 + w)),
+                };
+                self.chr_map = std::array::from_fn(|w| c1(chr * 8 + w));
+                if *board == Latch::Axrom {
+                    self.mirroring = Mirroring::single(v & 0x10 != 0);
+                }
             }
             Mapper::Mmc1 {
                 control,
@@ -450,10 +521,22 @@ impl Cartridge {
     }
 
     fn mapper_write(&mut self, addr: u16, v: u8, cycle: u64) {
+        let there = self.cpu_read(addr).unwrap_or(0xFF);
         match &mut self.mapper {
             // The MMC5's are lower down.
             Mapper::Nrom | Mapper::Mmc5(_) => {}
-            Mapper::Uxrom { bank } => *bank = v,
+            Mapper::Latch {
+                board: Latch::Camerica,
+                ..
+            } if addr < 0xC000 => {
+                // Only Fire Hawk writes $9000. The rest may write lower down.
+                if addr & 0xF000 == 0x9000 || addr < 0xA000 && self.header.submapper == 1 {
+                    self.mirroring = Mirroring::single(v & 0x10 != 0);
+                }
+            }
+            Mapper::Latch {
+                value, conflicts, ..
+            } => *value = if *conflicts { v & there } else { v },
             Mapper::Mmc1 {
                 shift,
                 count,
@@ -700,23 +783,26 @@ impl Cartridge {
         }
     }
 
-    /// The bank a PRG window ($8000, $A000, $C000, $E000) holds whatever the
-    /// game does, where the board fixes it: discovery can follow code across
-    /// windows only into these. `from` is the bank (8 KiB) the code is in, if
-    /// it is in ROM.
-    pub fn fixed_bank(&self, window: usize, from: Option<u16>) -> Option<u16> {
+    /// The bank a PRG window (an address' top three bits: 4 for $8000) holds
+    /// whatever the game does, where the board fixes it: discovery can follow
+    /// code across windows only into these. `from` is the bank (8 KiB) the
+    /// code is in, if it is in ROM, and the window it runs in.
+    pub fn fixed_bank(&self, window: usize, from: Option<(u16, usize)>) -> Option<u16> {
         let last = (self.prg.len() / 0x2000 - 1) as u16;
+        if let Some(bank) = from.and_then(|(bank, own)| self.beside(bank, own, window)) {
+            return Some(bank);
+        }
         // An MMC1's 256 KiB halves (SUROM) switch whole, so code sees the
         // last bank of its own.
-        let half_last = last.min(from.unwrap_or(0) | 0x1F);
+        let half_last = last.min(from.map_or(0, |f| f.0) | 0x1F);
         match (&self.mapper, window) {
             // MMC1 boards power on with the last 16 KiB at $C000, and most games keep it there.
-            (Mapper::Mmc1 { .. }, 2) => Some(half_last - 1),
-            (Mapper::Mmc1 { .. }, 3) => Some(half_last),
+            (Mapper::Mmc1 { .. }, 6) => Some(half_last - 1),
+            (Mapper::Mmc1 { .. }, 7) => Some(half_last),
             // Every MMC5 game's vectors and reset code are in the last bank.
-            (Mapper::Mmc5(_), 3) => Some(last),
+            (Mapper::Mmc5(_), 7) => Some(last),
             // MMC3: $C000 is the second-last in the usual mode.
-            (Mapper::Mmc3 { .. }, 2) => Some(last - 1),
+            (Mapper::Mmc3 { .. }, 6) => Some(last - 1),
             _ => self.never_switched(window),
         }
     }
@@ -725,41 +811,59 @@ impl Cartridge {
     /// switch it. Compiled code reads such windows straight from the ROM.
     pub fn never_switched(&self, window: usize) -> Option<u16> {
         let first = match &self.mapper {
-            Mapper::Nrom => 0,
-            Mapper::Mmc2 { mmc4: false, .. } => 1,
-            Mapper::Uxrom { .. } | Mapper::Mmc2 { mmc4: true, .. } => 2,
-            Mapper::Mmc3 { .. } => 3,
+            Mapper::Nrom => 4,
+            Mapper::Latch { board, .. } => match board {
+                Latch::Uxrom | Latch::Camerica => 6,
+                Latch::Cnrom => 4,
+                _ if self.prg.len() <= 0x8000 => 4,
+                Latch::Axrom | Latch::ColorDreams | Latch::Gxrom => return None,
+            },
+            Mapper::Mmc2 { mmc4: false, .. } => 5,
+            Mapper::Mmc2 { mmc4: true, .. } => 6,
+            Mapper::Mmc3 { .. } => 7,
             Mapper::Mmc1 { .. } | Mapper::Mmc5(_) => return None,
         };
-        (window >= first).then(|| (self.prg_map[window] / 0x2000) as u16)
+        (window >= first).then(|| (self.prg_map[window - 4] / 0x2000) as u16)
     }
 
-    /// Whether the board switches 16 KiB (or 32 KiB) at a time, which keeps
-    /// the 8 KiB halves in place.
-    fn switches_pairs(&self) -> bool {
-        matches!(
-            self.mapper,
-            Mapper::Uxrom { .. } | Mapper::Mmc1 { .. } | Mapper::Mmc2 { mmc4: true, .. }
-        )
+    /// How many windows switch together, which keeps the banks in them side
+    /// by side.
+    pub fn switched_together(&self) -> usize {
+        match &self.mapper {
+            Mapper::Mmc1 { .. } | Mapper::Mmc2 { mmc4: true, .. } => 2,
+            Mapper::Latch { board, .. } => match board {
+                Latch::Uxrom | Latch::Camerica => 2,
+                Latch::Axrom | Latch::ColorDreams | Latch::Gxrom if self.prg.len() > 0x8000 => 4,
+                _ => 1,
+            },
+            _ => 1,
+        }
+    }
+
+    /// The bank in `window` while the window `own` holds `bank`, if they
+    /// switch together.
+    fn beside(&self, bank: u16, own: usize, window: usize) -> Option<u16> {
+        let together = self.switched_together();
+        (own / together == window / together).then(|| bank + window as u16 - own as u16)
     }
 
     /// The bank the window after `window` holds for certain while `window`
     /// holds `bank`, if that alone tells.
     pub fn next_bank(&self, window: usize, bank: u16) -> Option<u16> {
-        match window {
-            3 => None,
-            0 | 2 if self.switches_pairs() => Some(bank | 1),
-            _ => self.never_switched(window + 1),
-        }
+        let next = Some(window + 1).filter(|w| *w < 8)?;
+        self.beside(bank, window, next)
+            .or_else(|| self.never_switched(next))
     }
 
     /// Whether the board can put PRG `bank` (8 KiB) in `window`.
     pub fn can_map(&self, bank: u16, window: usize) -> bool {
+        let together = self.switched_together();
         match self.never_switched(window) {
             Some(fixed) => bank == fixed,
             None => {
-                (bank as usize) < self.prg.len() / 0x2000
-                    && (!self.switches_pairs() || bank as usize % 2 == window % 2)
+                window >= 4
+                    && (bank as usize) < self.prg.len() / 0x2000
+                    && bank as usize % together == window % together
             }
         }
     }
@@ -883,7 +987,9 @@ mod tests {
             c.cpu_write(0xAFFF, 0xF5, 0);
             for (w, bank) in windows.into_iter().enumerate() {
                 assert_eq!(c.cpu_read(0x8000 + w as u16 * 0x2000), Some(bank as u8));
-                assert!(c.can_map(bank, w) && !c.can_map(bank ^ 1, w) || w == 0 && mapper == 0x90);
+                let first = w == 0 && mapper == 0x90;
+                let w = w + 4;
+                assert!(c.can_map(bank, w) && !c.can_map(bank ^ 1, w) || first);
                 assert!(c.never_switched(w).is_none_or(|b| b == bank));
             }
             for (v, second) in [(1, 0), (0, 0x400)] {
@@ -921,12 +1027,70 @@ mod tests {
         }
     }
 
+    /// Boards with one register: what `v` written to `at` puts in the four
+    /// windows (16 KiB banks of PRG hold their numbers), in the first pattern
+    /// window (as do 8 KiB ones of CHR), and which page $2400 is.
+    #[test]
+    fn a_latch_switches_what_its_board_has() {
+        const CHR: usize = 16 + 16 * 0x4000;
+        let game = |mapper: u8, submapper: u8| {
+            let mut r = rom(mapper << 4 | 1, 16, 16);
+            r[7] = mapper & 0xF0 | 8;
+            r[8] = submapper << 4;
+            for (i, bank) in r[16..CHR].chunks_mut(0x4000).enumerate() {
+                bank.fill(i as u8);
+            }
+            for (i, bank) in r[CHR..].chunks_mut(0x2000).enumerate() {
+                bank.fill(i as u8);
+            }
+            // What a write to $FFFF or $BFFF meets, in a bank 0 or 15.
+            for bank in [0, 1, 15] {
+                r[16 + bank * 0x4000 + 0x3FFF] = 0x3F;
+            }
+            Cartridge::new(&r).unwrap()
+        };
+        let (uxrom, cnrom, axrom, dreams, gxrom, camerica) = (2, 3, 7, 11, 66, 71);
+        for (board, sub, at, v, prg, chr, page) in [
+            (uxrom, 0, 0xFFFF, 0x45, [5, 15], 0, 1),
+            (uxrom, 2, 0xFFFF, 0x45, [5, 15], 0, 1),
+            (cnrom, 1, 0xFFFF, 0x45, [0, 1], 5, 1),
+            (cnrom, 0, 0xFFFF, 0xC2, [0, 1], 2, 1),
+            (axrom, 0, 0xFFFF, 0x13, [6, 7], 0, 1),
+            (axrom, 0, 0xFFFF, 0x02, [4, 5], 0, 0),
+            (axrom, 0, 0xFFFF, 0x4A, [4, 5], 0, 0),
+            (dreams, 0, 0xFFFF, 0x51, [2, 3], 5, 1),
+            (dreams, 2, 0xFFFF, 0x51, [2, 3], 1, 1),
+            (gxrom, 0, 0xFFFF, 0xE3, [4, 5], 3, 1),
+            (camerica, 0, 0xFFFF, 0x45, [5, 15], 0, 1),
+            // Not its bank register, nor its page's.
+            (camerica, 0, 0xBFFF, 0x15, [0, 15], 0, 1),
+            (camerica, 0, 0x8000, 0x10, [0, 15], 0, 1),
+            // Fire Hawk's, known by its address or the header.
+            (camerica, 0, 0x9000, 0x00, [0, 15], 0, 0),
+            (camerica, 1, 0x8000, 0x10, [0, 15], 0, 1),
+            (camerica, 1, 0x8000, 0x00, [0, 15], 0, 0),
+        ] {
+            let mut c = game(board, sub);
+            c.cpu_write(at, v, 0);
+            let case = format!("mapper {board}.{sub}, {v:x} at {at:x}");
+            let banks = [0x8000, 0xC000].map(|a| c.cpu_read(a).unwrap());
+            assert_eq!(banks, prg, "{case}");
+            assert_eq!(c.chr_read(0x1C00), chr, "{case}");
+            assert_eq!(c.nametable_index(0x2400) / 0x400, page, "{case}");
+            for (w, bank) in (4..8).zip([0, 1, 0, 1]) {
+                let bank = prg[(w - 4) / 2] as u16 * 2 + bank;
+                assert!(c.can_map(bank, w) && !c.can_map(bank ^ 1, w), "{case}");
+                assert_eq!(c.code_bank((w as u16) << 13), Some(bank), "{case}");
+            }
+        }
+    }
+
     #[test]
     fn rejects_unknown_mapper() {
-        let r = rom(0x30, 1, 1); // mapper 3
+        let r = rom(0x60, 1, 1); // mapper 6
         assert_eq!(
             Cartridge::new(&r).err(),
-            Some(CartError::UnsupportedMapper(3))
+            Some(CartError::UnsupportedMapper(6))
         );
     }
 }

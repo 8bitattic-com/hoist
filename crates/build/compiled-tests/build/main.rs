@@ -229,6 +229,18 @@ fn main() {
         ("nes", "interrupts and sound", nes::ntsc),
         #[cfg(feature = "nes")]
         ("nes", "interrupts and sound, PAL", nes::pal),
+        #[cfg(feature = "nes")]
+        ("nes", "UxROM", nes::uxrom),
+        #[cfg(feature = "nes")]
+        ("nes", "CNROM", nes::cnrom),
+        #[cfg(feature = "nes")]
+        ("nes", "AxROM", nes::axrom),
+        #[cfg(feature = "nes")]
+        ("nes", "Color Dreams", nes::color_dreams),
+        #[cfg(feature = "nes")]
+        ("nes", "GxROM", nes::gxrom),
+        #[cfg(feature = "nes")]
+        ("nes", "Camerica", nes::camerica),
         #[cfg(feature = "snes")]
         ("snes", "changing code", ram::snes),
         #[cfg(feature = "snes")]

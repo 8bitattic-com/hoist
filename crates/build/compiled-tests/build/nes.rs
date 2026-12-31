@@ -62,3 +62,153 @@ pub fn ntsc() -> Vec<u8> {
 pub fn pal() -> Vec<u8> {
     timing(1)
 }
+
+/// A board to try.
+struct Board {
+    mapper: u8,
+    submapper: u8,
+    /// KiB of each.
+    prg: usize,
+    chr: usize,
+    /// What to write to its registers, over and over. After each, a routine
+    /// in every window runs, whatever bank is there now.
+    writes: Vec<(u16, u8)>,
+    /// What to read each time too.
+    reads: Vec<u16>,
+    /// What its interrupt writes, to acknowledge it.
+    acknowledge: Vec<(u16, u8)>,
+}
+
+/// Runs code in every bank the writes put in a window, which reads all the
+/// windows, with the picture on. Each bank of ROM has bytes of its own.
+fn board(b: &Board) -> Vec<u8> {
+    const PRG: usize = 0x10;
+    const BANK: usize = 0x2000;
+    /// The last bank has the game, or the last of every four, as some boards
+    /// switch 32 KiB at a time.
+    const GAME: u16 = 0xE100;
+    /// Where each bank has its routine.
+    const ROUTINE: usize = 0x10;
+
+    let jsr = |at: usize| op16(0x20, at as u32);
+    // The subroutine that calls them all, and reads.
+    let mut visit = vec![];
+    for window in [0x8000, 0xA000, 0xC000, 0xE000] {
+        visit.extend(jsr(window + ROUTINE));
+    }
+    for &at in &b.reads {
+        visit.extend(op16(0xAD, at as u32)); // lda at; adc 12; sta 12
+        visit.extend([0x65, 0x12, 0x85, 0x12]);
+    }
+    visit.push(0x60);
+    let start = GAME as usize + visit.len();
+
+    let mut code = vec![0x78, 0xD8, 0xA2, 0xFF, 0x9A]; // sei; cld; ldx #FF; txs
+    for _ in 0..2 {
+        code.extend([0x2C, 0x02, 0x20, 0x10, 0xFB]); // bit 2002; bpl
+    }
+    code.extend([set(0x2006, 0x20), set(0x2006, 0)].concat());
+    // ldx #0; ldy #8; stx 2007; inx; bne; dey; bne: every tile, twice for
+    // each of two nametables
+    code.extend([
+        0xA2, 0x00, 0xA0, 0x08, 0x8E, 0x07, 0x20, 0xE8, 0xD0, 0xFA, 0x88, 0xD0, 0xF7,
+    ]);
+    code.extend([set(0x2006, 0x3F), set(0x2006, 0)].concat());
+    // stx 2007; inx; cpx #20; bne
+    code.extend([0x8E, 0x07, 0x20, 0xE8, 0xE0, 0x20, 0xD0, 0xF8]);
+    for (at, v) in [(0x4017, 0x40), (0x2001, 0x1E), (0x2000, 0x88)] {
+        code.extend(set(at, v));
+    }
+    code.push(0x58); // cli
+    let again = start + code.len();
+    for &(at, v) in &b.writes {
+        code.extend([0xE6, 0x10]); // inc 10
+        code.extend(set(at, v));
+        code.extend(jsr(GAME as usize));
+    }
+    code.extend(op16(0x4C, again as u32));
+    let nmi = start + code.len();
+    // pha; inc 20; lda 10; sta 21; pla; rti
+    code.extend([0x48, 0xE6, 0x20, 0xA5, 0x10, 0x85, 0x21, 0x68, 0x40]);
+    let irq = start + code.len();
+    // pha; inc 22; lda 10; sta 23; ...; pla; rti
+    code.extend([0x48, 0xE6, 0x22, 0xA5, 0x10, 0x85, 0x23]);
+    for &(at, v) in &b.acknowledge {
+        code.extend(set(at, v));
+    }
+    code.extend([0x68, 0x40]);
+    let game = [visit, code].concat();
+
+    let mut rom = b"NES\x1a".to_vec();
+    rom.extend([(b.prg / 16) as u8, (b.chr / 8) as u8]);
+    rom.extend([b.mapper << 4, b.mapper & 0xF0 | 8, b.submapper << 4]);
+    rom.resize(PRG, 0);
+    let mut random = 0x2545_F491u32;
+    rom.resize_with(PRG + (b.prg + b.chr) * 0x400, || {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        random as u8
+    });
+    let banks = b.prg * 0x400 / BANK;
+    for bank in 0..banks {
+        let at = PRG + bank * BANK;
+        // lda #bank; adc 12; adc 8000; adc A001; adc C002; adc E003; sta 12;
+        // tax; inc 300,x; rts
+        let mut routine = vec![0xA9, bank as u8, 0x65, 0x12];
+        for window in 0..4 {
+            routine.extend(op16(0x6D, 0x8000 + window * 0x2001));
+        }
+        routine.extend([0x85, 0x12, 0xAA, 0xFE, 0x00, 0x03, 0x60]);
+        place(&mut rom, at + ROUTINE, &routine);
+        if bank % 4 == 3 || bank == banks - 1 {
+            place(&mut rom, at + GAME as usize % BANK, &game);
+            for (v, to) in [(0x1FFA, nmi), (0x1FFC, start), (0x1FFE, irq)] {
+                place(&mut rom, at + v, &(to as u16).to_le_bytes());
+            }
+        }
+    }
+    rom
+}
+
+/// Every value of a board's one register that switches something, and more.
+fn latch(mapper: u8, submapper: u8, prg: usize, chr: usize) -> Vec<u8> {
+    let writes = (0..64u8).flat_map(|v| {
+        let v = v.wrapping_mul(0x4D);
+        // The second is where Fire Hawk's board has its other register.
+        [(0xC000 | (v as u16) << 4, v), (0x9000, v >> 1)]
+    });
+    board(&Board {
+        mapper,
+        submapper,
+        prg,
+        chr,
+        writes: writes.collect(),
+        reads: vec![],
+        acknowledge: vec![],
+    })
+}
+
+pub fn uxrom() -> Vec<u8> {
+    latch(2, 2, 128, 0)
+}
+
+pub fn cnrom() -> Vec<u8> {
+    latch(3, 0, 32, 32)
+}
+
+pub fn axrom() -> Vec<u8> {
+    latch(7, 0, 256, 0)
+}
+
+pub fn color_dreams() -> Vec<u8> {
+    latch(11, 0, 128, 128)
+}
+
+pub fn gxrom() -> Vec<u8> {
+    latch(66, 0, 128, 32)
+}
+
+pub fn camerica() -> Vec<u8> {
+    latch(71, 0, 256, 0)
+}

@@ -5,7 +5,8 @@ sidebar:
   order: 2
 ---
 
-Runs NTSC and PAL games on NROM, UxROM, MMC1, MMC2, MMC3, MMC4 and MMC5 boards.
+Runs NTSC and PAL games on NROM, UxROM, CNROM, AxROM, GxROM, Color Dreams,
+Camerica and MMC1 to MMC5 boards.
 
 Each section below lists what is implemented, then what isn't and why.
 
@@ -15,12 +16,22 @@ Each section below lists what is implemented, then what isn't and why.
 | --- | --- |
 | NROM (0) | Supported |
 | UxROM (2) | Supported |
+| CNROM (3) | Supported |
+| AxROM (7) | Supported |
+| Color Dreams (11) | Supported |
+| GxROM (66) | Supported |
+| Camerica (71) | Supported, with Fire Hawk's nametable register |
 | MMC1 (1) | Supported, including SUROM's 512 KiB; not SOROM or SXROM save RAM banking |
 | MMC3 (4) | Supported, as MMC3B/C; not MMC3A's IRQ behaviour, and MMC6 is treated as MMC3 |
 | MMC5 (5) | Supported, with its sound, but for the gaps below |
 | MMC2 (9) | Supported |
 | MMC4 (10) | Supported, but tried with no game: only unit tests cover it |
 | Every other mapper | Refused: the build stops with an error |
+
+None of the games here is on a CNROM, AxROM, Color Dreams, GxROM or Camerica
+board, so only unit tests and made up games cover those. On some boards the ROM
+answers a write too, which ANDs the two. A NES 2.0 submapper says which do.
+Without one, a CNROM's or a GxROM's does, and the other boards' don't.
 
 iNES and NES 2.0 headers are read, with horizontal, vertical,
 single-screen and four-screen mirroring. Boards get 8 KiB of save RAM at
@@ -32,10 +43,6 @@ The mappers that aren't supported rule out, among others:
 
 | Mapper | Games |
 | --- | --- |
-| CNROM (3) | Gradius, Arkanoid, Paperboy, Solomon's Key |
-| AxROM (7) | Battletoads, Marble Madness, Wizards & Warriors, R.C. Pro-Am, Solstice |
-| GxROM (66) | Super Mario Bros. / Duck Hunt |
-| Camerica (71) | Micro Machines, Fire Hawk |
 | BNROM (34) | Deadly Towers |
 | RAMBO-1 (64) | Shinobi, Klax |
 | FME-7 (69) | Batman: Return of the Joker, Gimmick! |
@@ -50,7 +57,7 @@ Not implemented:
 | MMC6's RAM protection | Not done yet. StarTropics and Zoda's Revenge read it wrongly, so their saves are likely broken |
 | SOROM and SXROM save RAM banking | Not done yet. Koei games such as Nobunaga's Ambition get 8 KiB of save RAM instead of 16 or 32 KiB |
 | MMC3's IRQ counter clocked by real fetches | It is clocked from the pattern table settings, which is right for the usual layouts. Unusual ones can get a wrong or extra IRQ |
-| NES 2.0's submapper, RAM sizes and exponent sizes | Not done yet. ROMs using the exponent size notation fail to load |
+| NES 2.0's RAM sizes and exponent sizes | Not done yet. ROMs using the exponent size notation fail to load |
 | The size of an MMC5 board's RAM | Dumps don't say it reliably. A game sees 64 KiB, the most the chip can bank, so one that reads a bank its board lacks finds RAM rather than open bus |
 | The MMC5's sound port in read mode (`$5010` bit 0) | No game is known to use it. The level then stays as it is |
 | The MMC5A's timer and pins (`$5207`–`$520A`) and `$5800` | No game is known to need them: Just Breed writes `$5800`, which has nothing on it. They read as open bus |
@@ -154,7 +161,8 @@ Not implemented:
 ## Compiled code
 
 The build finds code from the NMI, reset and IRQ vectors in the banks mapped at
-power-on, from the game's labels and from what
+power-on (on boards that switch 32 KiB at a time, those of every bank that has
+some), from the game's labels and from what
 [play found](../guides/playing.md#misses). It resolves indirect jumps whose
 targets are constant and, in games without labels from a disassembly, reads
 jump tables after dispatch routines (like Super Mario Bros.' `JumpEngine`).
@@ -168,8 +176,8 @@ Not compiled until play finds it, so run on the interpreter at first:
 
 - Code in RAM.
 - Code in switchable banks that no label reached. There is no bank tracking:
-  discovery follows code within its own 8 KiB window and into windows the board
-  keeps fixed.
+  discovery follows code within its own window, into those that switch together
+  with it and into windows the board keeps fixed.
 - Code behind jump tables, in games with labels from a disassembly.
 - Code called in a fixed window that the game sets up unusually. MMC1 is assumed
   to keep the last bank at `$C000` (of the code's own half, on 512 KiB boards),
@@ -186,8 +194,9 @@ Never compiled:
   that switches separately, whose bytes can change: at `$BFFF` on MMC1, at
   `$9FFF` and `$BFFF` on MMC3, and at `$9FFF`, `$BFFF` and `$DFFF` on MMC5.
 
-Compiled code on MMC1 and MMC5 boards never reads other windows straight from
-the ROM, as any of them can switch. That costs speed only.
+Compiled code reads the windows that switch with its own, and those the board
+keeps fixed, straight from the ROM. On MMC1 and MMC5
+boards none is fixed, which costs some speed.
 
 ## Testing
 
@@ -203,17 +212,20 @@ the ROM, as any of them can switch. That costs speed only.
 Unit tests cover the region a name and a header give, each region's frame length
 and frame counter, headers and banks (SUROM's too), MMC2's and MMC4's switches as
 a line is drawn, the MMC5's banks, RAM, line counter, tiles, split and sound,
-instructions that cross banks, the generated palette, an unplugged controller,
+the banks and bus conflicts of the boards with one register, instructions that
+cross banks, the vectors of 32 KiB banks, the generated palette, an unplugged controller,
 and the interpreter's timing inside a compiled game.
 
 Not tested: unofficial opcodes, `cpu_interrupts_v2`, dummy reads, sprite
 overflow, PPU open bus, mid-frame palette changes and emphasis, mid-line
 effects, the mixer, PAL timing within a frame (the free suites are for NTSC), DMC
-DMA conflicts, UxROM and the rest of MMC1, and battery
+DMA conflicts, the rest of MMC1, and battery
 saves.
 
 Compiled code is compared with the interpreter on nestest, the CPU, MMC3 and
 `ppu_vbl_nmi` ROMs, and made up games: two that change their code in RAM, on MMC3
-and MMC5 boards, and one of interrupts and sound for each region. See
+and MMC5 boards, one of interrupts and sound for each region, and one for each
+of the boards with one register, which writes its register over and over and
+runs code in every bank. See
 [Testing](../guides/tests.md#comparing-compiled-code-with-the-interpreter).
 `crates/runtime/module/examples/diff.rs` does the same with one game.
