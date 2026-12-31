@@ -74,13 +74,21 @@ pub struct Rtc {
     pub live: [u8; 5],
     /// Cycles into the current second.
     pub sub: u32,
-    /// Wall-clock time (Unix seconds) this state corresponds to, if known,
-    /// and cycles into that second: it moves on while the clock is halted.
+    /// Wall-clock time (Unix seconds) this state corresponds to, 0 if not
+    /// known, and cycles into that second: it moves on while the clock is halted.
     pub unix: u64,
     unix_sub: u32,
     latch_armed: bool,
     /// Set when the game sets the clock, or with every cart RAM save.
     pub dirty: bool,
+}
+
+/// A second passes at the wall-clock time `unix`, if it is known: a host may
+/// set it late, or not at all.
+fn pass(unix: &mut u64) {
+    if *unix != 0 {
+        *unix += 1;
+    }
 }
 
 /// Size of [`Rtc::to_bytes`].
@@ -97,7 +105,7 @@ impl Rtc {
         self.unix_sub += cycles;
         while self.unix_sub >= CYCLES_PER_SECOND {
             self.unix_sub -= CYCLES_PER_SECOND;
-            self.unix += 1;
+            pass(&mut self.unix);
         }
         if self.halted() {
             return;
@@ -199,7 +207,8 @@ pub struct HuC3Clock {
     /// Seconds into the current minute, and cycles into the current second.
     seconds: u8,
     sub: u32,
-    /// Wall-clock time (Unix seconds) this state corresponds to, if known.
+    /// Wall-clock time (Unix seconds) this state corresponds to, 0 if not
+    /// known.
     unix: u64,
     /// The microcontroller's access address and the last command's
     /// argument and result.
@@ -215,7 +224,7 @@ impl HuC3Clock {
         self.sub += cycles;
         while self.sub >= CYCLES_PER_SECOND {
             self.sub -= CYCLES_PER_SECOND;
-            self.unix += 1;
+            pass(&mut self.unix);
             self.add_seconds(1);
         }
     }
@@ -1101,5 +1110,25 @@ mod tests {
         let mut r = Rtc::from_bytes(&r.to_bytes()).unwrap();
         r.catch_up(1_605);
         assert_eq!(r.live, [5, 0, 0, 0, 0]);
+    }
+
+    /// A host that sets the time late, or first with a later save, doesn't
+    /// move the clock on by the years since 1970.
+    #[test]
+    fn time_set_late_adds_nothing() {
+        let now = 1_800_000_000;
+        let mut rtc = Rtc::default();
+        rtc.tick(2 * CYCLES_PER_SECOND);
+        let mut saved = Rtc::from_bytes(&rtc.to_bytes()).unwrap();
+        for rtc in [&mut rtc, &mut saved] {
+            rtc.catch_up(now);
+            assert_eq!((rtc.live, rtc.unix), ([2, 0, 0, 0, 0], now));
+            rtc.catch_up(now + 3);
+            assert_eq!(rtc.live, [5, 0, 0, 0, 0]);
+        }
+        let mut clock = HuC3Clock::default();
+        clock.tick(2 * CYCLES_PER_SECOND);
+        clock.catch_up(now);
+        assert_eq!((clock.seconds, clock.minutes, clock.days), (2, 0, 0));
     }
 }
