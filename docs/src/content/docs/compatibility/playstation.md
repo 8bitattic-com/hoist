@@ -193,6 +193,8 @@ Not implemented:
 | --- | --- |
 | `Forward`, `Backward`, `SetSession` and `Reset` | Not done yet. The drive accepts them and does nothing |
 | Exact drive timing | Pauses, stops, changes of speed and spinning up take the times measured on consoles, but a command's acknowledgement is a fixed delay, and seeks are fitted to the few times measured. Games sensitive to drive timing may desync streaming or loading |
+| Muting XA audio alone (`ADPMUTE`) | Not done yet. `Mute` works, for all the drive's audio |
+| `Play` after an automatic pause at a track's end | It goes on to the next track. A console's stays at the end of the old one, and pauses again at once |
 | XA audio's resampling filter, and a deeper drive audio buffer | XA audio is resampled linearly, and at most a quarter second of drive audio is held, so audio can drop out if the drive gets ahead |
 
 ## DMA, timers and interrupts
@@ -208,6 +210,7 @@ Not implemented:
 | Gap | Why not |
 | --- | --- |
 | DMA chopping, priorities and waiting for the device | Not done yet, except that the MDEC's and the SPU's channels wait for it and move a block at a time. Every other transfer completes at once, stalling the CPU for a cycle a word |
+| An interrupt for each block of a transfer (`DICR`'s bits 0 to 6) | Not done yet. A channel interrupts only at the end of its transfer |
 | Linked lists that loop | Not done yet. The transfer ends after about a million packets. A console's goes on until the game stops it |
 | The hblank's exact position | Timer 0's hblank is fixed to outside the line's active part (clocks 488 to 3288, or 3300 on PAL), not where the display range puts it |
 | Timer 0 counting dot clocks across a resolution change | Not done yet. It jumps |

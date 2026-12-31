@@ -23,6 +23,8 @@ few calls Rust's standard library makes. The host:
   instantiates the same module on the same memory and calls
   `wasi_thread_start(tid, arg)`, and return a tid above 0 (or below 0
   if it can't). The module only spawns from `hoist_set_threads`.
+- Ends the game if a helper's worker fails. A module can't tell that one
+  did, and may wait for its work for ever.
 
 The module waits on its helpers with atomics, which a browser's main thread may
 not do: run it in a worker. In a browser, shared memory needs a cross-origin
