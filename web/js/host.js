@@ -30,7 +30,8 @@ const MAX_IN_FLIGHT = 3;
 
 // One running module, in its worker (a RemoteGame).
 class Session {
-  constructor(game, audio, { discs = null, ahead = null }, gpu) {
+  // `kept` is what earlier visits stored: the game's saves, and its issues.
+  constructor(game, audio, { discs = null, ahead = null }, gpu, kept) {
     const { info } = game;
     this.game = game;
     this.audio = audio;
@@ -64,7 +65,7 @@ class Session {
     this.autoStopping = false;
     const port = screen.connect();
     game.post({
-      type: "init", saves: this.saves.stored(), threads: RemoteGame.threads(), audio: audio.ring.shared,
+      type: "init", saves: kept.saves, threads: RemoteGame.threads(), audio: audio.ring.shared,
       input: this.input.shared, screen: port, gpu, check: params.has("check"),
     }, [port]);
     // The GPU level the module draws at, once it says.
@@ -81,10 +82,10 @@ class Session {
     this.showPorts();
     // The number of the next frame to run, from power-on.
     this.next = 0;
-    this.issues = new Issues(info);
+    this.issues = new Issues(info, kept.issues);
     this.reads = new Reads(info);
     $("readsDownload").hidden = !info.media;
-    // Whether local storage had room for the saves and for the issues.
+    // Whether the last try stored the saves, and the issues.
     this.stored = { saves: true, issues: true };
     // This session's misses (and pages, by pageKey) that were already
     // cleared, and the module's misses as last sent.
@@ -141,18 +142,21 @@ class Session {
     $("title").textContent = `${info.title} (${info.console}/${info.model}${drawn})`;
   }
 
-  // Stores changed saves. While they, or the files for the next build, don't
-  // fit in local storage, the page says so. Returns whether the saves are
-  // stored.
-  store() {
-    this.stored.saves = this.saves.persist();
+  // Stores changed saves. Returns whether they are stored.
+  async store() {
+    this.stored.saves = await this.saves.persist();
+    this.showStorage();
+    return this.stored.saves;
+  }
+
+  // While the browser doesn't store the saves, or the files for the next
+  // build, the page says so.
+  showStorage() {
+    if (session !== this) return;
     const { saves, issues } = this.stored;
-    const room = this.issues.empty ? "open your other games and download and clear their files to make room"
-      : "download and clear the files below to make room";
-    $("storage").textContent = saves ? "Browser storage is full: download the files below, or closing this tab loses what is new in them."
-      : `Browser storage is full, and this game's latest save is not stored: ${room}. Until then, closing this tab loses it.`;
+    $("storage").textContent = saves ? "The browser didn't store the files below, perhaps for lack of room: download them, or closing this tab loses what is new in them."
+      : "The browser didn't store this game's latest save, perhaps for lack of room. The page keeps trying: until it can, closing this tab loses it.";
     $("storage").hidden = saves && issues;
-    return saves;
   }
 
   stop() {
@@ -438,13 +442,6 @@ class Session {
   // Lists the files for the next build.
   showIssues() {
     const { issues } = this;
-    try {
-      issues.persist();
-      this.stored.issues = true;
-    } catch {
-      this.stored.issues = false;
-    }
-    this.store();
     $("issues").hidden = issues.empty;
     const files = [];
     if (issues.misses.size || issues.pages.size) {
@@ -457,6 +454,10 @@ class Session {
       li.textContent = t;
       return li;
     }));
+    issues.persist().then(() => true, () => false).then((stored) => {
+      this.stored.issues = stored;
+      this.showStorage();
+    });
   }
 
   // Lets go of every key: the page lost focus, so it won't hear them released.
@@ -490,8 +491,9 @@ async function start(game, media, n) {
   try {
     audio = await AudioOut.create(game.info.audio.sample_rate, game.info.audio.channels);
     const level = await screen.ready;
+    const [saves, issues] = await Promise.all([new Saves(game.info).stored(), Issues.load(game.info)]);
     if (n === opened) {
-      session = new Session(game, audio, media, params.get("gpu") === "0" ? 0 : level);
+      session = new Session(game, audio, media, params.get("gpu") === "0" ? 0 : level, { saves, issues });
       return;
     }
   } catch (err) {
@@ -517,10 +519,11 @@ let waitingForDisc = null;
 // as Disc.fetch does.
 async function openModule(name, load, fetchDiscs = () => null) {
   if (!screen) return;
-  if (session && !session.store() && !confirm("Browser storage is full, so this game's latest save is not stored. Open another game and lose it?")) return;
+  if (session && !(await session.store()) && !confirm("The browser didn't store this game's latest save. Open another game and lose it?")) return;
   const n = ++opened;
   session?.stop();
   session = null;
+  $("storage").hidden = true;
   waitingForDisc?.terminate();
   waitingForDisc = null;
   $("discButton").hidden = true;
@@ -646,5 +649,9 @@ document.addEventListener("visibilitychange", () => {
   session?.store();
   session?.pump();
 });
-// Asks before leaving loses a save that doesn't fit in local storage.
-window.addEventListener("beforeunload", (e) => { if (session && !session.store()) e.preventDefault(); });
+// Asks before leaving loses a save the browser wouldn't store. What changed
+// since the last try is stored as the page closes.
+window.addEventListener("beforeunload", (e) => {
+  session?.store();
+  if (session && !session.stored.saves) e.preventDefault();
+});

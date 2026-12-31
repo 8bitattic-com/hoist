@@ -164,13 +164,13 @@ A module keeps what the game's console would:
 | Nintendo 64 | The cartridge's save memory, and a [Controller Pak](../compatibility/nintendo-64.md#controllers-and-saves) for each controller |
 | PlayStation | Two memory cards |
 
-The page stores them when they change, in the browser's local storage under the
+The page stores them when they change, in the browser's IndexedDB under the
 ROM's SHA-1, so they outlast a new build. Each game has its own Controller Paks
 and memory cards. The page can't export saves or import them.
 
-Local storage holds about 5 MB for all games together, with the misses not yet
-cleared. When a save doesn't fit, the page says so and keeps trying until
-clearing misses makes room.
+The misses not yet cleared are kept there too. How much fits is up to the
+browser: gigabytes, on a disk with room. When it doesn't store a save, the page
+says so and keeps trying.
 
 ## How the player works
 

@@ -71,7 +71,7 @@
          for a few seconds, then closes on the disc you picked. <em>Lid open</em> leaves it open.</p>
       <p>Modules keep the pages of RAM that code the build did not compile ran from, in the
          misses file, so the next build compiles it. Keep every misses file you download until <code>hoist build</code> has used
-         it: its pages are the only copy of that code. Saves, and the files for the next build until you clear them, are kept in this browser's local storage.</p>
+         it: its pages are the only copy of that code. Saves, and the files for the next build until you clear them, are kept in this browser (IndexedDB).</p>
     </details>
   </main>
   <!-- Classic scripts, not modules: the workers are made from their functions' source. -->
@@ -82,6 +82,7 @@
   <script src="js/disc.js"></script>
   <script src="js/audio.js"></script>
   <script src="js/input.js"></script>
+  <script src="js/store.js"></script>
   <script src="js/saves.js"></script>
   <script src="js/issues.js"></script>
   <script src="js/reads.js"></script>

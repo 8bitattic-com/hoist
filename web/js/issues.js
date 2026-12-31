@@ -1,5 +1,5 @@
-// What the next `hoist build` should learn from, per game, kept in local storage
-// until the player clears it: the misses, every instruction a module ran
+// What the next `hoist build` should learn from, per game, kept until the
+// player clears it: the misses, every instruction a module ran
 // through its interpreter because the build did not compile it, and the
 // pages of RAM that code ran from. Each download is its own file: its pages
 // are the only copy of that code until it is learned from.
@@ -28,13 +28,9 @@ const RAM_SPACE = "ffff:";
 const pageKey = (p) => `${p.addr}:${p.bytes}`;
 
 class Issues {
-  constructor(info) {
+  // `stored` is what `load` gave for the game.
+  constructor(info, stored) {
     this.info = info;
-    this.key = `hoist-issues:${info.console}:${info.sha1}`;
-    let stored = null;
-    try {
-      stored = JSON.parse(localStorage.getItem(this.key));
-    } catch { /* start afresh */ }
     this.misses = new Set(stored?.misses ?? []);
     // Pages of RAM code, by pageKey: { addr, bytes, ran: Set }.
     this.pages = new Map();
@@ -42,6 +38,10 @@ class Issues {
     // When the first miss in the list was noted, which names the file.
     this.stamp = stored?.stamp ?? null;
   }
+
+  static key(info) { return `${info.console}:${info.sha1}:misses`; }
+
+  static load(info) { return Store.get(Issues.key(info)); }
 
   get empty() { return this.misses.size === 0 && this.pages.size === 0; }
 
@@ -67,10 +67,11 @@ class Issues {
     }
   }
 
-  // Throws if local storage is full.
+  // Fails if there is no room.
   persist() {
-    const data = { misses: [...this.misses], pages: this.pageList(), stamp: this.stamp };
-    localStorage.setItem(this.key, JSON.stringify(data));
+    const key = Issues.key(this.info);
+    if (this.empty) return Store.remove(key);
+    return Store.put(key, { misses: [...this.misses], pages: this.pageList(), stamp: this.stamp });
   }
 
   download() {
@@ -92,6 +93,5 @@ class Issues {
     this.misses.clear();
     this.pages.clear();
     this.stamp = null;
-    localStorage.removeItem(this.key);
   }
 }
