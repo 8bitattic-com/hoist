@@ -188,6 +188,10 @@ impl Compiler {
         let mut command = Command::new(cargo);
         command
             .current_dir(&root)
+            // Cargo takes these instead of `.cargo/config.toml`'s flags, not
+            // as well, so the runtimes would lose their SIMD.
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .args(["build", "--release", "--target", TARGET])
             .args(["--message-format", "json-render-diagnostics"])
             .args(["-p", "hoist-core"]);

@@ -47,6 +47,10 @@ of the four can be elsewhere, with [an option](../reference/command.md#options).
 
 What is in `publish` is replaced only once the whole build has worked.
 
+Builds on one computer take turns with a library. On a network drive, build a
+game from one computer at a time: of two builds at once, one can lose what the
+other learned.
+
 A library goes with one exact ROM, and with another's it is an error. Its files
 have the ROM's name, so rename them together. Earlier versions of hoist kept a
 library beside its ROM: a build that finds one there stops, and says which files
