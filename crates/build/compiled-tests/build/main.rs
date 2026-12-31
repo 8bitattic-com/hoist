@@ -10,6 +10,8 @@
 mod genesis;
 #[cfg(feature = "n64")]
 mod n64;
+#[cfg(feature = "nes")]
+mod nes;
 #[cfg(feature = "ps1")]
 mod ps1;
 #[cfg(any(feature = "gb", feature = "nes", feature = "snes", feature = "sms"))]
@@ -223,6 +225,10 @@ fn main() {
         ("nes", "changing code", ram::nes),
         #[cfg(feature = "nes")]
         ("nes", "changing code, MMC5", ram::nes_mmc5),
+        #[cfg(feature = "nes")]
+        ("nes", "interrupts and sound", nes::ntsc),
+        #[cfg(feature = "nes")]
+        ("nes", "interrupts and sound, PAL", nes::pal),
         #[cfg(feature = "snes")]
         ("snes", "changing code", ram::snes),
         #[cfg(feature = "snes")]

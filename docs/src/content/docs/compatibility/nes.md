@@ -5,7 +5,7 @@ sidebar:
   order: 2
 ---
 
-Runs NTSC games on NROM, UxROM, MMC1, MMC2, MMC3, MMC4 and MMC5 boards.
+Runs NTSC and PAL games on NROM, UxROM, MMC1, MMC2, MMC3, MMC4 and MMC5 boards.
 
 Each section below lists what is implemented, then what isn't and why.
 
@@ -50,13 +50,30 @@ Not implemented:
 | MMC6's RAM protection | Not done yet. StarTropics and Zoda's Revenge read it wrongly, so their saves are likely broken |
 | SOROM and SXROM save RAM banking | Not done yet. Koei games such as Nobunaga's Ambition get 8 KiB of save RAM instead of 16 or 32 KiB |
 | MMC3's IRQ counter clocked by real fetches | It is clocked from the pattern table settings, which is right for the usual layouts. Unusual ones can get a wrong or extra IRQ |
-| NES 2.0's submapper, RAM sizes, region and exponent sizes | Not done yet. ROMs using the exponent size notation fail to load |
+| NES 2.0's submapper, RAM sizes and exponent sizes | Not done yet. ROMs using the exponent size notation fail to load |
 | The size of an MMC5 board's RAM | Dumps don't say it reliably. A game sees 64 KiB, the most the chip can bank, so one that reads a bank its board lacks finds RAM rather than open bus |
 | The MMC5's sound port in read mode (`$5010` bit 0) | No game is known to use it. The level then stays as it is |
 | The MMC5A's timer and pins (`$5207`–`$520A`) and `$5800` | No game is known to need them: Just Breed writes `$5800`, which has nothing on it. They read as open bus |
 | How the MMC5 watches the CPU's bus | It is taken to see `$2000` and `$2001` through their mirrors too, and to restart its line counter when the CPU takes an NMI, but not when a game reads `$FFFA` or `$FFFB` itself |
 | Trainers | Skipped rather than loaded at `$7000`, so old hacked dumps that need them fail |
 | Boards without save RAM | Every board gets 8 KiB, even NROM and UxROM. A mislabelled dump without the battery bit loses its saves |
+
+## Region
+
+A game runs as on an NTSC console (60 frames a second) or a PAL one (50), with
+that one's clocks, picture timing and sound rates. A NES 2.0 header says which.
+Most dumps have an iNES header, which doesn't, so then it is in the ROM file's
+name, as No-Intro has it: `Asterix (Europe).nes` is PAL. A game sold elsewhere
+too, such as one named `(USA, Europe)`, is NTSC, and so is one whose name says
+nothing. `hoist info` shows the region, and
+[decision 25](https://github.com/8bitattic-com/hoist/blob/main/docs/decisions/0025-nes-region-from-the-files-name.md)
+says why it is so.
+
+Not implemented:
+
+| Gap | Why not |
+| --- | --- |
+| Dendy timing | Not done yet. Games whose header asks for it run as NTSC |
 
 ## CPU
 
@@ -79,7 +96,8 @@ Not implemented:
 
 ## Video
 
-Implemented: timing per dot, 341 by 262, with the odd-frame skip, V-blank
+Implemented: timing per dot, 341 by 262 with the odd-frame skip (PAL: 341 by
+312, without), V-blank
 flag and NMI timing, read suppression, and the scroll registers copied at
 the right dots. Sprite 0 hit is at the exact dot. The 8-sprite limit, 8×16
 sprites, left-edge clipping and the sprite priority quirk are all modelled.
@@ -87,6 +105,7 @@ On MMC2 and MMC4 boards, whose pattern banks switch after particular tiles, a
 line makes every fetch the console does, in its order, whether it shows or not.
 MMC5 boards have their extended attributes, fill mode, vertical split and
 separate banks for 8×16 sprites.
+A PAL console's black border covers the first line and two pixels at each side.
 The palette is generated from the NTSC signal levels.
 
 Not implemented:
@@ -99,13 +118,15 @@ Not implemented:
 | The 8 bytes of sprite memory overwritten if `$2003` is 8 or more as drawing starts | Games set it to 0 before copying their sprites |
 | Sprite overflow's scan bug | Overflow is idealised, and set a line late |
 | The colour shown while rendering is off, `$2007` accesses and `$2004` reads during rendering, OAM decay | Not done yet |
-| PAL and Dendy timing; RGB palettes for VS System and PlayChoice | NTSC only, so PAL releases run fast with high music |
+| RGB palettes for VS System and PlayChoice; the PAL chip's slightly different hues | Not done yet |
+| The PAL chip's refresh of sprite memory, from 24 lines into V-blank | Games copy their sprites before it |
 | Overscan crop | The full 256×240 is shown, so the top and bottom 8 lines TVs hide are visible |
 
 ## Audio
 
 Implemented: both pulse channels with sweep, the triangle, noise and DMC,
-the frame counter in both modes with its IRQ, and the non-linear mixer. The
+the frame counter in both modes with its IRQ, each at the region's rates, and
+the non-linear mixer. The
 MMC5's two pulse channels and its 8-bit level are mixed in. Output is 48 kHz
 mono.
 
@@ -114,7 +135,6 @@ Not implemented:
 | Gap | Why not |
 | --- | --- |
 | Expansion audio (FDS, VRC6, VRC7, Namco 163, Sunsoft 5B) | Their boards aren't supported |
-| PAL rates | NTSC only, so PAL games play at the wrong pitch and tempo |
 | The output low-pass | Not done yet. The sound is brighter than hardware |
 | DMC start delay after a `$4015` write; the frame counter's power-on state | DMC starts at once, and the frame counter starts at 0 |
 
@@ -180,18 +200,20 @@ the ROM, as any of them can switch. That costs speed only.
 | Blargg `instr_test-v5` | The official opcodes |
 | Blargg `cpu_timing_test6`, `ppu_vbl_nmi`, `oam_read`, `sprite_hit_tests_2005`, `apu_test` 1–8, `mmc3_test_2` 1–5 (6 is for the MMC3A) | All |
 
-Unit tests cover headers and banks (SUROM's too), MMC2's and MMC4's switches as
+Unit tests cover the region a name and a header give, each region's frame length
+and frame counter, headers and banks (SUROM's too), MMC2's and MMC4's switches as
 a line is drawn, the MMC5's banks, RAM, line counter, tiles, split and sound,
 instructions that cross banks, the generated palette, an unplugged controller,
 and the interpreter's timing inside a compiled game.
 
 Not tested: unofficial opcodes, `cpu_interrupts_v2`, dummy reads, sprite
 overflow, PPU open bus, mid-frame palette changes and emphasis, mid-line
-effects, the mixer, DMC DMA conflicts, UxROM and the rest of MMC1, and battery
+effects, the mixer, PAL timing within a frame (the free suites are for NTSC), DMC
+DMA conflicts, UxROM and the rest of MMC1, and battery
 saves.
 
 Compiled code is compared with the interpreter on nestest, the CPU, MMC3 and
-`ppu_vbl_nmi` ROMs, and two made up games that change their code in RAM, on MMC3
-and MMC5 boards: see
+`ppu_vbl_nmi` ROMs, and made up games: two that change their code in RAM, on MMC3
+and MMC5 boards, and one of interrupts and sound for each region. See
 [Testing](../guides/tests.md#comparing-compiled-code-with-the-interpreter).
 `crates/runtime/module/examples/diff.rs` does the same with one game.

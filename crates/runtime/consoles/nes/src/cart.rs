@@ -1,6 +1,7 @@
 //! iNES cartridges: the header, PRG and CHR memory, and the mapper.
 
 use crate::mmc5::{Mmc5, Prg, TileFetch};
+use crate::region::Region;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mirroring {
@@ -30,6 +31,7 @@ pub struct Header {
     pub battery: bool,
     pub trainer: bool,
     pub nes2: bool,
+    pub region: Region,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -71,6 +73,12 @@ impl Header {
             // Old dumps with junk ("DiskDude!") in bytes 7-15: the upper nibble is garbage.
             mapper &= 0x0F;
         }
+        // An iNES header's byte 9 can say it too. Few dumps' do, so the build
+        // writes there what the file's name says.
+        let pal = match nes2 {
+            true => rom[12] & 3 == 1,
+            false => rom[9] & 1 != 0 && rom[12..16] == [0; 4],
+        };
         let mirroring = if rom[6] & 8 != 0 {
             Mirroring::FourScreen
         } else {
@@ -84,6 +92,7 @@ impl Header {
             battery: rom[6] & 2 != 0,
             trainer: rom[6] & 4 != 0,
             nes2,
+            region: if pal { Region::Pal } else { Region::Ntsc },
         })
     }
 }
@@ -412,7 +421,7 @@ impl Cartridge {
             }
             _ if let Mapper::Mmc5(m) = &mut self.mapper => {
                 if addr < 0x6000 {
-                    m.write(addr, v, cycle * 3);
+                    m.write(addr, v, self.header.region.dots(cycle));
                     self.irq_at = m.irq_at();
                     // Its RAM and its line counter move no banks.
                     if addr < 0x5200 {

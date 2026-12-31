@@ -30,6 +30,7 @@ say why, and what was turned down.
 | [22](0022-refuse-libcrypt-discs-without-their-sbi.md) | Refuse to build a LibCrypt game without its `.sbi` | Accepted |
 | [23](0023-one-command-one-folder.md) | Build a game with one command, from one folder to another | Accepted |
 | [24](0024-controllers-have-fixed-numbers.md) | Give controllers fixed numbers, apart from ports | Accepted |
+| [25](0025-nes-region-from-the-files-name.md) | Take a NES game's region from its file's name | Accepted |
 
 ## Adding one
 

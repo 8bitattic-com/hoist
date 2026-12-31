@@ -38,11 +38,12 @@ pub struct Machine {
 
 impl Machine {
     pub fn new(cart: Cartridge) -> Self {
-        let mut ppu = Ppu::new();
+        let region = cart.header.region;
+        let mut ppu = Ppu::of(region);
         ppu.clock_scanlines = cart.counts_scanlines();
         ppu.watched = cart.watches_fetches();
         ppu.tells_lines = cart.mmc5().is_some();
-        let mut apu = Apu::new();
+        let mut apu = Apu::of(region);
         apu.mmc5 = cart.mmc5().map(|_| Default::default());
         Machine {
             cart,
@@ -59,7 +60,8 @@ impl Machine {
 
     /// Bring the PPU up to the current cycle.
     pub fn sync(&mut self) {
-        self.ppu.run_to(self.cycles * 3, &mut self.cart);
+        let dots = self.cart.header.region.dots(self.cycles);
+        self.ppu.run_to(dots, &mut self.cart);
     }
 
     /// Bring the sound chip up to the current cycle. DMC sample fetches it
@@ -132,7 +134,7 @@ impl Machine {
             self.sync_apu();
         }
         // Calibrated against blargg's ppu_vbl_nmi tests.
-        let poll = (self.cycles * 3).saturating_sub(2);
+        let poll = self.cart.header.region.dots(self.cycles).saturating_sub(2);
         if let Some(t) = self.ppu.nmi_edge
             && t <= poll
         {
@@ -140,8 +142,8 @@ impl Machine {
             return Some(cpu::NMI_VECTOR);
         }
         if !irq_mask {
-            let due = |at: Option<u64>| at.is_some_and(|t| t <= poll);
-            if due(self.cart.irq_at) || due(self.apu.irq_at().map(|c| c * 3)) {
+            let sound = self.apu.irq_at().is_some_and(|c| c < self.cycles);
+            if self.cart.irq_at.is_some_and(|t| t <= poll) || sound {
                 return Some(cpu::IRQ_VECTOR);
             }
         }
@@ -152,11 +154,11 @@ impl Machine {
     /// frame could find something new, so compiled code can run until then
     /// without looking. A lower bound: polling early only costs time.
     pub fn due(&self, irq_mask: bool) -> u64 {
-        // A PPU time `t` (dots) is seen by the poll once `cycles * 3 - 2 >= t`.
-        // `u64::MAX`, for never, stays far off.
-        let seen = |t: u64| t.saturating_add(2).div_ceil(3);
+        // The poll sees a PPU time `t` (dots) once two more have passed.
+        let region = self.cart.header.region;
+        let seen = |t: u64| region.cycles(t.saturating_add(2));
         let vblank = self.ppu.next_vblank_dot();
-        let mut due = vblank.div_ceil(3).min(self.apu.next_fetch());
+        let mut due = region.cycles(vblank).min(self.apu.next_fetch());
         if let Some(t) = self.ppu.nmi_edge {
             due = due.min(seen(t));
         }
@@ -516,6 +518,50 @@ mod tests {
         assert_eq!(read(&mut m), [0; 10]);
         m.plugs.plug(1, Some(0));
         assert_eq!(read(&mut m), pad);
+    }
+
+    /// A PAL console's frame is longer, and so is the time between its frame
+    /// counter's IRQs.
+    #[test]
+    fn a_region_has_its_own_clocks() {
+        let ntsc = (0, 59_561, 29_830, 1597);
+        let pal = (1, 66_495, 33_254, 1920);
+        for (region, frames, sequence, samples) in [ntsc, pal] {
+            // NES 2.0, NROM; `jmp $C000`, with the frame counter's IRQ on.
+            let mut rom = b"NES\x1a\x01\x01\x00\x08\0\0\0\0".to_vec();
+            rom.push(region);
+            rom.resize(16, 0);
+            rom.extend([0x4C, 0x00, 0xC0]);
+            rom.resize(16 + 0x4000 + 0x2000, 0);
+            rom[16 + 0x3FFD] = 0xC0;
+            let mut nes = Nes::new(&rom).unwrap();
+            nes.run_frame().unwrap();
+            nes.machine.apu.take_samples();
+            let start = nes.machine.cycles;
+            // Two, as each has half a cycle.
+            nes.run_frame().unwrap();
+            nes.run_frame().unwrap();
+            let two = nes.machine.cycles - start;
+            assert!(two.abs_diff(frames) <= 3, "{two}");
+            // At 48 kHz, whatever the clock.
+            let heard = nes.machine.apu.take_samples().len();
+            assert!(heard.abs_diff(samples) <= 1, "{heard}");
+
+            let irq = |nes: &mut Nes| {
+                // Past the three cycles in a row that set it.
+                for _ in 0..3 {
+                    nes.step().unwrap();
+                }
+                nes.machine.read8(0x4015);
+                while nes.machine.apu.irq_at().is_none() {
+                    nes.step().unwrap();
+                    nes.machine.sync_apu();
+                }
+                nes.machine.apu.irq_at().unwrap()
+            };
+            let first = irq(&mut nes);
+            assert_eq!(irq(&mut nes) - first, sequence, "region {region}");
+        }
     }
 
     #[test]

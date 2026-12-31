@@ -54,7 +54,8 @@ ROMs don't reach:
 
 | Console | Made up games |
 | --- | --- |
-| Game Boy, NES | Two each, which change their own code in RAM |
+| Game Boy | Two, which change their own code in RAM |
+| NES | Two, the same, and one of interrupts of every kind and sound, on an NTSC and a PAL console |
 | Super NES | One, the same, and one of timer interrupts, with code that turns interrupts off and on and waits for them |
 | Master System | One, the same, and one that reads the picture's line all the time, also in its interrupts |
 | Mega Drive | Random instructions, a Z80 that changes the 68000's code, code that changes its own bank, `STOP` with interrupts of both kinds, and one with a picture and sound |
@@ -102,7 +103,7 @@ HOIST_ROM=game.gbc HOIST_GEN=work/hoist-gen \
 
 The feature, here and above, is the console's id: `gb`, `nes`, `snes`, `ps1`,
 `n64`, `sms`, `genesis` or `gba`. A PlayStation or Game Boy Advance game's
-`HOIST_ROM` is `work/hoist-game/rom.bin`, which has the BIOS in it, and a
-PlayStation game needs its disc's folder in `HOIST_MEDIA` too. The top
-of `crates/runtime/module/examples/diff.rs` lists its options, such as buttons
-to press.
+`HOIST_ROM` is `work/hoist-game/rom.bin`, which has the BIOS in it. So is a
+European NES game's, as that says it is PAL. A PlayStation game needs its disc's
+folder in `HOIST_MEDIA` too. The top of `crates/runtime/module/examples/diff.rs`
+lists its options, such as buttons to press.

@@ -1,7 +1,8 @@
-//! The NES picture chip (2C02, NTSC).
+//! The NES picture chip (2C02, NTSC, and 2C07, PAL).
 //!
-//! Timing is kept in dots: 341 per scanline, 262 scanlines, with the
-//! pre-render line one dot shorter on odd frames when rendering is on.
+//! Timing is kept in dots: 341 per scanline, 262 scanlines (PAL 312), the last
+//! of them the pre-render line. That is one dot shorter on NTSC's odd frames
+//! when rendering is on.
 //! The PPU is advanced lazily ([`Ppu::run_to`]) and jumps from event to
 //! event instead of stepping every dot.
 //!
@@ -13,12 +14,11 @@
 
 use crate::cart::Cartridge;
 use crate::mmc5::TileFetch;
+use crate::region::Region;
 
 pub const WIDTH: u32 = 256;
 pub const HEIGHT: u32 = 240;
 pub const DOTS_PER_LINE: u64 = 341;
-pub const LINES: u64 = 262;
-const PRERENDER: u16 = 261;
 const VBLANK_LINE: u16 = 241;
 /// Where the odd-frame dot skip looks at the rendering switch. With accesses
 /// landing at the end of the CPU instruction, this is the dot that matches
@@ -74,6 +74,9 @@ pub struct Ppu {
     pub watched: bool,
     /// Whether it is told where the lines start and end (MMC5).
     pub tells_lines: bool,
+    region: Region,
+    /// The last line of a frame, before the first that shows.
+    prerender: u16,
     rgb: [[u8; 3]; 64],
 }
 
@@ -98,6 +101,11 @@ impl Ppu {
     }
 
     pub fn new() -> Self {
+        Ppu::of(Region::Ntsc)
+    }
+
+    /// The chip of a console from `region`.
+    pub fn of(region: Region) -> Self {
         Ppu {
             ctrl: 0,
             mask: 0,
@@ -128,6 +136,8 @@ impl Ppu {
             clock_scanlines: false,
             watched: false,
             tells_lines: false,
+            region,
+            prerender: region.lines() - 1,
             rgb: crate::palette::ntsc(),
         }
     }
@@ -152,7 +162,7 @@ impl Ppu {
             } else {
                 // Past it: the next frame's (ignoring the odd-frame skip, which
                 // only makes this an underestimate by one).
-                LINES * DOTS_PER_LINE - here + target - 1
+                self.region.lines() as u64 * DOTS_PER_LINE - here + target - 1
             }
     }
 
@@ -210,21 +220,22 @@ impl Ppu {
         let d = self.dot;
         let mut events: [u16; 7] = [341; 7];
         let visible = self.line < 240;
-        if self.line == VBLANK_LINE || self.line == PRERENDER || visible {
+        let prerender = self.line == self.prerender;
+        if self.line == VBLANK_LINE || prerender || visible {
             events[0] = 1;
         }
-        if visible || self.line == PRERENDER {
+        if visible || prerender {
             events[1] = 256;
             events[2] = 257;
         }
-        if self.line == PRERENDER {
+        if prerender {
             events[3] = 280;
             events[4] = if self.skip_dot { 340 } else { SKIP_CHECK_DOT };
         }
         if let Some(s) = self.sprite0_dot {
             events[5] = s;
         }
-        if self.clock_scanlines && (visible || self.line == PRERENDER) {
+        if self.clock_scanlines && (visible || prerender) {
             events[6] = self
                 .a12_dots()
                 .into_iter()
@@ -251,7 +262,7 @@ impl Ppu {
         let bg_high = self.ctrl & 0x10 != 0;
         let sprites_high = self.ctrl & 0x08 != 0 || self.ctrl & 0x20 != 0;
         if bg_high && !sprites_high {
-            if self.line == PRERENDER {
+            if self.line == self.prerender {
                 [4, 324]
             } else {
                 [324, 324]
@@ -263,9 +274,10 @@ impl Ppu {
 
     fn event(&mut self, cart: &mut Cartridge) {
         let rendering = self.rendering();
+        let prerender = self.line == self.prerender;
         if self.clock_scanlines
             && rendering
-            && (self.line < 240 || self.line == PRERENDER)
+            && (self.line < 240 || prerender)
             && self.a12_dots().contains(&self.dot)
         {
             // A12 rises for this fetch and falls again a few dots later.
@@ -284,7 +296,7 @@ impl Ppu {
             (_, 341) => {
                 self.dot = 0;
                 self.line += 1;
-                if self.line == LINES as u16 {
+                if self.line == self.region.lines() {
                     self.line = 0;
                     self.odd = !self.odd;
                 }
@@ -303,7 +315,7 @@ impl Ppu {
                 }
                 self.finish_frame();
             }
-            (PRERENDER, 1) => {
+            (_, 1) if prerender => {
                 let before = self.nmi_line();
                 self.vblank = false;
                 self.nmi_changed(before);
@@ -321,16 +333,16 @@ impl Ppu {
                 // Fetching the next line's sprites clears OAMADDR.
                 self.oam_addr = 0;
             }
-            (PRERENDER, 280) if rendering => {
+            (_, 280) if prerender && rendering => {
                 // Copy vertical scroll from t (the hardware does it over dots 280-304).
                 self.v = (self.v & !0x7BE0) | (self.t & 0x7BE0);
             }
-            (PRERENDER, SKIP_CHECK_DOT) if !self.skip_dot => {
-                // Odd frames skip the last dot of the pre-render line when
+            (_, SKIP_CHECK_DOT) if prerender && !self.skip_dot => {
+                // NTSC's odd frames skip the last dot of the pre-render line when
                 // rendering is on.
-                self.skip_dot = self.odd && rendering;
+                self.skip_dot = self.odd && rendering && self.region == Region::Ntsc;
             }
-            (PRERENDER, 340) if self.skip_dot => {
+            (_, 340) if prerender && self.skip_dot => {
                 self.skip_dot = false;
                 self.dot = 341;
                 self.event(cart);
@@ -718,13 +730,30 @@ impl Ppu {
 
     fn finish_frame(&mut self) {
         let grey = if self.mask & 1 != 0 { 0x30 } else { 0x3F };
-        for (i, &p) in self.indices.iter().enumerate() {
+        let colours: [[u8; 4]; 32] = std::array::from_fn(|p| {
             // Transparent pixels show the backdrop colour.
-            let idx = if p & 3 == 0 { 0 } else { p as usize };
-            let c = self.rgb[(self.palette[idx] & grey) as usize];
-            self.frame[i * 4..i * 4 + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+            let idx = if p & 3 == 0 { 0 } else { p };
+            let [r, g, b] = self.rgb[(self.palette[idx] & grey) as usize];
+            [r, g, b, 255]
+        });
+        let pixels = self.frame.as_chunks_mut::<4>().0;
+        for (pixel, &p) in pixels.iter_mut().zip(&self.indices[..]) {
+            *pixel = colours[p as usize & 0x1F];
+        }
+        if self.region == Region::Pal {
+            self.border();
         }
         self.frame_done = true;
+    }
+
+    /// Draw a PAL console's: over the first line, and two pixels at each side.
+    fn border(&mut self) {
+        let pixels = self.frame.as_chunks_mut::<4>().0;
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            if i < 256 || !(2..254).contains(&(i % 256)) {
+                *pixel = [0, 0, 0, 255];
+            }
+        }
     }
 }
 

@@ -3,16 +3,11 @@
 use crate::machine::{BUTTONS, Nes};
 use crate::ppu::{HEIGHT, WIDTH};
 use crate::rec::{Compiled, RunFn};
+use crate::region::Region;
 use hoist_core::game::{AudioInfo, ControllerInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
 use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime, Tv};
 
-/// NTSC frame rate: 1.789773 MHz / 29780.5 cycles.
-pub const FPS: f64 = 60.0988;
 pub use crate::apu::SAMPLE_RATE;
-
-/// The PPU's dots a second: three to a CPU cycle, so 1.5 to a cycle of the
-/// colour carrier (315/88 MHz).
-const DOT_HZ: f64 = 315e6 / 88.0 * 1.5;
 
 pub struct NesCore {
     rom: &'static [u8],
@@ -69,12 +64,15 @@ impl GameCore for NesCore {
         };
         GameInfo {
             console: "nes",
-            model: "ntsc",
+            model: match cart.header.region {
+                Region::Ntsc => "ntsc",
+                Region::Pal => "pal",
+            },
             title: self.title.clone(),
             video: VideoInfo {
                 width: WIDTH,
                 height: HEIGHT,
-                fps: FPS,
+                fps: cart.header.region.fps(),
             },
             audio: AudioInfo {
                 sample_rate: SAMPLE_RATE,
@@ -119,7 +117,12 @@ impl GameCore for NesCore {
     }
 
     fn video_aspect(&self) -> f32 {
-        Tv::Ntsc.aspect(WIDTH.into(), DOT_HZ, HEIGHT.into())
+        let region = self.nes.machine.cart.header.region;
+        let tv = match region {
+            Region::Ntsc => Tv::Ntsc,
+            Region::Pal => Tv::Pal,
+        };
+        tv.aspect(WIDTH.into(), region.dot_hz(), HEIGHT.into())
     }
 
     fn audio(&self) -> &[f32] {
@@ -207,13 +210,16 @@ mod tests {
     use hoist_core::check_save;
     use hoist_interp::Bus;
 
-    /// Pixels are 8:7 on an NTSC television.
+    /// Pixels are 8:7 on an NTSC television, and 1.386:1 on a PAL one.
     #[test]
     fn the_picture_has_a_televisions_shape() {
-        let mut rom = b"NES\x1A\x01\x01".to_vec();
-        rom.resize(16 + 0x4000 + 0x2000, 0);
-        let core = NesCore::new(rom.leak(), None, None).unwrap();
-        assert_eq!(core.video_aspect(), 256.0 / 240.0 * 8.0 / 7.0);
+        for (pal, pixel) in [(0, 8.0 / 7.0_f64), (1, 2_950_000.0 / 2_128_137.0)] {
+            let mut rom = b"NES\x1A\x01\x01".to_vec();
+            rom.resize(16 + 0x4000 + 0x2000, 0);
+            rom[9] = pal;
+            let core = NesCore::new(rom.leak(), None, None).unwrap();
+            assert_eq!(core.video_aspect(), (256.0 / 240.0 * pixel) as f32);
+        }
     }
 
     #[test]

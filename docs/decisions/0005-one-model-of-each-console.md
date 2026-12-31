@@ -1,6 +1,7 @@
 # 5. No choice of console model
 
-Status: Accepted, 2026-12-19. Extended to the Nintendo 64, 2026-12-21
+Status: Accepted, 2026-12-19. Extended to the Nintendo 64, 2026-12-21. How a NES
+game's region is known is in [25](0025-nes-region-from-the-files-name.md)
 
 ## Context
 

@@ -1,6 +1,7 @@
-//! The NES sound chip (2A03 APU, NTSC): two pulse channels, a triangle, a
-//! noise channel, the delta modulation (DMC) sample channel, and the frame
-//! counter that clocks their envelopes and lengths and can raise an IRQ.
+//! The NES sound chip (the APU of the 2A03, NTSC, and the 2A07, PAL): two
+//! pulse channels, a triangle, a noise channel, the delta modulation (DMC)
+//! sample channel, and the frame counter that clocks their envelopes and
+//! lengths and can raise an IRQ.
 //!
 //! The APU is caught up lazily ([`Apu::run_to`]) and jumps from one change of
 //! what the channels put out to the next: silent ones don't hold it up. Output
@@ -8,20 +9,79 @@
 //! high-passed like the console's output stage.
 
 use crate::cart::Cartridge;
+use crate::region::Region;
 
-pub const CPU_HZ: u64 = 1_789_773;
 pub const SAMPLE_RATE: u32 = 48_000;
 
 const LENGTHS: [u8; 32] = [
     10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14, 12, 16, 24, 18, 48, 20, 96, 22,
     192, 24, 72, 26, 16, 28, 32, 30,
 ];
-const NOISE_PERIODS: [u16; 16] = [
-    4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068,
-];
-const DMC_RATES: [u16; 16] = [
-    428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54,
-];
+
+/// What the frame counter does at a time, in CPU cycles since it was reset:
+/// (time, quarter frame, half frame, IRQ, end of sequence).
+type FrameEvent = (u64, bool, bool, bool, bool);
+
+/// The numbers that differ between regions.
+struct Rates {
+    cpu_hz: u64,
+    /// CPU cycles, by the value written to $400E and $4010.
+    noise: [u16; 16],
+    dmc: [u16; 16],
+    four_steps: [FrameEvent; 6],
+    five_steps: [FrameEvent; 5],
+}
+
+const NTSC: Rates = Rates {
+    cpu_hz: Region::Ntsc.cpu_hz(),
+    noise: [
+        4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068,
+    ],
+    dmc: [
+        428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54,
+    ],
+    // The IRQ flag is set on three cycles in a row.
+    four_steps: [
+        (7457, true, false, false, false),
+        (14913, true, true, false, false),
+        (22371, true, false, false, false),
+        (29828, false, false, true, false),
+        (29829, true, true, true, false),
+        (29830, false, false, true, true),
+    ],
+    five_steps: [
+        (7457, true, false, false, false),
+        (14913, true, true, false, false),
+        (22371, true, false, false, false),
+        (37281, true, true, false, false),
+        (37282, false, false, false, true),
+    ],
+};
+
+const PAL: Rates = Rates {
+    cpu_hz: Region::Pal.cpu_hz(),
+    noise: [
+        4, 8, 14, 30, 60, 88, 118, 148, 188, 236, 354, 472, 708, 944, 1890, 3778,
+    ],
+    dmc: [
+        398, 354, 316, 298, 276, 236, 210, 198, 176, 148, 132, 118, 98, 78, 66, 50,
+    ],
+    four_steps: [
+        (8313, true, false, false, false),
+        (16627, true, true, false, false),
+        (24939, true, false, false, false),
+        (33252, false, false, true, false),
+        (33253, true, true, true, false),
+        (33254, false, false, true, true),
+    ],
+    five_steps: [
+        (8313, true, false, false, false),
+        (16627, true, true, false, false),
+        (24939, true, false, false, false),
+        (41565, true, true, false, false),
+        (41566, false, false, false, true),
+    ],
+};
 const DUTIES: [u8; 4] = [0b0100_0000, 0b0110_0000, 0b0111_1000, 0b1001_1111];
 
 #[derive(Default)]
@@ -414,6 +474,7 @@ impl Mmc5Sound {
 }
 
 pub struct Apu {
+    rates: &'static Rates,
     /// The cartridge's own channels, on an MMC5.
     pub mmc5: Option<Box<Mmc5Sound>>,
     p1: Pulse,
@@ -454,6 +515,15 @@ impl Default for Apu {
 
 impl Apu {
     pub fn new() -> Self {
+        Apu::of(Region::Ntsc)
+    }
+
+    /// The chip of a console from `region`.
+    pub fn of(region: Region) -> Self {
+        let rates = match region {
+            Region::Ntsc => &NTSC,
+            Region::Pal => &PAL,
+        };
         let pulse_table = std::array::from_fn(|n| {
             if n == 0 {
                 0.0
@@ -471,6 +541,7 @@ impl Apu {
             })
             .collect();
         Apu {
+            rates,
             mmc5: None,
             p1: Pulse::default(),
             p2: Pulse {
@@ -483,12 +554,12 @@ impl Apu {
                 env: Envelope::default(),
                 length: 0,
                 mode: false,
-                period: NOISE_PERIODS[0],
+                period: rates.noise[0],
                 timer: 0,
                 lfsr: 1,
             },
             dmc: Dmc {
-                rate: DMC_RATES[0],
+                rate: rates.dmc[0],
                 silent: true,
                 bits: 8,
                 ..Dmc::default()
@@ -533,12 +604,9 @@ impl Apu {
     pub fn next_irq_bound(&self) -> u64 {
         let mut t = u64::MAX;
         if !self.irq_inhibit && !self.five_step {
-            // Set at 29828-29830; read-clears in that window can see it set again.
-            t = if self.frame_pos >= 29828 {
-                self.cycles
-            } else {
-                self.cycles + (29828 - self.frame_pos)
-            };
+            // Set three cycles in a row; read-clears among them can see it set again.
+            let first = self.rates.four_steps[3].0;
+            t = self.cycles + first.saturating_sub(self.frame_pos);
             if let Some((at, _)) = self.pending_4017 {
                 t = t.min(at);
             }
@@ -597,7 +665,7 @@ impl Apu {
             0x400C => self.noise.env.write(v),
             0x400E => {
                 self.noise.mode = v & 0x80 != 0;
-                self.noise.period = NOISE_PERIODS[(v & 0x0F) as usize];
+                self.noise.period = self.rates.noise[(v & 0x0F) as usize];
             }
             0x400F => {
                 if self.noise.enabled {
@@ -608,7 +676,7 @@ impl Apu {
             0x4010 => {
                 self.dmc.irq_enabled = v & 0x80 != 0;
                 self.dmc.loop_ = v & 0x40 != 0;
-                self.dmc.rate = DMC_RATES[(v & 0x0F) as usize];
+                self.dmc.rate = self.rates.dmc[(v & 0x0F) as usize];
                 if !self.dmc.irq_enabled {
                     self.dmc_irq = None;
                 }
@@ -677,27 +745,11 @@ impl Apu {
         self.p2.clock_sweep();
     }
 
-    /// The frame counter's events: (position in CPU cycles since reset,
-    /// quarter frame, half frame, IRQ, end of sequence).
-    fn frame_events(&self) -> &'static [(u64, bool, bool, bool, bool)] {
+    fn frame_events(&self) -> &'static [FrameEvent] {
         if self.five_step {
-            &[
-                (7457, true, false, false, false),
-                (14913, true, true, false, false),
-                (22371, true, false, false, false),
-                (37281, true, true, false, false),
-                (37282, false, false, false, true),
-            ]
+            &self.rates.five_steps
         } else {
-            // The IRQ flag is set on three cycles in a row.
-            &[
-                (7457, true, false, false, false),
-                (14913, true, true, false, false),
-                (22371, true, false, false, false),
-                (29828, false, false, true, false),
-                (29829, true, true, true, false),
-                (29830, false, false, true, true),
-            ]
+            &self.rates.four_steps
         }
     }
 
@@ -854,16 +906,17 @@ impl Apu {
     /// Put out what the channels now do for `n` cycles.
     fn put_out(&mut self, mut n: u64) {
         let mix = self.mix() as f64;
+        let hz = self.rates.cpu_hz;
         while n > 0 {
-            let to_sample = (CPU_HZ - self.sample_clock).div_ceil(SAMPLE_RATE as u64);
+            let to_sample = (hz - self.sample_clock).div_ceil(SAMPLE_RATE as u64);
             let k = n.min(to_sample);
             n -= k;
             // This is exact, so it doesn't matter how time is split.
             self.acc += mix * k as f64;
             self.acc_n += k;
             self.sample_clock += k * SAMPLE_RATE as u64;
-            if self.sample_clock >= CPU_HZ {
-                self.sample_clock -= CPU_HZ;
+            if self.sample_clock >= hz {
+                self.sample_clock -= hz;
                 let s = (self.acc / self.acc_n as f64) as f32;
                 self.acc = 0.0;
                 self.acc_n = 0;
