@@ -218,7 +218,8 @@ Not implemented:
 ## Controllers and memory cards
 
 Implemented: a DualShock (SCPH-1200) in each port and a 128 KiB memory
-card in each slot, which start formatted. The DualShock starts in digital
+card in each slot, which start formatted. In the module interface, the second
+port's is controller 4. The DualShock starts in digital
 mode; its Analog button or the game switches it to analog mode, and the
 game can lock the mode. Its config mode answers every query, and maps its
 two motors to the bytes each read sends; before that the small motor works

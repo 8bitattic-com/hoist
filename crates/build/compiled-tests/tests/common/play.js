@@ -20,7 +20,7 @@ for (const name of ["module.js", "packed.js", "disc.js"]) {
   const file = path.join(web, name);
   vm.runInThisContext(fs.readFileSync(file, "utf8"), { filename: file });
 }
-const { GameModule, Disc, moduleImports } = vm.runInThisContext("({ GameModule, Disc, moduleImports })");
+const { GameModule, Disc, moduleImports, pluggedIn } = vm.runInThisContext("({ GameModule, Disc, moduleImports, pluggedIn })");
 
 // A helper thread: hoistHelper, in Node's kind of worker.
 const HELPER = `"use strict";
@@ -49,12 +49,18 @@ async function main() {
     discs = Disc.open(game, await Promise.all(files));
   }
   game.init();
-  const ports = game.info.ports;
+  const controllers = pluggedIn(game.info.ports);
+  // Emptied and filled again, a port is as it was. A device it hasn't got
+  // changes nothing.
+  game.info.ports.forEach(({ devices }, port) => [-1, 0, devices.length].forEach((device) => game.plug(port, device)));
   const out = [];
   for (let f = 0; f < Number(frames); f++) {
-    const buttons = ports.map((p) => (f % 20 < 10 && p.buttons.length ? 1 << Math.floor(f / 20) % p.buttons.length : 0));
-    const axes = ports.map((p) => p.axes.map(() => (f % 20 < 10 ? 20000 : 0)));
-    let done = game.runFrame({ buttons, axes });
+    const input = controllers.map(({ number, buttons, axes }) => ({
+      number,
+      buttons: f % 20 < 10 && buttons.length ? 1 << Math.floor(f / 20) % buttons.length : 0,
+      axes: axes.map(() => (f % 20 < 10 ? 20000 : 0)),
+    }));
+    let done = game.runFrame({ input });
     while (!done) {
       const { first, count } = game.mediaWanted();
       const disc = discs[game.mediaDisc()];

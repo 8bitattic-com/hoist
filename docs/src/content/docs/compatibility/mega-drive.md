@@ -105,7 +105,8 @@ Not implemented:
 ## Input
 
 Implemented: six-button controllers in both ports. The J-Cart's two ports read
-theirs as three-button ones. Each can be unplugged through the module interface.
+theirs as three-button ones. Each can be unplugged through the module interface,
+where the second port's is controller 4 and the J-Cart's are 8 and 9.
 
 Not implemented:
 

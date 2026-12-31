@@ -12,7 +12,7 @@ use crate::cart::{CartError, Cartridge};
 use crate::ppu::Ppu;
 use hoist_core::loc::LocHash;
 use hoist_core::pages::PageLog;
-use hoist_core::{Loc, Misses, RAM_SPACE};
+use hoist_core::{Loc, Misses, Plugs, RAM_SPACE};
 use hoist_interp::{Bus, Decoded, Event, RegFile, Registers, Scratch, execute};
 use hoist_ir::{Inst, Isa};
 use hoist_isa_6502::{self as cpu, Mos6502};
@@ -29,7 +29,7 @@ pub struct Machine {
     pub ram: [u8; 0x800],
     pads: [u8; 2],
     /// A controller is plugged into each port.
-    pub connected: [bool; 2],
+    pub plugs: Plugs<2, 2>,
     shift: [u8; 2],
     strobe: bool,
     /// CPU cycles since power-on, including the instruction being run.
@@ -50,7 +50,7 @@ impl Machine {
             apu,
             ram: [0; 0x800],
             pads: [0; 2],
-            connected: [true; 2],
+            plugs: Plugs::default(),
             shift: [0; 2],
             strobe: false,
             cycles: 0,
@@ -86,28 +86,28 @@ impl Machine {
         }
     }
 
-    /// The buttons held on each controller, and whether it is plugged in:
+    /// The buttons held on each controller, and what is plugged in:
     /// what outlives the console being switched off.
-    pub fn controllers(&self) -> ([u8; 2], [bool; 2]) {
-        (self.pads, self.connected)
+    pub fn controllers(&self) -> ([u8; 2], Plugs<2, 2>) {
+        (self.pads, self.plugs)
     }
 
-    pub fn set_controllers(&mut self, (pads, connected): ([u8; 2], [bool; 2])) {
+    pub fn set_controllers(&mut self, (pads, plugs): ([u8; 2], Plugs<2, 2>)) {
         self.pads = pads;
-        self.connected = connected;
+        self.plugs = plugs;
     }
 
-    pub fn set_buttons(&mut self, port: usize, mask: u8) {
-        if port < 2 {
-            self.pads[port] = mask;
+    pub fn set_buttons(&mut self, controller: usize, mask: u8) {
+        if controller < 2 {
+            self.pads[controller] = mask;
             if self.strobe {
-                self.shift[port] = mask;
+                self.shift[controller] = mask;
             }
         }
     }
 
     fn read_pad(&mut self, port: usize) -> u8 {
-        if !self.connected[port] {
+        if !self.plugs.has(port, 0, port) {
             // Nothing drives the data line.
             return 0x40;
         }
@@ -499,15 +499,23 @@ mod tests {
         let mut m = Nes::new(&rom).unwrap().machine;
         m.set_buttons(0, 1); // A
         m.set_buttons(1, 1);
-        m.connected[1] = false;
-        m.write8(0x4016, 1);
-        m.write8(0x4016, 0);
-        assert_eq!(m.read8(0x4016) & 1, 1);
-        assert_eq!(m.read8(0x4017) & 1, 0);
+        let read = |m: &mut Machine| -> [u8; 10] {
+            m.write8(0x4016, 1);
+            m.write8(0x4016, 0);
+            assert_eq!(m.read8(0x4016) & 1, 1);
+            std::array::from_fn(|_| m.read8(0x4017) & 1)
+        };
         // An official pad sends 1s after its eight buttons; an empty port
         // goes on sending 0s.
-        let rest: Vec<u8> = (0..9).map(|_| m.read8(0x4017) & 1).collect();
-        assert_eq!(rest, [0; 9]);
+        let pad = [1, 0, 0, 0, 0, 0, 0, 0, 1, 1];
+        assert_eq!(read(&mut m), pad);
+        m.plugs.connect(1, false);
+        assert_eq!(read(&mut m), [0; 10]);
+        m.plugs.connect(1, true);
+        m.plugs.plug(1, None);
+        assert_eq!(read(&mut m), [0; 10]);
+        m.plugs.plug(1, Some(0));
+        assert_eq!(read(&mut m), pad);
     }
 
     #[test]

@@ -87,6 +87,8 @@ struct State {
     /// Disc sectors the host is filling in.
     media: Vec<u8>,
     channels: u32,
+    /// How many devices each port can have.
+    devices: Vec<u32>,
 }
 
 thread_local! {
@@ -102,6 +104,7 @@ impl State {
             misses: Vec::new(),
             media: Vec::new(),
             channels: 1,
+            devices: Vec::new(),
         };
         match start(true) {
             Ok(core) => s.set_core(core),
@@ -113,6 +116,7 @@ impl State {
     fn set_core(&mut self, core: Box<dyn GameCore>) {
         let info = core.info();
         self.channels = info.audio.channels.max(1);
+        self.devices = info.ports.iter().map(|p| p.devices.len() as u32).collect();
         self.info = info.to_json(sha1()).to_string().into_bytes();
         self.core = Some(core);
     }
@@ -273,19 +277,34 @@ pub extern "C" fn hoist_audio_frames() -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn hoist_input_buttons(port: u32, mask: u32) {
-    with_core((), |c| c.set_buttons(port, mask))
+pub extern "C" fn hoist_input_buttons(controller: u32, mask: u32) {
+    with_core((), |c| c.set_buttons(controller, mask))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn hoist_input_axis(port: u32, axis: u32, value: i32) {
-    with_core((), |c| c.set_axis(port, axis, value))
+pub extern "C" fn hoist_input_axis(controller: u32, axis: u32, value: i32) {
+    with_core((), |c| c.set_axis(controller, axis, value))
 }
 
-/// Plug a controller into `port` (`connected` 1) or unplug it (0).
+/// Plug a controller in (`connected` 1) or unplug it (0).
 #[unsafe(no_mangle)]
-pub extern "C" fn hoist_input_connect(port: u32, connected: i32) {
-    with_core((), |c| c.connect(port, connected != 0))
+pub extern "C" fn hoist_input_connect(controller: u32, connected: i32) {
+    with_core((), |c| c.connect(controller, connected != 0))
+}
+
+/// Plug device `device` of the port's in `hoist_info` into `port`, or (-1)
+/// leave it empty. One that isn't there changes nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn hoist_port_connect(port: u32, device: i32) {
+    with(|s| {
+        let device = u32::try_from(device).ok();
+        let has = s.devices.get(port as usize).copied().unwrap_or(0);
+        if let Some(c) = s.core.as_deref_mut()
+            && device.is_none_or(|d| d < has)
+        {
+            c.plug(port, device);
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -311,9 +330,10 @@ pub extern "C" fn hoist_set_time(unix_seconds: f64) {
     with_core((), |c| c.set_time(unix_seconds))
 }
 
+/// How hard a controller's motor shook over the last frame, from 0 to 1.
 #[unsafe(no_mangle)]
-pub extern "C" fn hoist_rumble(port: u32) -> f32 {
-    with_core(0.0, |c| c.rumble(port))
+pub extern "C" fn hoist_rumble(controller: u32, motor: u32) -> f32 {
+    with_core(0.0, |c| c.rumble(controller, motor))
 }
 
 /// Draw through the host's GPU, at up to level `offered`: returns the level

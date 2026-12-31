@@ -4,6 +4,7 @@
 
 use crate::pak::{self, Pak};
 use crate::save::Save;
+use hoist_core::Plugs;
 
 /// Controller ports.
 pub const PORTS: usize = 4;
@@ -46,7 +47,7 @@ impl Pad {
     }
 
     /// Plug it in, or unplug it.
-    pub fn connect(&mut self, connected: bool) {
+    fn connect(&mut self, connected: bool) {
         self.new_pak |= connected && !self.connected;
         self.connected = connected;
     }
@@ -113,6 +114,8 @@ pub struct Si {
     /// frame written has them.
     exchanges: [Option<u8>; CHANNELS],
     pub pads: [Pad; PORTS],
+    /// What is plugged in: a port's one controller has its number.
+    pub plugs: Plugs<PORTS, PORTS>,
     pub dram_addr: u32,
     /// The clock the DMA in progress ends at.
     pub busy_until: Option<u64>,
@@ -129,9 +132,27 @@ impl Si {
             ram: [0; 64],
             exchanges: [None; CHANNELS],
             pads: std::array::from_fn(Pad::new),
+            plugs: Plugs::default(),
             dram_addr: 0,
             busy_until: None,
             x105,
+        }
+    }
+
+    /// Put device `device` into `port`, or leave it empty.
+    pub fn plug(&mut self, port: u32, device: Option<u32>) {
+        self.plugs.plug(port, device);
+        self.replug();
+    }
+
+    pub fn connect(&mut self, controller: u32, connected: bool) {
+        self.plugs.connect(controller, connected);
+        self.replug();
+    }
+
+    fn replug(&mut self) {
+        for (n, pad) in self.pads.iter_mut().enumerate() {
+            pad.connect(self.plugs.has(n, 0, n));
         }
     }
 
@@ -408,8 +429,8 @@ mod tests {
         assert!(!si.pads[1].pak.dirty);
 
         // Unplugged and plugged in, it is new again, with what it had.
-        si.pads[1].connect(false);
-        si.pads[1].connect(true);
+        si.plug(1, None);
+        si.plug(1, Some(0));
         assert_eq!(ask(&mut si, &[0x00]), [5, 0, 3]);
         assert_eq!(ask::<33>(&mut si, &read), back);
     }

@@ -8,7 +8,7 @@ use crate::pack;
 use crate::ppu::{HEIGHT, LINE_CYCLES, LINES, WIDTH};
 use crate::rec::{Compiled, Program};
 use crate::rtc::STATE_SIZE;
-use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::game::{AudioInfo, ControllerInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
 use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime};
 
 /// Switch the console on with a pack's BIOS and ROM ([`pack`]).
@@ -103,11 +103,12 @@ impl GameCore for GbaCore {
                 sample_rate: SAMPLE_RATE,
                 channels: 2,
             },
-            ports: vec![PortInfo {
-                device: "gamepad",
+            ports: vec![PortInfo::pad(ControllerInfo {
+                number: 0,
                 buttons: BUTTONS.to_vec(),
                 axes: vec![],
-            }],
+                motors: vec![],
+            })],
             saves,
             media: None,
         }
@@ -153,8 +154,8 @@ impl GameCore for GbaCore {
         &self.audio
     }
 
-    fn set_buttons(&mut self, port: u32, mask: u32) {
-        if port == 0 {
+    fn set_buttons(&mut self, controller: u32, mask: u32) {
+        if controller == 0 {
             self.gba.machine.set_buttons(mask);
         }
     }

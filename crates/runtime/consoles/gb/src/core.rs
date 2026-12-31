@@ -4,7 +4,7 @@ use crate::machine::{BUTTONS, GameBoy, Model};
 use crate::mbc::{CYCLES_PER_SECOND, RTC_STATE_SIZE};
 use crate::ppu::{FRAME_CYCLES, HEIGHT, WIDTH};
 use crate::rec::{Compiled, RunFn};
-use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::game::{AudioInfo, ControllerInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
 use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime};
 
 pub struct GbCore {
@@ -24,7 +24,7 @@ pub struct GbCore {
 /// Save slot holding the cartridge clock's state.
 const RTC_SLOT: u32 = 1;
 
-/// Port 0's axes on a cartridge with an accelerometer (MBC7): how far the
+/// The console's axes on a cartridge with an accelerometer (MBC7): how far the
 /// console is tilted, ±32767 for on its side, positive with its right side
 /// or its bottom lower.
 const TILT_AXES: [&str; 2] = ["tilt_x", "tilt_y"];
@@ -86,15 +86,20 @@ impl GameCore for GbCore {
                 sample_rate: crate::apu::SAMPLE_RATE,
                 channels: 2,
             },
-            ports: vec![PortInfo {
-                device: "gamepad",
+            ports: vec![PortInfo::pad(ControllerInfo {
+                number: 0,
                 buttons: BUTTONS.to_vec(),
                 axes: if self.gb.machine.cart.has_tilt() {
                     TILT_AXES.to_vec()
                 } else {
                     vec![]
                 },
-            }],
+                motors: if self.gb.machine.cart.has_rumble() {
+                    vec!["motor"]
+                } else {
+                    vec![]
+                },
+            })],
             saves: {
                 let mut v = Vec::new();
                 if !ram.is_empty() {
@@ -165,14 +170,14 @@ impl GameCore for GbCore {
         self.gb.audio()
     }
 
-    fn set_buttons(&mut self, port: u32, mask: u32) {
-        if port == 0 {
+    fn set_buttons(&mut self, controller: u32, mask: u32) {
+        if controller == 0 {
             self.gb.set_buttons(mask as u8);
         }
     }
 
-    fn set_axis(&mut self, port: u32, axis: u32, value: i32) {
-        if port == 0 {
+    fn set_axis(&mut self, controller: u32, axis: u32, value: i32) {
+        if controller == 0 {
             self.gb.machine.cart.set_tilt(axis as usize, value);
         }
     }
@@ -215,8 +220,12 @@ impl GameCore for GbCore {
         }
     }
 
-    fn rumble(&self, port: u32) -> f32 {
-        if port == 0 { self.rumble } else { 0.0 }
+    fn rumble(&self, controller: u32, motor: u32) -> f32 {
+        if (controller, motor) == (0, 0) {
+            self.rumble
+        } else {
+            0.0
+        }
     }
 
     fn misses(&self) -> Option<&Misses<dyn Pages>> {
@@ -309,6 +318,19 @@ mod tests {
         new.set_time(1_000.0 + 3_661.0);
         new.run_frame().unwrap();
         assert_eq!(new.save_mut(RTC_SLOT).unwrap()[..5], [1, 1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn a_rumble_cartridge_has_a_motor() {
+        let motors = |core: &GbCore| core.info().ports[0].devices[0].controllers[0].motors.len();
+        assert_eq!(motors(&core()), 0);
+        // MBC5 with a motor, RAM and a battery.
+        let mut core = game(0x1E);
+        assert_eq!(motors(&core), 1);
+        core.gb.machine.cart.write_control(0x4000, 0x08);
+        core.run_frame().unwrap();
+        assert!(core.rumble(0, 0) > 0.9);
+        assert_eq!((core.rumble(0, 1), core.rumble(1, 0)), (0.0, 0.0));
     }
 
     #[test]

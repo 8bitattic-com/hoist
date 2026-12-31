@@ -2,7 +2,13 @@
 // knows nothing about any console; everything comes from these exports and
 // the module's hoist_info() description.
 
-const ABI_VERSION = 2;
+const ABI_VERSION = 3;
+
+// The controllers there are, in order of number: those of the device in each
+// of `ports` (hoist_info's), which `devices` numbers, or -1 for none.
+function pluggedIn(ports, devices = ports.map(() => 0)) {
+  return ports.flatMap((port, n) => port.devices[devices[n]]?.controllers ?? []).sort((a, b) => a.number - b.number);
+}
 
 // The memory a module's binary (`bytes`) imports: its initial and largest
 // size, in 64 KiB pages.
@@ -147,16 +153,19 @@ class GameModule {
 
   reset() { this.w.hoist_reset(); }
 
-  // Runs one frame with each port's button mask and axis values, after
-  // plugging controllers in or out as `plugs` says ([port, 1 or 0] pairs)
-  // and changing discs if `media` says to (a disc's number from 0, or -1 to
-  // open the lid): true once it is done, false when the game waits for disc
-  // sectors (supply them, then resume()). Throws if the game stops.
-  runFrame({ buttons, axes, media, plugs }) {
-    for (const [port, on] of plugs ?? []) this.w.hoist_input_connect?.(port, on);
+  // Puts one of a port's devices in, by its number, or (-1) leaves it empty.
+  plug(port, device) { this.w.hoist_port_connect(port, device); }
+
+  // Runs one frame with the controllers' `input` ({ number, buttons (a mask),
+  // axes }), after changing discs if `media` says to (a disc's number from 0,
+  // or -1 to open the lid): true once it is done, false when the game waits
+  // for disc sectors (supply them, then resume()). Throws if the game stops.
+  runFrame({ input, media }) {
     if (media !== undefined) this.w.hoist_media_insert?.(media);
-    buttons.forEach((mask, port) => this.w.hoist_input_buttons(port, mask));
-    axes.forEach((values, port) => values.forEach((v, i) => this.w.hoist_input_axis(port, i, v)));
+    for (const { number, buttons, axes } of input) {
+      this.w.hoist_input_buttons(number, buttons);
+      axes.forEach((v, i) => this.w.hoist_input_axis(number, i, v));
+    }
     return this.resume();
   }
 
@@ -214,8 +223,13 @@ class GameModule {
     return n ? new Float32Array(this.memory.buffer, p, n) : null;
   }
 
-  // Strength of each port's rumble, 0 to 1.
-  rumble() { return this.info.ports.map((_, port) => this.w.hoist_rumble?.(port) ?? 0); }
+  // How hard each controller with motors shakes: { number, strengths (its
+  // motors', 0 to 1) }.
+  rumble() {
+    const controllers = this.info.ports.flatMap((p) => p.devices).flatMap((d) => d.controllers);
+    return controllers.filter((c) => c.motors.length)
+      .map(({ number, motors }) => ({ number, strengths: motors.map((_, m) => this.w.hoist_rumble(number, m)) }));
+  }
 
   // A copy of a save slot, or null if the slot is empty. The size comes
   // first here and below: in Game Boy modules built before 2026-12-23,

@@ -32,7 +32,7 @@ sessions. A ROM with an unknown cartridge type runs as MBC5. A file without the
 Nintendo logo in its header isn't taken for a Game Boy ROM: the build stops
 with an error.
 
-MBC7's tilt sensor reads port 0's `tilt_x` and `tilt_y` axes; the host
+MBC7's tilt sensor reads controller 0's `tilt_x` and `tilt_y` axes; the host
 decides what feeds them. The web player uses a phone's motion sensor, a
 gamepad's right stick, or I, J, K and L.
 

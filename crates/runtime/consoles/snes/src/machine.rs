@@ -21,7 +21,7 @@ use crate::ppu::{self, Ppu};
 use hoist_core::loc::LocHash;
 use hoist_core::pages::PageLog;
 use hoist_core::routine::Routine;
-use hoist_core::{Loc, Misses, RAM_SPACE};
+use hoist_core::{Loc, Misses, Plugs, RAM_SPACE};
 use hoist_interp::{Bus, Decoded, Event, RegFile, Registers, Scratch, execute};
 use hoist_ir::{Exit, Inst};
 use hoist_isa_65816::{self as isa, Mode};
@@ -168,7 +168,7 @@ pub struct Machine {
     pads: [u16; 2],
     /// A controller is plugged into each port: an empty one reads 0s, so
     /// not even the standard pad's signature.
-    pub connected: [bool; 2],
+    pub plugs: Plugs<2, 2>,
     shift: [u32; 2],
     strobe: bool,
     joy: [u16; 4],
@@ -229,7 +229,7 @@ impl Machine {
             rddiv: 0,
             rdmpy: 0,
             pads: [0; 2],
-            connected: [true; 2],
+            plugs: Plugs::default(),
             shift: [!0; 2],
             strobe: false,
             joy: [0; 4],
@@ -261,20 +261,20 @@ impl Machine {
         self.master_hz as f64 / (LINE * self.lines as u64) as f64
     }
 
-    /// The buttons held on each controller, and whether it is plugged in:
+    /// The buttons held on each controller, and what is plugged in:
     /// what outlives the console being switched off.
-    pub fn controllers(&self) -> ([u16; 2], [bool; 2]) {
-        (self.pads, self.connected)
+    pub fn controllers(&self) -> ([u16; 2], Plugs<2, 2>) {
+        (self.pads, self.plugs)
     }
 
-    pub fn set_controllers(&mut self, (pads, connected): ([u16; 2], [bool; 2])) {
+    pub fn set_controllers(&mut self, (pads, plugs): ([u16; 2], Plugs<2, 2>)) {
         self.pads = pads;
-        self.connected = connected;
+        self.plugs = plugs;
     }
 
-    pub fn set_buttons(&mut self, port: usize, mask: u16) {
-        if port < 2 {
-            self.pads[port] = mask & 0xFFF;
+    pub fn set_buttons(&mut self, controller: usize, mask: u16) {
+        if controller < 2 {
+            self.pads[controller] = mask & 0xFFF;
         }
     }
 
@@ -432,7 +432,7 @@ impl Machine {
 
     /// The buttons held in `port`, none when it is empty.
     fn plugged(&self, port: usize) -> u16 {
-        if self.connected[port] {
+        if self.plugs.has(port, 0, port) {
             self.pads[port]
         } else {
             0
@@ -440,7 +440,7 @@ impl Machine {
     }
 
     fn read_pad(&mut self, port: usize) -> u8 {
-        if !self.connected[port] {
+        if !self.plugs.has(port, 0, port) {
             return 0;
         }
         if self.strobe {

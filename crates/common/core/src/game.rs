@@ -9,7 +9,7 @@ use hoist_util::json::Value;
 use std::borrow::Cow;
 
 /// Version of the `hoist_*` export interface. Bumped on incompatible changes.
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 /// hoist's version: what built a module, and what its runtime is from.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -22,6 +22,7 @@ pub struct GameInfo {
     pub title: String,
     pub video: VideoInfo,
     pub audio: AudioInfo,
+    /// The console's ports, by number.
     pub ports: Vec<PortInfo>,
     pub saves: Vec<SaveInfo>,
     /// The discs the host supplies, for consoles whose games are on them.
@@ -50,15 +51,74 @@ pub struct AudioInfo {
     pub channels: u32,
 }
 
-#[derive(Debug)]
+/// A socket on the console.
+#[derive(Debug, Clone)]
 pub struct PortInfo {
-    pub device: &'static str,
+    /// What the host can plug into it. The first is there at the start.
+    pub devices: Vec<DeviceInfo>,
+}
+
+/// What goes into a port: a controller, or an adapter with places for several.
+#[derive(Debug, Clone)]
+pub struct DeviceInfo {
+    /// e.g. `pad`, `multitap`.
+    pub name: &'static str,
+    pub controllers: Vec<ControllerInfo>,
+}
+
+/// What one player holds.
+#[derive(Debug, Clone)]
+pub struct ControllerInfo {
+    /// The number the host knows it by. It belongs to the place: no other
+    /// port has it, and in whichever of its port's devices it is found, its
+    /// buttons have the same bits and its axes the same numbers.
+    pub number: u32,
     /// Button names in bit order: bit 0 is the first name.
     pub buttons: Vec<&'static str>,
     /// Axis names, numbered from 0. Values run from -32767 to 32767 at full
     /// deflection; the host picks a source for each by its name (`tilt_x`
     /// and `tilt_y` from a motion sensor or a stick, say).
     pub axes: Vec<&'static str>,
+    /// The names of the motors that shake it, numbered from 0.
+    pub motors: Vec<&'static str>,
+}
+
+impl PortInfo {
+    /// A port that takes only a pad.
+    pub fn pad(pad: ControllerInfo) -> PortInfo {
+        PortInfo {
+            devices: vec![DeviceInfo {
+                name: "pad",
+                controllers: vec![pad],
+            }],
+        }
+    }
+
+    /// Every controller it can have, whichever device is in it. One that
+    /// several devices have comes more than once.
+    pub fn controllers(&self) -> impl Iterator<Item = &ControllerInfo> {
+        self.devices.iter().flat_map(|d| &d.controllers)
+    }
+
+    fn to_json(&self) -> Value {
+        let controller = |c: &ControllerInfo| {
+            Value::object([
+                ("number", c.number.into()),
+                ("buttons", c.buttons.clone().into()),
+                ("axes", c.axes.clone().into()),
+                ("motors", c.motors.clone().into()),
+            ])
+        };
+        let device = |d: &DeviceInfo| {
+            let controllers = d.controllers.iter().map(controller).collect();
+            Value::object([
+                ("device", d.name.into()),
+                ("controllers", Value::Array(controllers)),
+            ])
+        };
+        let devices = self.devices.iter().map(device).collect();
+        Value::object([("devices", Value::Array(devices))])
+    }
 }
 
 #[derive(Debug)]
@@ -103,18 +163,7 @@ impl GameInfo {
             ),
             (
                 "ports",
-                Value::Array(
-                    self.ports
-                        .iter()
-                        .map(|p| {
-                            Value::object([
-                                ("device", p.device.into()),
-                                ("buttons", p.buttons.clone().into()),
-                                ("axes", p.axes.clone().into()),
-                            ])
-                        })
-                        .collect(),
-                ),
+                Value::Array(self.ports.iter().map(PortInfo::to_json).collect()),
             ),
             (
                 "saves",
@@ -175,8 +224,8 @@ impl GameInfo {
 pub trait GameCore {
     fn info(&self) -> GameInfo;
     /// Switch the console off and on. What is outside it stays: saves,
-    /// whether the host has kept them yet, which controllers are plugged in,
-    /// and what is held on them.
+    /// whether the host has kept them yet, what is plugged into the ports,
+    /// and what is held on the controllers.
     fn reset(&mut self);
     /// Advance exactly one video frame. With a disc, it can stop before
     /// the frame is done, to wait for sectors ([`GameCore::media_wanted`]);
@@ -208,13 +257,19 @@ pub trait GameCore {
     fn video(&self) -> (&[u8], u32, u32);
     /// Interleaved samples produced by the last frame.
     fn audio(&self) -> &[f32];
-    fn set_buttons(&mut self, port: u32, mask: u32);
-    /// Move a stick of the controller on `port`, or tilt the console.
-    fn set_axis(&mut self, _port: u32, _axis: u32, _value: i32) {}
-    /// Plug a controller into `port`, or unplug it, leaving the port empty
-    /// as the console sees it. Every port starts with one plugged in.
-    /// Consoles whose controls are built in ignore it.
-    fn connect(&mut self, _port: u32, _connected: bool) {}
+    /// Hold the buttons in `mask` on `controller`. What is held on one is
+    /// kept, by its number, also while it isn't there.
+    fn set_buttons(&mut self, controller: u32, mask: u32);
+    /// Move one of `controller`'s sticks, or tilt the console.
+    fn set_axis(&mut self, _controller: u32, _axis: u32, _value: i32) {}
+    /// Plug one of `port`'s devices in, by its number in
+    /// [`PortInfo::devices`], or leave the port empty (`None`). Every port
+    /// starts with its first. Consoles whose controls are built in ignore
+    /// this, and `connect`. [`crate::Plugs`] keeps both.
+    fn plug(&mut self, _port: u32, _device: Option<u32>) {}
+    /// Plug `controller` in, or unplug it, as from an adapter that stays.
+    /// All start plugged in.
+    fn connect(&mut self, _controller: u32, _connected: bool) {}
     /// Save slot memory, readable and writable by the host. It must stay at
     /// one address: hosts write through a pointer from an earlier call.
     fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]>;
@@ -222,9 +277,9 @@ pub trait GameCore {
     fn take_save_dirty(&mut self, slot: u32) -> bool;
     /// Wall-clock time for real-time clocks, in seconds since the Unix epoch.
     fn set_time(&mut self, _unix_seconds: f64) {}
-    /// How hard the controller on `port` should vibrate over the last frame,
-    /// from 0 (off) to 1 (on the whole frame).
-    fn rumble(&self, _port: u32) -> f32 {
+    /// How hard `motor` ([`ControllerInfo::motors`]) shook `controller` over
+    /// the last frame, from 0 (off) to 1 (as hard as it can, all of it).
+    fn rumble(&self, _controller: u32, _motor: u32) -> f32 {
         0.0
     }
     /// What ran through the interpreter because the compiled code did not
@@ -331,6 +386,18 @@ pub fn differences(a: &mut dyn GameCore, b: &mut dyn GameCore) -> Vec<String> {
             b.audio().len()
         ));
     }
+    let motors = |game: &dyn GameCore| -> Vec<(u32, u32, f32)> {
+        let ports = game.info().ports;
+        let controllers = ports.iter().flat_map(PortInfo::controllers);
+        controllers
+            .flat_map(|c| (0..c.motors.len() as u32).map(|m| (c.number, m)))
+            .map(|(c, m)| (c, m, game.rumble(c, m)))
+            .collect()
+    };
+    let (x, y) = (motors(a), motors(b));
+    if x != y {
+        diffs.push(format!("rumble {x:?} vs {y:?}"));
+    }
     let slots = |game: &dyn GameCore| game.info().saves.iter().map(|s| s.slot).collect();
     let mut all: Vec<u32> = slots(a);
     for slot in slots(b) {
@@ -391,6 +458,7 @@ mod tests {
         saves: [[u8; 2]; 2],
         more: bool,
         width: u32,
+        rumble: f32,
     }
 
     impl GameCore for Fake {
@@ -408,7 +476,12 @@ mod tests {
                     sample_rate: 48000,
                     channels: 2,
                 },
-                ports: Vec::new(),
+                ports: vec![PortInfo::pad(ControllerInfo {
+                    number: 4,
+                    buttons: vec!["a", "b"],
+                    axes: vec!["lx"],
+                    motors: vec!["large"],
+                })],
                 saves: (0..2 + self.more as u32)
                     .map(|slot| SaveInfo {
                         slot,
@@ -430,7 +503,10 @@ mod tests {
         fn audio(&self) -> &[f32] {
             &[]
         }
-        fn set_buttons(&mut self, _port: u32, _mask: u32) {}
+        fn set_buttons(&mut self, _controller: u32, _mask: u32) {}
+        fn rumble(&self, _controller: u32, _motor: u32) -> f32 {
+            self.rumble
+        }
         fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
             if slot == 2 && self.more {
                 return Some(&mut []);
@@ -465,6 +541,15 @@ mod tests {
     }
 
     #[test]
+    fn ports_say_what_goes_into_them() {
+        let info = Fake::default().info().to_json("");
+        assert_eq!(
+            info.get("ports").unwrap().to_string(),
+            r#"[{"devices":[{"device":"pad","controllers":[{"number":4,"buttons":["a","b"],"axes":["lx"],"motors":["large"]}]}]}]"#
+        );
+    }
+
+    #[test]
     fn two_runs_are_compared_in_full() {
         assert!(against_new(Fake::default()).is_empty());
         let reg = 0xFFFF_FFFF_0000_0000;
@@ -493,6 +578,14 @@ mod tests {
             ..Fake::default()
         };
         assert_eq!(against_new(wide), ["picture (8x0 vs 0x0)"]);
+        let shaking = Fake {
+            rumble: 0.5,
+            ..Fake::default()
+        };
+        assert_eq!(
+            against_new(shaking),
+            ["rumble [(4, 0, 0.5)] vs [(4, 0, 0.0)]"]
+        );
         // What only one of them has, whichever it is.
         let more = || Fake {
             more: true,

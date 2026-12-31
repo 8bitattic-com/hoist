@@ -3,6 +3,7 @@
 //! builds it again with the misses of that play, and plays it once more: what
 //! play showed has to be compiled, and to change nothing.
 
+use hoist_core::game::{ControllerInfo, PortInfo};
 use hoist_core::{GameCore, Runtime};
 use hoist_util::{json, sha1};
 use std::fs;
@@ -46,6 +47,7 @@ pub fn check<R: Runtime>(dir: &Path, game: &Game) {
     build(dir, game);
     let rom = fs::read(dir.join("work/hoist-game/rom.bin")).unwrap();
     let mut core = R::create(rom.leak(), None, None).unwrap();
+    check_ports(&core.info().ports);
     let expected = interpret(core.as_mut(), game);
     // Or it would show nothing.
     let mut seen: Vec<&String> = expected.iter().collect();
@@ -91,8 +93,27 @@ fn build(dir: &Path, game: &Game) {
     assert!(out.status.success(), "hoist build failed:\n{said}");
 }
 
-/// What port `port` of `n` buttons has pressed in frame `f`: each in turn, for
-/// 10 frames of 20. `play.js` presses the same.
+/// Check that a controller's number is its port's alone, and that whatever is
+/// held on it means the same in each of the port's devices.
+fn check_ports(ports: &[PortInfo]) {
+    let mut before: Vec<&ControllerInfo> = Vec::new();
+    for port in ports {
+        assert!(!port.devices.is_empty(), "a port with nothing to put in it");
+        for c in port.controllers() {
+            let number = c.number;
+            assert!(before.iter().all(|b| b.number != number), "{number} twice");
+            for other in port.controllers().filter(|o| o.number == number) {
+                let buttons = c.buttons.iter().zip(&other.buttons);
+                let mut names = buttons.chain(c.axes.iter().zip(&other.axes));
+                assert!(names.all(|(a, b)| a == b), "controller {number} changes");
+            }
+        }
+        before.extend(port.controllers());
+    }
+}
+
+/// What a controller of `buttons` buttons has pressed in frame `f`: each in
+/// turn, for 10 frames of 20. `play.js` presses the same.
 fn pressed(f: u32, buttons: usize) -> u32 {
     if f % 20 < 10 && buttons > 0 {
         1 << (f as usize / 20 % buttons)
@@ -113,10 +134,10 @@ fn interpret(core: &mut dyn GameCore, game: &Game) -> Vec<String> {
         )
     });
     let frame = |f: u32| {
-        for (n, port) in (0..).zip(&info.ports) {
-            core.set_buttons(n, pressed(f, port.buttons.len()));
-            for axis in 0..port.axes.len() as u32 {
-                core.set_axis(n, axis, if f % 20 < 10 { 20000 } else { 0 });
+        for c in info.ports.iter().flat_map(|p| &p.devices[0].controllers) {
+            core.set_buttons(c.number, pressed(f, c.buttons.len()));
+            for axis in 0..c.axes.len() as u32 {
+                core.set_axis(c.number, axis, if f % 20 < 10 { 20000 } else { 0 });
             }
         }
         loop {

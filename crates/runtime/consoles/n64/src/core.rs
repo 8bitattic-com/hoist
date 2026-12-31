@@ -8,7 +8,7 @@ use crate::pak;
 use crate::rec::{Compiled, Program};
 use crate::si::{AXES, BUTTONS, PORTS};
 use crate::vi;
-use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::game::{AudioInfo, ControllerInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
 use hoist_core::ram_code::PageLog;
 use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime, gpu, to_bytes};
 use hoist_ir::Reg;
@@ -71,10 +71,13 @@ impl GameCore for N64Core {
                 channels: 2,
             },
             ports: (0..PORTS)
-                .map(|_| PortInfo {
-                    device: "n64-controller",
-                    buttons: BUTTONS.to_vec(),
-                    axes: AXES.to_vec(),
+                .map(|port| {
+                    PortInfo::pad(ControllerInfo {
+                        number: port as u32,
+                        buttons: BUTTONS.to_vec(),
+                        axes: AXES.to_vec(),
+                        motors: vec![],
+                    })
                 })
                 .collect(),
             saves: m
@@ -106,6 +109,7 @@ impl GameCore for N64Core {
             // cart's and the paks') where the host knows it to be.
             std::mem::swap(&mut m.si.pads, &mut self.n64.machine.si.pads);
             m.si.pads.iter_mut().for_each(|p| p.power_cycle());
+            m.si.plugs = self.n64.machine.si.plugs;
             m.save = self.n64.machine.save.take();
             if let Some(s) = &mut m.save {
                 s.power_cycle();
@@ -135,29 +139,31 @@ impl GameCore for N64Core {
         &self.audio
     }
 
-    fn set_buttons(&mut self, port: u32, mask: u32) {
-        if let Some(p) = self.n64.machine.si.pads.get_mut(port as usize) {
+    fn set_buttons(&mut self, controller: u32, mask: u32) {
+        if let Some(p) = self.n64.machine.si.pads.get_mut(controller as usize) {
             p.buttons = mask;
         }
     }
 
-    fn set_axis(&mut self, port: u32, axis: u32, value: i32) {
+    fn set_axis(&mut self, controller: u32, axis: u32, value: i32) {
         if let Some(a) = self
             .n64
             .machine
             .si
             .pads
-            .get_mut(port as usize)
+            .get_mut(controller as usize)
             .and_then(|p| p.axes.get_mut(axis as usize))
         {
             *a = value;
         }
     }
 
-    fn connect(&mut self, port: u32, connected: bool) {
-        if let Some(p) = self.n64.machine.si.pads.get_mut(port as usize) {
-            p.connect(connected);
-        }
+    fn plug(&mut self, port: u32, device: Option<u32>) {
+        self.n64.machine.si.plug(port, device);
+    }
+
+    fn connect(&mut self, controller: u32, connected: bool) {
+        self.n64.machine.si.connect(controller, connected);
     }
 
     fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
@@ -269,11 +275,15 @@ mod tests {
         core.set_buttons(0, 0x81);
         core.set_axis(0, 1, -5000);
         core.connect(3, false);
+        core.plug(2, None);
         core.reset();
         let pads = &core.n64.machine.si.pads;
         assert_eq!((pads[0].buttons, pads[0].axes), (0x81, [0, -5000]));
         let connected: Vec<bool> = pads.iter().map(|p| p.connected).collect();
-        assert_eq!(connected, [true, true, true, false]);
+        assert_eq!(connected, [true, true, false, false]);
+        core.connect(3, true);
+        core.plug(2, Some(0));
+        assert!(core.n64.machine.si.pads.iter().all(|p| p.connected));
     }
 
     #[test]

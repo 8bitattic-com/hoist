@@ -1,8 +1,8 @@
 // Player input: keyboard, gamepads and the motion sensor, as a button mask
-// in the bit order of a module's port's buttons, and a value for each of
-// its axes. The keyboard and the first gamepad play port 0; with two ports,
-// the second gamepad plays port 1 (with one, every gamepad plays port 0). A
-// gamepad keeps its port when another is unplugged.
+// in the bit order of a module's controller's buttons, and a value for each
+// of its axes. The keyboard and the first gamepad play the first controller,
+// the second gamepad the second, and so on (with one controller, every gamepad
+// plays it). A gamepad keeps its player when another is unplugged.
 
 const KEYS = {
   ArrowRight: "right", ArrowLeft: "left", ArrowUp: "up", ArrowDown: "down",
@@ -50,17 +50,20 @@ const AXIS_FULL = 32767;
 const DEAD_ZONE = 0.15;
 
 class Controls {
-  // `port` as hoist_info describes it, its number, and how many there are.
-  constructor(port, number = 0, ports = 1) {
-    this.buttons = port?.buttons ?? [];
-    this.axisNames = port?.axes ?? [];
+  // The controller as hoist_info describes it, which player's it is, from
+  // 0, and how many there are.
+  constructor({ number, buttons, axes, motors }, player, players) {
+    this.controller = number;
+    this.buttons = buttons;
+    this.axisNames = axes;
+    this.motors = motors;
     const has = (name) => this.buttons.includes(name);
     this.pad = has("c") ? PAD_GENESIS : has("x") ? PAD_FOUR : has("c_up") ? PAD_N64 : PAD;
-    this.number = number;
-    this.ports = ports;
+    this.player = player;
+    this.players = players;
     this.keys = 0;
     this.held = new Set();
-    // The left stick moves the d-pad, unless the port has a stick of its own.
+    // The left stick moves the d-pad, unless the controller has a stick of its own.
     this.stickPad = !this.axisNames.includes("lx");
     // The latest motion sensor reading, once the device has sent one.
     this.motion = null;
@@ -97,9 +100,9 @@ class Controls {
   }
 
   // Updates the held keys; returns false if the key is not a game input.
-  // Only port 0 has the keyboard.
+  // Only the first player has the keyboard.
   key(code, down) {
-    if (this.number !== 0) return false;
+    if (this.player !== 0) return false;
     const axis = this.axisNames.some((n) => AXES[n]?.keys.includes(code));
     if (axis) {
       if (down) this.held.add(code);
@@ -117,10 +120,15 @@ class Controls {
     this.held.clear();
   }
 
-  // The gamepads playing this port.
+  // The gamepads playing this controller.
   gamepads() {
     const pads = gamepads();
-    return this.ports > 1 ? pads.filter((p) => p.index === seats[this.number]) : pads;
+    return this.players > 1 ? pads.filter((p) => p.index === seats[this.player]) : pads;
+  }
+
+  // What is held on it, as GameModule.runFrame takes it.
+  input() {
+    return { number: this.controller, buttons: this.mask(), axes: this.axes() };
   }
 
   mask() {
@@ -162,13 +170,13 @@ class Controls {
   }
 }
 
-// The gamepad on each port (its `index`, or null), when there are several:
-// a new one takes the first port free.
+// The gamepad of each player (its `index`, or null), when there are several:
+// a new one takes the first player without.
 const seats = [];
 
 function gamepads() {
   const pads = (navigator.getGamepads?.() ?? []).filter(Boolean);
-  for (const [port, index] of seats.entries()) if (!pads.some((p) => p.index === index)) seats[port] = null;
+  for (const [player, index] of seats.entries()) if (!pads.some((p) => p.index === index)) seats[player] = null;
   for (const { index } of pads) {
     if (seats.includes(index)) continue;
     const free = seats.indexOf(null);
@@ -177,13 +185,18 @@ function gamepads() {
   return pads;
 }
 
-// Plays each port's rumble strength on its gamepads, if they can vibrate.
-function rumble(players, strengths) {
-  players.forEach((controls, port) => {
+// Shakes the players' gamepads as their controllers do (GameModule.rumble's
+// `shaking`), if they can. A controller with one motor shakes both of a
+// gamepad's.
+function rumble(players, shaking) {
+  for (const controls of players) {
+    const strengths = shaking.find((s) => s.number === controls.controller)?.strengths;
+    if (!strengths) continue;
+    const of = (name) => strengths[Math.max(0, controls.motors.indexOf(name))];
     for (const pad of controls.gamepads()) {
       pad.vibrationActuator?.playEffect?.("dual-rumble", {
-        duration: 50, strongMagnitude: strengths[port], weakMagnitude: strengths[port],
+        duration: 50, strongMagnitude: of("large"), weakMagnitude: of("small"),
       }).catch(() => {});
     }
-  });
+  }
 }

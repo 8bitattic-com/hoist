@@ -5,9 +5,11 @@ use crate::disc::{BootPack, Discs, SECTOR};
 use crate::gpu::video;
 use crate::machine::{Machine, RAM_SIZE};
 use crate::rec::{Compiled, Program};
-use crate::sio::{AXES, BUTTONS, CARD_SIZE, PORTS};
+use crate::sio::{AXES, BUTTONS, CARD_SIZE, MOTORS, PLACES, PORTS};
 use crate::spu::SAMPLE_RATE;
-use hoist_core::game::{AudioInfo, GameInfo, MediaInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::game::{
+    AudioInfo, ControllerInfo, GameInfo, MediaInfo, PortInfo, SaveInfo, VideoInfo,
+};
 use hoist_core::ram_code::PageLog;
 use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime, to_bytes};
 
@@ -74,10 +76,13 @@ impl GameCore for Ps1Core {
                 channels: 2,
             },
             ports: (0..PORTS)
-                .map(|_| PortInfo {
-                    device: "ps1-dualshock",
-                    buttons: BUTTONS.to_vec(),
-                    axes: AXES.to_vec(),
+                .map(|port| {
+                    PortInfo::pad(ControllerInfo {
+                        number: (port * PLACES) as u32,
+                        buttons: BUTTONS.to_vec(),
+                        axes: AXES.to_vec(),
+                        motors: MOTORS.to_vec(),
+                    })
                 })
                 .collect(),
             saves: (0..PORTS as u32)
@@ -165,29 +170,32 @@ impl GameCore for Ps1Core {
         &self.audio
     }
 
-    fn set_buttons(&mut self, port: u32, mask: u32) {
-        if let Some(pad) = self.ps1.machine.sio.pads.get_mut(port as usize) {
+    fn set_buttons(&mut self, controller: u32, mask: u32) {
+        if let Some(pad) = self.ps1.machine.sio.pads.get_mut(controller as usize) {
             pad.set_buttons(mask);
         }
     }
 
-    fn set_axis(&mut self, port: u32, axis: u32, value: i32) {
-        if let Some(pad) = self.ps1.machine.sio.pads.get_mut(port as usize) {
+    fn set_axis(&mut self, controller: u32, axis: u32, value: i32) {
+        if let Some(pad) = self.ps1.machine.sio.pads.get_mut(controller as usize) {
             pad.set_axis(axis as usize, value);
         }
     }
 
-    fn connect(&mut self, port: u32, connected: bool) {
-        self.ps1.machine.sio.connect(port as usize, connected);
+    fn plug(&mut self, port: u32, device: Option<u32>) {
+        self.ps1.machine.sio.plug(port, device);
     }
 
-    fn rumble(&self, port: u32) -> f32 {
-        self.ps1
-            .machine
-            .sio
-            .pads
-            .get(port as usize)
-            .map_or(0.0, |p| p.rumble())
+    fn connect(&mut self, controller: u32, connected: bool) {
+        self.ps1.machine.sio.connect(controller, connected);
+    }
+
+    fn rumble(&self, controller: u32, motor: u32) -> f32 {
+        let pads = &self.ps1.machine.sio.pads;
+        let motors = pads.get(controller as usize).map(|p| p.motors());
+        motors
+            .and_then(|m| m.get(motor as usize).copied())
+            .unwrap_or(0.0)
     }
 
     fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
@@ -292,7 +300,8 @@ mod tests {
         let mut core = Ps1Core::new(pack.write(&[]).leak(), None, None).unwrap();
         // Cross, and Analog: the pad goes to analog mode.
         core.set_buttons(0, 1 << 14 | 1 << 16);
-        core.connect(1, false);
+        core.set_buttons(4, 1 << 3); // Start
+        core.plug(1, None);
         let sio = &mut core.ps1.machine.sio;
         assert_eq!(read(sio, 0), Some([0x73, 0x5A, 0xFF, 0xBF]));
         assert_eq!(read(sio, 1), None);
@@ -302,5 +311,11 @@ mod tests {
         let sio = &mut core.ps1.machine.sio;
         assert_eq!(read(sio, 0), Some([0x41, 0x5A, 0xFF, 0xBF]));
         assert_eq!(read(sio, 1), None);
+        // What was held in the empty port still is.
+        core.plug(1, Some(0));
+        let sio = &mut core.ps1.machine.sio;
+        assert_eq!(read(sio, 1), Some([0x41, 0x5A, 0xF7, 0xFF]));
+        core.connect(4, false);
+        assert_eq!(read(&mut core.ps1.machine.sio, 1), None);
     }
 }

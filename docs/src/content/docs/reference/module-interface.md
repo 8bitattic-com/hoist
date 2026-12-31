@@ -48,7 +48,7 @@ To start a game:
 
 Then for each frame, at the rate `hoist_info` gives:
 
-1. `hoist_input_buttons` and `hoist_input_axis`, for each port.
+1. `hoist_input_buttons` and `hoist_input_axis`, for each controller.
 2. `hoist_run_frame`. While it returns 1, supply the disc sectors the game waits
    for, and call it again.
 3. The picture, the sound, and the save slots that changed.
@@ -57,13 +57,13 @@ Then for each frame, at the rate `hoist_info` gives:
 
 | Export | Meaning |
 | --- | --- |
-| `hoist_abi_version() -> u32` | Interface version (2) |
+| `hoist_abi_version() -> u32` | Interface version (3) |
 | `hoist_info() -> ptr`, `hoist_info_len()` | JSON, [described below](#hoist_info). Empty when the module couldn't start: see `hoist_error` |
 | `hoist_error() -> ptr`, `hoist_error_len()` | Last error text |
 | `hoist_set_threads(n) -> u32` | Run work the console can split on up to `n` threads, the calling one included; returns how many there are. Call before `hoist_init`. What the game does doesn't change with it, only how fast |
 | `hoist_set_time(unix_seconds: f64)` | Wall-clock time for real-time clocks: call after filling save slots, before `hoist_init` |
 | `hoist_init() -> i32` | Start; 0 on success, below 0 on failure |
-| `hoist_reset()` | Power-cycle, keeping saves, which controllers are plugged in, and what is held on them |
+| `hoist_reset()` | Power-cycle, keeping saves, what is plugged into the ports, and what is held on the controllers |
 | `hoist_run_frame() -> i32` | Advance one video frame; 0 on success, 1 when the game waits for disc sectors (supply them, then call again to finish the frame), below 0 when the game can't go on |
 
 Arguments and results are 32-bit integers, except where a table says `f32`
@@ -74,15 +74,36 @@ A call can grow the module's memory, and views made before it don't reach the
 new part. Hosts should call first, then create views from `memory.buffer`.
 :::
 
-### Picture, sound and controllers
+### Picture and sound
 
 | Export | Meaning |
 | --- | --- |
 | `hoist_video() -> ptr`, `hoist_video_width()`, `hoist_video_height()` | RGBA8888 pixels. The size can change from frame to frame |
 | `hoist_audio() -> ptr`, `hoist_audio_frames()` | Interleaved `f32` samples from the last frame |
-| `hoist_input_buttons(port, mask)`, `hoist_input_axis(port, axis, value)` | Controller input; button bit order and axis numbers from the port's `buttons` and `axes` in `hoist_info`. An axis value of ±32767 is full deflection |
-| `hoist_input_connect(port, connected)` | Optional. Plug a controller into the port (1) or unplug it (0), leaving the port empty as the console sees it. Every port starts with one plugged in; consoles with built-in controls ignore it |
-| `hoist_rumble(port) -> f32` | Controller vibration over the last frame, 0 to 1 |
+
+### Ports and controllers
+
+A **port** is a socket on the console. A **controller** is what one player holds.
+`hoist_info` lists each port's `devices`, which are what the host can plug into it,
+and each device's controllers. Input goes to controllers, by number.
+
+| Export | Meaning |
+| --- | --- |
+| `hoist_input_buttons(controller, mask)`, `hoist_input_axis(controller, axis, value)` | What is held on a controller; button bit order and axis numbers from its `buttons` and `axes` in `hoist_info`. An axis value of ±32767 is full deflection |
+| `hoist_rumble(controller, motor) -> f32` | How hard one of the controller's `motors` shook over the last frame, 0 to 1 |
+| `hoist_port_connect(port, device)` | Optional. Plug one of the port's `devices` in, by its place in the list, or leave the port empty (-1). Each port starts with its first |
+| `hoist_input_connect(controller, connected)` | Optional. Plug one controller in (1) or unplug it (0), so that an adapter for several can have gaps. All start plugged in |
+
+A controller's number belongs to its place, and nothing that is plugged in
+elsewhere changes it. Numbers can have gaps: a PlayStation's second port starts at
+4, as the first may have an adapter for four. A host that numbers players takes the
+controllers there are, in order of number.
+
+A port can be changed at any time. What is held on a controller, and whether it is
+plugged in, is kept by its number, also while it isn't there. If several of a port's
+devices have a controller of the same number, its buttons have the same bits in
+each. Consoles with built-in controls ignore `hoist_port_connect` and
+`hoist_input_connect`.
 
 ### Saves
 
@@ -134,9 +155,13 @@ A host that loads discs over a network can read them in
 | `title`, `sha1` | The game's name, and its ROM's SHA-1, to keep its saves and misses by |
 | `video` | `width`, `height`, `fps`, and `format` (`rgba8888`) |
 | `audio` | `sample_rate`, `channels`, and `format` (`f32`) |
-| `ports` | Each controller port: its `device`, the names of its `buttons` in bit order, from bit 0, and of its `axes`, numbered from 0 |
+| `ports` | Each port's `devices`, the first of which is there at the start. Each has its name (`device`), such as `pad`, and its `controllers`: their `number`, and the names of their `buttons`, in bit order from bit 0, and of their `axes` and `motors`, numbered from 0 |
 | `saves` | Each save slot: its number (`slot`), `kind`, such as `cart_ram`, `memory_card` or `rtc`, `size` in bytes, and whether it has a `battery`, without which a console forgets it |
 | `media` | For a game on discs, the `sector_size` and the `discs`, each with its `files` (names and sizes, end to end). `files` repeats the first disc's. Otherwise null |
+
+The motors of a controller with two are `large`, a heavy one that shakes slowly, and
+`small`, a light one that shakes fast. One that has a motor of only one kind calls it
+`motor`.
 
 ## Drawing on the GPU
 

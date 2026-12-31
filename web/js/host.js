@@ -73,7 +73,12 @@ class Session {
     document.title = info.title;
     this.showTitle();
 
-    this.players = info.ports.map((port, i) => new Controls(port, i, info.ports.length));
+    // The device in each port, by its number there, and the players'
+    // controllers.
+    this.devices = info.ports.map(() => 0);
+    this.players = [];
+    this.seat();
+    this.showPorts();
     // The number of the next frame to run, from power-on.
     this.next = 0;
     this.issues = new Issues(info);
@@ -103,6 +108,30 @@ class Session {
     this.reportAt = this.last;
     showStatus("Running. Click or press a key to enable sound.");
     requestAnimationFrame(this.tick);
+  }
+
+  // Gives each controller there is a player.
+  seat() {
+    for (const controls of this.players) controls.close();
+    const controllers = pluggedIn(this.game.info.ports, this.devices);
+    this.players = controllers.map((c, i) => new Controls(c, i, controllers.length));
+  }
+
+  // Lets the player choose what is in each port that takes several devices.
+  showPorts() {
+    $("ports").replaceChildren(...this.game.info.ports.flatMap(({ devices }, port) => {
+      if (devices.length < 2) return [];
+      const select = document.createElement("select");
+      select.append(...devices.map((d, i) => new Option(d.device, i)), new Option("empty", -1));
+      select.addEventListener("change", () => {
+        this.devices[port] = +select.value;
+        this.game.post({ type: "plug", port, device: this.devices[port] });
+        this.seat();
+      });
+      const label = document.createElement("label");
+      label.append(`Port ${port + 1} `, select);
+      return [label];
+    }));
   }
 
   showTitle() {
@@ -151,7 +180,7 @@ class Session {
     // Don't save up more than a few frames to catch up with.
     this.owed = Math.min(this.owed, MAX_IN_FLIGHT * this.frameMs * (speed === Infinity ? 1 : speed));
     this.last = now;
-    this.input.write(this.players.map((c) => c.mask()), this.players.map((c) => c.axes()));
+    this.input.write(this.players.map((c) => c.input()));
     this.pump();
     if (now - this.reportAt > 1000) this.report(now, speed);
   };
@@ -179,13 +208,10 @@ class Session {
         if (this.owed < this.frameMs) break;
         this.owed -= this.frameMs;
       }
-      const input = {
-        buttons: this.players.map((c) => c.mask()), axes: this.players.map((c) => c.axes()), media: this.pendingMedia,
-      };
-      this.pendingMedia = undefined;
       // Frames asked for play no sound: only frames the worker runs on its
       // own, at normal speed, do.
-      this.ask(input);
+      this.ask(this.players.map((c) => c.input()), this.pendingMedia);
+      this.pendingMedia = undefined;
     }
   }
 
@@ -203,10 +229,11 @@ class Session {
     }
   }
 
-  // Asks for a frame with this input, numbered by its `tag`.
-  ask(input) {
+  // Asks for a frame with this input, after this disc change (if any),
+  // numbered by its `tag`.
+  ask(input, media) {
     this.inFlight++;
-    this.game.post({ type: "frame", input, tag: this.next++ });
+    this.game.post({ type: "frame", input, media, tag: this.next++ });
   }
 
   message(msg) {
@@ -247,7 +274,7 @@ class Session {
     else this.inFlight--;
     this.frames++;
     for (const [slot, data] of msg.saves) this.saves.note(slot, data);
-    const on = msg.rumble.some((s) => s > 0);
+    const on = msg.rumble.some((c) => c.strengths.some((s) => s > 0));
     if (on || this.rumbling) {
       this.rumbling = on;
       rumble(this.players, msg.rumble);

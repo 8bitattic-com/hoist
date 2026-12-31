@@ -123,8 +123,8 @@ function hoistWorker() {
         break;
       case "frame":
         current = msg;
-        media = msg.input.media ?? media;
-        ran(game.runFrame({ ...msg.input, media: takeMedia() }));
+        media = msg.media ?? media;
+        ran(game.runFrame({ input: msg.input, media: takeMedia() }));
         break;
       case "misses":
         postMessage({ type: "misses", doc: changedMisses() });
@@ -147,6 +147,9 @@ function hoistWorker() {
         break;
       case "media":
         media = msg.media;
+        break;
+      case "plug":
+        game.plug(msg.port, msg.device);
         break;
     }
   };
@@ -173,7 +176,7 @@ function hoistWorker() {
     }
     // By the clock: on schedule, without saving up more than a few frames.
     auto.due = Math.max(auto.due, now - 3 * auto.frameMs) + auto.frameMs;
-    const frameInput = { ...input.read(), media: takeMedia() };
+    const frameInput = { input: input.read(), media: takeMedia() };
     current = { tag: auto.tag++, auto: true };
     try {
       ran(game.runFrame(frameInput));
@@ -292,35 +295,47 @@ class RemoteGame {
   }
 }
 
-// The players' input in shared memory: the page writes each port's
+// The players' input in shared memory: the page writes each controller's
 // buttons and axes as they change, and the worker reads them for each
 // frame it runs on its own. Self-contained: the worker runs it from its
 // source text.
 class SharedInput {
   static create(ports) {
-    const stride = 1 + Math.max(0, ...ports.map((p) => p.axes.length));
-    return new SharedInput({ buffer: new SharedArrayBuffer(ports.length * stride * 4), axes: ports.map((p) => p.axes.length) });
+    // Every controller there can be, and how many axes each can have.
+    const axes = new Map();
+    for (const c of ports.flatMap((p) => p.devices).flatMap((d) => d.controllers)) {
+      axes.set(c.number, Math.max(axes.get(c.number) ?? 0, c.axes.length));
+    }
+    const words = [...axes.values()].reduce((n, count) => n + 1 + count, 0);
+    return new SharedInput({ buffer: new SharedArrayBuffer(words * 4), axes });
   }
 
   constructor(shared) {
     this.shared = shared;
     this.view = new Int32Array(shared.buffer);
-    this.axes = shared.axes;
-    this.stride = this.view.length / Math.max(1, this.axes.length);
-  }
-
-  write(buttons, axes) {
-    buttons.forEach((mask, p) => {
-      Atomics.store(this.view, p * this.stride, mask);
-      axes[p].forEach((v, i) => Atomics.store(this.view, p * this.stride + 1 + i, v));
+    // Each controller's place in it: its buttons, then its axes.
+    let at = 0;
+    this.places = [...shared.axes].map(([number, axes]) => {
+      const place = { number, at, axes };
+      at += 1 + axes;
+      return place;
     });
   }
 
+  // `input` as GameModule.runFrame takes it. Nothing is held on a controller
+  // it leaves out.
+  write(input) {
+    for (const { number, at, axes } of this.places) {
+      const c = input.find((c) => c.number === number);
+      Atomics.store(this.view, at, c?.buttons ?? 0);
+      for (let i = 0; i < axes; i++) Atomics.store(this.view, at + 1 + i, c?.axes[i] ?? 0);
+    }
+  }
+
   read() {
-    const at = (p, i) => Atomics.load(this.view, p * this.stride + i);
-    return {
-      buttons: this.axes.map((_, p) => at(p, 0)),
-      axes: this.axes.map((n, p) => Array.from({ length: n }, (_, i) => at(p, 1 + i))),
-    };
+    const load = (i) => Atomics.load(this.view, i);
+    return this.places.map(({ number, at, axes }) => ({
+      number, buttons: load(at), axes: Array.from({ length: axes }, (_, i) => load(at + 1 + i)),
+    }));
   }
 }

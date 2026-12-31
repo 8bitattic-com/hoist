@@ -1,5 +1,6 @@
 //! The controller and memory card ports (SIO0): a DualShock and a memory
-//! card in each.
+//! card in each. The second port's DualShock is controller 4: the numbers
+//! between are for more on the first.
 //!
 //! A byte the CPU sends is answered after the time the serial transfer
 //! takes, and a device that wants the next byte pulses /ACK low a little
@@ -12,6 +13,7 @@
 //! and maps its two motors to the bytes the game sends with each read;
 //! until then the small motor works the older way, on its own.
 
+use hoist_core::Plugs;
 use std::collections::VecDeque;
 
 /// Button names in the bit order of [`Pad::set_buttons`] masks, under the
@@ -28,8 +30,15 @@ pub const BUTTONS: [&str; 17] = [
 /// down.
 pub const AXES: [&str; 4] = ["lx", "ly", "rx", "ry"];
 
+/// The motors: the large one, whose speed the game sets, and the small one,
+/// which is on or off.
+pub const MOTORS: [&str; 2] = ["large", "small"];
+
 /// Controller ports, each with a memory card slot.
 pub const PORTS: usize = 2;
+/// The numbers each port has for controllers. A pad in the port itself has
+/// the first.
+pub const PLACES: usize = 4;
 
 pub const CARD_SIZE: usize = 128 * 1024;
 
@@ -120,10 +129,20 @@ impl Pad {
         }
     }
 
-    /// How hard the motors shake, from 0 to 1.
-    pub fn rumble(&self) -> f32 {
-        let small = if self.small { 0.5 } else { 0.0 };
-        (self.large as f32 / 255.0).max(small)
+    /// How hard each of its [`MOTORS`] shakes it, from 0 to 1.
+    pub fn motors(&self) -> [f32; 2] {
+        [self.large as f32 / 255.0, self.small as u8 as f32]
+    }
+
+    /// The pad without power, starting afresh in digital mode: what is held
+    /// on it stays held.
+    fn power_cycle(&mut self) {
+        *self = Pad {
+            buttons: self.buttons,
+            sticks: self.sticks,
+            analog_held: self.analog_held,
+            ..Pad::default()
+        };
     }
 
     /// The reply to the transfer's first byte after the address: its
@@ -276,9 +295,10 @@ impl Default for Card {
 }
 
 pub struct Sio {
-    pub pads: [Pad; PORTS],
-    /// A DualShock is plugged into each port; an empty one answers nothing.
-    connected: [bool; PORTS],
+    /// The controllers, by number: [`PLACES`] for each port.
+    pub pads: [Pad; PORTS * PLACES],
+    /// What is plugged in. An empty port answers nothing.
+    plugs: Plugs<PORTS, { PORTS * PLACES }>,
     pub cards: [Card; PORTS],
     ctrl: u16,
     mode: u16,
@@ -306,7 +326,7 @@ impl Sio {
     pub fn new() -> Sio {
         Sio {
             pads: Default::default(),
-            connected: [true; PORTS],
+            plugs: Plugs::default(),
             cards: Default::default(),
             ctrl: 0,
             mode: 0,
@@ -430,13 +450,30 @@ impl Sio {
         self.pending = Some((clock + time, reply, ack));
     }
 
-    /// Plug a DualShock into `port`, or unplug it. One plugged back in
-    /// starts afresh, in digital mode.
-    pub fn connect(&mut self, port: usize, connected: bool) {
-        if port < PORTS && self.connected[port] != connected {
-            self.connected[port] = connected;
-            self.pads[port] = Pad::default();
+    /// Put a DualShock into `port` (device 0), or leave it empty.
+    pub fn plug(&mut self, port: u32, device: Option<u32>) {
+        self.replug(|plugs| plugs.plug(port, device));
+    }
+
+    /// Plug `controller` in, or unplug it.
+    pub fn connect(&mut self, controller: u32, connected: bool) {
+        self.replug(|plugs| plugs.connect(controller, connected));
+    }
+
+    /// Change what is plugged in. A pad that comes or goes loses its power.
+    fn replug(&mut self, change: impl FnOnce(&mut Plugs<PORTS, { PORTS * PLACES }>)) {
+        let before = [0, 1].map(|port| self.has_pad(port));
+        change(&mut self.plugs);
+        for (port, before) in before.into_iter().enumerate() {
+            if self.has_pad(port) != before {
+                self.pads[port * PLACES].power_cycle();
+            }
         }
+    }
+
+    /// Whether a pad is plugged into `port` itself.
+    fn has_pad(&self, port: usize) -> bool {
+        self.plugs.has(port, 0, port * PLACES)
     }
 
     /// Take the memory cards and controllers of `old`, a console that has
@@ -444,13 +481,9 @@ impl Sio {
     /// its mode with its power.
     pub fn keep_devices(&mut self, old: &mut Sio) {
         self.cards = std::mem::take(&mut old.cards);
-        self.connected = old.connected;
-        self.pads = std::array::from_fn(|n| Pad {
-            buttons: old.pads[n].buttons,
-            sticks: old.pads[n].sticks,
-            analog_held: old.pads[n].analog_held,
-            ..Pad::default()
-        });
+        self.plugs = old.plugs;
+        self.pads = std::mem::take(&mut old.pads);
+        self.pads.iter_mut().for_each(Pad::power_cycle);
     }
 
     /// One byte of the conversation with the device in the selected port.
@@ -460,14 +493,14 @@ impl Sio {
         self.step += 1;
         if step == 0 {
             self.device = match byte {
-                0x01 if self.connected[port] => Device::Pad,
+                0x01 if self.has_pad(port) => Device::Pad,
                 0x81 => Device::Card,
                 _ => Device::Gone,
             };
             return (0xFF, self.device != Device::Gone);
         }
         let (reply, more) = match self.device {
-            Device::Pad => self.pads[port].byte(step, byte),
+            Device::Pad => self.pads[port * PLACES].byte(step, byte),
             Device::Card => self.cards[port].byte(step, byte),
             _ => (0xFF, false),
         };
@@ -672,6 +705,7 @@ mod tests {
         assert_eq!(r[1..], [0x73, 0x5A, 0xFF, 0xFF, 0x80, 0x80, 0xFF, 0x80]);
         assert!(s.pads[0].small);
         assert_eq!(s.pads[0].large, 0xC0);
+        assert_eq!(s.pads[0].motors(), [0xC0 as f32 / 255.0, 1.0]);
         // Locked: the Analog button does nothing.
         s.pads[0].set_buttons(1 << 16);
         let r = pad(&mut s, false, &[0x01, 0x42, 0, 0, 0, 0, 0, 0, 0]);
@@ -709,13 +743,13 @@ mod tests {
     #[test]
     fn port_two_has_its_own_pad_and_card() {
         let mut s = Sio::new();
-        s.pads[1].set_buttons(1 << 3); // start
+        s.pads[4].set_buttons(1 << 3); // start
         let r = pad(&mut s, true, &[0x01, 0x42, 0, 0, 0]);
         assert_eq!(r, [0xFF, 0x41, 0x5A, 0xF7, 0xFF]);
         let r = pad(&mut s, false, &[0x01, 0x42, 0, 0, 0]);
         assert_eq!(r[3], 0xFF);
         // The Analog button on an unlocked pad.
-        s.pads[1].set_buttons(1 << 16);
+        s.pads[4].set_buttons(1 << 16);
         let r = pad(&mut s, true, &[0x01, 0x42, 0, 0, 0]);
         assert_eq!(r[1], 0x73);
         let r = pad(&mut s, true, &[0x81, b'S', 0, 0, 0, 0, 0, 0, 0, 0]);

@@ -4,8 +4,8 @@ use crate::header::{Mapper, Model};
 use crate::machine::{BUTTONS, Console};
 use crate::psg::{SAMPLE_RATE, clock_rate};
 use crate::rec::{Compiled, RunFn};
-use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
-use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime};
+use hoist_core::game::{AudioInfo, ControllerInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Plugs, Runtime};
 
 pub struct SmsCore {
     rom: &'static [u8],
@@ -13,9 +13,9 @@ pub struct SmsCore {
     console: Console,
     /// Compiled code; without it the interpreter runs everything.
     compiled: Option<Compiled>,
-    /// Buttons held on each port, and whether a controller is plugged in.
+    /// Buttons held on each controller, and what is plugged in.
     held: [u32; 2],
-    connected: [bool; 2],
+    plugs: Plugs<2, 2>,
 }
 
 /// The Pause button's bit: it is on the console, not on a controller.
@@ -42,7 +42,7 @@ impl SmsCore {
             console,
             compiled,
             held: [0; 2],
-            connected: [true; 2],
+            plugs: Plugs::default(),
         })
     }
 
@@ -55,16 +55,29 @@ impl SmsCore {
     fn is_game_gear(&self) -> bool {
         self.console.header.model == Model::GameGear
     }
+
+    /// Have the console see what is held on what is plugged in. An empty port
+    /// reads as a controller with nothing held.
+    fn hold(&mut self) {
+        for (n, held) in self.held.into_iter().enumerate() {
+            let there = self.is_game_gear() || self.plugs.has(n, 0, n);
+            let seen = if there { held } else { held & START };
+            self.console.set_buttons(n, seen as u8);
+        }
+    }
 }
 
 impl GameCore for SmsCore {
     fn info(&self) -> GameInfo {
         let (_, width, height) = self.console.machine.vdp.picture();
         let frame = self.console.machine.vdp.frame_cycles();
-        let port = |buttons: &[&'static str]| PortInfo {
-            device: "gamepad",
-            buttons: buttons.to_vec(),
-            axes: vec![],
+        let pad = |number, buttons: &[&'static str]| {
+            PortInfo::pad(ControllerInfo {
+                number,
+                buttons: buttons.to_vec(),
+                axes: vec![],
+                motors: vec![],
+            })
         };
         GameInfo {
             console: "sms",
@@ -81,9 +94,9 @@ impl GameCore for SmsCore {
             },
             // The second controller has no Pause: the console has one.
             ports: if self.is_game_gear() {
-                vec![port(&BUTTONS)]
+                vec![pad(0, &BUTTONS)]
             } else {
-                vec![port(&BUTTONS), port(&BUTTONS[..6])]
+                vec![pad(0, &BUTTONS), pad(1, &BUTTONS[..6])]
             },
             saves: if self.saves() {
                 vec![SaveInfo {
@@ -135,25 +148,22 @@ impl GameCore for SmsCore {
         &self.console.machine.psg.samples
     }
 
-    fn set_buttons(&mut self, port: u32, mask: u32) {
-        let port = port as usize;
-        if port < if self.is_game_gear() { 1 } else { 2 } {
-            self.held[port] = mask;
-            let seen = if self.connected[port] {
-                mask
-            } else {
-                mask & START
-            };
-            self.console.set_buttons(port, seen as u8);
+    fn set_buttons(&mut self, controller: u32, mask: u32) {
+        let controllers = if self.is_game_gear() { 1 } else { 2 };
+        if controller < controllers {
+            self.held[controller as usize] = mask;
+            self.hold();
         }
     }
 
-    /// An empty port reads as a controller with nothing held.
-    fn connect(&mut self, port: u32, connected: bool) {
-        if !self.is_game_gear() && port < 2 {
-            self.connected[port as usize] = connected;
-            self.set_buttons(port, self.held[port as usize]);
-        }
+    fn plug(&mut self, port: u32, device: Option<u32>) {
+        self.plugs.plug(port, device);
+        self.hold();
+    }
+
+    fn connect(&mut self, controller: u32, connected: bool) {
+        self.plugs.connect(controller, connected);
+        self.hold();
     }
 
     fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
@@ -285,6 +295,22 @@ mod tests {
         let missed: Vec<u32> = missed.iter().map(|l| l.addr).collect();
         assert!(missed.contains(&0) && missed.contains(&0x38));
         assert!(!missed.contains(&LOOP));
+    }
+
+    #[test]
+    fn an_empty_port_still_leaves_pause() {
+        let mut core = SmsCore::new(game(), None, None).unwrap();
+        let held = |core: &SmsCore| core.console.machine.buttons();
+        core.set_buttons(0, START | 1);
+        core.set_buttons(1, 2);
+        core.plug(0, None);
+        core.connect(1, false);
+        assert_eq!(held(&core), [START as u8, 0]);
+        core.reset();
+        assert_eq!(held(&core), [START as u8, 0]);
+        core.plug(0, Some(0));
+        core.connect(1, true);
+        assert_eq!(held(&core), [START as u8 | 1, 2]);
     }
 
     #[test]

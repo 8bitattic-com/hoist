@@ -3,11 +3,11 @@
 use crate::cart::Region;
 use crate::cpu::TAIL;
 use crate::machine::Genesis;
-use crate::pads::BUTTONS;
+use crate::pads::{BUTTONS, J_CART, PORT_PADS};
 use crate::rec::{Compiled, RunFn};
 use crate::vdp::WIDTH;
 use crate::ym2612::SAMPLE;
-use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::game::{AudioInfo, ControllerInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
 use hoist_core::pages::PageLog;
 use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime, to_bytes};
 
@@ -63,7 +63,7 @@ impl GenesisCore {
 impl GameCore for GenesisCore {
     fn info(&self) -> GameInfo {
         let m = &self.genesis.machine;
-        let ports = if m.cart.j_cart { 4 } else { 2 };
+        let j_cart: &[usize] = if m.cart.j_cart { &J_CART } else { &[] };
         GameInfo {
             console: "genesis",
             model: if m.region == Region::Europe {
@@ -81,11 +81,16 @@ impl GameCore for GenesisCore {
                 sample_rate: (m.hz() as f64 / SAMPLE as f64).round() as u32,
                 channels: 2,
             },
-            ports: (0..ports)
-                .map(|_| PortInfo {
-                    device: "genesis-pad",
-                    buttons: BUTTONS.to_vec(),
-                    axes: vec![],
+            ports: PORT_PADS
+                .iter()
+                .chain(j_cart)
+                .map(|&n| {
+                    PortInfo::pad(ControllerInfo {
+                        number: n as u32,
+                        buttons: BUTTONS.to_vec(),
+                        axes: vec![],
+                        motors: vec![],
+                    })
                 })
                 .collect(),
             saves: m
@@ -113,9 +118,9 @@ impl GameCore for GenesisCore {
         std::mem::swap(&mut new.machine.cart, &mut old.machine.cart);
         new.machine.cart.reset();
         for (new, old) in new.machine.pads.iter_mut().zip(&old.machine.pads) {
-            new.connected = old.connected;
             new.buttons = old.buttons;
         }
+        new.machine.plugs = old.machine.plugs;
         new.misses = old.misses.take();
         self.genesis = new;
         self.compiled = self.compiled.take().map(|c| c.restart(&self.genesis));
@@ -140,16 +145,18 @@ impl GameCore for GenesisCore {
         &self.audio
     }
 
-    fn set_buttons(&mut self, port: u32, mask: u32) {
-        if let Some(p) = self.genesis.machine.pads.get_mut(port as usize) {
+    fn set_buttons(&mut self, controller: u32, mask: u32) {
+        if let Some(p) = self.genesis.machine.pads.get_mut(controller as usize) {
             p.buttons = mask as u16;
         }
     }
 
-    fn connect(&mut self, port: u32, connected: bool) {
-        if let Some(p) = self.genesis.machine.pads.get_mut(port as usize) {
-            p.connected = connected;
-        }
+    fn plug(&mut self, port: u32, device: Option<u32>) {
+        self.genesis.machine.plugs.plug(port, device);
+    }
+
+    fn connect(&mut self, controller: u32, connected: bool) {
+        self.genesis.machine.plugs.connect(controller, connected);
     }
 
     fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {

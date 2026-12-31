@@ -3,7 +3,7 @@
 use crate::machine::{BUTTONS, Nes};
 use crate::ppu::{HEIGHT, WIDTH};
 use crate::rec::{Compiled, RunFn};
-use hoist_core::game::{AudioInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::game::{AudioInfo, ControllerInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
 use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime};
 
 /// NTSC frame rate: 1.789773 MHz / 29780.5 cycles.
@@ -43,10 +43,13 @@ impl NesCore {
 
 impl GameCore for NesCore {
     fn info(&self) -> GameInfo {
-        let pad = || PortInfo {
-            device: "nes-pad",
-            buttons: BUTTONS.to_vec(),
-            axes: vec![],
+        let pad = |number| {
+            PortInfo::pad(ControllerInfo {
+                number,
+                buttons: BUTTONS.to_vec(),
+                axes: vec![],
+                motors: vec![],
+            })
         };
         let cart = &self.nes.machine.cart;
         let saves = if cart.has_battery() {
@@ -72,7 +75,7 @@ impl GameCore for NesCore {
                 sample_rate: SAMPLE_RATE,
                 channels: 1,
             },
-            ports: vec![pad(), pad()],
+            ports: vec![pad(0), pad(1)],
             saves,
             media: None,
         }
@@ -114,14 +117,18 @@ impl GameCore for NesCore {
         &self.audio
     }
 
-    fn set_buttons(&mut self, port: u32, mask: u32) {
-        self.nes.machine.set_buttons(port as usize, mask as u8);
+    fn set_buttons(&mut self, controller: u32, mask: u32) {
+        self.nes
+            .machine
+            .set_buttons(controller as usize, mask as u8);
     }
 
-    fn connect(&mut self, port: u32, connected: bool) {
-        if let Some(c) = self.nes.machine.connected.get_mut(port as usize) {
-            *c = connected;
-        }
+    fn plug(&mut self, port: u32, device: Option<u32>) {
+        self.nes.machine.plugs.plug(port, device);
+    }
+
+    fn connect(&mut self, controller: u32, connected: bool) {
+        self.nes.machine.plugs.connect(controller, connected);
     }
 
     fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
@@ -201,6 +208,8 @@ mod tests {
         let mut core = game(2);
         core.set_buttons(0, 0x81);
         core.connect(1, false);
+        core.plug(0, None);
+        let controllers = core.nes.machine.controllers();
         core.nes.machine.cart.prg_ram_dirty = true;
         core.nes.machine.cart.prg_ram[0] = 0x12;
         core.reset();
@@ -209,7 +218,8 @@ mod tests {
             core.nes.machine.cart.prg_ram_dirty,
             "the host hadn't kept it yet"
         );
-        assert_eq!(core.nes.machine.controllers(), ([0x81, 0], [true, false]));
+        assert_eq!(core.nes.machine.controllers(), controllers);
+        assert_eq!(controllers.0, [0x81, 0]);
         // RAM without a battery loses what it held.
         let mut core = game(0);
         core.nes.machine.cart.prg_ram[0] = 0x12;

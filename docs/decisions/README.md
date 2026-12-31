@@ -29,6 +29,7 @@ say why, and what was turned down.
 | [21](0021-play-the-reverb-on-while-it-is-off.md) | Play the PlayStation's reverb buffer on while the reverb is off | Accepted |
 | [22](0022-refuse-libcrypt-discs-without-their-sbi.md) | Refuse to build a LibCrypt game without its `.sbi` | Accepted |
 | [23](0023-one-command-one-folder.md) | Build a game with one command, from one folder to another | Accepted |
+| [24](0024-controllers-have-fixed-numbers.md) | Give controllers fixed numbers, apart from ports | Accepted |
 
 ## Adding one
 

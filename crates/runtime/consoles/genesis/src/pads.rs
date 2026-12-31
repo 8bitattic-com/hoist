@@ -5,6 +5,18 @@ pub const BUTTONS: [&str; 12] = [
     "up", "down", "left", "right", "b", "c", "a", "start", "z", "y", "x", "mode",
 ];
 
+/// How many controllers there can be, by number: four for each of the
+/// console's ports, of which one in the port itself is the first, then the
+/// J-Cart's.
+pub const PADS: usize = 10;
+/// The controllers in the console's own ports.
+pub const PORT_PADS: [usize; 2] = [0, 4];
+/// The J-Cart's, in ports 2 and 3.
+pub const J_CART: [usize; 2] = [8, 9];
+
+/// What an empty port's lines read.
+pub const EMPTY: u8 = 0x3F;
+
 /// Master clocks without a change on its line after which a controller
 /// starts over: about 1.5 ms.
 const TIMEOUT: u64 = 80_000;
@@ -12,7 +24,6 @@ const TIMEOUT: u64 = 80_000;
 /// A six-button controller.
 #[derive(Clone, Copy)]
 pub struct Pad {
-    pub connected: bool,
     /// The buttons held, a bit each as in [`BUTTONS`].
     pub buttons: u16,
     /// The level of the line that selects what it answers.
@@ -26,7 +37,6 @@ pub struct Pad {
 impl Pad {
     pub(crate) fn new() -> Pad {
         Pad {
-            connected: true,
             buttons: 0,
             th: true,
             rises: 0,
@@ -51,9 +61,6 @@ impl Pad {
 
     /// Its six lines at time `t`, low where a button is held.
     pub fn read(&self, t: u64) -> u8 {
-        if !self.connected {
-            return 0x3F;
-        }
         let rises = if t.saturating_sub(self.changed) > TIMEOUT {
             0
         } else {
@@ -147,8 +154,6 @@ mod tests {
 
     #[test]
     fn an_empty_port_reads_high() {
-        let mut pad = Pad::new();
-        pad.connected = false;
-        assert_eq!(Port::new().read(pad.read(0)), 0x7F);
+        assert_eq!(Port::new().read(EMPTY), 0x7F);
     }
 }

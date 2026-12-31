@@ -17,12 +17,12 @@
 
 use crate::cart::{CartError, Cartridge, Region};
 use crate::cpu::{self, CYCLE, LONGEST, RAM};
-use crate::pads::{Pad, Port};
+use crate::pads::{EMPTY, J_CART, PADS, PORT_PADS, Pad, Port};
 use crate::sound::Sound;
 use crate::vdp::{Transfer, Vdp};
 use crate::z80::Z80;
-use hoist_core::Misses;
 use hoist_core::pages::PageLog;
+use hoist_core::{Misses, Plugs};
 use hoist_interp::{Bus, Event, Registers, Scratch, execute};
 use hoist_ir::{Inst, Size};
 use hoist_isa_68000::{self as isa, access_time, exception, sys};
@@ -63,8 +63,10 @@ pub struct Machine {
     pub sound: Sound,
     pub z80: Z80,
     pub ram: Box<[u8; 0x1_0000]>,
-    /// The console's two controllers, and the J-Cart's.
-    pub pads: [Pad; 4],
+    /// The controllers, by number.
+    pub pads: [Pad; PADS],
+    /// What is plugged into the console's two ports, and the J-Cart's.
+    pub plugs: Plugs<4, PADS>,
     ports: [Port; 3],
     pub region: Region,
     /// Master clocks since power-on, including the instruction being run.
@@ -89,7 +91,8 @@ impl Machine {
             sound: Sound::new(),
             z80: Z80::new(),
             ram: vec![0; 0x1_0000].try_into().expect("64 KiB"),
-            pads: [Pad::new(); 4],
+            pads: [Pad::new(); PADS],
+            plugs: Plugs::default(),
             ports: [Port::new(); 3],
             region,
             clock: 0,
@@ -171,11 +174,9 @@ impl Machine {
     pub fn read_plain(&self, addr: u32) -> u16 {
         let addr = addr & 0xFF_FFFE;
         match addr >> 21 {
-            0 | 1 => {
-                let pads = &self.pads;
-                self.cart
-                    .read(addr, |th| [2, 3].map(|n| pads[n].read_plain(th)))
-            }
+            0 | 1 => self.cart.read(addr, |th| {
+                [0, 1].map(|n| self.lines(2 + n, J_CART[n], |pad| pad.read_plain(th)))
+            }),
             7 => {
                 let at = addr as usize & 0xFFFF;
                 u16::from_be_bytes([self.ram[at], self.ram[at + 1]])
@@ -366,12 +367,26 @@ impl Machine {
             },
             1..=3 => {
                 let n = n as usize - 1;
-                let lines = if n < 2 { self.pads[n].read(t) } else { 0x3F };
+                let lines = if n < 2 {
+                    self.lines(n, PORT_PADS[n], |pad| pad.read(t))
+                } else {
+                    EMPTY
+                };
                 self.ports[n].read(lines)
             }
             4..=6 => self.ports[n as usize - 4].control,
             7 | 10 | 13 => self.ports[(n as usize - 7) / 3].serial,
             _ => 0,
+        }
+    }
+
+    /// The lines of the pad with this number, which `read` gives, if it is in
+    /// `port`.
+    fn lines(&self, port: usize, pad: usize, read: impl FnOnce(&Pad) -> u8) -> u8 {
+        if self.plugs.has(port, 0, pad) {
+            read(&self.pads[pad])
+        } else {
+            EMPTY
         }
     }
 
@@ -392,7 +407,7 @@ impl Machine {
             _ => return,
         };
         if port < 2 {
-            self.pads[port].select(self.ports[port].th(), t);
+            self.pads[PORT_PADS[port]].select(self.ports[port].th(), t);
         }
     }
 
@@ -811,5 +826,36 @@ mod tests {
             g.step().unwrap();
             assert_eq!(g.regs.get(isa::d(0)), value);
         }
+    }
+
+    /// The console's ports have controllers 0 and 4, the J-Cart's 8 and 9.
+    #[test]
+    fn each_port_has_its_controller() {
+        let mut rom = vec![0u8; 0x1_0000];
+        rom[0x100..0x200].fill(b' ');
+        rom[0x100..0x104].copy_from_slice(b"SEGA");
+        rom[0x180..0x18B].copy_from_slice(b"GM T-120096");
+        let mut m = Genesis::new(&rom).unwrap().machine;
+        // Up, down, left and right.
+        for (n, held) in [(0, 1), (4, 2), (8, 4), (9, 8)] {
+            m.pads[n].buttons = held;
+        }
+        let read = |m: &mut Machine| {
+            let j_cart = m.read_plain(0x38_FFFE);
+            let ports = [1, 2].map(|n| m.read_port(n, 0));
+            let lines = [ports[0], ports[1], j_cart as u8, (j_cart >> 8) as u8];
+            lines.map(|v| !v & 0x3F)
+        };
+        assert_eq!(read(&mut m), [1, 2, 4, 8]);
+        for port in 0..4 {
+            m.plugs.plug(port, None);
+            let mut held = [1, 2, 4, 8];
+            held[port as usize] = 0;
+            assert_eq!(read(&mut m), held);
+            m.plugs.plug(port, Some(0));
+        }
+        m.plugs.connect(4, false);
+        m.plugs.connect(9, false);
+        assert_eq!(read(&mut m), [1, 0, 4, 0]);
     }
 }

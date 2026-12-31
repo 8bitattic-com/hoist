@@ -93,15 +93,16 @@ Current Chrome, Edge, Firefox and Safari do, on desktop and mobile (Safari from
 
 The game also pauses while its tab is out of sight.
 
-A gamepad works too, beside the keyboard. On a console with several controller
-ports the first plays player 1, and each one after it the next player.
+A gamepad works too, beside the keyboard. On a console with several controllers
+the first plays player 1, and each one after it the next player. If a port takes
+more than one kind of device, the page has a list to choose what is in it.
 
 A PlayStation has a DualShock in each port. It starts in digital mode, as
 the hardware does; the Analog button (M, or a gamepad's centre button)
 switches it to analog mode, unless the game has locked the mode. Many
 games switch it themselves. In analog mode the gamepad's sticks are the
 DualShock's, the arrows move the left stick as well as the d-pad, and I,
-J, K and L move the right stick. Its motors shake the gamepad, if the
+J, K and L move the right stick. Its two motors shake the gamepad's, if the
 browser can.
 
 On a Nintendo 64, a gamepad's A and B are the bottom and left face
