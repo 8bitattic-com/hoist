@@ -5,7 +5,9 @@ use crate::cart::Region;
 use crate::machine::{BUTTONS, Snes};
 use crate::ppu::{HEIGHT, WIDTH};
 use crate::rec::{Compiled, RunFn};
-use hoist_core::game::{AudioInfo, ControllerInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::game::{
+    AudioInfo, ControllerInfo, DeviceInfo, GameInfo, PortInfo, SaveInfo, VideoInfo,
+};
 use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime, Tv, to_bytes};
 
 pub struct SnesCore {
@@ -41,14 +43,25 @@ impl SnesCore {
 
 impl GameCore for SnesCore {
     fn info(&self) -> GameInfo {
-        let pad = |number| {
-            PortInfo::pad(ControllerInfo {
-                number,
-                buttons: BUTTONS.to_vec(),
-                axes: vec![],
-                motors: vec![],
-            })
+        let device = |name, numbers: std::ops::Range<u32>| DeviceInfo {
+            name,
+            controllers: numbers
+                .map(|number| ControllerInfo {
+                    number,
+                    buttons: BUTTONS.to_vec(),
+                    axes: vec![],
+                    motors: vec![],
+                })
+                .collect(),
         };
+        let ports = vec![
+            PortInfo {
+                devices: vec![device("pad", 0..1)],
+            },
+            PortInfo {
+                devices: vec![device("pad", 1..2), device("multitap", 1..5)],
+            },
+        ];
         let cart = &self.snes.machine.cart;
         let saves = if cart.header.battery() {
             vec![SaveInfo {
@@ -77,7 +90,7 @@ impl GameCore for SnesCore {
                 sample_rate: SAMPLE_RATE,
                 channels: 2,
             },
-            ports: vec![pad(0), pad(1)],
+            ports,
             saves,
             media: None,
         }
@@ -137,11 +150,11 @@ impl GameCore for SnesCore {
     }
 
     fn plug(&mut self, port: u32, device: Option<u32>) {
-        self.snes.machine.plugs.plug(port, device);
+        self.snes.machine.plug(port as usize, device);
     }
 
     fn connect(&mut self, controller: u32, connected: bool) {
-        self.snes.machine.plugs.connect(controller, connected);
+        self.snes.machine.connect(controller, connected);
     }
 
     fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
@@ -232,8 +245,10 @@ mod tests {
         let game = |board| game(board, 0x01);
         let mut core = game(2);
         core.set_buttons(0, 0x801);
+        core.set_buttons(4, 5);
         core.connect(1, false);
         core.plug(0, None);
+        core.plug(1, Some(1));
         let controllers = core.snes.machine.controllers();
         core.snes.machine.cart.sram_dirty = true;
         core.snes.machine.cart.sram[0] = 0x12;
@@ -244,7 +259,7 @@ mod tests {
             "the host hadn't kept it yet"
         );
         assert_eq!(core.snes.machine.controllers(), controllers);
-        assert_eq!(controllers.0, [0x801, 0]);
+        assert_eq!(controllers.0, [0x801, 0, 0, 0, 5]);
         // RAM without a battery loses what it held.
         let mut core = game(1);
         let new = core.snes.machine.cart.sram.clone();

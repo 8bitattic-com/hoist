@@ -267,6 +267,8 @@ fn main() {
         ("snes", "changing code", ram::snes),
         #[cfg(feature = "snes")]
         ("snes", "interrupts", snes::interrupts),
+        #[cfg(feature = "snes")]
+        ("snes", "controllers", snes::controllers),
         #[cfg(feature = "sms")]
         ("sms", "changing code", ram::sms),
         #[cfg(feature = "sms")]

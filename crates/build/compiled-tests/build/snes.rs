@@ -177,15 +177,63 @@ pub fn interrupts() -> Vec<u8> {
     let frame = START + w.code.len() as u32;
     w.put(&[0xE6, COUNT + 1, 0x40]);
 
+    let vectors = [(0x7FEA, frame), (0x7FEE, timer), (0x7FFC, START)];
+    image(&w.code, b"INTERRUPTS           ", &vectors)
+}
+
+/// A LoROM cartridge of 32 KiB with `code` at its start.
+fn image(code: &[u8], title: &[u8; 21], vectors: &[(usize, u32)]) -> Vec<u8> {
     let mut rom = vec![0; 0x8000];
-    assert!(w.code.len() < 0x7FC0, "too many steps");
-    place(&mut rom, 0, &w.code);
-    place(&mut rom, 0x7FC0, b"INTERRUPTS           ");
+    assert!(code.len() < 0x7FC0, "too much code");
+    place(&mut rom, 0, code);
+    place(&mut rom, 0x7FC0, title);
     // LoROM, then the checksum.
     place(&mut rom, 0x7FD5, &[0x20, 0, 5, 0, 1]);
     place(&mut rom, 0x7FDC, &[0xCD, 0xAB, 0x32, 0x54]);
-    for (at, to) in [(0x7FEA, frame), (0x7FEE, timer), (0x7FFC, START)] {
+    for &(at, to) in vectors {
         place(&mut rom, at, &(to as u16).to_le_bytes());
     }
     rom
+}
+
+/// Reads the controllers all the time, itself and as the console does each
+/// frame, and keeps what it read. It turns the line that picks a multitap's
+/// pair over and over, and reads further than any device answers.
+pub fn controllers() -> Vec<u8> {
+    const WRIO: u32 = 0x4201;
+    let mut w = Writer {
+        code: Vec::new(),
+        random: Random(0),
+    };
+    // sei; clc; xce; sep #30
+    w.put(&[0x78, 0x18, 0xFB, 0xE2, 0x30]);
+    w.set(NMITIMEN, 1); // the console's own read
+    let again = START + w.code.len() as u32;
+    // `count` reads of each `from`, into work RAM.
+    let read = |w: &mut Writer, from: &[u32], to: u32, count: u8, indexed: bool| {
+        w.put(&[0xA2, 0]); // ldx #0
+        let top = w.code.len();
+        for (n, &from) in (0..).zip(from) {
+            w.access(if indexed { 0xBD } else { LDA }, from);
+            w.access(0x9D, to + n * 0x20); // sta to,x
+            w.sum(READS);
+        }
+        w.put(&[0xE8, 0xE0, count, 0xD0]); // inx; cpx #count; bne
+        let back = (top as u8).wrapping_sub(w.code.len() as u8 + 1);
+        w.put(&[back]);
+    };
+    for strobe in [true, false] {
+        if strobe {
+            w.set(0x4016, 1);
+            read(&mut w, &[0x4016, 0x4017], 0x200, 2, false);
+            w.set(0x4016, 0);
+        }
+        for (n, line) in (0..).zip([0xFF, 0x7F, 0xFF]) {
+            w.set(WRIO, line);
+            read(&mut w, &[0x4016, 0x4017], 0x240 + n * 0x40, 11, false);
+        }
+        read(&mut w, &[0x4218], 0x300, 8, true);
+    }
+    w.access(0x4C, again); // jmp
+    image(&w.code, b"CONTROLLERS          ", &[(0x7FFC, START)])
 }

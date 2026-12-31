@@ -121,18 +121,19 @@ Not implemented:
 
 ## Input
 
-Implemented: two standard controllers, with the automatic read at V-blank,
-either of which can be unplugged through the module interface (an empty
-port reads 0s, without a pad's signature). In the test host a second
-gamepad plays player 2.
+Implemented: two standard controllers, and the Super Multitap in the second
+port, whose four pads are players 2 to 5, with the automatic read at V-blank.
+Super Bomberman 3 lets five players in with it. Controllers can be unplugged
+through the module interface, and an empty port reads 0s, without a pad's
+signature.
 
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| Multitap (Super Bomberman 3's 3 to 5 player modes) | Not done yet |
+| A Super Multitap in the first port, and its switch for two players | Not done yet. Most games look for it in the second |
 | Mouse, Super Scope, Justifier (Mario Paint, Super Scope 6, Yoshi's Safari) | Not done yet |
-| The automatic read's timing and the serial shift | It always starts 130 clocks into V-blank (32 to 95 dots in on hardware), fills its registers as it starts and doesn't empty the shift, so games that mix automatic and manual reads can misread |
+| The automatic read's timing and the serial shift | It always starts 130 clocks into V-blank (32 to 95 dots in on hardware), fills its registers as it starts and doesn't empty a pad's shift (it does a Super Multitap's), so games that mix automatic and manual reads can misread |
 
 ## Compiled code
 
@@ -176,12 +177,14 @@ ROM's size, rather than compiling less.
 
 Unit tests cover finding code, the header, the PPU (scroll, VRAM and OAM
 access, mode 7, sprites, windows, colour math, offset-per-tile), cartridge
-mapping, the APU boot protocol and timers, the DSP, and the H/V timer's IRQs.
+mapping, the APU boot protocol and timers, the DSP, the H/V timer's IRQs, and the
+Super Multitap.
 Not tested: DMA and HDMA, NMI timing, ExHiROM and
 PAL timing; there are no timing or PPU test ROMs.
 
-Compiled code is compared with the interpreter on both test ROMs and on two made
-up games: one that changes its code in RAM, by its own stores, DMA, HDMA and an
-interrupt, and one of timer interrupts, `WAI` and turning interrupts off: see
+Compiled code is compared with the interpreter on both test ROMs and on three
+made up games: one that changes its code in RAM, by its own stores, DMA, HDMA and
+an interrupt, one of timer interrupts, `WAI` and turning interrupts off, and one
+that reads the controllers: see
 [Testing](../guides/tests.md#comparing-compiled-code-with-the-interpreter).
 `crates/runtime/module/examples/diff.rs` does the same with one game.

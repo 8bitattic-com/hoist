@@ -27,6 +27,14 @@ use hoist_ir::{Exit, Inst};
 use hoist_isa_65816::{self as isa, Mode};
 use std::collections::HashMap;
 
+/// Controllers there can be: one in each port, or in the second a Super
+/// Multitap's four, from 1.
+pub const PADS: usize = 5;
+/// What goes into a port, by its number for the host. Only the second takes
+/// the Super Multitap.
+const PAD: u32 = 0;
+const MULTITAP: u32 = 1;
+
 /// The controller's buttons in the bit order of [`Machine::set_buttons`]
 /// masks, which is the order the pad shifts them out.
 pub const BUTTONS: [&str; 12] = [
@@ -165,11 +173,12 @@ pub struct Machine {
     rdmpy: u16,
 
     // Controllers.
-    pads: [u16; 2],
-    /// A controller is plugged into each port: an empty one reads 0s, so
-    /// not even the standard pad's signature.
-    pub plugs: Plugs<2, 2>,
-    shift: [u32; 2],
+    pads: [u16; PADS],
+    /// What is plugged in: an empty port reads 0s, so not even the standard
+    /// pad's signature.
+    plugs: Plugs<2, PADS>,
+    /// What each controller has left to send, the lowest bit first.
+    shift: [u32; PADS],
     strobe: bool,
     joy: [u16; 4],
     /// When the automatic read that hasn't happened yet is due.
@@ -228,9 +237,9 @@ impl Machine {
             wrdiv: 0xFFFF,
             rddiv: 0,
             rdmpy: 0,
-            pads: [0; 2],
+            pads: [0; PADS],
             plugs: Plugs::default(),
-            shift: [!0; 2],
+            shift: [!0; PADS],
             strobe: false,
             joy: [0; 4],
             joy_due: None,
@@ -268,19 +277,33 @@ impl Machine {
 
     /// The buttons held on each controller, and what is plugged in:
     /// what outlives the console being switched off.
-    pub fn controllers(&self) -> ([u16; 2], Plugs<2, 2>) {
+    pub fn controllers(&self) -> ([u16; PADS], Plugs<2, PADS>) {
         (self.pads, self.plugs)
     }
 
-    pub fn set_controllers(&mut self, (pads, plugs): ([u16; 2], Plugs<2, 2>)) {
+    pub fn set_controllers(&mut self, (pads, plugs): ([u16; PADS], Plugs<2, PADS>)) {
         self.pads = pads;
         self.plugs = plugs;
     }
 
     pub fn set_buttons(&mut self, controller: usize, mask: u16) {
-        if controller < 2 {
-            self.pads[controller] = mask & 0xFFF;
+        if let Some(pad) = self.pads.get_mut(controller) {
+            *pad = mask & 0xFFF;
         }
+    }
+
+    /// Put `device` into `port`, or leave it empty. Its controllers send
+    /// nothing until the game's next strobe.
+    pub fn plug(&mut self, port: usize, device: Option<u32>) {
+        if port < 2 && self.plugs.device(port) != device {
+            self.plugs.plug(port as u32, device);
+            let pads = if port == 0 { 0..1 } else { 1..PADS };
+            self.shift[pads].fill(0);
+        }
+    }
+
+    pub fn connect(&mut self, controller: u32, connected: bool) {
+        self.plugs.connect(controller, connected);
     }
 
     /// Whether `addr` is in the cartridge's ROM.
@@ -398,7 +421,7 @@ impl Machine {
                 self.read_b(a as u8)
             }
             0x4016 => self.read_pad(0) | (self.mdr & 0xFC),
-            0x4017 => self.read_pad(1) | 0x1C | (self.mdr & 0xE0),
+            0x4017 => self.read_port_2() | 0x1C | (self.mdr & 0xE0),
             0x4200..=0x421F => {
                 self.sync();
                 self.read_cpu(a)
@@ -418,6 +441,9 @@ impl Machine {
                 self.write_b(a as u8, v);
             }
             0x4016 => {
+                if self.has_multitap() {
+                    self.sync_joypads();
+                }
                 if self.strobe && v & 1 == 0 {
                     // Twelve buttons, four zeros (a standard pad's
                     // signature), then ones.
@@ -435,25 +461,69 @@ impl Machine {
         }
     }
 
-    /// The buttons held in `port`, none when it is empty.
-    fn plugged(&self, port: usize) -> u16 {
-        if self.plugs.has(port, 0, port) {
-            self.pads[port]
+    /// The buttons held on `pad`, none when it isn't in `device`, or that not
+    /// in `port`.
+    fn held(&self, port: usize, device: u32, pad: usize) -> u16 {
+        if self.plugs.has(port, device, pad) {
+            self.pads[pad]
         } else {
             0
         }
     }
 
+    /// The next bit of `port`'s own pad.
     fn read_pad(&mut self, port: usize) -> u8 {
-        if !self.plugs.has(port, 0, port) {
+        if !self.plugs.has(port, PAD, port) {
             return 0;
         }
         if self.strobe {
             return self.pads[port] as u8 & 1;
         }
-        let bit = self.shift[port] & 1;
-        self.shift[port] = self.shift[port] >> 1 | 0x8000_0000;
+        self.next_bit(port)
+    }
+
+    fn next_bit(&mut self, pad: usize) -> u8 {
+        let bit = self.shift[pad] & 1;
+        self.shift[pad] = self.shift[pad] >> 1 | 0x8000_0000;
         bit as u8
+    }
+
+    /// The second port's two data lines.
+    fn read_port_2(&mut self) -> u8 {
+        if !self.has_multitap() {
+            return self.read_pad(1);
+        }
+        self.sync_joypads();
+        if self.strobe {
+            // It says what it is.
+            return 2;
+        }
+        let bits = self.multitap_pair().map(|pad| {
+            let there = self.plugs.has(1, MULTITAP, pad);
+            if there { self.next_bit(pad) } else { 0 }
+        });
+        bits[0] | bits[1] << 1
+    }
+
+    fn has_multitap(&self) -> bool {
+        self.plugs.device(1) == Some(MULTITAP)
+    }
+
+    /// The two of a Super Multitap's controllers that the I/O port's top bit
+    /// picks: only they are read, on a data line each, and move on.
+    fn multitap_pair(&self) -> [usize; 2] {
+        if self.wrio & 0x80 != 0 {
+            [1, 2]
+        } else {
+            [3, 4]
+        }
+    }
+
+    /// Do the automatic read that is due, before the game does something with
+    /// the controllers itself.
+    fn sync_joypads(&mut self) {
+        self.sync();
+        self.read_joypads();
     }
 
     /// Where the beam is: master clocks into the current line.
@@ -573,6 +643,7 @@ impl Machine {
                 }
             }
             0x4201 => {
+                self.read_joypads();
                 if self.wrio & 0x80 != 0 && v & 0x80 == 0 {
                     self.latch_counters();
                 }
@@ -851,8 +922,22 @@ impl Machine {
         self.joy_due = None;
         if self.nmitimen & 1 != 0 {
             // The buttons arrive first-out in the top bit.
-            let [a, b] = [0, 1].map(|port| self.plugged(port).reverse_bits());
-            self.joy = [a, b, 0, 0];
+            let read = |port, device, pad| self.held(port, device, pad).reverse_bits();
+            let first = read(0, PAD, 0);
+            self.joy = if self.has_multitap() {
+                let pair = self.multitap_pair();
+                let [b, d] = pair.map(|pad| read(1, MULTITAP, pad));
+                // The read strobes all four, and empties the two it reads:
+                // games then pick the others and read them themselves.
+                self.shift[1..].copy_from_slice(&[1, 2, 3, 4].map(|n| {
+                    let taken = pair.contains(&n);
+                    let held = if taken { 0xFFFF } else { self.pads[n] };
+                    held as u32 | 0xFFFF_0000
+                }));
+                [first, b, 0, d]
+            } else {
+                [first, read(1, PAD, 1), 0, 0]
+            };
             self.joy_busy_until = due + JOYPAD_READ;
         }
     }
@@ -1299,6 +1384,68 @@ mod tests {
         run_to(&mut m, 2, 225, HBLANK);
         m.set_buttons(0, 1);
         assert_eq!(read(&mut m), (1, 0x40));
+    }
+
+    #[test]
+    fn a_multitap_has_two_pairs() {
+        let mut m = machine();
+        for (pad, held) in [0x001, 0x012, 0x123, 0x234, 0x345].into_iter().enumerate() {
+            m.set_buttons(pad, held);
+        }
+        // The two data lines of the second port, over `count` reads.
+        let read = |m: &mut Machine, count: u32| {
+            (0..count).fold([0u32; 2], |v, n| {
+                let bits = m.read8(0x4017) as u32;
+                [v[0] | (bits & 1) << n, v[1] | (bits >> 1 & 1) << n]
+            })
+        };
+        let strobe = |m: &mut Machine| {
+            m.write8(0x4016, 1);
+            m.write8(0x4016, 0);
+        };
+        strobe(&mut m);
+        assert_eq!(read(&mut m, 18), [0x3_0012, 0], "a pad");
+        m.plug(1, Some(MULTITAP));
+        // With the strobe up it says what it is.
+        m.write8(0x4016, 1);
+        assert_eq!(read(&mut m, 8), [0, 0xFF]);
+        m.write8(0x4016, 0);
+        assert_eq!(read(&mut m, 8), [0x12, 0x23]);
+        // The other pair waits its turn, and this one keeps its place.
+        m.write8(0x4201, 0x7F);
+        assert_eq!(read(&mut m, 18), [0x3_0234, 0x3_0345]);
+        m.write8(0x4201, 0xFF);
+        assert_eq!(read(&mut m, 10), [0x300, 0x301]);
+        // One missing.
+        m.connect(3, false);
+        m.write8(0x4201, 0x7F);
+        strobe(&mut m);
+        assert_eq!(read(&mut m, 18), [0, 0x3_0345]);
+        // Changed part way, it sends nothing more until it is asked again.
+        strobe(&mut m);
+        m.plug(1, Some(PAD));
+        assert_eq!(read(&mut m, 18), [0, 0]);
+        strobe(&mut m);
+        assert_eq!(read(&mut m, 18), [0x3_0012, 0]);
+    }
+
+    #[test]
+    fn the_automatic_read_leaves_a_multitaps_other_pair() {
+        let mut m = machine();
+        m.plug(1, Some(MULTITAP));
+        for pad in 0..PADS {
+            m.set_buttons(pad, 1 << pad);
+        }
+        write(&mut m, 0x4200, 1);
+        run_to(&mut m, 0, 225, JOYPAD_START + JOYPAD_READ);
+        // The game goes straight to the others.
+        write(&mut m, 0x4201, 0x7F);
+        let bits: Vec<u8> = (0..6).map(|_| m.read8(0x4017) & 3).collect();
+        assert_eq!(bits, [0, 0, 0, 1, 2, 0]);
+        let joy = [0x4219, 0x421B, 0x421D, 0x421F].map(|a| m.read_cpu(a));
+        assert_eq!(joy, [0x80, 0x40, 0, 0x20]);
+        write(&mut m, 0x4201, 0xFF);
+        assert_eq!(m.read8(0x4017) & 3, 3, "the pair it read has no more");
     }
 
     #[test]
