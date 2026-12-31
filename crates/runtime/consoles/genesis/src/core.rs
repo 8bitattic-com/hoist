@@ -99,6 +99,7 @@ impl GameCore for GenesisCore {
                 .map(|(kind, size)| SaveInfo {
                     slot: 0,
                     kind,
+                    version: 1,
                     size: size as u32,
                     battery: true,
                 })
@@ -238,6 +239,7 @@ impl Runtime for GenesisRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hoist_core::check_save;
 
     /// Every size a picture has fills the same part of a television's width,
     /// and doubling its lines leaves its shape.
@@ -261,5 +263,50 @@ mod tests {
             assert!((tall - all * 224.0 / 240.0).abs() < 1e-4);
             assert_eq!(aspect(region, (320, 480)), tall);
         }
+    }
+
+    /// RAM on one half of the bus has its bytes next to each other.
+    #[test]
+    fn a_saves_layout() {
+        let game = |serial: &[u8], ram: u8| {
+            let mut rom = vec![0; 0x1000];
+            rom[0x100..0x200].fill(b' ');
+            rom[0x100..0x104].copy_from_slice(b"SEGA");
+            rom[0x183..0x183 + serial.len()].copy_from_slice(serial);
+            if ram != 0 {
+                rom[0x1B0..0x1B4].copy_from_slice(&[b'R', b'A', ram, 0x20]);
+                rom[0x1B4..0x1B8].copy_from_slice(&0x20_0000u32.to_be_bytes());
+                rom[0x1B8..0x1BC].copy_from_slice(&0x20_3FFFu32.to_be_bytes());
+            }
+            GenesisCore::new(rom.leak(), None, None).unwrap()
+        };
+        for (lanes, at, bytes) in [
+            (0xE0, 0x10, &[1, 2][..]), // both
+            (0xF0, 8, &[1]),           // even addresses
+            (0xF8, 8, &[2]),           // odd ones
+        ] {
+            let mut core = game(b"00000000", lanes);
+            let before = core.save_mut(0).unwrap().to_vec();
+            core.genesis.machine.write16(0x20_0010, 0x0102);
+            check_save(&mut core, 0, ("cart_ram", 1), &before, &[(at, bytes)]);
+        }
+        // Wonder Boy in Monster World's EEPROM, by its clock and data lines.
+        let mut core = game(b"G-4060", 0);
+        let before = core.save_mut(0).unwrap().to_vec();
+        let mut set = |clock: u8, data: u8| {
+            core.genesis.machine.write8(0x20_0001, clock << 1 | data);
+        };
+        set(1, 1);
+        set(1, 0);
+        for byte in [0x12u8 << 1, 7] {
+            // Eight bits, and the EEPROM's answer.
+            for i in (0..9).rev() {
+                let bit = (u16::from(byte) << 1 | 1) >> i & 1;
+                set(0, bit as u8);
+                set(1, bit as u8);
+            }
+            set(0, 1);
+        }
+        check_save(&mut core, 0, ("eeprom", 1), &before, &[(0x12, &[7])]);
     }
 }

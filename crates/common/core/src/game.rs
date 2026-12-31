@@ -126,6 +126,11 @@ pub struct SaveInfo {
     pub slot: u32,
     /// e.g. `cart_ram`, `memory_card`, `eeprom`.
     pub kind: &'static str,
+    /// The version of its layout, from 1: what each byte means, for this
+    /// console and kind. Raise it when a save from before would be read
+    /// differently, and say in the documentation ("Save layouts") how to get
+    /// from one to the next. [`check_save`] tests it.
+    pub version: u32,
     pub size: u32,
     pub battery: bool,
 }
@@ -174,6 +179,7 @@ impl GameInfo {
                             Value::object([
                                 ("slot", s.slot.into()),
                                 ("kind", s.kind.into()),
+                                ("version", s.version.into()),
                                 ("size", s.size.into()),
                                 ("battery", s.battery.into()),
                             ])
@@ -424,6 +430,34 @@ pub fn differences(a: &mut dyn GameCore, b: &mut dyn GameCore) -> Vec<String> {
     diffs
 }
 
+/// For consoles' tests: check that slot `slot` is a `kind` of this `version`,
+/// and that since it held `before`, only the bytes `written` changed, each run
+/// of them at its place. A save the game wrote then has its bytes where every
+/// module of that version has them.
+pub fn check_save(
+    game: &mut dyn GameCore,
+    slot: u32,
+    (kind, version): (&str, u32),
+    before: &[u8],
+    written: &[(usize, &[u8])],
+) {
+    let saves = game.info().saves;
+    let info = saves.iter().find(|s| s.slot == slot);
+    let info = info.expect("the save slot");
+    assert_eq!(info.kind, kind);
+    let mut expected = before.to_vec();
+    for (at, bytes) in written {
+        expected[*at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    let now = game.save_mut(slot).expect("the save slot's memory");
+    assert!(
+        now == expected && info.version == version && info.size as usize == now.len(),
+        "the layout of {kind} isn't version {version}'s {}. If that is meant, raise its version, \
+         and say how to convert saves in \"Save layouts\" (module-interface.md)",
+        bytes_differ(now, &expected)
+    );
+}
+
 /// Where `x` and `y` first differ, and in how many bytes.
 fn bytes_differ(x: &[u8], y: &[u8]) -> String {
     if x.len() != y.len() {
@@ -498,6 +532,7 @@ mod tests {
                     .map(|slot| SaveInfo {
                         slot,
                         kind: "memory_card",
+                        version: 1,
                         size: 2,
                         battery: true,
                     })

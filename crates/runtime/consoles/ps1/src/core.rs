@@ -89,6 +89,7 @@ impl GameCore for Ps1Core {
                 .map(|slot| SaveInfo {
                     slot,
                     kind: "memory_card",
+                    version: 1,
                     size: CARD_SIZE as u32,
                     battery: true,
                 })
@@ -264,6 +265,7 @@ mod tests {
     use super::*;
     use crate::disc::{DiscInfo, Track};
     use crate::sio::Sio;
+    use hoist_core::check_save;
 
     /// What the device at `port` answers a read of its buttons with, or
     /// `None` for an empty port.
@@ -282,8 +284,7 @@ mod tests {
         (got[0] != 0xFF).then_some(got)
     }
 
-    #[test]
-    fn reset_leaves_the_controllers() {
+    fn core() -> Ps1Core {
         let info = DiscInfo {
             tracks: vec![Track {
                 number: 1,
@@ -301,7 +302,34 @@ mod tests {
             bios: vec![],
             discs: vec![info],
         };
-        let mut core = Ps1Core::new(pack.write(&[]).leak(), None, None).unwrap();
+        Ps1Core::new(pack.write(&[]).leak(), None, None).unwrap()
+    }
+
+    /// The second card's frame 105h, as the game writes it.
+    #[test]
+    fn a_saves_layout() {
+        let mut core = core();
+        let before = core.save_mut(1).unwrap().to_vec();
+        let data: [u8; 128] = std::array::from_fn(|i| i as u8 + 1);
+        let sum = data.iter().fold(0x01 ^ 0x05, |sum, b| sum ^ b);
+        let command = [0x81, b'W', 0, 0, 0x01, 0x05];
+        let sio = &mut core.ps1.machine.sio;
+        sio.write(0, 0x1F80_104A, 3 | 1 << 13);
+        let mut now = 0;
+        for byte in command.into_iter().chain(data).chain([sum, 0, 0, 0]) {
+            sio.write(now, 0x1F80_1040, byte.into());
+            now += 100_000;
+            sio.run(now);
+            sio.read(0x1F80_1040);
+        }
+        assert!(core.take_save_dirty(1));
+        let at = 0x105 * 128;
+        check_save(&mut core, 1, ("memory_card", 1), &before, &[(at, &data)]);
+    }
+
+    #[test]
+    fn reset_leaves_the_controllers() {
+        let mut core = core();
         // Cross, and Analog: the pad goes to analog mode.
         core.set_buttons(0, 1 << 14 | 1 << 16);
         core.set_buttons(4, 1 << 3); // Start

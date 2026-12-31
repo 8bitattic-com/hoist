@@ -60,6 +60,7 @@ impl GameCore for NesCore {
             vec![SaveInfo {
                 slot: 0,
                 kind: "cart_ram",
+                version: 1,
                 size: cart.prg_ram.len() as u32,
                 battery: true,
             }]
@@ -203,6 +204,8 @@ impl Runtime for NesRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hoist_core::check_save;
+    use hoist_interp::Bus;
 
     /// Pixels are 8:7 on an NTSC television.
     #[test]
@@ -242,5 +245,28 @@ mod tests {
         core.nes.machine.cart.prg_ram[0] = 0x12;
         core.reset();
         assert_eq!(core.nes.machine.cart.prg_ram[0], 0);
+    }
+
+    #[test]
+    fn a_saves_layout() {
+        for (mapper, writes, at) in [
+            (0, &[(0x6123, 7)][..], 0x123),
+            // An MMC5's bank 3.
+            (
+                5,
+                &[(0x5102, 2), (0x5103, 1), (0x5113, 3), (0x6123, 7)],
+                0x6123,
+            ),
+        ] {
+            let mut rom = b"NES\x1A\x01\x01".to_vec();
+            rom.push(mapper << 4 | 2);
+            rom.resize(16 + 0x4000 + 0x2000, 0);
+            let mut core = NesCore::new(rom.leak(), None, None).unwrap();
+            let before = core.save_mut(0).unwrap().to_vec();
+            for &(addr, v) in writes {
+                core.nes.machine.write8(addr, v);
+            }
+            check_save(&mut core, 0, ("cart_ram", 1), &before, &[(at, &[7])]);
+        }
     }
 }

@@ -86,12 +86,14 @@ impl GameCore for N64Core {
                 .map(|s| SaveInfo {
                     slot: 0,
                     kind: s.kind.name(),
+                    version: 1,
                     size: s.data.len() as u32,
                     battery: true,
                 })
                 .chain((0..PORTS).map(|port| SaveInfo {
                     slot: PAKS + port as u32,
                     kind: "controller_pak",
+                    version: 1,
                     size: pak::SIZE as u32,
                     battery: true,
                 }))
@@ -267,6 +269,7 @@ impl Runtime for N64Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hoist_core::check_save;
 
     #[test]
     fn reset_leaves_the_controllers() {
@@ -316,5 +319,57 @@ mod tests {
             assert!(!core.take_save_dirty(slot));
         }
         assert!(core.save_mut(5).is_none());
+    }
+
+    #[test]
+    fn a_saves_layout() {
+        let game = |code: &[u8]| {
+            let mut rom = vec![0u8; 0x1000];
+            rom[0x3B..0x3F].copy_from_slice(code);
+            let mut core = N64Core::new(rom.leak(), None, None).unwrap();
+            let before = core.save_mut(0).unwrap().to_vec();
+            (core, before)
+        };
+        // An EEPROM's block 2.
+        let (mut core, before) = game(b"NSME");
+        let save = core.n64.machine.save.as_mut().unwrap();
+        save.joybus(&[0x05, 2, 1, 2, 3, 4, 5, 6, 7, 8], 0).unwrap();
+        let written: [(usize, &[u8]); 1] = [(16, &[1, 2, 3, 4, 5, 6, 7, 8])];
+        check_save(&mut core, 0, ("eeprom", 1), &before, &written);
+        // SRAM, and Dezaemon 3D's third bank.
+        for (code, from, at) in [(b"CZLE", 0x123, 0x123), (b"CDZJ", 0x8_0123, 0x1_0123)] {
+            let (mut core, before) = game(code);
+            let save = core.n64.machine.save.as_mut().unwrap();
+            save.write(from, &[1, 2, 3, 4], 0);
+            check_save(
+                &mut core,
+                0,
+                ("cart_ram", 1),
+                &before,
+                &[(at, &[1, 2, 3, 4])],
+            );
+        }
+        // Both flash chips' page 3.
+        for code in [b"NZSE", b"NPOE"] {
+            let (mut core, before) = game(code);
+            let save = core.n64.machine.save.as_mut().unwrap();
+            save.write(0x1_0000, &0xB400_0000u32.to_be_bytes(), 0);
+            save.write(4, &[1, 2, 3, 4], 0);
+            save.write(0x1_0000, &0xA500_0003u32.to_be_bytes(), 0);
+            let written: [(usize, &[u8]); 1] = [(3 * 0x80 + 4, &[1, 2, 3, 4])];
+            check_save(&mut core, 0, ("flash", 1), &before, &written);
+        }
+        // The second controller's pak.
+        let slot = PAKS + 1;
+        let before = core.save_mut(slot).unwrap().to_vec();
+        let block = std::array::from_fn(|i| i as u8 + 1);
+        core.n64.machine.si.pads[1].pak.write(0x520, &block);
+        check_save(
+            &mut core,
+            slot,
+            ("controller_pak", 1),
+            &before,
+            &[(0x520, &block)],
+        );
     }
 }

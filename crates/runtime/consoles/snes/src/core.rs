@@ -54,6 +54,7 @@ impl GameCore for SnesCore {
             vec![SaveInfo {
                 slot: 0,
                 kind: "cart_ram",
+                version: 1,
                 size: cart.sram.len() as u32,
                 battery: true,
             }]
@@ -205,6 +206,8 @@ impl Runtime for SnesRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hoist_core::check_save;
+    use hoist_interp::Bus;
 
     /// A cartridge with the least its header needs, and no code to speak of.
     fn game(board: u8, country: u8) -> SnesCore {
@@ -248,5 +251,13 @@ mod tests {
         core.snes.machine.cart.sram[0] = 0x12;
         core.reset();
         assert!(core.snes.machine.cart.sram == new);
+    }
+
+    #[test]
+    fn a_saves_layout() {
+        let mut core = game(2, 0x01);
+        let before = core.save_mut(0).unwrap().to_vec();
+        core.snes.machine.write8(0x70_0012, 7);
+        check_save(&mut core, 0, ("cart_ram", 1), &before, &[(0x12, &[7])]);
     }
 }

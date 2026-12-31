@@ -127,7 +127,8 @@ each. Consoles with built-in controls ignore `hoist_port_connect` and
 | `hoist_save(slot) -> ptr`, `hoist_save_size(slot)` | A save slot's memory, which stays at one address, to read and to fill |
 | `hoist_save_dirty(slot) -> u32` | 1 once per change |
 
-`hoist_info` lists the slots. A real-time clock is one too.
+`hoist_info` lists the slots. A real-time clock is one too. [Save layouts](#save-layouts)
+says what is in them, and when a host can load one into another module.
 
 ### Discs
 
@@ -171,12 +172,49 @@ A host that loads discs over a network can read them in
 | `video` | `width`, `height`, `fps`, and `format` (`rgba8888`) |
 | `audio` | `sample_rate`, `channels`, and `format` (`f32`) |
 | `ports` | Each port's `devices`, the first of which is there at the start. Each has its name (`device`), such as `pad`, and its `controllers`: their `number`, and the names of their `buttons`, in bit order from bit 0, and of their `axes` and `motors`, numbered from 0 |
-| `saves` | Each save slot: its number (`slot`), `kind`, such as `cart_ram`, `memory_card` or `rtc`, `size` in bytes, and whether it has a `battery`, without which a console forgets it |
+| `saves` | Each save slot: its number (`slot`), `kind`, such as `cart_ram`, `memory_card` or `rtc`, the `version` of its [layout](#save-layouts), `size` in bytes, and whether it has a `battery`, without which a console forgets it |
 | `media` | For a game on discs, the `sector_size` and the `discs`, each with its `files` (names and sizes, end to end). `files` repeats the first disc's. Otherwise null |
 
 The motors of a controller with two are `large`, a heavy one that shakes slowly, and
 `small`, a light one that shakes fast. One that has a motor of only one kind calls it
 `motor`.
+
+## Save layouts
+
+A slot's `version` is that of its layout: where in the slot each thing is, for that
+console and `kind`. It starts at 1.
+
+- A save loads into any module of the same game whose slot has the same `kind` and
+  `version`, whichever version of hoist built either.
+- A module doesn't convert saves. Don't load one of another version: keep it until
+  it is converted. The table says how when there is more than one version.
+- The version says nothing about the `size`, which can change when hoist learns more
+  about a cartridge. What both sizes have is in the same places, so load as much as
+  fits, and keep the rest.
+
+So a host keeps the console, the ROM's SHA-1, the slot, the `kind` and the `version`
+with each save.
+
+All are at version 1:
+
+| Kind | Layout |
+| --- | --- |
+| `cart_ram` | The RAM's bytes from its first address on, bank after bank. RAM on one half of a Mega Drive's bus has only its own bytes, next to each other. An MBC2's half-bytes have a byte each, of which only the low half counts |
+| `flash`, `eeprom` | The chip's bytes from its first address on, bank after bank. Those of an EEPROM that sends whole blocks or bytes are in the order it sends them. An MBC7's 16-bit words have their low byte first. A Game Boy Advance's EEPROM has 8 KiB, of which a game with the small one uses the first 512 bytes |
+| `memory_card`, `controller_pak` | The card's or pak's bytes from its first address on, file system and all |
+| `rtc` | 24 bytes, below |
+
+An `rtc`'s numbers have their low byte first. What isn't listed is 0.
+
+| Bytes | MBC3 | HuC3 | Game Boy Advance |
+| --- | --- | --- | --- |
+| 0 to 7 | 0 to 4: the registers as they count (seconds, minutes, hours, days, and the days' upper bit with the halt and carry flags). From 5: see below | The minute of the day, the day, and the alarm's minute and day, 2 bytes each | 0: 1. 1: the clock's status register |
+| 8 to 15 | 5 to 9: the same five as the game latched them. 12 to 15: cycles into the second, of 4,194,304 | 8: 1 if the alarm is on. 9: seconds into the minute. 12 to 15: as an MBC3's | The clock, as seconds from 1970 to the date it shows |
+| 16 to 23 | The host's time then (Unix seconds), or 0 if it never set one | The same | The same, or -1 |
+
+When you change a layout in hoist, raise its `version` where the console's `core.rs`
+lists its saves, and add here how to get from the old one to the new. Each console's
+tests write a save as a game does, and fail if its bytes move without that.
 
 ## Drawing on the GPU
 

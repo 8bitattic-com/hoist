@@ -102,6 +102,7 @@ impl GameCore for SmsCore {
                 vec![SaveInfo {
                     slot: 0,
                     kind: "cart_ram",
+                    version: 1,
                     size: self.console.machine.cart.ram.len() as u32,
                     battery: true,
                 }]
@@ -245,6 +246,8 @@ mod tests {
     use super::*;
     use crate::header::BANK;
     use crate::rec::{Ctx, REGS};
+    use hoist_core::check_save;
+    use hoist_interp::Bus;
     use hoist_isa_z80 as z80;
 
     /// A game with cartridge RAM, that writes to it, then counts the frame
@@ -362,5 +365,16 @@ mod tests {
         core.console.header.mapper = Mapper::Codemasters;
         core.reset();
         assert_eq!(core.console.machine.cart.ram[0x7FFF], 0);
+    }
+
+    #[test]
+    fn a_saves_layout() {
+        let mut core = SmsCore::new(game(), None, None).unwrap();
+        let before = core.save_mut(0).unwrap().to_vec();
+        for (addr, v) in [(0xFFFC, 8), (0x8001, 1), (0xFFFC, 0x0C), (0xBFFF, 2)] {
+            core.console.machine.write8(addr, v);
+        }
+        let written: [(usize, &[u8]); 2] = [(1, &[1]), (0x7FFF, &[2])];
+        check_save(&mut core, 0, ("cart_ram", 1), &before, &written);
     }
 }

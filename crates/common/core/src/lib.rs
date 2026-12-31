@@ -24,8 +24,8 @@ pub mod routine;
 pub mod tv;
 
 pub use game::{
-    ABI_VERSION, CpuState, GameCore, GameInfo, MediaInfo, Memory, Runtime, VERSION, differences,
-    to_bytes,
+    ABI_VERSION, CpuState, GameCore, GameInfo, MediaInfo, Memory, Runtime, VERSION, check_save,
+    differences, to_bytes,
 };
 pub use loc::{Loc, RAM_SPACE};
 pub use misses::{Misses, Pages};

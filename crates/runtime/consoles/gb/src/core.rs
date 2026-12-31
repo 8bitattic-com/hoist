@@ -1,7 +1,7 @@
 //! [`GameCore`] for the Game Boy.
 
 use crate::machine::{BUTTONS, GameBoy, Model};
-use crate::mbc::{CYCLES_PER_SECOND, RTC_STATE_SIZE};
+use crate::mbc::{CYCLES_PER_SECOND, RTC_STATE_SIZE, RTC_STATE_VERSION};
 use crate::ppu::{FRAME_CYCLES, HEIGHT, WIDTH};
 use crate::rec::{Compiled, RunFn};
 use hoist_core::game::{AudioInfo, ControllerInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
@@ -110,6 +110,7 @@ impl GameCore for GbCore {
                         } else {
                             "cart_ram"
                         },
+                        version: 1,
                         size: ram.len() as u32,
                         battery: self.gb.machine.cart.has_battery(),
                     });
@@ -118,6 +119,7 @@ impl GameCore for GbCore {
                     v.push(SaveInfo {
                         slot: RTC_SLOT,
                         kind: "rtc",
+                        version: RTC_STATE_VERSION,
                         size: RTC_STATE_SIZE as u32,
                         battery: true,
                     });
@@ -284,6 +286,7 @@ impl Runtime for GbRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hoist_core::check_save;
 
     /// A game with an MBC3 clock that loops where it starts.
     fn core() -> GbCore {
@@ -295,11 +298,52 @@ mod tests {
         let mut rom = vec![0; 0x8000];
         rom[0x100..0x102].copy_from_slice(&[0x18, 0xFE]);
         rom[0x147] = cartridge;
-        rom[0x149] = 0x02; // 8 KiB of RAM
+        rom[0x149] = 0x03; // 32 KiB of RAM
         rom[0x14D] = rom[0x134..0x14D]
             .iter()
             .fold(0u8, |c, b| c.wrapping_sub(*b).wrapping_sub(1));
         GbCore::new(rom.leak(), None, None).unwrap()
+    }
+
+    #[test]
+    fn a_saves_layout() {
+        // RAM of four banks.
+        let mut core = game(0x10);
+        let before = core.save_mut(0).unwrap().to_vec();
+        let cart = &mut core.gb.machine.cart;
+        cart.write_control(0x0000, 0x0A);
+        for (bank, addr, v) in [(0, 0xA001, 1), (2, 0xBFFF, 2)] {
+            cart.write_control(0x4000, bank);
+            cart.write_ram(addr, v);
+        }
+        let written: [(usize, &[u8]); 2] = [(1, &[1]), (3 * 0x2000 - 1, &[2])];
+        check_save(&mut core, 0, ("cart_ram", 1), &before, &written);
+        // MBC2's 512 half-bytes, a byte each, which keeps all the game wrote.
+        let mut core = game(0x06);
+        let before = core.save_mut(0).unwrap().to_vec();
+        let cart = &mut core.gb.machine.cart;
+        cart.write_control(0x0000, 0x0A);
+        cart.write_ram(0xA123, 0x5A);
+        let written: [(usize, &[u8]); 1] = [(0x123, &[0x5A])];
+        check_save(&mut core, 0, ("cart_ram", 1), &before, &written);
+        // MBC7's EEPROM, of 16-bit words, by its serial lines.
+        let mut core = game(0x22);
+        let before = core.save_mut(0).unwrap().to_vec();
+        let cart = &mut core.gb.machine.cart;
+        cart.write_control(0x0000, 0x0A);
+        cart.write_control(0x4000, 0x40);
+        let mut send = |v: u32, bits: u32| {
+            for i in (0..bits).rev() {
+                let line = 0x80 | ((v >> i & 1) as u8 * 2);
+                cart.write_ram(0xA080, line);
+                cart.write_ram(0xA080, line | 0x40);
+            }
+            cart.write_ram(0xA080, 0);
+        };
+        send(0b100_1100_0000, 11); // writing allowed
+        send(0b101_0000_0011 << 16 | 0x1234, 27); // word 3
+        let written: [(usize, &[u8]); 1] = [(6, &[0x34, 0x12])];
+        check_save(&mut core, 0, ("eeprom", 1), &before, &written);
     }
 
     #[test]

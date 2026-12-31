@@ -6,6 +6,8 @@ use crate::machine::CPU_HZ;
 
 /// Bytes of a saved clock.
 pub const STATE_SIZE: usize = 24;
+/// The version of its layout, as a save slot.
+pub const STATE_VERSION: u32 = 1;
 
 const SCK: u8 = 1;
 const SIO: u8 = 2;
@@ -290,6 +292,21 @@ mod tests {
             let (y, m, day) = date(d);
             assert_eq!(days(y, m, day), d);
         }
+    }
+
+    /// A saved clock, as every module of version 1 has it.
+    #[test]
+    fn a_saved_clocks_layout() {
+        let saved = [
+            1, 0x40, 0, 0, 0, 0, 0, 0, // the status register
+            0x08, 0x07, 0x06, 0x05, 0, 0, 0, 0, // the clock, in seconds since 1970
+            0x04, 0x03, 0x02, 0x01, 0, 0, 0, 0, // the host's then
+        ];
+        let mut rtc = Rtc::default();
+        rtc.load(&saved);
+        assert_eq!((rtc.status, rtc.seconds), (0x40, 0x0506_0708));
+        assert_eq!(rtc.wall, Some(0x0102_0304));
+        assert_eq!((STATE_VERSION, rtc.to_bytes()), (1, saved));
     }
 
     fn send(rtc: &mut Rtc, byte: u8) {

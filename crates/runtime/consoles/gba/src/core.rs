@@ -7,7 +7,7 @@ use crate::machine::{BUTTONS, CPU_HZ, Machine};
 use crate::pack;
 use crate::ppu::{HEIGHT, LINE_CYCLES, LINES, WIDTH};
 use crate::rec::{Compiled, Program};
-use crate::rtc::STATE_SIZE;
+use crate::rtc::{STATE_SIZE, STATE_VERSION};
 use hoist_core::game::{AudioInfo, ControllerInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
 use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime};
 
@@ -78,6 +78,7 @@ impl GameCore for GbaCore {
             saves.push(SaveInfo {
                 slot: 0,
                 kind: cart.kind.name(),
+                version: 1,
                 size: cart.save.len() as u32,
                 battery: true,
             });
@@ -86,6 +87,7 @@ impl GameCore for GbaCore {
             saves.push(SaveInfo {
                 slot: RTC_SLOT,
                 kind: "rtc",
+                version: STATE_VERSION,
                 size: STATE_SIZE as u32,
                 battery: true,
             });
@@ -247,6 +249,7 @@ impl Runtime for GbaRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hoist_core::check_save;
 
     #[test]
     fn a_reset_leaves_the_held_buttons() {
@@ -255,5 +258,44 @@ mod tests {
         core.set_buttons(0, 0x81);
         core.reset();
         assert_eq!(core.gba.machine.buttons(), 0x81);
+    }
+
+    #[test]
+    fn a_saves_layout() {
+        let game = |library: &[u8]| {
+            let mut rom = vec![0; 0x200];
+            rom[0x100..0x100 + library.len()].copy_from_slice(library);
+            let mut core = GbaCore::new(pack::write(&[1], &rom).leak(), None, None).unwrap();
+            let before = core.save_mut(0).unwrap().to_vec();
+            (core, before)
+        };
+        let (mut core, before) = game(b"SRAM_V113");
+        core.gba.machine.cart.write_save(0x123, 7);
+        check_save(&mut core, 0, ("cart_ram", 1), &before, &[(0x123, &[7])]);
+        // Flash: the byte at 1234h, of the second bank if there is one.
+        for (library, at) in [(&b"FLASH_V126"[..], 0x1234), (b"FLASH1M_V103", 0x1_1234)] {
+            let (mut core, before) = game(library);
+            let cart = &mut core.gba.machine.cart;
+            for (command, addr, v) in [(0xB0, 0, 1), (0xA0, 0x1234, 7)] {
+                for (addr, v) in [(0x5555, 0xAA), (0x2AAA, 0x55), (0x5555, command), (addr, v)] {
+                    cart.write_save(addr, v);
+                }
+            }
+            check_save(&mut core, 0, ("flash", 1), &before, &[(at, &[7])]);
+        }
+        // An EEPROM of either size: block 5, sent highest bit first.
+        for bits in [6, 14] {
+            let (mut core, before) = game(b"EEPROM_V124");
+            let cart = &mut core.gba.machine.cart;
+            cart.eeprom_transfer(2 + bits + 65);
+            let block: u64 = 0x0102_0304_0506_0708;
+            for (v, n) in [(0b10, 2), (5, bits), (block, 64), (0, 1)] {
+                for i in (0..n).rev() {
+                    cart.write_rom(0x0D00_0000, (v >> i & 1) as u16);
+                }
+            }
+            let written: [(usize, &[u8]); 1] = [(40, &[1, 2, 3, 4, 5, 6, 7, 8])];
+            check_save(&mut core, 0, ("eeprom", 1), &before, &written);
+        }
     }
 }

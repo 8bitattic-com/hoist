@@ -22,7 +22,9 @@ class Saves {
   }
 
   key(slot, game = this.info.sha1) {
-    return `hoist:${this.info.console}:${game}:save${slot}`;
+    // A save of another layout stays where it is, and isn't loaded.
+    const { version } = this.info.saves.find((s) => s.slot === slot);
+    return `hoist:${this.info.console}:${game}:save${slot}${version > 1 ? `:v${version}` : ""}`;
   }
 
   // The stored saves, as [slot, bytes] pairs, to load before init. One that

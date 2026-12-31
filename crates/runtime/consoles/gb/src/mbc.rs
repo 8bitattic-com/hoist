@@ -93,6 +93,8 @@ fn pass(unix: &mut u64) {
 
 /// Size of [`Rtc::to_bytes`].
 pub const RTC_STATE_SIZE: usize = 24;
+/// The version of its layout, and [`HuC3Clock`]'s, as a save slot.
+pub const RTC_STATE_VERSION: u32 = 1;
 
 impl Rtc {
     const MASK: [u8; 5] = [0x3F, 0x3F, 0x1F, 0xFF, 0xC1];
@@ -895,6 +897,41 @@ mod tests {
         rom[0x148] = banks.trailing_zeros() as u8 - 1;
         rom[0x149] = ram_code;
         Cartridge::new(&rom, &Header::parse(&rom).unwrap())
+    }
+
+    /// Saved clocks, as every module of version 1 has them.
+    #[test]
+    fn a_saved_clocks_layout() {
+        let times = [
+            0x04, 0x03, 0x02, 0, // cycles into the second
+            0x08, 0x07, 0x06, 0x05, 0, 0, 0, 0, // the host's time then
+        ];
+        let saved = |first: [u8; 12]| -> [u8; RTC_STATE_SIZE] {
+            [&first[..], &times].concat().try_into().unwrap()
+        };
+        let back = |mut clock: Clock, b: &[u8]| {
+            clock.load(b);
+            (RTC_STATE_VERSION, clock.to_bytes())
+        };
+        // Seconds, minutes, hours and days, now and as latched.
+        let mbc3 = saved([1, 2, 3, 4, 0x41, 5, 6, 7, 8, 0x80, 0, 0]);
+        let clock = Rtc::from_bytes(&mbc3).unwrap();
+        assert_eq!(clock.live, [1, 2, 3, 4, 0x41]);
+        assert_eq!(clock.latched, [5, 6, 7, 8, 0x80]);
+        assert_eq!((clock.sub, clock.unix), (0x02_0304, 0x0506_0708));
+        assert_eq!(back(Clock::Mbc3(Rtc::default()), &mbc3), (1, mbc3));
+        // The minute of the day and the day, now and of the alarm, whether that
+        // is on, and seconds.
+        let huc3 = saved([0x02, 0x01, 0x04, 0x03, 0x06, 0x05, 0x08, 0x07, 1, 9, 0, 0]);
+        let clock = HuC3Clock::from_bytes(&huc3).unwrap();
+        assert_eq!((clock.minutes, clock.days), (0x0102, 0x0304));
+        assert_eq!(
+            (clock.alarm_minutes, clock.alarm_days, clock.alarm_enabled),
+            (0x0506, 0x0708, true)
+        );
+        assert_eq!((clock.seconds, clock.sub), (9, 0x02_0304));
+        assert_eq!(clock.unix, 0x0506_0708);
+        assert_eq!(back(Clock::HuC3(HuC3Clock::default()), &huc3), (1, huc3));
     }
 
     #[test]
