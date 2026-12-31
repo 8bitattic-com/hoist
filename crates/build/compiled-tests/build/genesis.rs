@@ -422,6 +422,76 @@ pub fn banks() -> Vec<u8> {
     rom
 }
 
+/// Reads both ports all the time, in the ways of each device, and keeps what it
+/// read. It waits before each, as long as a six-button pad needs to start over.
+pub fn controllers() -> Vec<u8> {
+    // The ports' registers, from A10000.
+    const DATA: [u8; 2] = [3, 5];
+    const CONTROL: [u8; 2] = [9, 0xB];
+    let mut ways = Vec::new();
+    for port in [0, 1] {
+        let change = |from: u8, count| {
+            let to = move |n| if n % 2 == 0 { from } else { 0 };
+            (0..count).map(move |n| (DATA[port], to(n)))
+        };
+        // Pads, with six buttons or three.
+        let pads = [(CONTROL[port], 0x40)].into_iter();
+        ways.push(pads.chain(change(0x40, 18)).collect::<Vec<_>>());
+        // The Team Player, past its end.
+        let start = [(DATA[port], 0x60), (CONTROL[port], 0x60)].into_iter();
+        let end = [(DATA[port], 0x40), (DATA[port], 0x60)];
+        ways.push(start.chain(change(0x20, 24)).chain(end).collect());
+    }
+    // The 4-Way Play: what it is, then each pad.
+    let mut four = vec![(CONTROL[0], 0x40), (CONTROL[1], 0x7F), (DATA[1], 0x7C)];
+    for n in 0..9 {
+        four.push((DATA[0], if n % 2 == 0 { 0x40 } else { 0 }));
+        four.extend((0..4).map(|pad| (DATA[1], pad << 4 | 0xC)));
+    }
+    ways.push(four);
+
+    let mut w = Writer {
+        rom: vec![0; START as usize / 2],
+        random: Random(0),
+    };
+    let mut tables = Vec::new();
+    for way in &ways {
+        tables.push((w.here(), way.len() as u16));
+        for &(at, v) in way {
+            w.put(&[u16::from_be_bytes([at, v])]);
+        }
+    }
+    let go = w.here();
+    w.put(&[0x3E3C, 2000, 0x51CF, 0xFFFE]); // move.w #2000,d7; dbra d7,*
+    let write = w.here();
+    w.put(&[0x121A, 0x141A]); // move.b (a2)+,d1; move.b (a2)+,d2
+    w.put(&[0x1982, 0x1000, 0x4E71]); // move.b d2,(a4,d1.w); nop
+    w.put(&[0x162C, 0x0003, 0x16C3]); // move.b 3(a4),d3; move.b d3,(a3)+
+    w.put(&[0xDA43, 0xE35D]); // add.w d3,d5; rol.w #1,d5
+    w.put(&[0x182C, 0x0005, 0x16C4]); // move.b 5(a4),d4; move.b d4,(a3)+
+    w.put(&[0xDA44, 0xE35D]); // add.w d4,d5; rol.w #1,d5
+    let back = write.wrapping_sub(w.here() + 2);
+    w.put(&[0x51C8, back as u16, 0x4E75]); // dbra d0; rts
+    let first = w.here();
+    w.long(0x4FF9, STACK); // lea STACK,sp
+    w.long(0x49F9, 0xA1_0000); // lea A10000,a4
+    w.put(&[0x7200, 0x7600, 0x7800, 0x7A00]); // moveq #0,d1; d3; d4; d5
+    let again = w.here();
+    w.long(0x47F9, 0xFF_1000); // lea FF1000,a3
+    for (table, count) in tables {
+        w.long(0x45F9, table); // lea table,a2
+        w.put(&[0x303C, count - 1]); // move.w #count-1,d0
+        w.long(0x4EB9, go); // jsr
+    }
+    w.long(0x4EF9, again); // jmp
+
+    w.patch(0, STACK);
+    for vector in 1..64 {
+        w.patch(vector * 4, first);
+    }
+    image(&w.rom, b"CONTROLLERS")
+}
+
 /// Loops in RAM that read a register of the hardware, which catches the Z80 up,
 /// and count: a loop each for reads of a byte, a word and a long. The Z80 makes
 /// them count up and down in turn, and writes the VDP's control port.

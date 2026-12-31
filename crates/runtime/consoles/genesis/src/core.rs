@@ -3,11 +3,13 @@
 use crate::cart::Region;
 use crate::cpu::TAIL;
 use crate::machine::Genesis;
-use crate::pads::{BUTTONS, J_CART, PORT_PADS};
+use crate::pads::{BUTTONS, DEVICES, J_CART, PORT_PADS, THREE_BUTTON_PAD, THREE_BUTTONS};
 use crate::rec::{Compiled, RunFn};
 use crate::vdp::WIDTH;
 use crate::ym2612::SAMPLE;
-use hoist_core::game::{AudioInfo, ControllerInfo, GameInfo, PortInfo, SaveInfo, VideoInfo};
+use hoist_core::game::{
+    AudioInfo, ControllerInfo, DeviceInfo, GameInfo, PortInfo, SaveInfo, VideoInfo,
+};
 use hoist_core::pages::PageLog;
 use hoist_core::{CpuState, GameCore, Memory, Misses, Pages, Runtime, Tv, to_bytes};
 
@@ -63,7 +65,31 @@ impl GenesisCore {
 impl GameCore for GenesisCore {
     fn info(&self) -> GameInfo {
         let m = &self.genesis.machine;
+        let pad = |number: usize, buttons| ControllerInfo {
+            number: number as u32,
+            buttons: BUTTONS[..buttons].to_vec(),
+            axes: vec![],
+            motors: vec![],
+        };
+        let port = |port: usize| {
+            let device = |(n, &(name, count)): (u32, &(&'static str, [usize; 2]))| {
+                let buttons = if n == THREE_BUTTON_PAD {
+                    THREE_BUTTONS
+                } else {
+                    BUTTONS.len()
+                };
+                let numbers = (PORT_PADS[port]..).take(count[port]);
+                DeviceInfo {
+                    name,
+                    controllers: numbers.map(|n| pad(n, buttons)).collect(),
+                }
+            };
+            PortInfo {
+                devices: (0..).zip(&DEVICES).map(device).collect(),
+            }
+        };
         let j_cart: &[usize] = if m.cart.j_cart { &J_CART } else { &[] };
+        let j_cart = j_cart.iter().map(|&n| PortInfo::pad(pad(n, BUTTONS.len())));
         GameInfo {
             console: "genesis",
             model: if m.region == Region::Europe {
@@ -81,18 +107,7 @@ impl GameCore for GenesisCore {
                 sample_rate: (m.hz() as f64 / SAMPLE as f64).round() as u32,
                 channels: 2,
             },
-            ports: PORT_PADS
-                .iter()
-                .chain(j_cart)
-                .map(|&n| {
-                    PortInfo::pad(ControllerInfo {
-                        number: n as u32,
-                        buttons: BUTTONS.to_vec(),
-                        axes: vec![],
-                        motors: vec![],
-                    })
-                })
-                .collect(),
+            ports: (0..2).map(port).chain(j_cart).collect(),
             saves: m
                 .cart
                 .save()
@@ -118,10 +133,7 @@ impl GameCore for GenesisCore {
         let old = &mut self.genesis;
         std::mem::swap(&mut new.machine.cart, &mut old.machine.cart);
         new.machine.cart.reset();
-        for (new, old) in new.machine.pads.iter_mut().zip(&old.machine.pads) {
-            new.buttons = old.buttons;
-        }
-        new.machine.plugs = old.machine.plugs;
+        new.machine.keep_controllers(&old.machine);
         new.misses = old.misses.take();
         self.genesis = new;
         self.compiled = self.compiled.take().map(|c| c.restart(&self.genesis));
@@ -167,11 +179,11 @@ impl GameCore for GenesisCore {
     }
 
     fn plug(&mut self, port: u32, device: Option<u32>) {
-        self.genesis.machine.plugs.plug(port, device);
+        self.genesis.machine.plug(port, device);
     }
 
     fn connect(&mut self, controller: u32, connected: bool) {
-        self.genesis.machine.plugs.connect(controller, connected);
+        self.genesis.machine.connect(controller, connected);
     }
 
     fn save_mut(&mut self, slot: u32) -> Option<&mut [u8]> {

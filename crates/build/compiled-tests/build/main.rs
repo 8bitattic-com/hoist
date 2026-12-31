@@ -283,6 +283,8 @@ fn main() {
         ("genesis", "interrupts", genesis::interrupts),
         #[cfg(feature = "genesis")]
         ("genesis", "colours", genesis::colours),
+        #[cfg(feature = "genesis")]
+        ("genesis", "controllers", genesis::controllers),
         #[cfg(feature = "ps1")]
         ("ps1", "random instructions", ps1::random),
         #[cfg(feature = "ps1")]

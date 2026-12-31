@@ -17,7 +17,7 @@
 
 use crate::cart::{CartError, Cartridge, Region};
 use crate::cpu::{self, CYCLE, LONGEST, RAM};
-use crate::pads::{EMPTY, J_CART, PADS, PORT_PADS, Pad, Port};
+use crate::pads::{self, EMPTY, J_CART, PADS, PLACES, PORT_PADS, Pad, Port, TeamPlayer};
 use crate::sound::Sound;
 use crate::vdp::{Transfer, Vdp};
 use crate::z80::Z80;
@@ -66,7 +66,9 @@ pub struct Machine {
     /// The controllers, by number.
     pub pads: [Pad; PADS],
     /// What is plugged into the console's two ports, and the J-Cart's.
-    pub plugs: Plugs<4, PADS>,
+    plugs: Plugs<4, PADS>,
+    /// Each port's Team Player, for when it has one.
+    team_players: [TeamPlayer; 2],
     ports: [Port; 3],
     pub region: Region,
     /// Master clocks since power-on, including the instruction being run.
@@ -93,6 +95,7 @@ impl Machine {
             ram: vec![0; 0x1_0000].try_into().expect("64 KiB"),
             pads: [Pad::new(); PADS],
             plugs: Plugs::default(),
+            team_players: [TeamPlayer::new(); 2],
             ports: [Port::new(); 3],
             region,
             clock: 0,
@@ -367,11 +370,7 @@ impl Machine {
             },
             1..=3 => {
                 let n = n as usize - 1;
-                let lines = if n < 2 {
-                    self.lines(n, PORT_PADS[n], |pad| pad.read(t))
-                } else {
-                    EMPTY
-                };
+                let lines = if n < 2 { self.port_lines(n, t) } else { EMPTY };
                 self.ports[n].read(lines)
             }
             4..=6 => self.ports[n as usize - 4].control,
@@ -380,13 +379,87 @@ impl Machine {
         }
     }
 
-    /// The lines of the pad with this number, which `read` gives, if it is in
-    /// `port`.
+    /// The lines of the J-Cart's pad with this number, which `read` gives, if
+    /// it is in `port`.
     fn lines(&self, port: usize, pad: usize, read: impl FnOnce(&Pad) -> u8) -> u8 {
-        if self.plugs.has(port, 0, pad) {
-            read(&self.pads[pad])
-        } else {
-            EMPTY
+        self.pad(port, pads::PAD, pad).map_or(EMPTY, read)
+    }
+
+    /// The pad with this number, if it is in `device`, and that in `port`.
+    fn pad(&self, port: usize, device: u32, pad: usize) -> Option<&Pad> {
+        let there = self.plugs.has(port, device, pad);
+        there.then(|| &self.pads[pad])
+    }
+
+    /// The lines of what is in one of the console's own ports.
+    fn port_lines(&self, port: usize, t: u64) -> u8 {
+        let Some(device) = self.plugs.device(port) else {
+            return EMPTY;
+        };
+        let first = self.pad(port, device, PORT_PADS[port]);
+        match device {
+            pads::PAD => first.map_or(EMPTY, |pad| pad.read(t)),
+            pads::THREE_BUTTON_PAD => {
+                let th = self.ports[port].th();
+                first.map_or(EMPTY, |pad| pad.read_plain(th))
+            }
+            pads::TEAM_PLAYER => self.team_players[port].read(),
+            pads::FOUR_WAY_PLAY if port == 0 => {
+                // Without its second plug, nothing drives what picks.
+                let both = self.plugs.device(1) == Some(device);
+                let picked = if both { self.ports[1].out() } else { 0xFF };
+                pads::four_way_play(picked, |n| {
+                    let pad = self.pad(port, device, n);
+                    pad.map_or(EMPTY, |pad| pad.read(t))
+                })
+            }
+            _ => EMPTY,
+        }
+    }
+
+    /// Put `device` into `port`, or leave it empty.
+    pub fn plug(&mut self, port: u32, device: Option<u32>) {
+        let n = port as usize;
+        if n >= 4 || self.plugs.device(n) == device {
+            return;
+        }
+        self.plugs.plug(port, device);
+        if n < 2 {
+            self.pads[n * PLACES..][..PLACES]
+                .iter_mut()
+                .for_each(Pad::restart);
+            self.team_players[n] = TeamPlayer::new();
+            self.select(n, self.clock);
+        }
+    }
+
+    pub fn connect(&mut self, controller: u32, connected: bool) {
+        self.plugs.connect(controller, connected);
+    }
+
+    /// What outlives the console being switched off: what is plugged in, and
+    /// held.
+    pub fn keep_controllers(&mut self, old: &Machine) {
+        for (new, old) in self.pads.iter_mut().zip(&old.pads) {
+            new.buttons = old.buttons;
+        }
+        self.plugs = old.plugs;
+    }
+
+    /// Give what is in `port` the levels of the lines the console drives.
+    fn select(&mut self, port: usize, t: u64) {
+        let th = self.ports[port].th();
+        let first = port * PLACES;
+        for pad in &mut self.pads[first..first + PLACES] {
+            pad.select(th, t);
+        }
+        if self.plugs.device(port) == Some(pads::TEAM_PLAYER) {
+            let held = std::array::from_fn(|n| {
+                let pad = self.pad(port, pads::TEAM_PLAYER, first + n);
+                pad.map(|pad| pad.buttons)
+            });
+            let tr = self.ports[port].out() & 0x20 != 0;
+            self.team_players[port].select(th, tr, held);
         }
     }
 
@@ -407,7 +480,7 @@ impl Machine {
             _ => return,
         };
         if port < 2 {
-            self.pads[PORT_PADS[port]].select(self.ports[port].th(), t);
+            self.select(port, t);
         }
     }
 
@@ -848,14 +921,118 @@ mod tests {
         };
         assert_eq!(read(&mut m), [1, 2, 4, 8]);
         for port in 0..4 {
-            m.plugs.plug(port, None);
+            m.plug(port, None);
             let mut held = [1, 2, 4, 8];
             held[port as usize] = 0;
             assert_eq!(read(&mut m), held);
-            m.plugs.plug(port, Some(0));
+            m.plug(port, Some(0));
         }
-        m.plugs.connect(4, false);
-        m.plugs.connect(9, false);
+        m.connect(4, false);
+        m.connect(9, false);
         assert_eq!(read(&mut m), [1, 0, 4, 0]);
+    }
+
+    fn machine() -> Machine {
+        let mut rom = vec![0u8; 0x1_0000];
+        rom[0x100..0x200].fill(b' ');
+        rom[0x100..0x104].copy_from_slice(b"SEGA");
+        Genesis::new(&rom).unwrap().machine
+    }
+
+    /// The four bits a port reads as after `v` is written to it.
+    fn answer(m: &mut Machine, port: u32, v: u8, t: u64) -> u8 {
+        m.write_port(1 + port, v, t);
+        m.read_port(1 + port, t) & 0xF
+    }
+
+    #[test]
+    fn a_three_button_pad_never_answers_as_a_six_button_one() {
+        let mut m = machine();
+        m.pads[4].buttons = 1 | 1 << 7 | 1 << 10; // up, start, x
+        m.write_port(5, 0x40, 0);
+        let read = |m: &mut Machine, from: u64| -> Vec<u8> {
+            let read = |n| {
+                m.write_port(2, if n % 2 == 0 { 0x40 } else { 0 }, from + n);
+                !m.read_port(2, from + n) & 0x3F
+            };
+            (0..8).map(read).collect()
+        };
+        assert_eq!(read(&mut m, 0)[5..], [0x2F, 0x04, 0x20]);
+        m.plug(1, Some(pads::THREE_BUTTON_PAD));
+        assert_eq!(read(&mut m, 1_000_000), [1, 0x2D].repeat(4));
+        m.connect(4, false);
+        assert_eq!(read(&mut m, 2_000_000), [0; 8]);
+    }
+
+    #[test]
+    fn a_team_player_works_in_either_port() {
+        for port in [0, 1] {
+            let mut m = machine();
+            m.plug(port, Some(pads::TEAM_PLAYER));
+            for n in 0..4 {
+                m.pads[port as usize * 4 + n].buttons = 1 << n | 1 << (4 + n);
+            }
+            m.connect(port * 4 + 1, false);
+            // A game that reads a pad sees nothing held for long.
+            m.write_port(4 + port, 0x40, 0);
+            assert_eq!(answer(&mut m, port, 0x40, 0), 3);
+            assert_eq!(answer(&mut m, port, 0, 0), 0xF);
+            m.write_port(4 + port, 0x60, 0);
+            assert_eq!(answer(&mut m, port, 0x60, 0), 3);
+            assert_eq!(answer(&mut m, port, 0x20, 0), 0xF);
+            let mut seen = Vec::new();
+            for n in 0..15 {
+                let tr = if n % 2 == 0 { 0 } else { 0x20 };
+                seen.push(answer(&mut m, port, tr, 0));
+                assert_eq!(m.read_port(1 + port, 0) & 0x30, tr | tr >> 1);
+            }
+            let types = [0, 0, 1, 0xF, 1, 1];
+            assert_eq!(seen[..6], types);
+            assert_eq!(
+                seen[6..],
+                [0xE, 0xE, 0xF, 0xB, 0xB, 0xF, 7, 7, 0xF],
+                "port {port}"
+            );
+            // Plugged in part way, one starts with the lines as they are.
+            m.plug(port, None);
+            m.plug(port, Some(pads::TEAM_PLAYER));
+            assert_eq!(m.read_port(1 + port, 0) & 0xF, 0xF);
+            assert_eq!(answer(&mut m, port, 0x20, 0), 0);
+        }
+    }
+
+    #[test]
+    fn a_4_way_play_takes_both_ports() {
+        let mut m = machine();
+        for (n, pad) in m.pads[..4].iter_mut().enumerate() {
+            pad.buttons = 1 << n | 1 << 7 | 1 << 10; // and start and x
+        }
+        m.write_port(4, 0x40, 0);
+        m.write_port(5, 0x7F, 0);
+        m.write_port(1, 0x40, 0);
+        let read = |m: &mut Machine, pick: u8, t| {
+            m.write_port(2, pick, t);
+            m.read_port(1, t) & 0x3F
+        };
+        m.plug(0, Some(pads::FOUR_WAY_PLAY));
+        assert_eq!(read(&mut m, 0x0C, 0) & 3, 0, "one of its plugs");
+        m.plug(1, Some(pads::FOUR_WAY_PLAY));
+        assert_eq!(read(&mut m, 0x7C, 0) & 3, 0);
+        m.connect(2, false);
+        // All of them have the select line, and count it.
+        let held = |n: u8| 0x3F ^ 1 << n;
+        for n in 0..7u64 {
+            m.write_port(1, if n % 2 == 0 { 0x40 } else { 0 }, n);
+            let seen = [0x0C, 0x1C, 0x2C, 0x3C].map(|pick| read(&mut m, pick, n));
+            match n {
+                0 | 2 | 4 => assert_eq!(seen, [held(0), held(1), 0x3F, held(3)]),
+                5 => assert_eq!(seen, [0x10, 0x10, 0x3F, 0x10]),
+                6 => assert_eq!(seen, [0x3B, 0x3B, 0x3F, 0x3B]),
+                _ => {}
+            }
+        }
+        // Its second plug alone has nothing on its lines.
+        m.write_port(5, 0x40, 0);
+        assert_eq!(m.read_port(2, 0) & 0x3F, 0x3F);
     }
 }

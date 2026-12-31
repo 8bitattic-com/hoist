@@ -110,12 +110,21 @@ Implemented: six-button controllers in both ports. The J-Cart's two ports read
 theirs as three-button ones. Each can be unplugged through the module interface,
 where the second port's is controller 4 and the J-Cart's are 8 and 9.
 
+These can take a six-button controller's place through the module interface:
+
+- A three-button controller, for the few early games that misread one with six.
+- Sega's Team Player, with four controllers, in either port or both.
+- Electronic Arts' 4-Way Play, with four controllers. It takes both ports, so it
+  has to be plugged into both.
+
+No local game reads either adapter, so only tests cover them.
+
 Not implemented:
 
 | Gap | Why not |
 | --- | --- |
-| A three-button controller | Not done yet. A few early games misread a six-button one, for which hardware has you hold Mode at power-on |
-| The Team Player and EA's 4-way adapter | Not done yet |
+| Holding Mode at power-on, which makes a six-button controller a three-button one | Plug in a three-button one |
+| The Team Player's switch for a single controller, and the time it takes to answer | Not done yet. It always has four, and answers at once |
 | The mouse, Menacer and Justifier | Not done yet |
 | The ports' serial mode and interrupt | Not done yet |
 
@@ -168,5 +177,6 @@ counters, interrupts, sprite limits, shadow and highlight and colour changes.
 Not tested against a suite: the VDP and the sound chips as a whole, as no
 suitable test ROMs could be fetched. Compiled code is compared with the
 interpreter in made up games, one of random instructions, one whose Z80 changes
-the 68000's code in RAM, one that changes the bank it runs from and one that
-waits for interrupts, and per game with `crates/runtime/module/examples/diff.rs`.
+the 68000's code in RAM, one that changes the bank it runs from, one that waits
+for interrupts and one that reads the controllers, and per game with
+`crates/runtime/module/examples/diff.rs`.
